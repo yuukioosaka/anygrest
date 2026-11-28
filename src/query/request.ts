@@ -41,7 +41,7 @@ export function parseRequest(
     };
   }
 
-  const mutationBase = parseMutationBase(search, prefer, table, schema);
+  const mutationBase = parseMutationBase(search, prefer, table, schema, upper !== 'PATCH');
   // `Prefer: resolution=...` only applies to inserts; on other methods the
   // parser drops it so `Preference-Applied` is not echoed back.
   if (upper !== 'POST') mutationBase.prefer.resolution = null;
@@ -80,6 +80,24 @@ export function parseReadQuery(
   headers?: Headers,
   schema?: Pick<SchemaCache, "table">,
 ): QueryAST {
+  const { options, applyControls } = selectOptions(table, schema);
+  const query = parseQuery(search, options);
+  const embeddings = parseEmbeddings(search);
+  applyControls(query.select, embeddings);
+  const prefer = parsePrefer(headers?.get('prefer') ?? null);
+  const withCount = prefer.count ? { ...query, count: prefer.count } : query;
+  const ambient = parseAmbientFilters(search, table, schema);
+  return { ...withCount, table, embeddings, ...(ambient.size > 0 ? { ambientFilters: ambient } : {}) };
+}
+
+/**
+ * Parser options for a select: a relation name resolves against the schema, and
+ * its embedding controls (`comments.select=...`) nest from that relation.
+ */
+function selectOptions(
+  table: string,
+  schema?: Pick<SchemaCache, 'table'>,
+): { options: ParseOptions; applyControls: (nodes: SelectNode[], controls: EmbeddedControl[], startPath?: string[]) => void } {
   let path = [table];
   const options: ParseOptions = schema
     ? {
@@ -107,13 +125,7 @@ export function parseReadQuery(
       ...(depth !== undefined ? { startDepth: depth } : {}),
     });
   };
-  const query = parseQuery(search, options);
-  const embeddings = parseEmbeddings(search);
-  applyControls(query.select, embeddings, path);
-  const prefer = parsePrefer(headers?.get('prefer') ?? null);
-  const withCount = prefer.count ? { ...query, count: prefer.count } : query;
-  const ambient = parseAmbientFilters(search, table, schema);
-  return { ...withCount, table, embeddings, ...(ambient.size > 0 ? { ambientFilters: ambient } : {}) };
+  return { options, applyControls };
 }
 
 /**
@@ -365,10 +377,17 @@ function parseMutationBase(
   prefer: MutationBase['prefer'],
   table: string,
   schema: Pick<SchemaCache, "table"> | undefined,
+  /** `false` for an update: only plain columns and aliases can be selected. */
+  embeds = true,
 ): MutationBase {
   const embeddings = parseEmbeddings(search);
-  const select = parseSelect(search.get('select') ?? '*');
-  applyEmbeddings(select, embeddings);
+  const { options, applyControls } = selectOptions(table, schema);
+  const select = parseSelect(search.get('select') ?? '*', options);
+  applyControls(select, embeddings);
+  // An update returns the written rows; a joined embed cannot be read back with
+  // `RETURNING`, so the select is restricted to plain columns (PostgREST reads
+  // the row back through a CTE and can join them).
+  if (!embeds) restrictToColumns(select);
 
   const limit = search.get('limit');
   const onConflict = search.get('on_conflict');
@@ -384,6 +403,12 @@ function parseMutationBase(
     ...(limit !== null && limit !== '' ? { limit: Number(limit) } : {}),
     ...(onConflict ? { onConflict: splitList(onConflict) } : {}),
   };
+}
+
+/** Keeps the column nodes of a select, in place (relations and aggregates go). */
+function restrictToColumns(nodes: SelectNode[]): void {
+  const kept = nodes.filter((node): node is ColumnNode => node.kind === 'column' && !node.aggregate);
+  nodes.splice(0, nodes.length, ...kept);
 }
 
 function splitList(input: string): string[] {

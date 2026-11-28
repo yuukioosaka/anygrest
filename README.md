@@ -72,9 +72,13 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 ?comments.body=ilike.*sql*&comments.order=created_at.asc     # filter / order inside an embed
 ```
 
-`Prefer` headers: `return=representation|minimal`, `count=exact` (sets `Content-Range`, works on reads too).
+`Prefer` headers: `return=representation|minimal`, `count=exact` (sets `Content-Range`, works on reads too), and `resolution=merge-duplicates|ignore-duplicates` (upsert, with `?on_conflict=`).
 
-Errors follow PostgREST: `PGRST116`, `PGRST200`, `PGRST204`, `PGRST205`, and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input).
+Writes with `Prefer: return=representation` honour `?select=` (columns and aliases; a `PATCH` cannot return embedded relations). `Accept-Profile` / `Content-Profile` naming any schema but the one served (`public` unless configured) are rejected with `406 PGRST106`.
+
+Errors follow PostgREST: `PGRST106`, `PGRST116`, `PGRST200`, `PGRST204`, `PGRST205`, and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input). `details` carries the driver's constraint text.
+
+The official Supabase client works through a `/rest/v1` prefix (`test/supabase-js.test.ts` drives it via `mountAt` from `examples/_shared/mount.ts`).
 
 ## Options
 

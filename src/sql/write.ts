@@ -65,7 +65,10 @@ export async function insertRows(
       insertedKeys = upsert.keys;
       upsertKeyColumns = upsert.targets;
       if (prefer.resolution === 'ignore-duplicates') payloadKeys = written;
-    } else if (wantsRepresentation && supportsReturning(database)) {
+    } else if (supportsReturning(database)) {
+      // RETURNING also serves a representation-less request: the keys are
+      // what Content-Range counts. PostgREST keeps a MySQL AUTO_INCREMENT
+      // value too, which the count only needs when the key itself is missing.
       const keys = returningColumns(table);
       const result = await returningInsert(database, table, written, keys);
       insertedKeys = extractKeys(result, keys);
@@ -77,7 +80,10 @@ export async function insertRows(
     throw translateDbError(error, database.dialect);
   }
 
-  if (!wantsRepresentation) return { rows: [], count: null };
+  // The count of a `204` (no `Prefer: return=representation`) is the number of
+  // rows written, which the keys already enumerate; when they are unknown the
+  // total is left out (`*`, as PostgREST does without the count).
+  if (!wantsRepresentation) return { rows: [], count: prefer.count === 'exact' ? insertedKeys.length : null };
   // A resolution that wrote nothing (every row skipped) has no rows to return.
   if (prefer.resolution && insertedKeys.length === 0 && prefer.resolution !== 'ignore-duplicates') {
     return { rows: [], count: prefer.count === 'exact' ? 0 : null };
@@ -108,6 +114,7 @@ export async function insertRows(
     },
   );
 
+  assertSelectedEmbeds(ctx.schema, table, query.select);
   return { rows: selected.rows, count: selected.count };
 }
 
@@ -490,10 +497,26 @@ export async function updateRows(
         idFilter(qb, database, table, filters, query.limit);
       }
       const result = await returningUpdate(database, qb, values, columns.length > 0 ? columns : ['*']);
-      return {
-        rows: result,
-        count: prefer.count === 'exact' ? result.length : null,
-      };
+      // `RETURNING` cannot join the embeds, so relation columns of the select
+      // are validated and then dropped (PostgREST reads the row back and can
+      // join them; anygrest does not).
+      assertSelectedEmbeds(ctx.schema, table, query.select);
+      const selected = result.map((row) => shapeSelected(row, query.select, new Set()));
+      const keyColumn = primaryKeys(table)[0];
+      // `RETURNING` only reports the patched columns and the filters; a select
+      // naming others is read back by primary key, exactly like the engines
+      // without `RETURNING` do.
+      const projected = new Set(selected.flatMap((row) => Object.keys(row).map((key) => key.toLowerCase())));
+      const wantsWholeRow = selectedColumns(query.select).length === 0;
+      const complete = wantsWholeRow || selectedColumns(query.select).every((node) => projected.has(node.column.toLowerCase()));
+      if (!keyColumn || complete) {
+        return { rows: selected, count: prefer.count === 'exact' ? result.length : null };
+      }
+      const keys = result
+        .map((row) => row[keyColumn])
+        .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+      const read = await readReturnedRows(ctx, table, { ...query, filters: null }, keys);
+      return { rows: read.rows, count: prefer.count === 'exact' ? read.count ?? result.length : null };
     }
 
     let affectedKeys: Array<string | number> = [];
@@ -535,15 +558,20 @@ export async function deleteRows(
       if (query.limit !== undefined) {
         idFilter(qb, database, table, filters, query.limit);
       }
-      const result = await deleteReturning(database, qb, columns.length > 0 ? columns : ['*']);
+      const result = await deleteReturning(database, qb, columns.length > 0 ? columns : ['*'], table);
+      // A `DELETE` cannot embed relations; PostgREST validates (and drops) the
+      // relation columns of the select rather than returning them.
+      assertSelectedEmbeds(ctx.schema, table, query.select);
       if (!pk || result.length === 0) {
-        return { rows: result, count: prefer.count === 'exact' ? result.length : null };
+        return {
+          rows: pk ? result.map((row) => shapeSelected(row, query.select, new Set())) : result,
+          count: prefer.count === 'exact' ? result.length : null,
+        };
       }
       // `DELETE` cannot embed relations; re-read after deletion would return
-      // nothing, so shape the returned columns in memory instead.
-      const hidden = new Set(requiredFilterKeys(filters ?? null, columns));
+      // nothing, so the returned columns are shaped in memory instead.
       return {
-        rows: result.map((row) => shapeSelected(row, query.select, hidden)),
+        rows: result.map((row) => shapeSelected(row, query.select, new Set())),
         count: prefer.count === 'exact' ? result.length : null,
       };
     }
@@ -572,9 +600,11 @@ export async function deleteRows(
     } else if (query.limit !== undefined) {
       idFilter(qb, database, table, filters, query.limit);
     }
-    await qb;
+    // The driver's affected-row count (`RETURNING` is not usable here without a
+    // result set), used when every row of the table was deleted.
+    const taskCount = Math.max(0, Number(await qb) || 0);
 
-    return awaitWithCount(ctx, table, query, deleted, prefer);
+    return awaitWithCount(ctx, table, query, deleted, prefer, wantsRepresentation, taskCount);
   } catch (error) {
     throw translateDbError(error, database.dialect);
   }
@@ -775,6 +805,19 @@ function wrap(database: DatabaseClient, identifier: string): string {
 }
 
 /**
+ * A `RETURNING` column list. `*` is spelled out on the engines whose drivers
+ * report it as an affected-row count instead of the written columns (other
+ * than SQLite, whose `RETURNING *` returns rows).
+ */
+function columnList(database: DatabaseClient, columns: string[], table?: TableMeta): string {
+  if (columns.length === 1 && columns[0] === '*') {
+    if (!table || database.dialect === 'sqlite') return '*';
+    return table.columns.map((column) => wrap(database, column.name)).join(', ');
+  }
+  return columns.map((column) => wrap(database, column)).join(', ');
+}
+
+/**
  * Executes `DELETE ... RETURNING`.
  *
  * The sqlite3 dialect of Knex silently drops `RETURNING` for deletes, so the
@@ -785,45 +828,72 @@ async function deleteReturning(
   database: DatabaseClient,
   qb: Parameters<typeof applyFilters>[0],
   columns: string[],
+  table: TableMeta,
 ): Promise<Record<string, unknown>[]> {
   const { sql, bindings } = qb.toSQL();
-  const returning = qb.client.formatter(qb).columnize(columns);
-  const raw = await database.knex.raw(`${sql} returning ${returning}`, bindings as string[]);
+  // `columnize()` reads its first argument as the primary key and would turn
+  // `['*']` into a bare `*`; every column is then spelled out instead.
+  const raw = await database.knex.raw(`${sql} returning ${columnList(database, columns, table)}`, bindings as string[]);
   return unwrapReturning(raw);
 }
 
-/** Keeps the explicitly selected columns of a returned row. */
+/**
+ * Keeps the explicitly selected columns of a returned row, in select order and
+ * under their selected aliases (`select=name:` names a column `name`).
+ */
 function shapeSelected(
   row: Record<string, unknown>,
   select: SelectNode[] | undefined,
   hidden: ReadonlySet<string>,
 ): Record<string, unknown> {
+  const entries = Object.entries(row).filter(([key]) => !hidden.has(key));
   if (!select || select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*')) {
-    return Object.fromEntries(Object.entries(row).filter(([key]) => !hidden.has(key)));
+    return Object.fromEntries(entries);
   }
-  const aliases = new Set(
-    select.filter((node): node is ColumnNode => node.kind === 'column').map((node) => node.alias),
-  );
-  return Object.fromEntries(Object.entries(row).filter(([key]) => aliases.has(key)));
+  // A selected alias names the value of its column (`label:title` is `title`),
+  // and an unaliased column keeps its own name (`node.alias` defaults to it).
+  // A column the statement did not project (a `DELETE ... RETURNING` applies
+  // its filter in a sub-select) is left out rather than written as `undefined`.
+  const values = new Map(entries.map(([key, value]) => [key.toLowerCase(), value] as const));
+  const shaped: Record<string, unknown> = {};
+  for (const node of selectedColumns(select)) {
+    const name = node.alias || node.column;
+    if (Object.hasOwn(shaped, name)) continue;
+    const source = values.has(node.column.toLowerCase()) ? node.column.toLowerCase() : name.toLowerCase();
+    if (!values.has(source)) continue;
+    shaped[name] = values.get(source);
+  }
+  return shaped;
 }
 
-/** Condition columns referenced by a filter tree, limited to existing columns. */
-function requiredFilterKeys(filters: FilterNode | null, columns: string[]): string[] {
-  const keys: string[] = [];
-  const visit = (node: FilterNode | null): void => {
-    if (!node) return;
-    if (node.kind === 'condition') {
-      if (columns.includes(node.column) && !keys.includes(node.column)) keys.push(node.column);
-      return;
+/** The plain columns (and aliases) of a select tree; relation nodes are skipped. */
+function selectedColumns(select: SelectNode[] | undefined): Array<ColumnNode & { alias?: string }> {
+  return (select ?? []).filter(
+    (node): node is ColumnNode => node.kind === 'column' && node.column !== '*' && node.alias !== '*',
+  );
+}
+
+/**
+ * Validates the relation columns of a select against the schema, like a read
+ * does (`PGRST200` for an unknown relation). A write's response carries no
+ * embeds, which is what PostgREST does for `DELETE`; the other kinds are
+ * restricted to plain columns by `parseRequest`, so this only sees embeds there
+ * when a write cannot follow through.
+ */
+function assertSelectedEmbeds(schema: SchemaCache, table: TableMeta, select: SelectNode[] | undefined): void {
+  for (const node of select ?? []) {
+    if (node.kind !== 'relation') continue;
+    const child = schema.table(node.table);
+    if (child) assertSelectedEmbeds(schema, child, node.children);
+    const relation = schema.reference(table.name, node.table, node.hints, node.alias === node.table ? undefined : node.alias, node.cardinality);
+    if (!relation) {
+      throw new AnygrestError(
+        400,
+        'PGRST200',
+        `Could not find a relationship between '${table.name}' and '${node.table}' in the schema cache`,
+      );
     }
-    if (node.kind === 'logic') {
-      for (const child of node.children) visit(child);
-      return;
-    }
-    visit(node.child);
-  };
-  visit(filters);
-  return keys;
+  }
 }
 
 function returningColumns(table: TableMeta): string[] {
@@ -931,8 +1001,13 @@ async function awaitWithCount(
   query: QueryAST,
   deleted: Record<string, unknown>[],
   prefer: PreferOptions,
+  wantsRepresentation: boolean,
+  taskCount: number,
 ): Promise<MutationResult> {
   if (prefer.count !== 'exact') return { rows: deleted, count: null };
+  // Without a representation no rows are read back, and the driver's
+  // affected-row count is the total.
+  if (!wantsRepresentation) return { rows: deleted, count: taskCount };
   if (deleted.length > 0 || primaryKeys(table).length === 0) return { rows: deleted, count: deleted.length };
   const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
   const qb = ctx.database.knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });

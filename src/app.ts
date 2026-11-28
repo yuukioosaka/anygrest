@@ -81,6 +81,8 @@ export interface AnygrestOptions {
 export interface Anygrest {
   app: Hono<any>;
   schema: SchemaCache;
+  /** The schema this instance serves (`Accept-Profile` / `Content-Profile`). */
+  readonly schemaName: string;
   /** OpenAPI document, or `null` when `options.openapi === false`. */
   openapi: Record<string, unknown> | null;
   /** Re-reads table metadata from the database. */
@@ -107,7 +109,7 @@ export async function createAnygrest(
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
 
-  const app = new Hono<{ Variables: { claims: Claims } }>();
+  const app = new Hono<{ Variables: { claims: Claims; schemaName: string } }>();
 
   app.use('*', async (c, next) => {
     if (options.authenticate) {
@@ -117,6 +119,7 @@ export async function createAnygrest(
 
     // Resolve the token before routing so 401s never touch the database.
     c.set('claims', authenticateRequest(c.req.raw, options.jwt, verifier));
+    c.set('schemaName', schema.schema);
     await next();
   });
 
@@ -170,6 +173,9 @@ export async function createAnygrest(
     app,
     get schema() {
       return schema;
+    },
+    get schemaName() {
+      return schema.schema;
     },
     get openapi() {
       return options.openapi === false ? null : buildOpenApi(schema);
@@ -282,6 +288,7 @@ async function handleRequest(
 
   try {
     if (method === 'GET' || method === 'HEAD') {
+      assertProfile(c.req.raw.headers, schema.schema, 'accept-profile');
       const query = parseReadQuery(tableName, search, c.req.raw.headers, schema);
       const result = await executeRead(database, schema, tableName, query, {
         maxRows: options.maxRows,
@@ -294,6 +301,7 @@ async function handleRequest(
       return new Response(null, { status: 204, headers: allowHeaders() });
     }
 
+    assertProfile(c.req.raw.headers, schema.schema, 'content-profile');
     const body = await readJsonBody(c);
     const { mutation } = parseRequest(tableName, method, search, c.req.raw.headers, body, schema);
     if (!mutation) {
@@ -325,7 +333,7 @@ async function handleRequest(
         mutation.base.prefer,
       );
       const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
-      return mutationResponse(result, mutation.base.prefer, status);
+      return mutationResponse(result, mutation.base.prefer, status, schema.schema, isSingular(c.req.raw.headers));
     }
 
     if (mutation.kind === 'update') {
@@ -336,7 +344,7 @@ async function handleRequest(
         query,
         mutation.base.prefer,
       );
-      return mutationResponse(result, mutation.base.prefer, 200);
+      return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
     }
 
     const result = await deleteRows(
@@ -345,7 +353,7 @@ async function handleRequest(
       query,
       mutation.base.prefer,
     );
-    return mutationResponse(result, mutation.base.prefer, 200);
+    return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
   } catch (error) {
     // The parser reports PostgREST error codes itself (`PGRST100`, `PGRST123`,
     // `PGRST200`); anything else is a driver failure.
@@ -479,8 +487,20 @@ async function readJsonBody(c: Context): Promise<unknown> {
   }
 }
 
+/**
+ * Rejects a request that names another schema than the one this instance
+ * serves. Only PostgreSQL-style servers expose several, anygrest serves one;
+ * the header is optional and a matching value changes nothing.
+ */
+function assertProfile(headers: Headers, served: string, name: 'accept-profile' | 'content-profile'): void {
+  const profile = headers.get(name);
+  if (profile === null || profile.trim() === '' || profile.trim() === served) return;
+  throw AnygrestError.unknownProfile([served]);
+}
+
 function readResponse(c: Context, result: ReadResult, query: QueryAST, head: boolean): Response {
   const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  headers.set('content-profile', c.get('schemaName'));
   const single = isSingular(c.req.raw.headers);
   const count = query.count ?? null;
   if (count) {
@@ -490,17 +510,7 @@ function readResponse(c: Context, result: ReadResult, query: QueryAST, head: boo
 
   if (single) {
     const row = result.rows[0];
-    if (!row) {
-      return new Response(
-        JSON.stringify({
-          code: 'PGRST116',
-          details: 'The result contains 0 rows',
-          hint: null,
-          message: 'JSON object requested, multiple (or no) rows returned',
-        }),
-        { status: 406, headers },
-      );
-    }
+    if (!row) return new Response(JSON.stringify(singularNoRows()), { status: 406, headers });
     return head ? new Response(null, { headers }) : new Response(JSON.stringify(row), { headers });
   }
 
@@ -516,10 +526,15 @@ function mutationResponse(
     resolution?: 'merge-duplicates' | 'ignore-duplicates' | null;
   },
   status: number,
+  schemaName: string,
+  singular = false,
 ): Response {
   const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  headers.set('content-profile', schemaName);
   if (prefer.count) {
-    // PostgREST renders an empty range as `*` (e.g. `*/*` or `*/0`).
+    // PostgREST renders an empty range as `*` (e.g. `*/*` or `*/0`); a
+    // representation-less response (204) always has the empty range and reports
+    // the affected row count as its total.
     const range = result.rows.length === 0 ? '*' : `0-${result.rows.length - 1}`;
     const total = result.count === null ? '*' : String(result.count);
     headers.set('content-range', `${range}/${total}`);
@@ -533,11 +548,42 @@ function mutationResponse(
     headers.set('preference-applied', current ? `${applied}, ${current}` : applied);
   }
 
+  // PostgREST reads a singular `Accept` after the write too and answers with
+  // the single written row (`PGRST116` when there is none, `PGRST116` when
+  // several), even without `Prefer: return=representation`.
+  if (singular) {
+    if (result.rows.length === 0) {
+      return new Response(JSON.stringify(singularNoRows()), { status: 406, headers });
+    }
+    if (result.rows.length > 1) {
+      return new Response(JSON.stringify(singularMultiple(result.rows.length)), { status: 406, headers });
+    }
+    return new Response(JSON.stringify(result.rows[0]), { status, headers });
+  }
+
   if (!prefer.returnRepresentation) {
     return new Response(null, { status: 204, headers });
   }
 
   return new Response(JSON.stringify(result.rows), { status, headers });
+}
+
+function singularNoRows(): Record<string, unknown> {
+  return {
+    code: 'PGRST116',
+    details: 'The result contains 0 rows',
+    hint: null,
+    message: 'JSON object requested, multiple (or no) rows returned',
+  };
+}
+
+function singularMultiple(rows: number): Record<string, unknown> {
+  return {
+    code: 'PGRST116',
+    details: `The result contains ${rows} rows`,
+    hint: null,
+    message: 'JSON object requested, multiple (or no) rows returned',
+  };
 }
 
 function isSingular(headers: Headers): boolean {

@@ -457,6 +457,42 @@ describe('GET /:table', () => {
     assert.equal((missing.body as { code: string }).code, 'PGRST116');
   });
 
+  it('serves only the schema named by the profile headers', async () => {
+    const profile = await request('/posts?select=id&limit=1', { headers: { 'accept-profile': 'public' } });
+    assert.equal(profile.status, 200);
+    assert.equal(profile.headers.get('content-profile'), 'public');
+    assert.deepEqual(profile.body, [{ id: 1 }]);
+
+    const unknown = await request('/posts?select=id', { headers: { 'accept-profile': 'nope' } });
+    assert.equal(unknown.status, 406);
+    assert.deepEqual(unknown.body, {
+      code: 'PGRST106',
+      details: null,
+      hint: null,
+      message: 'The schema must be one of the following: public',
+    });
+
+    const unknownWrite = await request('/posts?id=eq.1', {
+      method: 'PATCH',
+      body: JSON.stringify({ published: 0 }),
+      headers: { 'content-type': 'application/json', 'content-profile': 'nope' },
+    });
+    assert.equal(unknownWrite.status, 406);
+    assert.equal((unknownWrite.body as { code: string }).code, 'PGRST106');
+
+    // A written row is not changed by the rejected request.
+    const unchanged = await request('/posts?select=published&id=eq.1');
+    assert.deepEqual(unchanged.body, [{ published: 1 }]);
+
+    const matchingWrite = await request('/posts?id=eq.1', {
+      method: 'PATCH',
+      body: JSON.stringify({ published: 1 }),
+      headers: { 'content-type': 'application/json', 'content-profile': 'public' },
+    });
+    assert.equal(matchingWrite.status, 204);
+    assert.equal(matchingWrite.headers.get('content-profile'), 'public');
+  });
+
   it('404s for unknown tables', async () => {
     const { status, body } = await request('/nope');
     assert.equal(status, 404);
@@ -589,6 +625,91 @@ describe('mutations', () => {
     });
     assert.equal(status, 204);
     assert.match(headers.get('content-range') ?? '', /\/3$/);
+  });
+
+  it('reports the written rows as the total of a representation-less 204', async () => {
+    // `Content-Range` is `*` (no rows returned) over the number of rows
+    // written, which postgrest-js parses as `count`.
+    // A fresh email, so the insert is not rejected: the previous tests have
+    // already written `counted@example.com` (and the delete below removes it).
+    const insert = await request('/users', json({ name: 'Counted', email: 'count-me@example.com' }, { prefer: 'count=exact' }));
+    assert.equal(insert.status, 204);
+    assert.equal(insert.headers.get('content-range'), '*/1');
+
+    // A filter that matches nothing writes nothing but still reports the total
+    // (`*/0`, not `*/*`), which postgrest-js parses as a count of 0.
+    const missing = await request('/users?email=eq.nobody@example.com', {
+      method: 'PATCH',
+      body: JSON.stringify({ bio: 'none' }),
+      headers: { 'content-type': 'application/json', prefer: 'count=exact' },
+    });
+    assert.equal(missing.status, 204);
+    assert.equal(missing.headers.get('content-range'), '*/0');
+
+    const batch = await request('/users', json(
+      [{ name: 'Batch C', email: 'batch-c@example.com' }, { name: 'Batch D', email: 'batch-d@example.com' }],
+      { prefer: 'count=exact' },
+    ));
+    assert.equal(batch.status, 204);
+    assert.equal(batch.headers.get('content-range'), '*/2');
+
+    const update = await request('/users?email=eq.count-me@example.com', {
+      method: 'PATCH',
+      body: JSON.stringify({ bio: 'counted' }),
+      headers: { 'content-type': 'application/json', prefer: 'count=exact' },
+    });
+    assert.equal(update.status, 204);
+    assert.equal(update.headers.get('content-range'), '*/1');
+
+    const remove = await request('/users?email=eq.count-me@example.com', {
+      method: 'DELETE',
+      headers: { prefer: 'count=exact' },
+    });
+    assert.equal(remove.status, 204);
+    assert.equal(remove.headers.get('content-range'), '*/1');
+  });
+
+  it('restricts a PATCH representation to the selected columns', async () => {
+    const patch = (query: string) =>
+      request(`/posts?${query}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ title: 'Selected' }),
+        headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      });
+
+    assert.deepEqual((await patch('select=id,title&id=eq.2')).body, [{ id: 2, title: 'Selected' }]);
+    // Aliases are kept, and a filter-only column does not leak into the row.
+    assert.deepEqual((await patch('select=label:title&id=eq.2')).body, [{ label: 'Selected' }]);
+    assert.deepEqual((await patch('select=id&title=eq.Selected&user_id=eq.1&id=eq.2')).body, [{ id: 2 }]);
+    // No `select` (or `*`) still returns every column, in table order; post 2
+    // is the one this test patches, so the row id is always 2.
+    for (const query of ['id=eq.2', 'select=*&id=eq.2']) {
+      const whole = (await patch(query)).body as Array<Record<string, unknown>>;
+      assert.equal(whole[0]?.id, 2);
+      assert.deepEqual(Object.keys(whole[0] ?? {}), ['id', 'user_id', 'title', 'body', 'published', 'created_at']);
+      assert.equal(whole[0]?.title, 'Selected');
+    }
+  });
+
+  it('applies `select` to upsert and delete responses', async () => {
+    const upserted = await request('/users?select=id,name&on_conflict=id', {
+      ...json({ id: 3, name: 'Grace Hopper', email: 'grace@example.com' }, {
+        prefer: 'resolution=merge-duplicates,return=representation',
+      }),
+    });
+    assert.equal(upserted.status, 200);
+    assert.deepEqual(upserted.body, [{ id: 3, name: 'Grace Hopper' }]);
+
+    const created = await request('/comments', {
+      ...json({ post_id: 2, author_name: 'Selected', body: 'temporary' }, { prefer: 'return=representation' }),
+    });
+    const id = (created.body as Array<{ id: number }>)[0]!.id;
+    const deleted = await request(`/comments?id=eq.${id}&select=body`, {
+      method: 'DELETE',
+      headers: { prefer: 'return=representation' },
+    });
+    assert.equal(deleted.status, 200);
+    assert.deepEqual(deleted.body, [{ body: 'temporary' }]);
   });
 
   it('upserts with resolution=merge-duplicates', async () => {

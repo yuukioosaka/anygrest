@@ -62,12 +62,18 @@ export interface FunctionMeta {
 }
 
 export class SchemaCache {
+  /** The schema this instance serves (`db-schemas`), e.g. `public`. */
+  readonly schema: string;
+
   constructor(
     readonly db: Knex,
     readonly dialect: Dialect,
     readonly tables: Map<string, TableMeta>,
     readonly functions: Map<string, FunctionMeta[]> = new Map(),
-  ) {}
+    schema = DEFAULT_SCHEMA,
+  ) {
+    this.schema = schema;
+  }
 
   table(name: string): TableMeta | undefined {
     return this.tables.get(name);
@@ -201,6 +207,9 @@ export class SchemaCache {
   }
 }
 
+/** The schema an instance serves unless `context.schema` says otherwise. */
+export const DEFAULT_SCHEMA = 'public';
+
 export interface IntrospectOptions {
   /**
    * Schema to read. PostgreSQL-family introspection otherwise uses
@@ -268,7 +277,19 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     }
   }
 
-  return new SchemaCache(db, dialect, tables, functions);
+  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options));
+}
+
+/**
+ * The schema name requests must carry in `Accept-Profile` / `Content-Profile`.
+ * Engines without a schema namespace (SQLite, MySQL, MSSQL, all of which serve
+ * their default database) answer to PostgREST's default `public`.
+ */
+function servedSchema(dialect: Dialect, options: IntrospectOptions): string {
+  // PostgreSQL keeps unquoted identifiers lower-case and Oracle upper-case,
+  // so the configured name is folded the way the engine stores it.
+  if (dialect === 'oracle') return (options.schema ?? DEFAULT_SCHEMA).toUpperCase();
+  return options.schema ?? DEFAULT_SCHEMA;
 }
 
 /** Reads the functions of the exposed schema, grouped by (lower-case) name. */

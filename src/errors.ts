@@ -41,6 +41,18 @@ export class AnygrestError extends Error {
     );
   }
 
+  /**
+   * `Accept-Profile` / `Content-Profile` named a schema this instance does not
+   * serve (PostgREST `db-schemas`).
+   */
+  static unknownProfile(schemas: string[]): AnygrestError {
+    return new AnygrestError(
+      406,
+      'PGRST106',
+      `The schema must be one of the following: ${schemas.join(', ')}`,
+    );
+  }
+
   static badRequest(message: string, hint: string | null = null): AnygrestError {
     return new AnygrestError(400, 'PGRST100', message, null, hint);
   }
@@ -54,11 +66,31 @@ export class AnygrestError extends Error {
   }
 }
 
+/** The first value that is a non-empty string; `null` otherwise. */
+function firstText(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === 'string' && value.length > 0) return value;
+  }
+  return null;
+}
+
 /** Translates driver-level failures into PostgREST-compatible errors. */
 export function translateDbError(error: unknown, dialect: Dialect): AnygrestError {
-  const err = error as { message?: string; code?: string; errno?: number; sqlMessage?: string; detail?: string; constraint?: string };
+  const err = error as {
+    message?: string;
+    code?: string;
+    errno?: number;
+    sqlMessage?: string;
+    detail?: string;
+    details?: unknown;
+    constraint?: string;
+  };
   const message = err?.message ?? String(error);
-  const details = err?.sqlMessage ?? err?.detail ?? null;
+  // PostgREST sends the constraint detail as text: MySQL's `sqlMessage`,
+  // PostgreSQL's `detail`, else whatever the driver calls `details`. SQLite's
+  // `sqlite3` reports it in `message` only (`UNIQUE constraint failed: ...`).
+  const details =
+    firstText(err?.sqlMessage, err?.detail, err?.details) ?? (firstText(err?.message) ? message : null);
   const code = String(err?.code ?? '');
   const errno = Number(err?.errno ?? 0);
   const text = `${message} ${details ?? ''}`;

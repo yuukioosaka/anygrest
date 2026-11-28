@@ -65,6 +65,33 @@ describe('translateDbError', () => {
     assert.equal(error.message, 'something odd');
   });
 
+  it('fills `details` from the driver text when no detail property exists', () => {
+    // The `sqlite3` driver reports the constraint in `message` only.
+    const sqlite = translateDbError(
+      { code: 'SQLITE_CONSTRAINT', message: 'SQLITE_CONSTRAINT: UNIQUE constraint failed: users.email' },
+      'sqlite',
+    );
+    assert.equal(sqlite.code, '23505');
+    assert.equal(sqlite.details, 'SQLITE_CONSTRAINT: UNIQUE constraint failed: users.email');
+    const notNull = translateDbError(
+      { code: 'SQLITE_CONSTRAINT', message: 'SQLITE_CONSTRAINT: NOT NULL constraint failed: users.email' },
+      'sqlite',
+    );
+    assert.equal(notNull.code, '23502');
+    assert.equal(notNull.details, 'SQLITE_CONSTRAINT: NOT NULL constraint failed: users.email');
+
+    // Engines that do provide a detail keep it (and it must never be an object).
+    assert.equal(translate({ code: '23505', message: 'failed', detail: 'Key (email)=(a) already exists.' }).details, 'Key (email)=(a) already exists.');
+    assert.equal(
+      translateDbError({ code: 'ER_DUP_ENTRY', message: 'failed', sqlMessage: "Duplicate entry 'a' for key 'users.email'" }, 'mysql').details,
+      "Duplicate entry 'a' for key 'users.email'",
+    );
+    assert.equal(translate({ code: '23505', message: 'failed', details: { hint: 'x' }, detail: '' }).details, 'failed');
+
+    // A thrown `Error` (no message property of its own shape) still yields text.
+    assert.equal(translateDbError(new Error('SQLITE_CONSTRAINT: CHECK constraint failed: x'), 'sqlite').details, 'SQLITE_CONSTRAINT: CHECK constraint failed: x');
+  });
+
   it('translates driver messages without a code', () => {
     assert.equal(translate({ message: 'SQLITE_CONSTRAINT: CHECK constraint failed: x' }).code, '23514');
     assert.equal(translate({ errno: 1062 }).code, '23505');
