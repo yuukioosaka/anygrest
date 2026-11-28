@@ -1,0 +1,19 @@
+{
+  "name": "anygrest-example-node-http",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "tsx server.ts",
+    "test": "bash ../run-example-test.sh node-http 3000 "
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.11",
+    "anygrest": "file:../..",
+    "knex": "^3.1.0",
+    "sqlite3": "^5.1.7"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

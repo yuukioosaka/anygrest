@@ -1,0 +1,324 @@
+# anygrest
+
+**Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
+
+anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Redshift / MSSQL / Oracle schema at startup and serves the exact query syntax PostgREST clients expect, so [`@supabase/postgrest-js`](https://github.com/supabase/postgrest-js) and `fetch` calls written for Supabase keep working against your own database.
+
+- TypeScript, ESM, strict mode
+- [Hono](https://hono.dev/) internally → the app is a standards-based `fetch` handler, usable from Node, Express, Next.js, Bun, Deno, Workers…
+- [Knex.js](https://knexjs.org/) for SQL generation with per-dialect handling
+
+```bash
+npm install anygrest knex sqlite3     # pick your driver: sqlite3 / pg / mysql2 / mssql / oracledb
+```
+
+## Quick start
+
+```ts
+import { serve } from '@hono/node-server';
+import { createAnygrest, createSqliteKnex } from 'anygrest';
+
+const database = { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' as const };
+
+const { app } = await createAnygrest(database, { maxRows: 1000 });
+
+serve({ fetch: app.fetch, port: 3000 });
+```
+
+```bash
+curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_name)&order=id.asc"
+```
+
+```json
+[
+  {
+    "id": 1,
+    "title": "Intro to PostgREST",
+    "users": { "name": "Ada Lovelace" },
+    "comments": [{ "author_name": "Alan" }, { "author_name": "Grace" }]
+  }
+]
+```
+
+With a Supabase client — just point it at anygrest:
+
+```ts
+import { createClient } from '@supabase/supabase-js';
+
+const supabase = createClient('http://localhost:3000', 'unused-anon-key');
+const { data } = await supabase.from('posts').select('id, title, users(name)').eq('published', true);
+```
+
+## What you get
+
+| | |
+| --- | --- |
+| `GET /:table` | Rows as a JSON array. `Accept: application/vnd.pgrst.object+json` returns a single object (406 on 0 or many). |
+| `POST /:table` | Insert one row or an array. Returns `201` + rows with `Prefer: return=representation`, otherwise `204`. |
+| `PATCH /:table?…` | Update rows matching the filters. |
+| `DELETE /:table?…` | Delete rows matching the filters (`return=representation` returns them). |
+| `OPTIONS /:table` | CORS preflight. |
+| `GET /` | OpenAPI 3.0 document generated from the schema cache. |
+
+### Query syntax
+
+```
+?select=id,name,posts(title,comments(*))          # columns, aliases (alias:col), embedded relations
+?select=*,author:users(name)
+?id=eq.1&name=ilike.*ada*                         # eq neq gt gte lt lte like ilike in is
+?id=in.(1,2,3)&deleted_at=is.null
+?or=(status.eq.active,views.gt.100)&and=(id.gt.10,id.lt.20)
+?order=created_at.desc&limit=10&offset=20
+?comments.body=ilike.*sql*&comments.order=created_at.asc     # filter / order inside an embed
+```
+
+`Prefer` headers: `return=representation|minimal`, `count=exact` (sets `Content-Range`, works on reads too).
+
+Errors follow PostgREST: `PGRST116`, `PGRST200`, `PGRST204`, `PGRST205`, and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input).
+
+## Options
+
+```ts
+const anygrest = await createAnygrest(database, {
+  maxRows: 1000,                       // hard cap on `limit` (PostgREST db-max-rows)
+  tables: ['users', 'posts'],          // expose only these (default: all)
+  authenticate: (req) =>               // return false for a 401 PGRST301
+    req.headers.get('authorization') === `Bearer ${process.env.API_KEY}`,
+  openapi: true,                       // serve OpenAPI at `/`
+  debug: true,                         // log unexpected errors
+});
+
+anygrest.schema;   // introspected tables, columns, keys, relations
+await anygrest.reload(); // re-introspect after DDL changes
+```
+
+## Databases
+
+Every engine is driven through Knex; pass the driver name from `connectDatabase()` or an existing Knex instance.
+
+| Engine | `client` | Driver | Role switch | Claims storage | Notes |
+| --- | --- | --- | --- | --- | --- |
+| PostgreSQL | `postgres` / `postgresql` | `pg` | `SET LOCAL ROLE` | `set_config('request.jwt.claims', …, true)` | full PostgREST behaviour |
+| CockroachDB | `cockroachdb` | `pg` | `SET LOCAL ROLE` | `set_config(…, true)`, `anygrest.*` fallback | [sql/cockroachdb.sql](sql/cockroachdb.sql) |
+| MySQL / MariaDB | `mysql` / `mariadb` | `mysql2` | `SET ROLE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` | [sql/mysql.sql](sql/mysql.sql) |
+| MSSQL | `mssql` | `tedious` | `EXECUTE AS USER` / `REVERT` | `sp_set_session_context @read_only = 1` | [sql/mssql.sql](sql/mssql.sql) |
+| Oracle | `oracle` | `oracledb` | `SET ROLE` | `DBMS_SESSION.SET_CONTEXT` | [sql/oracle.sql](sql/oracle.sql) (context must be created by a DBA) |
+| Amazon Redshift | `redshift` | `pg` | `SET SESSION AUTHORIZATION` (superuser) | temp table `anygrest_ctx` | [sql/redshift.sql](sql/redshift.sql) |
+| SQLite | `sqlite` | `sqlite3` | — | — | no variables: JWT context is not stored |
+
+```ts
+import { connectDatabase } from 'anygrest';
+
+const { knex, dialect } = connectDatabase({
+  client: 'mssql',
+  connection: { server: 'localhost', database: 'app', user: 'sa', password: '…', options: { trustServerCertificate: true } },
+});
+```
+
+## JWT claims and request context
+
+With `jwt`, anygrest verifies the `Authorization: Bearer` token (HS256/384/512, RS/ES with a public key), validates `aud` / `exp` / `nbf` / `iat` like PostgREST (`PGRST301` when missing, `PGRST303` when invalid), resolves the role from `jwt-role-claim-key` (default `$.role`, falling back to `anonymousRole`), and exposes the PostgREST variables to the database **inside a transaction**:
+
+```ts
+const anygrest = await createAnygrest(database, {
+  jwt: {
+    secret: process.env.JWT_SECRET,   // or publicKey: '-----BEGIN PUBLIC KEY-----…'
+    audience: 'my-api',               // optional jwt-aud
+    anonymousRole: 'anon',            // db-anon-role
+    roleClaimKey: '$.role',           // jwt-role-claim-key (JSON path: $.a.b, $['x'], $.r[0])
+  },
+});
+```
+
+On PostgreSQL this is exactly what PostgREST does, so existing policies work unchanged:
+
+```sql
+-- available for every request, request-local (becomes '' after commit):
+select current_setting('request.jwt.claims', true)::json -> 'email';
+select current_setting('request.method', true);
+select current_setting('request.path', true);
+select current_setting('request.headers', true)::json -> 'user-agent';
+select current_setting('request.cookies', true)::json -> 'sessionId';
+```
+
+Other engines cannot store arbitrary JSON in session variables, so each gets the closest equivalent — same values, same request-transaction, read with the matching helpers (`sql/*.sql`):
+
+| Engine | Read the claims |
+| --- | --- |
+| MySQL / MariaDB | `select json_extract(@jwt_claims, '$.sub')` or `anygrest_claim('sub')` |
+| MSSQL | `select json_value(session_context(N'jwt_claims'), '$.sub')` or `dbo.anygrest_claim('sub')` |
+| Oracle | `select json_value(sys_context('anygrest', 'jwt_claims'), '$.sub')` |
+| Redshift | `select anygrest_claim('sub')` (temp table `anygrest_ctx`) |
+| CockroachDB | `select extensions.anygrest_claim('sub')` |
+
+Operational notes:
+
+- Only PostgreSQL holds the claims transaction-locally (`set_config(…, true)`). MySQL, MSSQL and Oracle keep them on the connection/session, so anygrest clears them before the transaction commits and the connection returns to the pool. Enable roles per connection (`SET ROLE`) rather than per user where possible.
+- MSSQL impersonates with `EXECUTE AS USER`, which requires `IMPERSONATE` on the target user; Oracle `SET ROLE` needs the role granted to the pool user.
+- Redshift `SET SESSION AUTHORIZATION` requires a superuser; for least privilege, grant roles instead.
+- SQLite has no variables, so `jwt` only performs authentication there — nothing is exposed to SQL.
+- Without `jwt` (or with `jwt.required: false` and no token) the requests still run in the context transaction with empty claims, and the `request.method` / `request.path` / headers / cookies variables are always set.
+
+## Using it outside Hono
+
+`createAnygrest()` returns a **Hono app**, and any Hono app can be mounted anywhere `(Request) => Response` is accepted. Verified setups:
+
+**Next.js (App Router, Node runtime)**
+
+```ts
+// app/api/anygrest/[[...path]]/route.ts
+import { createAnygrest } from 'anygrest';
+import { createSqliteKnex } from 'anygrest';
+
+export const dynamic = 'force-dynamic';
+
+let appPromise: ReturnType<typeof createAnygrest> | undefined;
+const getApp = () => (appPromise ??= createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' }));
+
+const MOUNT = '/api/anygrest';
+
+async function handler(request: Request) {
+  const { app } = await getApp();
+  const url = new URL(request.url);
+  const inner = new URL(url.pathname.slice(MOUNT.length) || '/', url.origin);
+  inner.search = url.search;
+  return app.fetch(new Request(inner, request));
+}
+
+export { handler as GET, handler as POST, handler as PATCH, handler as DELETE, handler as HEAD, handler as OPTIONS };
+```
+
+```ts
+// next.config.ts — keep the DB drivers out of the bundle
+import type { NextConfig } from 'next';
+
+const nextConfig: NextConfig = {
+  serverExternalPackages: ['knex', 'sqlite3', 'pg', 'mysql2'],
+};
+export default nextConfig;
+```
+
+**Express (or Fastify, or a bare `node:http` server)**
+
+```ts
+import express from 'express';
+import { getRequestListener } from '@hono/node-server';
+import { createAnygrest, createSqliteKnex } from 'anygrest';
+
+const { app } = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
+
+const server = express();
+server.use('/api', getRequestListener(app.fetch)); // mount under a prefix
+server.listen(3000);
+```
+
+### Ready-made examples
+
+Every folder under [`examples/`](examples) is a runnable setup (dev script, config and all wiring):
+
+| Target | Folder | Mount |
+| --- | --- | --- |
+| Hono (Node) | [`examples/hono`](examples/hono) | `app.route('/api', anygrest.app)` |
+| Plain `node:http` | [`examples/node-http`](examples/node-http) | `createServer(getRequestListener(...))` |
+| Express 5 | [`examples/express`](examples/express) | `server.use('/api', getRequestListener(fetch))` |
+| Fastify 5 | [`examples/fastify`](examples/fastify) | catch-all `'/api/*'` route |
+| Next.js (App Router) | [`examples/nextjs`](examples/nextjs) | `app/api/anygrest/[[...path]]/route.ts` |
+| AWS Lambda (API Gateway) | [`examples/aws-lambda`](examples/aws-lambda) | `handle()` from `hono/aws-lambda` + SAM template |
+| Bun | [`examples/bun`](examples/bun) | `Bun.serve({ fetch: app.fetch })` |
+| Deno | [`examples/deno`](examples/deno) | `Deno.serve({ fetch: app.fetch })` |
+| Cloudflare Workers | [`examples/platforms/cloudflare-worker`](examples/platforms/cloudflare-worker) | `export default { fetch }` + `wrangler.toml` |
+| Vercel (Function / Edge) | [`examples/platforms/vercel`](examples/platforms/vercel) | `api/[...path].ts` + `vercel.json` |
+| PostgreSQL + RLS + JWT | [`examples/postgres`](examples/postgres) | `DATABASE_URL=… JWT_SECRET=… npm run dev:postgres` (roles, policies and `request.jwt.claims`) |
+
+Run the end-to-end checks against the HTTP servers:
+
+```bash
+npm run test:examples   # starts hono, node-http, express, fastify and next build, then curls each
+```
+
+**Mounting semantics** — the handler always expects the path to start at the API root:
+
+```
+/api/posts?select=id,title   →  /posts?select=id,title     (strip the prefix)
+```
+
+Hono's `.route()` does this for you; for every other framework strip the mount prefix yourself (see `examples/*/server.ts`). Hono also does not map `/api` to the app's `/` route, so serve the OpenAPI document explicitly:
+
+```ts
+app.route('/api', anygrest.app);
+app.get('/api', (c) => c.json(anygrest.openapi));
+```
+
+### Caveats
+
+- The app holds an open DB connection **and** the schema cache in memory, so create it once per process (module-level singleton) — not per request. On serverless, cache it across warm invocations.
+- **Node runtime only** for databases that need sockets or native bindings (`sqlite3`, `pg`, `mysql2`). Edge runtimes only work with a HTTP-based driver (e.g. Neon, PlanetScale, Turso).
+- Bundlers must not try to inline Knex's optional drivers → mark `knex` (+ your driver) as an external/server-external package.
+- The handler expects a `Request` whose URL starts at the root path (`/posts?...`); strip your mount prefix as shown above.
+- **Next.js 16** cannot resolve a symlinked `file:` package under Turbopack. The example therefore builds with webpack (`next build --webpack`) and marks `knex`/drivers as `serverExternalPackages`. Published installs from npm work with either bundler.
+- **Cloudflare Workers** have no TCP/native SQLite — you need an HTTP driver (PlanetScale Serverless, Neon HTTP, Turso) and a Knex-compatible wrapper. The Worker example runs the routing layer with a stub to show the wiring.
+
+### Process lifetime
+
+An idle Knex pool would otherwise keep the process alive: tarn starts a reaping `setInterval` that is never unref'd. anygrest unrefs it automatically, so one-off scripts and test suites exit on their own; `await anygrest.close()` still destroys the pool for graceful shutdown.
+
+## How it works
+
+- **Schema cache** — tables, columns, primary keys and foreign keys are read once via `PRAGMA`, `information_schema`, `sys.columns` / `all_tab_columns` (MSSQL / Oracle) and cached. Each foreign key produces a forward (many-to-one) and a reverse (one-to-many) relation, so `select=posts(title)` vs `select=users(name)` resolve automatically.
+- **No N+1** — embeds are resolved DataLoader-style: one `WHERE fk IN (…)` query per relation edge per level, then rows are grouped and stitched in memory.
+- **Dialect handling** — `ilike` becomes `ILIKE` on the PostgreSQL family and `LOWER(x) LIKE LOWER(?)` elsewhere; `is.true` becomes `IS TRUE` on PostgreSQL and `= 1` on the other engines; engines without `RETURNING` (MySQL, MSSQL, Oracle) re-select the affected rows by primary key.
+- **Request context** — each request runs in a transaction; the PostgREST variables and the role switch are applied before the handler (see [JWT claims and request context](#jwt-claims-and-request-context)).
+
+## Project layout
+
+```
+examples/               one runnable setup per runtime/framework (see table above)
+sql/                    database-side helpers per engine (claims functions, RLS examples)
+├── postgres.sql        extensions.anygrest_claims() / anygrest_claim() / anygrest_role()
+├── cockroachdb.sql     helpers that work with request.* and anygrest.* GUCs
+├── mysql.sql           anygrest_claim() over @jwt_claims (JSON_EXTRACT)
+sql/mssql.sql, sql/oracle.sql, sql/redshift.sql
+src/
+├── index.ts            public exports
+├── app.ts              createAnygrest(): routing, JWT, request context, Prefer handling, OpenAPI
+├── errors.ts           AnygrestError + driver error → PGRST/SQLSTATE translation
+├── server.ts, demo.ts  demo server + seed data
+├── auth/
+│   └── jwt.ts          token verification, claim validation, role JSON paths
+├── db/
+│   ├── knex.ts         connectDatabase(), dialect aliases, families, capabilities
+│   ├── schema.ts       introspection (SQLite, Postgres, MySQL, MSSQL, Oracle) + SchemaCache
+│   ├── session.ts      per-engine request context (claims, method, path, role switch)
+│   ├── pool-timers.ts  unrefs tarn's reaping interval so idle pools don't pin the process
+│   └── sqlite.ts       createSqliteKnex()
+├── query/
+│   ├── ast.ts          query AST types (the parser ↔ SQL builder contract)
+│   ├── parser.ts       select / filters / logic / order / limit / Prefer
+│   └── request.ts      HTTP request → AST
+└── sql/
+    ├── filters.ts      filter AST → WHERE
+    ├── select.ts       SELECT list building (auto join keys)
+    ├── read.ts         GET execution (batched relation loading)
+    └── write.ts        POST / PATCH / DELETE
+```
+
+```bash
+npm run dev            # demo server on :3000 with an in-memory SQLite seed
+npm test               # parser, dialect, JWT, session-context and API integration tests
+npm run typecheck      # tsc (strict, unused checks)
+npm run build          # emit dist/
+npm run test:examples  # end-to-end checks against the example servers
+npm run test:all       # both of the above
+```
+
+`npm run dev` also honours `DATABASE_URL` with `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…` or `mariadb://…`. For MSSQL and Oracle, call `connectDatabase({ client: 'mssql' | 'oracle', connection: {…} })` from your own entry point — their connection objects are richer than a URL.
+
+## Not implemented (yet)
+
+`!inner` / `!left` hints in the WHERE clause, `count` aggregates in `select`, `rpc` and upsert via `on_conflict`.
+
+Role/JWT authorization is supported (see [JWT claims and request context](#jwt-claims-and-request-context)); only PostgREST's `SET ROLE` restrictions for `authenticator`/`anon`/`authenticated` are left to the database's own grants and policies.
+
+## License
+
+MIT

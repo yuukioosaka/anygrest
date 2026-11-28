@@ -1,0 +1,95 @@
+-- Fixture for the MSSQL integration test.
+--
+-- MSSQL has no per-transaction settings; `sp_set_session_context` stores the
+-- PostgREST request variables on the connection (anygrest clears them before
+-- the connection is released) and `SESSION_CONTEXT(N'key')` reads them.
+--
+-- Re-runnable.
+
+use master;
+go
+
+if db_id('app') is not null
+begin
+  alter database app set single_user with rollback immediate;
+  drop database app;
+end
+go
+
+create database app;
+go
+
+use app;
+go
+
+-- POSTGRES is a fixed server role and is far too privileged for a web login,
+-- but it makes `EXECUTE AS USER` on an empty server workable. A deployment
+-- would instead have `authenticator` and `web_user` logins: anygrest logs in as
+-- `authenticator`, then `EXECUTE AS USER = 'web_user'`, then `REVERT`.
+if not exists (select 1 from sys.database_principals where name = 'web_user')
+  create user web_user without login;
+if not exists (select 1 from sys.database_principals where name = 'anon')
+  create user anon without login;
+go
+
+grant select on schema::dbo to anon;
+grant select on schema::dbo to web_user;
+grant insert, update, delete on schema::dbo to web_user;
+grant execute to web_user;
+go
+
+create table users (
+  id         int identity(1,1) primary key,
+  name       nvarchar(100) not null,
+  email      nvarchar(200) not null unique,
+  created_at datetime2 not null default sysutcdatetime()
+);
+go
+
+create table posts (
+  id        int identity(1,1) primary key,
+  owner     nvarchar(100) not null,
+  title     nvarchar(200) not null,
+  body      nvarchar(max) null,
+  published bit not null default 0
+);
+go
+
+create table comments (
+  id      int identity(1,1) primary key,
+  post_id int not null references posts (id),
+  body    nvarchar(500) not null
+);
+go
+
+create index posts_owner_idx on posts (owner);
+go
+
+insert into users (name, email) values
+  (N'Ada Lovelace', N'ada@example.com'),
+  (N'Alan Turing', N'alan@example.com'),
+  (N'Grace Hopper', N'grace@example.com');
+
+insert into posts (owner, title, body, published) values
+  (N'user-1', N'Hello', N'first', 1),
+  (N'user-2', N'Second', N'second', 1),
+  (N'user-1', N'Draft', N'wip', 0);
+
+insert into comments (post_id, body) values
+  (1, N'nice'),
+  (1, N'thanks'),
+  (3, N'wip');
+go
+
+-- `sa` is a sysadmin, so it can already impersonate database users; no extra
+-- `IMPERSONATE` grant is needed (that permission only applies to non-admins).
+
+-- The claims are read like a PostgreSQL policy would read `request.jwt.claims`.
+-- (The login is `sa`, so a policy is not enforceable here; the view documents
+-- the read side.)
+create or alter view posts_visible as
+  select p.*
+  from posts p
+  where p.published = 1
+     or p.owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub');
+go

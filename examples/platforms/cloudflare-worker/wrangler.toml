@@ -1,0 +1,10 @@
+name = "anygrest-example"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Replace with a D1 database or an HTTP-based Postgres/MySQL client.
+# [[d1_databases]]
+# binding = "DB"
+# database_name = "anygrest"
+# database_id = "<id>"

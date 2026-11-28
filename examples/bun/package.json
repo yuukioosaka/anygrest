@@ -1,0 +1,13 @@
+{
+  "name": "anygrest-example-bun",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run server.ts"
+  },
+  "dependencies": {
+    "anygrest": "file:../..",
+    "hono": "^4.13.23",
+    "knex": "^3.1.0"
+  }
+}

@@ -1,0 +1,609 @@
+import { Hono } from 'hono';
+import type { Context } from 'hono';
+import { claimsWithRole, createJwtVerifier, decodeClaims, jwtError, jwtRequired, resolveRole, type Claims, type JwtVerifier } from './auth/jwt.js';
+import type { Database as DatabaseClient, DbHandle, Dialect } from './db/knex.js';
+import { unrefPoolInterval } from './db/pool-timers.js';
+import { introspectSchema, type SchemaCache, type TableMeta } from './db/schema.js';
+import {
+  parseCookies,
+  sessionFor,
+  supportsSessionContext,
+  withRequestContext,
+  type ContextOptions,
+  type DialectSession,
+  type RequestContext,
+} from './db/session.js';
+import { AnygrestError, translateDbError } from './errors.js';
+import type { QueryAST } from './query/ast.js';
+import { QueryParseError } from './query/ast.js';
+import { parseReadQuery, parseRequest } from './query/request.js';
+import { executeRead, type ReadResult } from './sql/read.js';
+import { callFunction } from './sql/rpc.js';
+import { assertIdentifier } from './sql/select.js';
+import { deleteRows, insertRows, updateRows } from './sql/write.js';
+
+/** JWT authentication settings (the subset of PostgREST's auth options). */
+export interface JwtOptions {
+  /** HS* shared secret (`jwt-secret`). */
+  secret?: string;
+  /** PEM public key for RS-xx / ES-xx tokens. */
+  publicKey?: string;
+  /** Accepted algorithms. Default: HS256/384/512 (or RS256/384/512 with a public key). */
+  algorithms?: Array<'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512'>;
+  /** Required `aud` claim (`jwt-aud`). */
+  audience?: string | string[];
+  /** Role assumed when the token has no role claim (`db-anon-role`). */
+  anonymousRole?: string;
+  /**
+   * Roles the token may ask for (`db-pre-request` / role switch). An entry maps
+   * the claim value to the database role, e.g. `{ anon: 'c##anon' }` on Oracle,
+   * whose common roles must carry the `C##` prefix.
+   */
+  roles?: Record<string, string>;
+  /** JSON path of the role claim (`jwt-role-claim-key`, default `$.role`). */
+  roleClaimKey?: string;
+  /** `true` (default) rejects requests without a token; `false` allows them. */
+  required?: boolean;
+  /** Use a custom verifier instead of `secret` / `publicKey`. */
+  verifier?: JwtVerifier;
+}
+
+export interface AnygrestOptions {
+  /** Expose the schema cache over `GET /` as OpenAPI. Default: true. */
+  openapi?: boolean;
+  /**
+   * Tables that may be exposed. Defaults to every table found by
+   * introspection. Useful to hide internal tables.
+   */
+  tables?: string[] | ((table: TableMeta) => boolean);
+  /** Upper bound for `limit` (PostgREST `db-max-rows`). */
+  maxRows?: number;
+  /** Called for every request; return `false` to reject with 401. */
+  authenticate?: (request: Request) => boolean | Promise<boolean>;
+  /**
+   * JWT authentication. Claims are exposed to the database for every request
+   * (`request.jwt.claims`, `role`, `request.method`, …) and the request runs as
+   * the token's role. Only available on engines with session variables.
+   */
+  jwt?: JwtOptions;
+  /** Database-side names for the request context (Oracle namespace, Redshift table…). */
+  context?: ContextOptions;
+  /**
+   * SQL function run inside every request's transaction before the request
+   * itself (PostgREST `db-pre-request`). It sees the request variables
+   * (`request.jwt.claims`, …) and may raise an error to reject the request.
+   */
+  preRequest?: string;
+  /** Emit `console.error` for unexpected failures. */
+  debug?: boolean;
+}
+
+export interface Anygrest {
+  app: Hono<any>;
+  schema: SchemaCache;
+  /** OpenAPI document, or `null` when `options.openapi === false`. */
+  openapi: Record<string, unknown> | null;
+  /** Re-reads table metadata from the database. */
+  reload(): Promise<void>;
+  /** Destroys the Knex pool so the process can exit (tests, graceful shutdown). */
+  close(): Promise<void>;
+}
+
+/**
+ * Builds a Hono application exposing the PostgREST-compatible REST API for the
+ * given database connection.
+ */
+export async function createAnygrest(
+  database: DatabaseClient,
+  options: AnygrestOptions = {},
+): Promise<Anygrest> {
+  // An idle connection pool must not keep short-lived processes alive.
+  database.knex.on('query', () => unrefPoolInterval(database.knex));
+  database.knex.on('query-response', () => unrefPoolInterval(database.knex));
+
+  let schema = await loadSchema(database, options);
+  unrefPoolInterval(database.knex);
+
+  const session = createSession(database, options);
+  const verifier = createVerifier(options.jwt);
+
+  const app = new Hono<{ Variables: { claims: Claims } }>();
+
+  app.use('*', async (c, next) => {
+    if (options.authenticate) {
+      const allowed = await options.authenticate(c.req.raw);
+      if (!allowed) return c.json(jwtRequired().toJSON(), 401);
+    }
+
+    // Resolve the token before routing so 401s never touch the database.
+    c.set('claims', authenticateRequest(c.req.raw, options.jwt, verifier));
+    await next();
+  });
+
+  app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
+    const table = c.req.param('table');
+    if (!session) return handleRequest(c, database, schema, table, options);
+
+    // PostgREST runs every request in a transaction and applies the request
+    // variables inside it, so the role switch and claims are request-local.
+    const context = buildRequestContext(c, options.jwt);
+    return withRequestContext(database.knex, session, context, (trx) =>
+      withDebugTrace(trx, options.debug === true, () =>
+        withPreRequest(trx, database.dialect, options.preRequest, () =>
+          handleRequest(c, { knex: trx, dialect: database.dialect }, schema, table, options),
+        ),
+      ),
+    );
+  });
+
+  app.on(['GET', 'HEAD', 'POST', 'OPTIONS'], '/rpc/:name', async (c) => {
+    const name = c.req.param('name');
+    if (!session) return handleRpc(c, database, schema);
+
+    const context = buildRequestContext(c, options.jwt);
+    return withRequestContext(database.knex, session, context, (trx) =>
+      withPreRequest(trx, database.dialect, options.preRequest, () =>
+        handleRpc(c, { knex: trx, dialect: database.dialect }, schema),
+      ),
+    );
+  });
+
+  if (options.openapi !== false) {
+    app.get('/', (c) => c.json(buildOpenApi(schema)));
+  }
+
+  app.notFound((c) =>
+    c.json(
+      {
+        code: 'PGRST116',
+        details: 'Only the root path and /:table routes are exposed.',
+        hint: null,
+        message: `Cannot ${c.req.method} ${new URL(c.req.url).pathname}`,
+      },
+      404,
+    ),
+  );
+
+  app.onError((error, c) => errorResponse(c, error, options.debug === true));
+
+  return {
+    app,
+    get schema() {
+      return schema;
+    },
+    get openapi() {
+      return options.openapi === false ? null : buildOpenApi(schema);
+    },
+    async reload() {
+      schema = await loadSchema(database, options);
+    },
+    async close() {
+      await database.knex.destroy();
+    },
+  };
+}
+
+/**
+ * `debug: true` logs the SQL a transaction issues, which is what a failing
+ * request needs; the rows themselves are not logged. Knex shares the pool's
+ * event emitter with the transaction, so the listener sees only this request.
+ */
+async function withDebugTrace<T>(trx: unknown, enabled: boolean, work: () => Promise<T>): Promise<T> {
+  const client = (trx as { client?: { on?: unknown; removeListener?: unknown } }).client;
+  const on = client?.on;
+  const remove = client?.removeListener;
+  if (!enabled || typeof on !== 'function' || typeof remove !== 'function') return work();
+  const listener = (value: unknown): void => {
+    const { sql, bindings } = value as { sql?: string; bindings?: unknown };
+    console.error('[sql]', sql, bindings);
+  };
+  (on as (event: string, listener: (value: unknown) => void) => void).call(client, 'query', listener);
+  try {
+    return await work();
+  } finally {
+    (remove as (event: string, listener: (value: unknown) => void) => void).call(client, 'query', listener);
+  }
+}
+
+/**
+ * Runs the configured `db-pre-request` hook inside the request transaction, so
+ * it sees the request variables and its error aborts the whole request.
+ *
+ * Engines that cannot call a function from a bare statement (MySQL, MariaDB,
+ * SQLite) skip the hook; PostgreSQL/CockroachDB and MS SQL take a source
+ * function, Oracle takes a PL/SQL procedure or a function.
+ */
+async function withPreRequest<T>(trx: unknown, dialect: Dialect, name: string | undefined, work: () => Promise<T>): Promise<T> {
+  if (!name) return work();
+  assertIdentifier(name);
+  const raw = (trx as { raw?: (sql: string) => Promise<unknown> }).raw;
+  if (typeof raw !== 'function') return work();
+  let statement: string | null;
+  switch (dialect) {
+    case 'postgres':
+    case 'cockroachdb':
+    case 'redshift':
+      statement = `select * from ${wrap(dialect, name)}()`;
+      break;
+    case 'mssql':
+      statement = `exec ${wrap(dialect, name)}`;
+      break;
+    case 'oracle':
+      statement = `begin ${wrap(dialect, name)}; end;`;
+      break;
+    default:
+      statement = null;
+  }
+  if (statement === null) return work();
+  try {
+    await raw.call(trx, statement);
+  } catch (error) {
+    throw translateDbError(error, dialect);
+  }
+  return work();
+}
+
+/** Oracle stores unquoted names upper-case, so the hook is quoted the same way. */
+function wrap(dialect: Dialect, name: string): string {
+  return dialect === 'oracle' ? `"${name.toUpperCase()}"` : `"${name}"`;
+}
+
+async function loadSchema(database: DatabaseClient, options: AnygrestOptions): Promise<SchemaCache> {
+  const schema = await introspectSchema(database.knex, database.dialect, { schema: options.context?.schema });
+  if (!options.tables) return schema;
+
+  const predicate =
+    typeof options.tables === 'function'
+      ? options.tables
+      : (table: TableMeta) => (options.tables as string[]).includes(table.name);
+
+  for (const [name, table] of [...schema.tables]) {
+    if (!predicate(table)) schema.tables.delete(name);
+  }
+  for (const table of schema.tables.values()) {
+    table.forward = table.forward.filter((relation) => schema.tables.has(relation.targetTable));
+    table.reverse = table.reverse.filter((relation) => schema.tables.has(relation.sourceTable));
+  }
+  return schema;
+}
+
+async function handleRequest(
+  c: Context,
+  database: DbHandle,
+  schema: SchemaCache,
+  tableName: string,
+  options: AnygrestOptions,
+): Promise<Response> {
+  const table = schema.table(tableName);
+  if (!table) throw AnygrestError.notFound(tableName);
+
+  const method = c.req.method.toUpperCase();
+  const search = new URL(c.req.url).searchParams;
+
+  try {
+    if (method === 'GET' || method === 'HEAD') {
+      const query = parseReadQuery(tableName, search, c.req.raw.headers, schema);
+      const result = await executeRead(database, schema, tableName, query, {
+        maxRows: options.maxRows,
+        ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
+      });
+      return readResponse(c, result, query, method === 'HEAD');
+    }
+
+    if (method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: allowHeaders() });
+    }
+
+    const body = await readJsonBody(c);
+    const { mutation } = parseRequest(tableName, method, search, c.req.raw.headers, body, schema);
+    if (!mutation) {
+      throw new AnygrestError(405, 'PGRST117', `Unsupported HTTP method ${method}`);
+    }
+
+    const query: QueryAST = {
+      table: tableName,
+      select: mutation.base.select,
+      filters: mutation.base.filters,
+      orders: mutation.base.orders,
+      missing: mutation.base.prefer.missing,
+      ...(mutation.base.prefer.count ? { count: mutation.base.prefer.count } : {}),
+      ...(mutation.base.limit !== undefined ? { limit: mutation.base.limit } : {}),
+      ...(mutation.base.embeddings.length > 0 ? { embeddings: mutation.base.embeddings } : {}),
+      ...(mutation.base.onConflict ? { onConflict: mutation.base.onConflict } : {}),
+      ...(mutation.base.columns && mutation.base.columns.length > 0
+        ? { columns: mutation.base.columns }
+        : {}),
+    };
+    const maximum = options.maxRows;
+
+    if (mutation.kind === 'insert') {
+      const result = await insertRows(
+        { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+        table,
+        mutation.rows ?? [],
+        query,
+        mutation.base.prefer,
+      );
+      const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
+      return mutationResponse(result, mutation.base.prefer, status);
+    }
+
+    if (mutation.kind === 'update') {
+      const result = await updateRows(
+        { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+        table,
+        mutation.patch ?? {},
+        query,
+        mutation.base.prefer,
+      );
+      return mutationResponse(result, mutation.base.prefer, 200);
+    }
+
+    const result = await deleteRows(
+      { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+      table,
+      query,
+      mutation.base.prefer,
+    );
+    return mutationResponse(result, mutation.base.prefer, 200);
+  } catch (error) {
+    // The parser reports PostgREST error codes itself (`PGRST100`, `PGRST123`,
+    // `PGRST200`); anything else is a driver failure.
+    if (error instanceof AnygrestError) throw error;
+    if (error instanceof QueryParseError) {
+      throw new AnygrestError(error.status, error.code, error.message);
+    }
+    throw translateDbError(error, database.dialect);
+  }
+}
+
+/**
+ * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
+ */
+async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache): Promise<Response> {
+  const name = c.req.param('name') ?? '';
+  const method = c.req.method.toUpperCase();
+  if (method === 'OPTIONS') return new Response(null, { status: 204, headers: allowHeaders() });
+
+  const url = new URL(c.req.url);
+  const body = method === 'POST' ? await readJsonBody(c) : null;
+  const result = await callFunction(database, schema, name, url.searchParams, body, method);
+
+  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
+  if (method === 'HEAD') return new Response(null, { headers });
+  return new Response(JSON.stringify(payload), { headers });
+}
+
+/** A scalar function's single column, without its name. */
+function scalarValue(row: Record<string, unknown> | undefined): unknown {
+  if (!row) return null;
+  const values = Object.values(row);
+  return values.length > 0 ? values[0] : null;
+}
+
+/**
+ * Builds the request state stored in the database. Without `jwt` options the
+ * connecting role is used and the claims are empty (PostgREST's anon request).
+ */
+function buildRequestContext(c: Context, jwt: JwtOptions | undefined): RequestContext {
+  const headers = headerObject(c.req.raw.headers);
+  const claims = (c.get('claims') as Claims | undefined) ?? {};
+  const requested = jwt ? resolveRole(claims, jwt.roleClaimKey ?? '$.role', jwt.anonymousRole) : undefined;
+  const role = requested ? (jwt?.roles?.[requested] ?? requested) : undefined;
+  const url = new URL(c.req.url);
+  const timezone = readTimezone(c.req.raw.headers.get('prefer'));
+
+  return {
+    claims: role ? claimsWithRole(claims, role) : claims,
+    role: role ?? undefined,
+    method: c.req.method.toUpperCase(),
+    path: `${url.pathname}${url.search}`,
+    headers,
+    cookies: parseCookies(headers),
+    ...(timezone ? { timezone } : {}),
+  };
+}
+
+function createSession(database: DatabaseClient, options: AnygrestOptions): DialectSession | null {
+  if (!supportsSessionContext(database.dialect)) return null;
+  return sessionFor(database.dialect, options.context ?? {});
+}
+
+function createVerifier(jwt: JwtOptions | undefined): JwtVerifier | null {
+  if (!jwt) return null;
+  if (jwt.verifier) return jwt.verifier;
+  if (!jwt.secret && !jwt.publicKey) return null;
+  return createJwtVerifier({
+    ...(jwt.secret ? { secret: jwt.secret } : {}),
+    ...(jwt.publicKey ? { publicKey: jwt.publicKey } : {}),
+    ...(jwt.algorithms ? { algorithms: jwt.algorithms } : {}),
+    ...(jwt.audience ? { audience: jwt.audience } : {}),
+  });
+}
+
+/**
+ * Returns the verified claims for the request, throwing the PostgREST errors
+ * for a missing (PGRST301) or invalid/expired (PGRST303) token.
+ */
+function authenticateRequest(request: Request, jwt: JwtOptions | undefined, verifier: JwtVerifier | null): Claims {
+  if (!jwt) return {};
+
+  const header = request.headers.get('authorization') ?? '';
+  const lower = header.toLowerCase();
+  const token = lower.startsWith('bearer ') ? header.slice(7).trim() : '';
+
+  if (!token) {
+    if (jwt.required === false) return {};
+    throw jwtRequired();
+  }
+
+  if (!verifier) {
+    // No secret configured: the token is trusted (proxy-authenticated setups).
+    const decoded = decodeClaims(token);
+    if (!decoded) throw jwtError('Failed to parse JWT claims');
+    return decoded;
+  }
+
+  const claims = verifier.verify(token);
+  if (!claims) throw jwtError('JWT not validated');
+  return claims;
+}
+
+function headerObject(headers: Headers): Record<string, string> {
+  const out: Record<string, string> = {};
+  headers.forEach((value, key) => {
+    out[key.toLowerCase()] = value;
+  });
+  return out;
+}
+
+function readTimezone(prefer: string | null): string | undefined {
+  if (!prefer) return undefined;
+  for (const part of prefer.split(',')) {
+    const [key, value] = part.split('=');
+    if (key?.trim().toLowerCase() === 'timezone' && value) return value.trim();
+  }
+  return undefined;
+}
+
+async function readJsonBody(c: Context): Promise<unknown> {
+  const method = c.req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'DELETE' || method === 'OPTIONS') return null;
+  const text = await c.req.text();
+  if (text.trim() === '') return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new AnygrestError(400, 'PGRST102', 'Failed to parse request body as JSON');
+  }
+}
+
+function readResponse(c: Context, result: ReadResult, query: QueryAST, head: boolean): Response {
+  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  const single = isSingular(c.req.raw.headers);
+  const count = query.count ?? null;
+  if (count) {
+    const range = result.rows.length === 0 ? '*' : `0-${result.rows.length - 1}`;
+    headers.set('content-range', `${range}/${result.count ?? '*'}`);
+  }
+
+  if (single) {
+    const row = result.rows[0];
+    if (!row) {
+      return new Response(
+        JSON.stringify({
+          code: 'PGRST116',
+          details: 'The result contains 0 rows',
+          hint: null,
+          message: 'JSON object requested, multiple (or no) rows returned',
+        }),
+        { status: 406, headers },
+      );
+    }
+    return head ? new Response(null, { headers }) : new Response(JSON.stringify(row), { headers });
+  }
+
+  if (head) return new Response(null, { headers });
+  return new Response(JSON.stringify(result.rows), { headers });
+}
+
+function mutationResponse(
+  result: { rows: Record<string, unknown>[]; count: number | null },
+  prefer: {
+    returnRepresentation: boolean;
+    count: 'exact' | 'planned' | 'estimated' | null;
+    resolution?: 'merge-duplicates' | 'ignore-duplicates' | null;
+  },
+  status: number,
+): Response {
+  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  if (prefer.count) {
+    // PostgREST renders an empty range as `*` (e.g. `*/*` or `*/0`).
+    const range = result.rows.length === 0 ? '*' : `0-${result.rows.length - 1}`;
+    const total = result.count === null ? '*' : String(result.count);
+    headers.set('content-range', `${range}/${total}`);
+  }
+  if (prefer.returnRepresentation) headers.set('preference-applied', 'return=representation');
+  if (prefer.resolution) {
+    // PostgREST lists the resolved preference first:
+    // `resolution=merge-duplicates, return=representation`.
+    const applied = `resolution=${prefer.resolution}`;
+    const current = headers.get('preference-applied');
+    headers.set('preference-applied', current ? `${applied}, ${current}` : applied);
+  }
+
+  if (!prefer.returnRepresentation) {
+    return new Response(null, { status: 204, headers });
+  }
+
+  return new Response(JSON.stringify(result.rows), { status, headers });
+}
+
+function isSingular(headers: Headers): boolean {
+  const accept = headers.get('accept') ?? '';
+  return accept.includes('application/vnd.pgrst.object+json');
+}
+
+function allowHeaders(): Record<string, string> {
+  return {
+    'access-control-allow-origin': '*',
+    'access-control-allow-methods': 'GET, HEAD, POST, PATCH, DELETE, OPTIONS',
+    'access-control-allow-headers':
+      'authorization, apikey, content-type, prefer, accept, content-profile, range, x-client-info',
+    'access-control-expose-headers': 'content-range, content-location, location',
+  };
+}
+
+function errorResponse(c: Context, error: unknown, debug: boolean): Response {
+  if (error instanceof AnygrestError) {
+    return c.json(error.toJSON(), error.status as 400);
+  }
+  if (debug) console.error(error);
+  const message = error instanceof Error ? error.message : 'Internal server error';
+  return c.json({ code: 'PGRST500', details: null, hint: null, message }, 500);
+}
+
+function buildOpenApi(schema: SchemaCache): Record<string, unknown> {
+  const properties: Record<string, unknown> = {};
+  const paths: Record<string, unknown> = {};
+
+  for (const table of schema.tables.values()) {
+    const columns: Record<string, unknown> = {};
+    for (const column of table.columns) {
+      columns[column.name] = {
+        type: mapOpenApiType(column.dataType),
+        ...(column.nullable ? { nullable: true } : {}),
+      };
+    }
+    properties[table.name] = {
+      type: 'object',
+      properties: columns,
+      required: table.columns.filter((column) => !column.nullable).map((column) => column.name),
+    };
+    paths[`/${table.name}`] = {
+      get: { operationId: `get${table.name}`, responses: { 200: { description: 'OK' } } },
+      post: { operationId: `post${table.name}`, responses: { 201: { description: 'Created' } } },
+      patch: { operationId: `patch${table.name}`, responses: { 204: { description: 'No Content' } } },
+      delete: { operationId: `delete${table.name}`, responses: { 204: { description: 'Deleted' } } },
+    };
+  }
+
+  return {
+    openapi: '3.0.3',
+    info: { title: 'anygrest', version: '0.1.0' },
+    paths,
+    components: { schemas: properties },
+  };
+}
+
+function mapOpenApiType(dataType: string | null | undefined): string {
+  const type = (dataType ?? '').toLowerCase();
+  if (/int|serial/.test(type)) return 'integer';
+  if (/real|float|double|numeric|decimal/.test(type)) return 'number';
+  if (/bool/.test(type)) return 'boolean';
+  if (/json/.test(type)) return 'object';
+  if (/date|time/.test(type)) return 'string';
+  if (/blob|binary|bytea/.test(type)) return 'string';
+  return 'string';
+}

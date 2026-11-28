@@ -1,0 +1,20 @@
+# Minimal AWS SAM template. Swap the database for RDS/Aurora in production —
+# SQLite on Lambda only persists for the life of the container.
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: anygrest on AWS Lambda + API Gateway
+Resources:
+  AnygrestFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: dist/index.handler
+      Runtime: nodejs20.x
+      CodeUri: .
+      MemorySize: 512
+      Timeout: 10
+      Events:
+        Api:
+          Type: HttpApi
+          Properties:
+            Path: /{proxy+}
+            Method: ANY

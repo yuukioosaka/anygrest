@@ -1,0 +1,19 @@
+{
+  "name": "anygrest-example-vercel",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vercel dev",
+    "deploy": "vercel deploy --prod"
+  },
+  "dependencies": {
+    "anygrest": "file:../..",
+    "hono": "^4.13.23",
+    "knex": "^3.1.0",
+    "sqlite3": "^5.1.7"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "vercel": "^39.0.0"
+  }
+}

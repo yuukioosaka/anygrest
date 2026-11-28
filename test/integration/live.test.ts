@@ -1,0 +1,779 @@
+/**
+ * Live integration tests against real database servers.
+ *
+ * These run only when the matching `ANYGREST_IT_*` URL is set (see
+ * `test/integration/docker-compose.yml` and `run.sh`); without them the suite
+ * is skipped, so `npm test` stays self-contained.
+ *
+ * What is checked per engine, against the server itself:
+ *  1. introspection (tables, keys, relations) and the OpenAPI document;
+ *  2. reads (select, filter, order, limit, embeds) and writes (insert, update,
+ *     delete) with `Prefer: return=representation`;
+ *  3. the request context: every PostgREST variable is readable *inside* the
+ *     transaction through the engine's own API, the role switch is applied,
+ *     and nothing leaks into the next transaction;
+ *  4. HTTP JWT authentication end to end.
+ */
+import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
+import { after, before, describe, it } from 'node:test';
+import type { Hono } from 'hono';
+import type { Knex } from 'knex';
+import { claimsWithRole, resolveRole } from '../../src/auth/jwt.ts';
+import { createAnygrest, type Anygrest, type JwtOptions } from '../../src/app.ts';
+import { connectDatabase, type Dialect } from '../../src/db/knex.ts';
+import { sessionFor, withRequestContext, type ContextOptions, type RequestContext } from '../../src/db/session.ts';
+
+const JWT_SECRET = 'potato1234567890123456789012345678901234567890';
+
+type Db = Knex | Knex.Transaction;
+type Reader = (db: Db) => Promise<string | null>;
+
+interface Target {
+  name: string;
+  env: string;
+  /** Dialect handed to anygrest; may differ from the Knex client only for aliases. */
+  dialect: Dialect;
+  /** Knex client config for the fixture database. */
+  client: Dialect;
+  connection: () => Record<string, unknown>;
+  context?: ContextOptions;
+  /** The database role a token must ask for to read (and, if allowed, write). */
+  role?: string;
+  /** Anonymous role (`db-anon-role`); when set, tokens without `role` use it. */
+  anonymousRole?: string;
+  /** Claims of the default token (defaults to `{ sub: 'user-1', role }`). */
+  claims?: Record<string, unknown>;
+  /** The read token must not be the connecting user (a role switch is possible). */
+  roleSwitch?: boolean;
+  /** The token's role has write privileges on `posts`. */
+  writes?: boolean;
+  /** How each request variable is read back on this engine. */
+  read: Record<string, Reader>;
+  /** Current database user (to prove the role switch). */
+  readUser?: Reader;
+  /** Statement that shows the engine answers at all. */
+  ping: Reader;
+  /** Set when the fixture needs privileges the test's own connection lacks. */
+  prepareUrl?: () => Record<string, unknown>;
+}
+
+function pick(value: unknown): Record<string, unknown> | undefined {
+  const rows = Array.isArray(value) ? value : (value as { rows?: unknown })?.rows;
+  return Array.isArray(rows) ? (rows[0] as Record<string, unknown> | undefined) : undefined;
+}
+
+function scalar(db: Db, sql: string): Promise<string | null> {
+  return Promise.resolve(db.raw(sql) as Promise<unknown>).then((raw) => {
+    const row = pick(raw);
+    if (!row) return null;
+    let value = Object.values(row)[0];
+    // Oracle wraps results in out-format metadata objects; the value is first.
+    if (value !== null && typeof value === 'object') value = Object.values(value as object)[0];
+    return value === null || value === undefined ? null : String(value);
+  });
+}
+
+const url = (name: string): string | undefined => process.env[name];
+
+function parseUrl(value: string): URL {
+  return new URL(value);
+}
+
+function pgReaders(): Record<string, Reader> {
+  return {
+    claims: (db) => scalar(db, `select current_setting('request.jwt.claims', true)`),
+    method: (db) => scalar(db, `select current_setting('request.method', true)`),
+    path: (db) => scalar(db, `select current_setting('request.path', true)`),
+    headers: (db) => scalar(db, `select current_setting('request.headers', true)`),
+    cookies: (db) => scalar(db, `select current_setting('request.cookies', true)`),
+    roleGuc: (db) => scalar(db, `select current_setting('role', true)`),
+    searchPath: (db) => scalar(db, `select current_setting('search_path', true)`),
+    timezone: (db) => scalar(db, `select current_setting('timezone', true)`),
+    jsonSub: (db) => scalar(db, `select nullif(current_setting('request.jwt.claims', true), '')::json ->> 'sub'`),
+  };
+}
+
+function mysqlReaders(): Record<string, Reader> {
+  return {
+    claims: (db) => scalar(db, 'select @jwt_claims'),
+    method: (db) => scalar(db, 'select @request_method'),
+    path: (db) => scalar(db, 'select @request_path'),
+    headers: (db) => scalar(db, 'select @request_headers'),
+    cookies: (db) => scalar(db, 'select @request_cookies'),
+    roleGuc: (db) => scalar(db, 'select current_role()'),
+    jsonSub: (db) => scalar(db, `select anygrest_claim('$.sub')`),
+  };
+}
+
+function mssqlReaders(): Record<string, Reader> {
+  const read = (key: string): Reader => (db) =>
+    scalar(db, `select cast(session_context(N'${key}') as nvarchar(max))`);
+  return {
+    claims: read('jwt_claims'),
+    method: read('request_method'),
+    path: read('request_path'),
+    headers: read('request_headers'),
+    cookies: read('request_cookies'),
+  };
+}
+
+function oracleReaders(): Record<string, Reader> {
+  const read = (key: string, fn = 'sys_context'): Reader => (db) =>
+    scalar(db, `select ${fn}('anygrest', '${key}') from dual`);
+  return {
+    claims: read('jwt_claims'),
+    method: read('request_method'),
+    path: read('request_path'),
+    headers: read('request_headers'),
+    cookies: read('request_cookies'),
+    roleGuc: (db) => scalar(db, `select sys_context('userenv', 'current_user') from dual`),
+  };
+}
+
+const targets: Target[] = [];
+
+if (url('ANYGREST_IT_POSTGRES')) {
+  targets.push({
+    name: 'PostgreSQL',
+    env: 'ANYGREST_IT_POSTGRES',
+    dialect: 'postgres',
+    client: 'postgres',
+    connection: () => ({ connectionString: url('ANYGREST_IT_POSTGRES') }),
+    context: { schema: 'api' },
+    role: 'web_user',
+    // The fixture has RLS on `api.posts`: as `anon` only published rows are
+    // visible and nothing is writable, so the anon requests authenticate.
+    anonymousRole: 'web_user',
+    claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
+    roleSwitch: true,
+    writes: true,
+    read: pgReaders(),
+    readUser: (db) => scalar(db, 'select current_user'),
+    ping: (db) => scalar(db, 'select 1'),
+  });
+}
+
+if (url('ANYGREST_IT_COCKROACHDB')) {
+  targets.push({
+    name: 'CockroachDB',
+    env: 'ANYGREST_IT_COCKROACHDB',
+    dialect: 'cockroachdb',
+    client: 'cockroachdb',
+    connection: () => ({ connectionString: url('ANYGREST_IT_COCKROACHDB') }),
+    // No schema option: `current_schema()` is what PostgREST-style logins use.
+    role: 'anon',
+    anonymousRole: 'anon',
+    claims: { sub: 'user-1', email: 'ada@example.com', role: 'anon' },
+    roleSwitch: true,
+    writes: true,
+    read: pgReaders(),
+    // CockroachDB has no `current_role()`.
+    readUser: (db) => scalar(db, 'select current_user'),
+    ping: (db) => scalar(db, 'select 1'),
+  });
+}
+
+for (const [name, env, dialect] of [
+  ['MySQL', 'ANYGREST_IT_MYSQL', 'mysql'],
+  ['MariaDB', 'ANYGREST_IT_MARIADB', 'mariadb'],
+] as const) {
+  if (!url(env)) continue;
+  targets.push({
+    name,
+    env,
+    dialect,
+    client: dialect,
+    connection: () => ({ connectionString: url(env) }),
+    role: 'app_reader',
+    anonymousRole: 'app_reader',
+    // MySQL roles are granted `@'%'`, so a bare role name is not a role: no
+    // `SET ROLE`, and the grants are on the connecting user.
+    claims: { sub: 'user-1', email: 'ada@example.com', role: 'app_reader' },
+    writes: true,
+    read: mysqlReaders(),
+    ping: (db) => scalar(db, 'select 1'),
+  });
+}
+
+if (url('ANYGREST_IT_MSSQL')) {
+  targets.push({
+    name: 'MSSQL',
+    env: 'ANYGREST_IT_MSSQL',
+    dialect: 'mssql',
+    client: 'mssql',
+    connection: () => {
+      const parsed = parseUrl(url('ANYGREST_IT_MSSQL')!);
+      return {
+        server: parsed.hostname,
+        port: Number(parsed.port || 1433),
+        user: decodeURIComponent(parsed.username),
+        password: decodeURIComponent(parsed.password),
+        database: parsed.pathname.slice(1),
+        options: { trustServerCertificate: true, encrypt: false },
+      };
+    },
+    claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
+    roleSwitch: true,
+    writes: true,
+    read: mssqlReaders(),
+    readUser: (db) => scalar(db, 'select user_name()'),
+    ping: (db) => scalar(db, 'select 1'),
+  });
+}
+
+if (url('ANYGREST_IT_ORACLE')) {
+  targets.push({
+    name: 'Oracle',
+    env: 'ANYGREST_IT_ORACLE',
+    dialect: 'oracle',
+    client: 'oracle',
+    connection: () => {
+      const parsed = parseUrl(url('ANYGREST_IT_ORACLE')!);
+      return {
+        connectString: `${parsed.hostname}:${parsed.port || 1521}${parsed.pathname}`,
+        user: decodeURIComponent(parsed.username),
+        password: decodeURIComponent(parsed.password),
+      };
+    },
+    claims: { sub: 'user-1', email: 'ada@example.com', role: 'anon' },
+    // The login (`web_user`) does not own the exposed schema, so introspection
+    // and queries resolve against `app` explicitly (the PostgREST `search_path`
+    // model; Oracle has no `search_path`, so it uses `CURRENT_SCHEMA`).
+    context: { schema: 'app' },
+    // `SET ROLE` runs (the role is granted), but the login owns nothing, and
+    // `USERENV.CURRENT_USER` reports the schema owner, not the enabled role.
+    roleSwitch: false,
+    writes: true,
+    read: oracleReaders(),
+    readUser: (db) => scalar(db, 'select sys_context(\'userenv\', \'current_user\') from dual'),
+    ping: (db) => scalar(db, 'select 1 from dual'),
+  });
+}
+
+if (targets.length === 0) {
+  describe('integration (live databases)', () => {
+    it('skipped: set ANYGREST_IT_POSTGRES / _COCKROACHDB / _MYSQL / _MARIADB / _MSSQL / _ORACLE', () => {
+      assert.ok(true);
+    });
+  });
+}
+
+/** HS256 token, no library (the verifier is exercised by test/jwt.test.ts). */
+function sign(claims: Record<string, unknown>, secret = JWT_SECRET): string {
+  const encode = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const head = encode({ alg: 'HS256', typ: 'JWT' });
+  const body = encode(claims);
+  const signature = createHmac('sha256', secret).update(`${head}.${body}`).digest('base64url');
+  return `${head}.${body}.${signature}`;
+}
+
+/** A token for the given claims, used as the suite's default credentials. */
+function authorization(claims: Record<string, unknown>): string {
+  return `Bearer ${sign(claims)}`;
+}
+
+function parseOrNull(value: string | null | undefined): unknown {
+  if (value === null || value === undefined || value === '') return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+for (const target of targets) {
+  describe(`${target.name} (live)`, () => {
+    let knex: Knex;
+    let anygrest: Anygrest;
+    let app: Hono;
+
+    const jwt: JwtOptions = {
+      secret: JWT_SECRET,
+      ...(target.anonymousRole ? { anonymousRole: target.anonymousRole } : {}),
+      roleClaimKey: '$.role',
+      required: false,
+    };
+    /** Claims of the default (anonymous-path) token. */
+    const claims: Record<string, unknown> = target.claims ?? {
+      sub: 'user-1',
+      email: 'ada@example.com',
+      ...(target.role ? { role: target.role } : {}),
+    };
+
+    before(async () => {
+      const connected = connectDatabase({
+        client: target.client,
+        connection: target.connection() as never,
+        pool: { min: 1, max: 4 },
+      });
+      knex = connected.knex;
+      assert.equal(await target.ping(knex), '1', 'fixture database answers');
+
+      anygrest = await createAnygrest(
+        { knex, dialect: connected.dialect },
+        { jwt, context: target.context ?? {}, debug: true },
+      );
+      app = anygrest.app;
+    });
+
+    after(async () => {
+      await anygrest?.close();
+      await knex?.destroy();
+    });
+
+    // Every request carries the default token; the role it asks for is the
+    // database role, resolved like `buildRequestContext` does (claim mapping
+    // included).
+    const headers: Record<string, string> = { authorization: authorization(claims) };
+
+    async function request(path: string, init: RequestInit = {}) {
+      const response = await app.request(`http://localhost${path}`, {
+        ...init,
+        headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
+      });
+      const text = await response.text();
+      let body: unknown = null;
+      try {
+        body = text ? JSON.parse(text) : null;
+      } catch {
+        body = text;
+      }
+      return { status: response.status, body, headers: response.headers };
+    }
+
+    describe('introspection', () => {
+      it('finds tables, keys and relations', () => {
+        const posts = anygrest.schema.table('posts');
+        assert.ok(posts, 'posts discovered');
+        assert.deepEqual(posts.primaryKey, ['id']);
+        assert.deepEqual(
+          posts.reverse.map((rel) => [rel.sourceTable, rel.sourceColumn]),
+          [['comments', 'post_id']],
+        );
+        assert.deepEqual(
+          anygrest.schema.table('comments')?.forward.map((rel) => rel.targetTable),
+          ['posts'],
+        );
+        assert.deepEqual(
+          posts.columns.map((column) => column.name),
+          ['id', 'owner', 'title', 'body', 'published'],
+        );
+      });
+
+      it('serves the OpenAPI document', async () => {
+        const { status, body } = await request('/');
+        assert.equal(status, 200);
+        assert.equal((body as { openapi: string }).openapi, '3.0.3');
+        assert.ok((body as { paths: Record<string, unknown> }).paths['/posts']);
+      });
+    });
+
+    describe('reads', () => {
+      it('selects and aliases columns', async () => {
+        const { status, body } = await request('/users?select=user_id:id,full_name:name&order=id');
+        assert.equal(status, 200);
+        // CockroachDB ids are `unique_rowid()` values (int8 as a string).
+        assert.deepEqual(
+          (body as Array<Record<string, unknown>>).map((row) => ({ ...row, user_id: null })),
+          [
+            { user_id: null, full_name: 'Ada Lovelace' },
+            { user_id: null, full_name: 'Alan Turing' },
+            { user_id: null, full_name: 'Grace Hopper' },
+          ],
+        );
+        const ids = (body as Array<{ user_id: unknown }>).map((row) => String(row.user_id));
+        assert.equal(new Set(ids).size, 3, 'every row has its own id');
+      });
+
+      it('filters, orders and limits with Content-Range', async () => {
+        const { status, body, headers } = await request('/users?select=name&id=gte.1&order=id.desc&limit=2', {
+          headers: { prefer: 'count=exact' },
+        });
+        assert.equal(status, 200);
+        assert.deepEqual(body, [{ name: 'Grace Hopper' }, { name: 'Alan Turing' }]);
+        assert.match(headers.get('content-range') ?? '', /^0-1\/3$/);
+      });
+
+      it('embeds related rows', async () => {
+        const { status, body } = await request('/posts?select=id,title,comments(body)&title=eq.Hello');
+        assert.equal(status, 200);
+        const rows = body as Array<{ id: unknown; title: string; comments: Array<{ body: string }> }>;
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0]?.title, 'Hello');
+        assert.ok(rows[0]?.id, 'the row carries its key');
+        assert.deepEqual(rows[0]?.comments, [{ body: 'nice' }, { body: 'thanks' }]);
+      });
+
+      it('rejects an unknown table with PGRST205', async () => {
+        const { status, body } = await request('/nope');
+        assert.equal(status, 404);
+        assert.equal((body as { code: string }).code, 'PGRST205');
+      });
+
+      if (target.dialect === 'postgres' || target.dialect === 'cockroachdb') {
+        it('searches text with fts / plfts / phfts / wfts', async () => {
+          const match = (url: string) => request(url).then((res) => {
+            assert.equal(res.status, 200, url);
+            return (res.body as Array<{ name: string }>).map((row) => row.name);
+          });
+
+          assert.deepEqual(await match('/users?select=name&name=fts.ada'), ['Ada Lovelace']);
+          assert.deepEqual(await match('/users?select=name&name=plfts.Ada%20Lovelace'), ['Ada Lovelace']);
+
+          // CockroachDB has neither `phraseto_tsquery` / `websearch_to_tsquery`
+          // nor the text-search configurations.
+          if (target.dialect === 'postgres') {
+            assert.deepEqual(await match('/users?select=name&name=wfts.ada&order=id.asc'), ['Ada Lovelace']);
+            assert.deepEqual(await match('/users?select=name&name=phfts.Ada%20Lovelace'), ['Ada Lovelace']);
+            assert.deepEqual(await match('/users?select=name&name=fts(english).ada'), ['Ada Lovelace']);
+          }
+          assert.deepEqual(await match('/users?select=name&name=plfts.Ada%20Lovelace&id=gt.1'), []);
+
+          // Phrase search does not match the words apart.
+          if (target.dialect === 'postgres') {
+            assert.deepEqual(await match('/users?select=name&name=phfts.Lovelace%20Ada'), []);
+          }
+        });
+
+        it('supports pattern lists, regex and distinct filters', async () => {
+          const anyof = await request('/users?select=name&name=like(anyof).(%25Ada%25,%25Grace%25)&order=id.asc');
+          assert.deepEqual(anyof.body, [{ name: 'Ada Lovelace' }, { name: 'Grace Hopper' }]);
+
+          const allof = await request('/users?select=name&name=like(allof).(%25Ada%25,%25Lovelace%25)');
+          assert.deepEqual(allof.body, [{ name: 'Ada Lovelace' }]);
+
+          const notAnyof = await request('/users?select=name&name=not.like(anyof).(%25Ada%25,%25Grace%25)');
+          assert.deepEqual(notAnyof.body, [{ name: 'Alan Turing' }]);
+
+          const match = await request('/users?select=name&name=match.^Al');
+          assert.deepEqual(match.body, [{ name: 'Alan Turing' }]);
+
+          const imatch = await request('/users?select=name&name=imatch.^al');
+          assert.deepEqual(imatch.body, [{ name: 'Alan Turing' }]);
+
+          const distinct = await request('/users?select=name&id=isdistinct.1&order=id.asc');
+          assert.deepEqual(distinct.body, [{ name: 'Alan Turing' }, { name: 'Grace Hopper' }]);
+        });
+
+        it('casts a column with ::type', async () => {
+          const selected = await request('/users?select=id::text,name&id=eq.1');
+          assert.equal(selected.status, 200);
+          assert.deepEqual(selected.body, [{ id: '1', name: 'Ada Lovelace' }]);
+
+          const filtered = await request('/users?select=name&id::text=eq.2');
+          assert.deepEqual(filtered.body, [{ name: 'Alan Turing' }]);
+        });
+
+        it('reads and filters JSON paths', async () => {
+          if (target.dialect !== 'postgres') return; // only the PostgreSQL fixture has `profile`
+          const selected = await request('/users?select=id,profile->>city&id=eq.1');
+          assert.equal(selected.status, 200);
+          assert.deepEqual(selected.body, [{ id: 1, city: 'London' }]);
+
+          const filtered = await request('/users?select=id&profile->>city=eq.London');
+          assert.deepEqual(filtered.body, [{ id: 1 }]);
+
+          const kept = await request('/users?select=id,tags:profile->tags&id=eq.1');
+          assert.deepEqual(kept.body, [{ id: 1, tags: ['math'] }]);
+        });
+      }
+    });
+
+    describe('rpc', () => {
+      // Only the PostgreSQL fixture declares functions; the other engines have
+      // none and must answer `PGRST202` like PostgREST does.
+      const hasFunctions = (): boolean => target.dialect === 'postgres';
+
+      it('calls a scalar function from the query string and the body', async () => {
+        const get = await request('/rpc/add?a=2&b=3');
+        if (!hasFunctions()) {
+          assert.equal(get.status, 404);
+          assert.equal((get.body as { code: string }).code, 'PGRST202');
+          return;
+        }
+        assert.equal(get.status, 200);
+        assert.equal(get.body, 5);
+
+        const post = await request('/rpc/add', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ a: 40, b: 2 }),
+        });
+        assert.equal(post.status, 200);
+        assert.equal(post.body, 42);
+      });
+
+      it('applies argument defaults and returns sets', async () => {
+        if (!hasFunctions()) return;
+        const defaulted = await request('/rpc/defaulted?name=Ada');
+        assert.equal(defaulted.status, 200);
+        assert.equal(defaulted.body, 'Ada!');
+
+        const rows = await request('/rpc/published_posts');
+        assert.equal(rows.status, 200);
+        assert.ok(Array.isArray(rows.body));
+        assert.equal((rows.body as unknown[]).length, 2);
+      });
+
+      it('rejects GET for a volatile function and unknown functions', async () => {
+        if (!hasFunctions()) return;
+        const volatile = await request('/rpc/bump?id=1');
+        assert.equal(volatile.status, 405);
+        assert.equal((volatile.body as { code: string }).code, 'PGRST101');
+
+        const missing = await request('/rpc/nope');
+        assert.equal(missing.status, 404);
+        assert.equal((missing.body as { code: string }).code, 'PGRST202');
+      });
+    });
+
+    describe('writes', () => {
+      const json = { 'content-type': 'application/json', prefer: 'return=representation' };
+      const writes = (): boolean => {
+        assert.ok(target.writes, 'the fixture grants no write privileges');
+        return true;
+      };
+      // The fixture's RLS (`api.posts`) lets a user write only its own rows.
+      const owner = String(claims.sub ?? 'user-1');
+      /** MySQL/MariaDB report `boolean` columns as `1`/`0` (no native boolean). */
+      const bool = (value: unknown): unknown => value === 0 ? false : value === 1 ? true : value;
+
+      it('inserts, updates and deletes with representation', async () => {
+        if (!writes()) return;
+        const created = await request('/posts', {
+          method: 'POST',
+          headers: json,
+          body: JSON.stringify({ owner, title: 'IT row', published: false }),
+        });
+        assert.equal(created.status, 201);
+        const [row] = created.body as Array<{ id: number; title: string; published: boolean }>;
+        assert.equal(row?.title, 'IT row');
+        assert.equal(bool(row?.published), false);
+
+        const patched = await request(`/posts?id=eq.${row!.id}`, {
+          method: 'PATCH',
+          headers: json,
+          body: JSON.stringify({ title: 'IT row 2' }),
+        });
+        assert.equal(patched.status, 200);
+        assert.deepEqual((patched.body as Array<{ title: string }>).map((r) => r.title), ['IT row 2']);
+
+        const deleted = await request(`/posts?id=eq.${row!.id}`, {
+          method: 'DELETE',
+          headers: { prefer: 'return=representation' },
+        });
+        assert.equal(deleted.status, 200);
+        assert.equal((deleted.body as unknown[]).length, 1);
+      });
+
+      it('applies column defaults', async () => {
+        if (!writes()) return;
+        const created = await request('/posts', {
+          method: 'POST',
+          headers: json,
+          body: JSON.stringify({ owner, title: 'Defaulted' }),
+        });
+        assert.equal(created.status, 201);
+        const [row] = created.body as Array<{ id: number }>;
+        const reread = await request(`/posts?select=published&id=eq.${row!.id}`);
+        assert.deepEqual((reread.body as Array<{ published: unknown }>).map((r) => bool(r.published)), [false]);
+        await request(`/posts?id=eq.${row!.id}`, { method: 'DELETE' });
+      });
+
+      it('upserts with Prefer: resolution=merge-duplicates', async () => {
+        if (!writes()) return;
+        // `owner` and the RLS policy are the same on every engine, while the
+        // generated key is per engine: the second write targets the key the
+        // first one reported.
+        const first = await request('/posts', {
+          method: 'POST',
+          headers: json,
+          body: JSON.stringify({ owner, title: 'Upsert v1' }),
+        });
+        assert.equal(first.status, 201);
+        const [row] = first.body as Array<{ id: number }>;
+
+        const merged = await request('/posts', {
+          method: 'POST',
+          headers: { ...json, authorization: headers.authorization, prefer: 'resolution=merge-duplicates,return=representation' },
+          body: JSON.stringify({ id: row!.id, owner, title: 'Upsert v2' }),
+        });
+        assert.equal(merged.status, 200);
+        // The representation covers the rows the request touched (a filter is
+        // applied against the written columns, not the whole table).
+        assert.deepEqual(
+          (merged.body as Array<{ id: unknown; title: string }>).map((r) => ({ id: r.id, title: r.title })),
+          [{ id: row!.id, title: 'Upsert v2' }],
+        );
+        assert.equal(
+          merged.headers.get('preference-applied'),
+          'resolution=merge-duplicates, return=representation',
+        );
+
+        const reread = await request(`/posts?id=eq.${row!.id}&select=title`);
+        assert.deepEqual(reread.body, [{ title: 'Upsert v2' }]);
+        await request(`/posts?id=eq.${row!.id}`, { method: 'DELETE' });
+      });
+    });
+
+    describe('request context', () => {
+      /** The database role the token asks for, resolved like the app does. */
+      const expectedRole = (() => {
+        const requested = resolveRole(claims, jwt.roleClaimKey!, jwt.anonymousRole);
+        return requested ? (jwt.roles?.[requested] ?? requested) : undefined;
+      })();
+      /** The role as the engine reports it: Oracle upper-cases unquoted roles. */
+      const roleName = target.dialect === 'oracle' ? expectedRole?.toUpperCase() : expectedRole;
+      /** The context anygrest builds for the default token. */
+      const context: RequestContext = {
+        claims: expectedRole ? claimsWithRole(claims, expectedRole) : claims,
+        role: expectedRole,
+        method: 'GET',
+        path: '/posts?select=id',
+        headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: headers.authorization },
+        cookies: { sessionId: 'abc' },
+        ...(target.dialect === 'postgres' || target.dialect === 'cockroachdb' ? { timezone: 'Europe/Berlin' } : {}),
+      };
+      const session = sessionFor(target.dialect, target.context ?? {});
+      /** A role switch happens only when the engine has `SET ROLE` and a role. */
+      const switches = Boolean(target.roleSwitch && expectedRole);
+
+      async function readAll(db: Db): Promise<Record<string, string | null>> {
+        const out: Record<string, string | null> = {};
+        for (const [key, read] of Object.entries(target.read)) out[key] = await read(db);
+        return out;
+      }
+
+      it('exposes every PostgREST variable inside the transaction', async () => {
+        assert.ok(session, `${target.name} supports the request context`);
+        const values = await withRequestContext(knex, session!, context, readAll);
+
+        assert.deepEqual(parseOrNull(values.claims), context.claims);
+        assert.equal(values.method, 'GET');
+        assert.equal(values.path, '/posts?select=id');
+        assert.deepEqual(parseOrNull(values.headers), {
+          'user-agent': 'it/1',
+          cookie: 'sessionId=abc',
+          host: 'localhost',
+          authorization: headers.authorization,
+        });
+        assert.deepEqual(parseOrNull(values.cookies), { sessionId: 'abc' });
+        if ('jsonSub' in values) assert.equal(values.jsonSub, 'user-1');
+        // The GUC/context only exists where anygrest can switch the role.
+        if (switches && values.roleGuc !== undefined) assert.equal(values.roleGuc, roleName);
+        // `search_path` is only set when a schema is configured.
+        if (target.context?.schema && 'searchPath' in values) assert.equal(values.searchPath, '"api"');
+        if ('timezone' in values) assert.equal(values.timezone, 'Europe/Berlin');
+      });
+
+      it('switches the executing role when the engine supports it', async () => {
+        if (!switches || !target.readUser) return;
+        const current = await withRequestContext(knex, session!, context, target.readUser);
+        assert.equal(current, roleName);
+        assert.notEqual(await target.readUser(knex), roleName);
+      });
+
+      it('clears the context before the connection is reused', async () => {
+        const after = await withRequestContext(
+          knex,
+          session!,
+          { ...context, claims: { sub: 'user-2' }, role: undefined },
+          (trx) => target.read.claims!(trx),
+        );
+        assert.deepEqual(parseOrNull(after), { sub: 'user-2' });
+
+        const trx = await knex.transaction();
+        try {
+          const values = await readAll(trx);
+          // PostgreSQL keeps `''` after commit (PostgREST behaves the same);
+          // the engines without GUCs clear to NULL.
+          if (target.dialect === 'postgres' || target.dialect === 'cockroachdb') {
+            assert.equal(values.claims ?? '', '', 'claims are empty, not the previous request');
+            assert.equal(values.method ?? '', '');
+            assert.equal(values.path ?? '', '');
+            assert.equal(values.cookies ?? '', '');
+          } else if (target.dialect === 'oracle') {
+            // `SET ROLE` reverts a session-wide context, so it is re-applied per
+            // request; afterwards nothing of the previous request remains.
+            const cleared = parseOrNull(values.claims) as Record<string, unknown> | null;
+            assert.equal(cleared?.sub ?? null, null, 'claims cleared');
+            assert.equal(cleared?.role ?? null, null, 'no role claim');
+          } else {
+            assert.equal(values.claims, null, 'claims cleared');
+            assert.equal(values.method, null);
+            assert.equal(values.path, null);
+            assert.equal(values.cookies, null);
+          }
+        } finally {
+          await trx.rollback();
+        }
+      });
+
+      it('keeps the claims readable through SQL in the engine', async () => {
+        const sub = await withRequestContext(knex, session!, context, async (trx) => {
+          const read = target.read.jsonSub;
+          return read ? read(trx) : null;
+        });
+        if (target.read.jsonSub) assert.equal(sub, 'user-1');
+      });
+    });
+
+    describe('HTTP authentication', () => {
+      it('rejects a bad signature with PGRST303', async () => {
+        const bad = sign({ role: 'web_user' }, 'wrong-secret-wrong-secret-wrong-secret-wrong');
+        const { status, body } = await request('/posts', { headers: { authorization: `Bearer ${bad}` } });
+        assert.equal(status, 401);
+        assert.equal((body as { code: string }).code, 'PGRST303');
+      });
+
+      it('rejects a missing token with PGRST301 when required', async () => {
+        const strict = await createAnygrest(
+          { knex, dialect: target.dialect },
+          { jwt: { ...jwt, required: true }, context: target.context ?? {} },
+        );
+        const response = await strict.app.request('http://localhost/posts');
+        assert.equal(response.status, 401);
+        assert.equal(((await response.json()) as { code: string }).code, 'PGRST301');
+      });
+
+      it('accepts a valid token', async () => {
+        const { status } = await request('/posts');
+        assert.equal(status, 200);
+      });
+    });
+
+    // `db-pre-request` needs a function the engine can call from a bare
+    // statement, which MySQL, MariaDB and SQLite cannot do.
+    if (target.dialect === 'postgres') {
+      describe('pre-request', () => {
+        let hooked: Anygrest;
+        before(async () => {
+          hooked = await createAnygrest(
+            { knex, dialect: target.dialect },
+            { jwt, context: target.context ?? {}, preRequest: 'pre_request' },
+          );
+        });
+        after(async () => {
+          await hooked?.close();
+        });
+
+        it('runs before the request inside its transaction', async () => {
+          const response = await hooked.app.request('http://localhost/posts?select=id&limit=1', {
+            headers: { authorization: authorization(claims) },
+          });
+          assert.equal(response.status, 200);
+          const marker = await scalar(knex, `select current_setting('request.marker', true)`);
+          assert.equal(marker, '', 'the setting ends with the transaction');
+        });
+
+        it('rejects the request when the hook raises', async () => {
+          const response = await hooked.app.request('http://localhost/posts', {
+            headers: { authorization: authorization(claims), 'x-anygrest-reject': '1' },
+          });
+          assert.equal(response.status, 403);
+        });
+      });
+    }
+  });
+}

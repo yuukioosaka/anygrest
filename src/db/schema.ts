@@ -1,0 +1,791 @@
+import type { Knex } from 'knex';
+import { AnygrestError } from '../errors.js';
+import type { Dialect, DialectInfo } from './knex.js';
+
+export interface ColumnMeta {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue: unknown;
+  /** Generated / auto-increment columns must not be written on insert. */
+  isGenerated: boolean;
+  isPrimaryKey: boolean;
+  isUnique: boolean;
+  /** Referenced single-column foreign key, if any. */
+  foreignKey: { table: string; column: string } | null;
+}
+
+export interface RelationMeta {
+  /** Constraint name as reported by the database. */
+  name: string;
+  sourceTable: string;
+  sourceColumn: string;
+  targetTable: string;
+  targetColumn: string;
+  /** `one` when the fk column is unique, `many` otherwise. */
+  cardinality: 'one' | 'many';
+}
+
+export interface TableMeta {
+  name: string;
+  columns: ColumnMeta[];
+  primaryKey: string[];
+  /** Relations inferred from this table's outgoing foreign keys. */
+  forward: RelationMeta[];
+  /** Relations inferred from other tables' foreign keys pointing at this table. */
+  reverse: RelationMeta[];
+}
+
+export interface RelationReference {
+  meta: RelationMeta;
+  /** `true` when the parent table holds the foreign key (many-to-one embed). */
+  forward: boolean;
+}
+
+/** A stored function exposed at `/rpc/:name` (PostgREST `pg_proc` entry). */
+export interface FunctionMeta {
+  name: string;
+  /** Lower-case argument names; unnamed arguments are `null`. */
+  arguments: Array<{ name: string | null; type: string }>;
+  /** Return type name with its modifiers (`SETOF` is stripped); `void` when none. */
+  returnType: string;
+  /** `true` for `RETURNS SETOF` / `RETURNS TABLE` / a set-returning type. */
+  setReturning: boolean;
+  /** The function returns a composite / row type (columns can be selected). */
+  composite: boolean;
+  /** `true` for `VOLATILE` functions, which must be called with `POST`. */
+  volatile: boolean;
+  /** `VARIADIC` argument: any number of trailing arguments may be supplied. */
+  variadic: boolean;
+  /** `proargdefaults` presence, i.e. the trailing arguments may be omitted. */
+  hasDefaults: boolean;
+}
+
+export class SchemaCache {
+  constructor(
+    readonly db: Knex,
+    readonly dialect: Dialect,
+    readonly tables: Map<string, TableMeta>,
+    readonly functions: Map<string, FunctionMeta[]> = new Map(),
+  ) {}
+
+  table(name: string): TableMeta | undefined {
+    return this.tables.get(name);
+  }
+
+  /** Candidate functions for `/rpc/:name` (overloads share a name). */
+  functionCandidates(name: string): FunctionMeta[] {
+    return this.functions.get(name.toLowerCase()) ?? [];
+  }
+
+  /** The single function with the given name, or `undefined` when ambiguous. */
+  function(name: string): FunctionMeta | undefined {
+    const candidates = this.functionCandidates(name);
+    return candidates.length === 1 ? candidates[0] : undefined;
+  }
+
+  /** Resolves a relation by its PostgREST alias, i.e. the target table (forward) or source table (reverse). */
+  relation(tableName: string, alias: string): RelationMeta | undefined {
+    return this.reference(tableName, alias)?.meta;
+  }
+
+  /**
+   * Resolves an embed target together with its direction.
+   *
+   * PostgREST only accepts an unqualified embed when exactly one relation
+   * exists in either direction; with several foreign keys between the tables
+   * the request must say which one with a `!hint` (otherwise `PGRST201` with
+   * status 300, which `hintedReference` reports as `PGRST200`).
+   */
+  reference(
+    tableName: string,
+    alias: string,
+    hints: readonly string[] = [],
+    embed?: string,
+    /** `!one` / `!many` override of the embedding cardinality. */
+    cardinality?: 'one' | 'many',
+  ): RelationReference | undefined {
+    const table = this.tables.get(tableName);
+    if (!table) return undefined;
+
+    const override = (ref: RelationReference): RelationReference =>
+      cardinality ? { ...ref, meta: { ...ref.meta, cardinality } } : ref;
+
+    if (hints.length > 0) {
+      const hinted = this.hintedReference(table, alias, hints, embed);
+      return hinted ? override(hinted) : undefined;
+    }
+
+    const forward = table.forward.filter((rel) => rel.targetTable === alias);
+    const reverse = table.reverse.filter((rel) => rel.sourceTable === alias);
+    if (forward.length + reverse.length > 1) {
+      throw new AnygrestError(
+        300,
+        'PGRST201',
+        `Could not embed because more than one relationship was found for '${table.name}' and '${alias}'`,
+        null,
+        `Ambiguous embed '${embed ?? alias}': add a hint (\`${alias}!<fk|column>\`) to pick one of ${forward.length + reverse.length} relationships`,
+      );
+    }
+    if (forward.length === 1 && forward[0]) return override({ meta: forward[0], forward: true });
+    if (reverse.length === 1 && reverse[0]) return override({ meta: reverse[0], forward: false });
+
+    return undefined;
+  }
+
+  /**
+   * Reference chosen by an explicit `!hint`.
+   *
+   * - a foreign key name selects the relation it defines (`posts!posts_user_id_fkey`);
+   * - a column selects the relation using it: on the parent table a many-to-one
+   *   embed (`posts!owner`), on the target table a one-to-many embed
+   *   (`comments!post_id`).
+   *
+   * An ambiguous or unknown hint is `PGRST200`, like PostgREST.
+   */
+  private hintedReference(
+    table: TableMeta,
+    alias: string,
+    hints: readonly string[],
+    embed?: string,
+  ): RelationReference | undefined {
+    const candidates: RelationReference[] = [];
+    // Every hint has to select something on its own, otherwise a typo combined
+    // with a valid hint would silently pick a relation.
+    let hintsMatched = true;
+    for (const hint of hints) {
+      const matched: RelationReference[] = [];
+      for (const meta of table.forward) {
+        if (meta.targetTable !== alias) continue;
+        if (meta.name === hint || meta.sourceColumn === hint) {
+          matched.push({ meta, forward: true });
+        }
+      }
+      for (const meta of table.reverse) {
+        if (meta.sourceTable !== alias) continue;
+        if (meta.name === hint || meta.targetColumn === hint) {
+          matched.push({ meta, forward: false });
+        }
+      }
+      if (matched.length === 0) hintsMatched = false;
+      candidates.push(...matched);
+    }
+
+    if (!hintsMatched || candidates.length === 0) {
+      throw new AnygrestError(
+        400,
+        'PGRST200',
+        `Could not find a relationship between '${table.name}' and '${alias}' in the schema cache`,
+        null,
+        `No relation between '${table.name}' and '${alias}' matches the hint '${hints.join('!')}'`,
+      );
+    }
+
+    const unique = candidates.filter(
+      (candidate, index) =>
+        candidates.findIndex(
+          (other) =>
+            other.meta.name === candidate.meta.name && other.meta.sourceTable === candidate.meta.sourceTable,
+        ) === index,
+    );
+    if (unique.length === 1) return unique[0];
+    throw new AnygrestError(
+      400,
+      'PGRST200',
+      `Could not find a relationship between '${table.name}' and '${alias}' in the schema cache`,
+      null,
+      unique.length > 1
+        ? `More than one relationship matches the hint '${hints.join('!')}' for '${embed ?? alias}'`
+        : `No relation between '${table.name}' and '${alias}' matches the hint '${hints.join('!')}'`,
+    );
+  }
+}
+
+export interface IntrospectOptions {
+  /**
+   * Schema to read. PostgreSQL-family introspection otherwise uses
+   * `current_schema()`, which is `public` on a login that only switches its
+   * `search_path` per transaction (the PostgREST model).
+   */
+  schema?: string;
+  /** Read the `/rpc` functions as well. Default: `true` for PostgreSQL only. */
+  functions?: boolean;
+}
+
+export async function introspectSchema(db: Knex, dialect: Dialect, options: IntrospectOptions = {}): Promise<SchemaCache> {
+  const raw = await readRawSchema(db, dialect, options);
+  const tables = new Map<string, TableMeta>();
+
+  for (const [name, columns] of raw.columns) {
+    const key = name.toLowerCase();
+    tables.set(key, {
+      name: key,
+      columns,
+      primaryKey: raw.primaryKeys.get(key) ?? [],
+      forward: [],
+      reverse: [],
+    });
+  }
+
+  for (const fk of raw.foreignKeys) {
+    const sourceTable = String(fk.sourceTable ?? '');
+    const targetTable = String(fk.targetTable ?? '');
+    const sourceColumnName = String(fk.sourceColumn ?? '');
+    const targetColumnName = String(fk.targetColumn ?? '');
+    if (!sourceTable || !targetTable || !sourceColumnName || !targetColumnName) continue;
+    const source = tables.get(sourceTable.toLowerCase());
+    const target = tables.get(targetTable.toLowerCase());
+    if (!source || !target) continue;
+
+    const sourceColumn = source.columns.find((c) => c.name === sourceColumnName.toLowerCase());
+    if (!sourceColumn) continue;
+
+    if (!sourceColumn.isPrimaryKey) {
+      sourceColumn.foreignKey = { table: target.name, column: targetColumnName.toLowerCase() };
+    }
+    const relation: RelationMeta = {
+      name: String(fk.name ?? ''),
+      sourceTable: source.name,
+      sourceColumn: sourceColumn.name,
+      targetTable: target.name,
+      targetColumn: targetColumnName.toLowerCase(),
+      cardinality: sourceColumn.isUnique ? 'one' : 'many',
+    };
+    source.forward.push(relation);
+    target.reverse.push(relation);
+  }
+
+  // Functions are a PostgreSQL feature (PostgREST's `db-schemas` functions).
+  const wantsFunctions = options.functions ?? (dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift');
+  const functions = wantsFunctions ? await readFunctions(db, dialect, options) : new Map<string, FunctionMeta[]>();
+
+  // A set-returning function reports its type name; when that type is one of
+  // the exposed tables the result can be selected like an entity.
+  for (const candidates of functions.values()) {
+    for (const candidate of candidates) {
+      const target = tables.get(candidate.returnType.toLowerCase());
+      if (target && candidate.composite) candidate.returnType = target.name;
+    }
+  }
+
+  return new SchemaCache(db, dialect, tables, functions);
+}
+
+/** Reads the functions of the exposed schema, grouped by (lower-case) name. */
+async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
+  const functions = new Map<string, FunctionMeta[]>();
+  if (dialect !== 'postgres' && dialect !== 'cockroachdb' && dialect !== 'redshift') return functions;
+
+  const rows = await queryRows<{
+    name: string;
+    argumentNames: unknown;
+    argumentTypes: unknown;
+    returnType: string;
+    setReturning: unknown;
+    composite: unknown;
+    volatility: string;
+    variadic: unknown;
+    defaults: unknown;
+  }>(db, PG_FUNCTIONS_SQL, [options.schema ?? '']);
+
+  for (const row of rows) {
+    const name = String(row.name).toLowerCase();
+    const names = toArray(row.argumentNames);
+    const types = toArray(row.argumentTypes);
+    const meta: FunctionMeta = {
+      name,
+      arguments: types.map((type, index) => ({
+        name: names[index] ? String(names[index]).toLowerCase() : null,
+        type: String(type),
+      })),
+      returnType: String(row.returnType ?? 'void').replace(/^setof\s+/i, ''),
+      setReturning: toBool(row.setReturning),
+      composite: toBool(row.composite),
+      volatile: String(row.volatility) === 'v',
+      variadic: toBool(row.variadic),
+      hasDefaults: toBool(row.defaults),
+    };
+    const list = functions.get(name) ?? [];
+    list.push(meta);
+    functions.set(name, list);
+  }
+  return functions;
+}
+
+/*
+ * `information_schema.parameters` hides nothing from a non-owner, but the
+ * return type (`prorettype`, `proretset`) and volatility are only in
+ * `pg_proc`; both are joined here. `?` is the schema (empty = `current_schema()`).
+ */
+const PG_SCOPE = `COALESCE(NULLIF(?, '')::text, current_schema())`;
+const PG_FUNCTIONS_SQL = `
+  SELECT p.proname AS "name",
+         (SELECT array_agg(x ORDER BY x) FROM unnest(p.proargnames) x WHERE x IS NOT NULL) AS "argumentNames",
+         ARRAY(SELECT format_type(t, NULL) FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
+         format_type(p.prorettype, NULL) AS "returnType",
+         p.proretset AS "setReturning",
+         (p.prorettype IN (SELECT oid FROM pg_type WHERE typtype IN ('c', 'p')) OR p.proallargtypes IS NOT NULL) AS "composite",
+         p.provolatile AS "volatility",
+         p.provariadic <> 0 AS "variadic",
+         p.pronargdefaults > 0 AS "defaults"
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname = ${PG_SCOPE}
+    AND p.prokind = 'f'
+    AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+  ORDER BY p.proname
+`;
+
+function toArray(value: unknown): unknown[] {
+  if (Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    // PostgreSQL array literals: `{a,b}`.
+    return value.replace(/^\{|\}$/g, '').split(',').filter((item) => item.length > 0);
+  }
+  return [];
+}
+
+interface ForeignKeyRow {
+  name: string;
+  sourceTable: string;
+  sourceColumn: string;
+  targetTable: string;
+  targetColumn: string;
+}
+
+interface RawSchema {
+  columns: Map<string, ColumnMeta[]>;
+  primaryKeys: Map<string, string[]>;
+  foreignKeys: ForeignKeyRow[];
+}
+
+async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
+  const name = typeof dialect === 'string' ? dialect : dialect.dialect;
+  switch (name) {
+    case 'postgres':
+    case 'redshift':
+      return readPostgresSchema(db, { schema: options.schema });
+    case 'cockroachdb':
+      return readPostgresSchema(db, { cockroach: true, schema: options.schema });
+    case 'mysql':
+    case 'mariadb':
+      return readMysqlSchema(db);
+    case 'mssql':
+      return readMssqlSchema(db);
+    case 'oracle':
+      return readOracleSchema(db, options.schema);
+    default:
+      return readSqliteSchema(db);
+  }
+}
+
+interface ColumnInfoRow {
+  table: string;
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  defaultValue: unknown;
+  isGenerated: boolean;
+  isPrimaryKey: boolean;
+  isUnique: boolean;
+}
+
+function makeColumn(row: ColumnInfoRow): ColumnMeta {
+  // Oracle reports unquoted identifiers upper-case; the REST API is case-insensitive.
+  return { ...row, name: row.name.toLowerCase(), foreignKey: null };
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL
+// ---------------------------------------------------------------------------
+
+/*
+ * `information_schema` only shows constraints the *current role* may see, which
+ * hides every foreign key from a PostgREST-style login such as `authenticator`
+ * (it owns nothing in the exposed schema). The system catalogs have no such
+ * filter, so keys, unique columns and foreign keys are read from `pg_catalog`.
+ *
+ * `?` is the schema to read; an empty string means `current_schema()`.
+ */
+
+const PG_COLUMNS_SQL = `
+  SELECT c.relname AS "table",
+         a.attname AS "name",
+         format_type(a.atttypid, a.atttypmod) AS "dataType",
+         NOT a.attnotnull AS "nullable",
+         pg_get_expr(d.adbin, d.adrelid) AS "defaultValue",
+         (a.attidentity <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval%') AS "isGenerated",
+         COALESCE(pk.is_primary, false) AS "isPrimaryKey",
+         COALESCE(uq.is_unique, false) AS "isUnique"
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+  LEFT JOIN (
+    SELECT i.indrelid, a2.attname, true AS is_primary
+    FROM pg_index i
+    JOIN pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = ANY (i.indkey)
+    WHERE i.indisprimary
+  ) pk ON pk.indrelid = c.oid AND pk.attname = a.attname
+  LEFT JOIN (
+    SELECT i.indrelid, a2.attname, true AS is_unique
+    FROM pg_index i
+    JOIN pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = ANY (i.indkey)
+    WHERE i.indisunique AND NOT i.indisprimary
+  ) uq ON uq.indrelid = c.oid AND uq.attname = a.attname
+  WHERE n.nspname = ${PG_SCOPE}
+    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  ORDER BY c.relname, a.attnum
+`;
+
+const PG_FK_SQL = `
+  SELECT con.conname AS "name",
+         src.relname AS "sourceTable",
+         sa.attname AS "sourceColumn",
+         dst.relname AS "targetTable",
+         da.attname AS "targetColumn"
+  FROM pg_constraint con
+  JOIN pg_class src ON src.oid = con.conrelid
+  JOIN pg_namespace n ON n.oid = src.relnamespace
+  JOIN pg_class dst ON dst.oid = con.confrelid
+  JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = con.conkey[1]
+  JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = con.confkey[1]
+  WHERE con.contype = 'f' AND n.nspname = ${PG_SCOPE}
+`;
+
+async function readPostgresSchema(
+  db: Knex,
+  options: { cockroach?: boolean; schema?: string } = {},
+): Promise<RawSchema> {
+  const schema = options.schema ?? '';
+  const columnRows = await queryRows<ColumnInfoRow>(db, PG_COLUMNS_SQL, [schema]);
+  const fkRows = await queryRows<ForeignKeyRow>(db, PG_FK_SQL, [schema]);
+  return buildRawSchema(
+    columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
+    fkRows,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// MySQL / MariaDB
+// ---------------------------------------------------------------------------
+
+const MYSQL_COLUMNS_SQL = `
+  SELECT c.TABLE_NAME AS \`table\`,
+         c.COLUMN_NAME AS \`name\`,
+         c.DATA_TYPE AS dataType,
+         c.IS_NULLABLE = 'YES' AS \`nullable\`,
+         c.COLUMN_DEFAULT AS defaultValue,
+         (c.EXTRA LIKE '%auto_increment%' OR c.EXTRA LIKE '%GENERATED%') AS isGenerated,
+         (c.COLUMN_KEY = 'PRI') AS isPrimaryKey,
+         (c.COLUMN_KEY = 'UNI') AS isUnique
+  FROM information_schema.COLUMNS c
+  JOIN information_schema.TABLES t
+    ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE'
+  WHERE c.TABLE_SCHEMA = DATABASE()
+  ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+`;
+
+const MYSQL_FK_SQL = `
+  -- Only the constrained columns: the unique-key rows of the same view have a
+  -- NULL target and would make the driver return objects instead of strings.
+  SELECT k.CONSTRAINT_NAME AS \`name\`,
+         k.TABLE_NAME AS sourceTable,
+         k.COLUMN_NAME AS sourceColumn,
+         k.REFERENCED_TABLE_NAME AS targetTable,
+         k.REFERENCED_COLUMN_NAME AS targetColumn
+  FROM information_schema.KEY_COLUMN_USAGE k
+  JOIN information_schema.TABLES t
+    ON t.TABLE_SCHEMA = k.TABLE_SCHEMA AND t.TABLE_NAME = k.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE'
+  WHERE k.TABLE_SCHEMA = DATABASE()
+    AND k.REFERENCED_TABLE_NAME IS NOT NULL
+    AND k.REFERENCED_COLUMN_NAME IS NOT NULL
+`;
+
+async function readMysqlSchema(db: Knex): Promise<RawSchema> {
+  const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_SQL);
+  const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
+  return buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows);
+}
+
+function normalizeBooleans(row: ColumnInfoRow): Pick<ColumnInfoRow, 'nullable' | 'isGenerated' | 'isPrimaryKey' | 'isUnique'> {
+  return {
+    nullable: toBool(row.nullable),
+    isGenerated: toBool(row.isGenerated),
+    isPrimaryKey: toBool(row.isPrimaryKey),
+    isUnique: toBool(row.isUnique),
+  };
+}
+
+/** MySQL / MariaDB return 1/0 and `b'1'` for boolean columns. */
+function normalizeMysqlBooleans(rows: ColumnInfoRow[]): ColumnInfoRow[] {
+  return rows.map((row) => ({ ...row, ...normalizeBooleans(row) }));
+}
+
+async function buildRawSchemaAsync(dummy: never): Promise<never> {
+  return dummy;
+}
+
+function toBool(value: unknown): boolean {
+  return value === true || value === 1 || value === '1' || value === 'b\'1\'';
+}
+
+// ---------------------------------------------------------------------------
+// SQLite
+// ---------------------------------------------------------------------------
+
+async function readSqliteSchema(db: Knex): Promise<RawSchema> {
+  const tableRows = await queryRows<Record<string, unknown>>(
+    db,
+    `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
+  );
+
+  const columns = new Map<string, ColumnMeta[]>();
+  const primaryKeys = new Map<string, string[]>();
+  const foreignKeys: ForeignKeyRow[] = [];
+
+  for (const tableRow of tableRows) {
+    const table = String(tableRow.name);
+    const info = await queryRows<Record<string, unknown>>(db, `PRAGMA table_info(${quoteSqlite(table)})`);
+    const indexList = await queryRows<Record<string, unknown>>(db, `PRAGMA index_list(${quoteSqlite(table)})`);
+    const foreignKeyList = await queryRows<Record<string, unknown>>(db, `PRAGMA foreign_key_list(${quoteSqlite(table)})`);
+
+    const uniqueColumns = new Set<string>();
+    for (const index of indexList) {
+      if (!toBool(index.unique)) continue;
+      const indexColumns = await queryRows<Record<string, unknown>>(
+        db,
+        `PRAGMA index_info(${quoteSqlite(String(index.name))})`,
+      );
+      if (indexColumns.length === 1 && indexColumns[0]) uniqueColumns.add(String(indexColumns[0].name));
+    }
+
+    const pkColumns: string[] = [];
+    const tableColumns: ColumnMeta[] = info.map((row) => {
+      const name = String(row.name);
+      const isPrimaryKey = Number(row.pk ?? 0) > 0;
+      if (isPrimaryKey) pkColumns.push(name);
+      return makeColumn({
+        table,
+        name,
+        dataType: String(row.type ?? '').toLowerCase(),
+        nullable: !toBool(row.notnull) && !isPrimaryKey,
+        defaultValue: row.dflt_value,
+        isGenerated: isPrimaryKey && /integer/i.test(String(row.type ?? '')) && row.pk === 1,
+        isPrimaryKey,
+        isUnique: isPrimaryKey || uniqueColumns.has(name),
+      });
+    });
+
+    for (const fk of foreignKeyList) {
+      const sourceColumn = String(fk.from);
+      const targetTable = String(fk.table);
+      const targetColumn = fk.to != null ? String(fk.to) : '';
+      foreignKeys.push({
+        name: `sqlite_fk_${table}_${sourceColumn}`,
+        sourceTable: table,
+        sourceColumn,
+        targetTable,
+        targetColumn: targetColumn || (await primaryKeyOf(db, targetTable)) || 'id',
+      });
+    }
+
+    columns.set(table, tableColumns);
+    primaryKeys.set(table, pkColumns);
+  }
+
+  return { columns, primaryKeys, foreignKeys };
+}
+
+async function primaryKeyOf(db: Knex, table: string): Promise<string | null> {
+  const info = await queryRows<Record<string, unknown>>(db, `PRAGMA table_info(${quoteSqlite(table)})`);
+  const pk = info.find((row) => Number(row.pk ?? 0) > 0);
+  return pk ? String(pk.name) : null;
+}
+
+function quoteSqlite(identifier: string): string {
+  return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+// ---------------------------------------------------------------------------
+// MSSQL
+// ---------------------------------------------------------------------------
+
+const MSSQL_COLUMNS_SQL = `
+  SELECT t.name AS "table",
+         c.name AS "name",
+         LOWER(ty.name) AS "dataType",
+         c.is_nullable AS "nullable",
+         dc.definition AS "defaultValue",
+         c.is_identity AS "isGenerated",
+         CAST(CASE WHEN pk.column_id IS NOT NULL THEN 1 ELSE 0 END AS bit) AS "isPrimaryKey",
+         CAST(CASE WHEN uq.column_id IS NOT NULL THEN 1 ELSE 0 END AS bit) AS "isUnique"
+  FROM sys.tables t
+  JOIN sys.columns c ON c.object_id = t.object_id
+  JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+  LEFT JOIN sys.default_constraints dc ON dc.object_id = c.default_object_id
+  LEFT JOIN (
+    SELECT ic.object_id, ic.column_id
+    FROM sys.indexes i
+    JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+    WHERE i.is_primary_key = 1
+  ) pk ON pk.object_id = c.object_id AND pk.column_id = c.column_id
+  LEFT JOIN (
+    SELECT ic.object_id, ic.column_id
+    FROM sys.indexes i
+    JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id
+    WHERE i.is_unique = 1 AND i.is_primary_key = 0
+  ) uq ON uq.object_id = c.object_id AND uq.column_id = c.column_id
+  WHERE t.is_ms_shipped = 0
+  ORDER BY t.name, c.column_id
+`;
+
+const MSSQL_FK_SQL = `
+  SELECT fk.name AS "name",
+         st.name AS "sourceTable",
+         sc.name AS "sourceColumn",
+         tt.name AS "targetTable",
+         tc.name AS "targetColumn"
+  FROM sys.foreign_key_columns f
+  JOIN sys.foreign_keys fk ON fk.object_id = f.constraint_object_id
+  JOIN sys.tables st ON st.object_id = f.parent_object_id
+  JOIN sys.columns sc ON sc.object_id = f.parent_object_id AND sc.column_id = f.parent_column_id
+  JOIN sys.tables tt ON tt.object_id = f.referenced_object_id
+  JOIN sys.columns tc ON tc.object_id = f.referenced_object_id AND tc.column_id = f.referenced_column_id
+`;
+
+async function readMssqlSchema(db: Knex): Promise<RawSchema> {
+  const columnRows = await queryRows<ColumnInfoRow>(db, MSSQL_COLUMNS_SQL);
+  const fkRows = await queryRows<ForeignKeyRow>(db, MSSQL_FK_SQL);
+  return buildRawSchema(
+    columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
+    fkRows,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Oracle
+// ---------------------------------------------------------------------------
+
+// `?` is the owning schema; an empty string means `current_schema`.
+const ORACLE_SCOPE = `COALESCE(NULLIF(?, ''), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))`;
+
+const ORACLE_COLUMNS_SQL = `
+  SELECT c.table_name AS "table",
+         c.column_name AS "name",
+         LOWER(c.data_type) AS "dataType",
+         CASE c.nullable WHEN 'Y' THEN 1 ELSE 0 END AS "nullable",
+         c.data_default AS "defaultValue",
+         CASE WHEN ic.column_name IS NOT NULL OR c.virtual_column = 'YES' THEN 1 ELSE 0 END AS "isGenerated",
+         CAST(CASE WHEN pk.column_name IS NULL THEN 0 ELSE 1 END AS NUMBER(1)) AS "isPrimaryKey",
+         CAST(0 AS NUMBER(1)) AS "isUnique"
+  FROM all_tab_cols c
+  LEFT JOIN all_tab_identity_cols ic
+    ON ic.owner = c.owner AND ic.table_name = c.table_name AND ic.column_name = c.column_name
+  LEFT JOIN (
+    SELECT acc.owner, acc.table_name, acc.column_name
+    FROM all_constraints ac
+    JOIN all_cons_columns acc
+      ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name AND acc.table_name = ac.table_name
+    WHERE ac.constraint_type = 'P'
+  ) pk ON pk.owner = c.owner AND pk.table_name = c.table_name AND pk.column_name = c.column_name
+  WHERE c.owner = ${ORACLE_SCOPE}
+    AND c.hidden_column = 'NO'
+    AND NOT EXISTS (
+      SELECT 1 FROM all_views v
+      WHERE v.owner = c.owner AND v.view_name = c.table_name
+    )
+  ORDER BY c.table_name, c.column_id
+`;
+
+const ORACLE_FK_SQL = `
+  SELECT a.constraint_name AS "name",
+         a.table_name AS "sourceTable",
+         ac.column_name AS "sourceColumn",
+         a.r_constraint_name AS "targetConstraint",
+         rcc.column_name AS "targetColumn",
+         r.table_name AS "targetTable"
+  FROM all_constraints a
+  JOIN all_cons_columns ac ON ac.owner = a.owner AND ac.constraint_name = a.constraint_name
+  JOIN all_cons_columns rcc ON rcc.owner = a.owner AND rcc.constraint_name = a.r_constraint_name AND rcc.position = ac.position
+  JOIN all_constraints r ON r.owner = a.owner AND r.constraint_name = a.r_constraint_name
+  WHERE a.constraint_type = 'R' AND a.owner = ${ORACLE_SCOPE}
+    AND NOT EXISTS (
+      SELECT 1 FROM all_views v
+      WHERE v.owner = a.owner AND v.view_name = a.table_name
+    )
+`;
+
+async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
+  // Oracle stores unquoted identifiers upper-case.
+  const scope = schema.toUpperCase();
+  const columnRows = await queryRows<ColumnInfoRow & { targetConstraint?: string }>(db, ORACLE_COLUMNS_SQL, [scope]);
+  const fkRows = await queryRows<ForeignKeyRow & { targetConstraint?: string }>(db, ORACLE_FK_SQL, [scope]);
+
+  // The unique index lookup is separate so the main query stays cheap.
+  const uniqueRows = await queryRows<{ table: string; name: string }>(
+    db,
+    `SELECT t.table_name AS "table", t.column_name AS "name"
+     FROM all_tab_columns t
+     WHERE t.owner = ${ORACLE_SCOPE} AND EXISTS (
+       SELECT 1
+       FROM all_constraints c
+       JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name AND cc.table_name = c.table_name
+       WHERE c.constraint_type = 'U'
+         AND cc.table_name = t.table_name
+         AND cc.column_name = t.column_name
+     )`,
+    [scope],
+  );
+  const unique = new Set(uniqueRows.map((row) => `${row.table}.${row.name}`));
+
+  return buildRawSchema(
+    columnRows.map((row) => ({
+      ...row,
+      ...normalizeBooleans(row),
+      isUnique: unique.has(`${row.table}.${row.name}`),
+    })),
+    fkRows,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// shared
+// ---------------------------------------------------------------------------
+
+function buildRawSchema(columnRows: ColumnInfoRow[], foreignKeys: ForeignKeyRow[]): RawSchema {
+  const columns = new Map<string, ColumnMeta[]>();
+  const primaryKeys = new Map<string, string[]>();
+
+  for (const row of columnRows) {
+    // Oracle reports unquoted identifiers upper-case; keys are the lower-case REST names.
+    const table = row.table.toLowerCase();
+    const list = columns.get(table) ?? [];
+    list.push(makeColumn(row));
+    columns.set(table, list);
+    if (row.isPrimaryKey) {
+      const pk = primaryKeys.get(table) ?? [];
+      pk.push(row.name.toLowerCase());
+      primaryKeys.set(table, pk);
+    }
+  }
+
+  return { columns, primaryKeys, foreignKeys };
+}
+
+async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {
+  const result = await db.raw(sql, bindings);
+  // knex 3 wraps the rows in the result array: `[[rows], fields]`.
+  const rows = Array.isArray(result) && Array.isArray(result[0]) ? result[0] : result;
+  // The queries alias every column explicitly, so no key folding is needed here
+  // (folding would lowercase `isPrimaryKey` and friends).
+  return unwrapRows(rows as unknown) as T[];
+}
+
+function unwrapRows(result: unknown): unknown[] {
+  if (Array.isArray(result)) return result;
+  if (result && typeof result === 'object' && Array.isArray((result as { rows?: unknown[] }).rows)) {
+    return (result as { rows: unknown[] }).rows;
+  }
+  return [];
+}

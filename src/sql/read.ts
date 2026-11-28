@@ -1,0 +1,668 @@
+import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex.js';
+import type { SchemaCache, TableMeta } from '../db/schema.js';
+import { AnygrestError } from '../errors.js';
+import type {
+  ColumnNode,
+  EmbeddedControl,
+  FilterNode,
+  OrderNode,
+  QueryAST,
+  RelationNode,
+  SelectNode,
+} from '../query/ast.js';
+import { resolvePlaceholder } from '../query/parser.js';
+import { applyFilters, filterForEntity, filtersFromParams } from './filters.js';
+import { assertIdentifier, buildSelectList, splitAggregates } from './select.js';
+
+const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? resolvePlaceholder(filters) : null);
+
+type FilterQueryBuilder = Parameters<typeof applyFilters>[0];
+
+export interface ReadOptions {
+  /** Filters targeting this entity only (overrides the AST filters). */
+  filters?: FilterNode | null;
+  orders?: OrderNode[];
+  limit?: number;
+  offset?: number;
+  count?: 'exact' | 'planned' | 'estimated';
+  /** Filters for embedded relations, keyed by relation alias. */
+  embeddedFilters?: Map<string, FilterNode>;
+  /**
+   * Filters every embed whose name matches gets, regardless of how it was
+   * nested (`comments.author_id=eq.1` applies to `posts?select=posts(...)` too),
+   * keyed by embed name.
+   */
+  ambientFilters?: Map<string, FilterNode>;
+  /** Hard cap applied on top of `limit` (PostgREST `db-max-rows`). */
+  maxRows?: number;
+  /** Overrides the select tree to fetch. */
+  select?: SelectNode[];
+  /**
+   * Columns added to the select list so a filter can target them, without
+   * appearing in the response (the upsert read-back filters by its conflict
+   * target, which the request may not select).
+   */
+  extraColumns?: string[];
+}
+
+export interface ReadResult {
+  rows: Record<string, unknown>[];
+  count: number | null;
+}
+
+interface Constraints {
+  embeddedFilters: Map<string, FilterNode>;
+  maxRows?: number;
+}
+
+interface EntityOptions {
+  filters: FilterNode | null;
+  orders: OrderNode[];
+  limit?: number;
+  offset?: number;
+  count?: 'exact' | 'planned' | 'estimated';
+  /** Columns fetched only so a filter can target them (never returned). */
+  extraColumns?: string[];
+}
+
+/**
+ * Executes a PostgREST-style read.
+ *
+ * Embedded relations are resolved with a DataLoader-style batch: for every
+ * relation in the select tree a single `WHERE fk IN (...)` query is issued for
+ * all parents at once, then rows are grouped and stitched. Nested embeds are
+ * resolved level by level, so the number of queries is proportional to the
+ * number of relation edges rather than the number of rows (no N+1).
+ */
+export async function executeRead(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  tableName: string,
+  query: QueryAST,
+  options: ReadOptions = {},
+): Promise<ReadResult> {
+  const table = schema.table(tableName);
+  if (!table) throw AnygrestError.notFound(tableName);
+
+  const constraints: Constraints = {
+    embeddedFilters:
+      options.embeddedFilters ??
+      buildEmbeddedFilterMap(schema, query.select, query.embeddings, options.ambientFilters),
+    maxRows: options.maxRows,
+  };
+
+  const select = options.select ?? query.select;
+  // PostgREST only aggregates inside an embed (`comments(count)`); a top-level
+  // aggregate mixed with rows cannot be expressed, so it is rejected.
+  if (splitAggregates(select).counts.length > 0) {
+    throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
+  }
+
+  return readEntity(
+    database,
+    schema,
+    table,
+    select,
+    {
+      filters: options.filters !== undefined ? options.filters : query.filters,
+      orders: options.orders ?? query.orders,
+      limit: options.limit ?? query.limit,
+      offset: options.offset ?? query.offset,
+      count: options.count ?? query.count,
+      ...(options.extraColumns ? { extraColumns: options.extraColumns } : {}),
+    },
+    constraints,
+  );
+}
+
+function buildEmbeddedFilterMap(
+  schema: SchemaCache,
+  select: SelectNode[],
+  controls: EmbeddedControl[] | undefined,
+  ambient: Map<string, FilterNode> | undefined,
+): Map<string, FilterNode> {
+  const map = new Map<string, FilterNode>();
+
+  for (const control of controls ?? []) {
+    const relation = findRelationNode(select, control.table);
+    // PostgREST refuses a control that names no embedded resource (`PGRST108`).
+    if (!relation) throw notAnEmbeddedResource(control.table, select);
+    const target = schema.table(relation.table);
+    if (!target) continue;
+    const columns = new Set(target.columns.map((column) => column.name));
+    const filters = filtersFromParams({ ...control.filters, ...(control.logic ?? {}) }, columns);
+    if (filters) map.set(relation.alias, filters);
+  }
+
+  // A control (above) wins over the ambient parameter for the same embed.
+  for (const relation of relationNodes(select)) {
+    if (map.has(relation.alias) || relation.alias !== relation.table) continue;
+    const filters = ambient?.get(relation.alias);
+    if (filters) map.set(relation.alias, filters);
+  }
+
+  return map;
+}
+
+/** Every relation of the select tree, depth first. */
+function relationNodes(nodes: SelectNode[]): RelationNode[] {
+  const found: RelationNode[] = [];
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    found.push(node, ...relationNodes(node.children));
+  }
+  return found;
+}
+
+function notAnEmbeddedResource(name: string, select: SelectNode[]): AnygrestError {
+  const embedded = select
+    .filter((node): node is RelationNode => node.kind === 'relation')
+    .map((node) => node.alias)
+    .join(', ');
+  return new AnygrestError(
+    400,
+    'PGRST108',
+    `'${name}' is not an embedded resource in this request`,
+    null,
+    `Verify that '${name}' is included in the 'select' query parameter.${embedded ? ` Embedded resources: ${embedded}` : ''}`,
+  );
+}
+
+function findRelationNode(nodes: SelectNode[], aliasOrTable: string): RelationNode | undefined {
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    if (node.alias === aliasOrTable || node.table === aliasOrTable) return node;
+    const nested = findRelationNode(node.children, aliasOrTable);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+async function readEntity(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  table: TableMeta,
+  select: SelectNode[],
+  options: EntityOptions,
+  constraints: Constraints,
+): Promise<ReadResult> {
+  const { knex } = database;
+  const columns = new Set(table.columns.map((column) => column.name));
+  const filters = filterForEntity(resolve(options.filters), columns);
+
+  let count: number | null = null;
+  if (options.count) {
+    const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
+    applyFilters(countQuery, filters, { dialect: database.dialect, knex });
+    const [raw] = await countQuery;
+    // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
+    const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
+    count = Number(row?.c ?? 0);
+  }
+
+  const required = [
+    ...requiredJoinKeys(schema, table, select),
+    ...requiredFilterKeys(filters, [...columns], select),
+    ...requiredOrderKeys(options.orders, [...columns], select),
+    ...(options.extraColumns ?? []).filter((column) => columns.has(column)),
+  ];
+  const hidden = new Set(required);
+  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required));
+  applyFilters(qb, filters, { dialect: database.dialect, knex });
+  applyOrders(qb, options.orders);
+  const limit = resolveLimit(options.limit, constraints.maxRows);
+  if (limit !== undefined) qb.limit(limit);
+  if (options.offset !== undefined) qb.offset(options.offset);
+
+  const rows = (await qb) as Record<string, unknown>[];
+  foldKeys(rows);
+  const relations = select.filter((node): node is RelationNode => node.kind === 'relation');
+  let result: Record<string, unknown>[] = rows;
+
+  // Relations are independent: fetch each batch in parallel.
+  await Promise.all(
+    relations.map((relation) => embedRelation(database, schema, table, rows, relation, constraints)),
+  );
+
+  // `!inner` keeps only the rows that have a match, like PostgREST's inner join.
+  // An aggregate embed is itself a join with the parent, so it drops the rows
+  // it could not count (`matchesInner` reads the aggregate's missing value).
+  const filtered = relations.some(
+    (relation) => relation.joinType === 'inner' || hasAggregate(relation.children),
+  );
+  if (filtered) result = rows.filter((row) => matchesInner(row, relations));
+
+  // Strip internal keys only after embeds consumed them. Embeds may add
+  // properties to rows, but the returned objects are the same references.
+  shapeTopLevel(rows, select, hidden);
+
+  // The count describes the rows a `!inner` filter kept, and an emptied result
+  // is itself the (single) inner relation's result.
+  if (filtered) {
+    count = count === null ? null : count - (rows.length - result.length);
+    if (count === null && result.length === 0) count = 0;
+  }
+
+  return { rows: result, count };
+}
+
+/** True when the select tree asks for `count` (so the embed drops empty parents). */
+function hasAggregate(select: SelectNode[]): boolean {
+  return splitAggregates(select).counts.length > 0;
+}
+
+/**
+ * A parent row survives an `!inner` embed when the embed produced a match, and
+ * always drops an aggregate embed that produced no group (PostgREST's grouped
+ * embed is an inner join against the parent).
+ */
+function matchesInner(row: Record<string, unknown>, relations: RelationNode[]): boolean {
+  return relations.every((relation) => {
+    const value = row[relation.alias];
+    if (value === undefined) return false;
+    if (relation.joinType !== 'inner') return true;
+    return Array.isArray(value) ? value.length > 0 : value !== null && value !== undefined;
+  });
+}
+
+/**
+ * Removes internal columns (join / filter / order keys) that were only fetched
+ * to stitch or filter embedded relations but were not explicitly selected.
+ * Columns used to match this level's parent (`keys`) are kept.
+ */
+function shapeTopLevel(
+  rows: Record<string, unknown>[],
+  select: SelectNode[],
+  hidden: ReadonlySet<string>,
+  keys: ReadonlySet<string> = new Set(),
+): void {
+  if (hidden.size === 0) return;
+  const hasStar = select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*');
+  if (hasStar) return;
+  const requested = new Set(
+    select
+      .filter((node): node is ColumnNode => node.kind === 'column')
+      .map((node) => node.alias || node.column),
+  );
+  for (const row of rows) {
+    for (const column of Object.keys(row)) {
+      if (keys.has(column) || requested.has(column)) continue;
+      if (hidden.has(column)) delete row[column];
+    }
+  }
+}
+
+async function embedRelation(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  parents: Record<string, unknown>[],
+  relation: RelationNode,
+  constraints: Constraints,
+): Promise<void> {
+  const childTable = schema.table(relation.table);
+  if (!childTable) throw AnygrestError.notFound(relation.table);
+
+  const relationMeta = schema.reference(
+    parentTable.name,
+    relation.table,
+    relation.hints,
+    relation.alias,
+    relation.cardinality,
+  );
+  if (!relationMeta) {
+    throw new AnygrestError(
+      400,
+      'PGRST200',
+      `Could not find a relationship between '${parentTable.name}' and '${relation.table}' in the schema cache`,
+      null,
+      `Supported relations: ${[...parentTable.forward, ...parentTable.reverse].map((rel) => (rel.sourceTable === parentTable.name ? rel.targetTable : rel.sourceTable)).join(', ') || 'none'}`,
+    );
+  }
+
+  // Forward relation (many-to-one): parent.fk -> child.pk
+  // Reverse relation (one-to-many): parent.pk <- child.fk
+  const isForward = relationMeta.forward;
+  const meta = relationMeta.meta;
+  const parentKey = isForward ? meta.sourceColumn : meta.targetColumn;
+  const childKey = isForward ? meta.targetColumn : meta.sourceColumn;
+  // `!one` / `!many` win over the inferred direction (PostgREST lets a request
+  // force the shape of the embed).
+  const isSingle =
+    relation.cardinality !== undefined
+      ? relation.cardinality === 'one'
+      : isForward || meta.cardinality === 'one';
+  if (parents.length === 0) return;
+
+  const parentValues = uniqueValues(parents, parentKey);
+  if (parentValues.length === 0) {
+    for (const parent of parents) parent[relation.alias] = isSingle ? null : [];
+    return;
+  }
+
+  const knex = database.knex;
+  const keys = childTable.columns.map((column) => column.name);
+  const childSelectKeys = [childKey, parentKey].filter((key) => keys.includes(key));
+
+  const childFilters = constraints.embeddedFilters.get(relation.alias) ?? null;
+
+  /*
+   * An aggregate embed (`comments(count)`) is a grouped query in PostgREST: the
+   * child is counted per parent and the result is always an array of one row.
+   * Rows are not fetched at all, so controls that would need them (`order`)
+   * map to the `GROUP BY` error PostgREST produces for the same query.
+   */
+  const aggregates = splitAggregates(relation.children);
+  if (aggregates.counts.length > 0) {
+    const aggregateItems = [...aggregates.counts, ...relation.children.filter((node) => node.kind === 'relation')];
+    await embedCounts(
+      database,
+      schema,
+      childTable,
+      parents,
+      relation,
+      aggregateItems,
+      childKey,
+      parentKey,
+      isSingle,
+      childFilters,
+      constraints,
+    );
+    return;
+  }
+
+  // Child filters and orders are applied to the same builder the select list is
+  // built from, so columns they reference (e.g. `comments.body=eq.x` or
+  // `order=created_at`) stay available when shaping rows.
+  const childRequired = [
+    ...childSelectKeys,
+    ...requiredJoinKeys(schema, childTable, relation.children),
+    ...requiredFilterKeys(childFilters, keys, relation.children),
+    ...requiredOrderKeys(relation.orders, keys, relation.children),
+  ];
+  const childQuery = knex(childTable.name).select(
+    buildSelectList(childTable, relation.children, knex, undefined, childRequired),
+  );
+  applyFilters(childQuery, childFilters, {
+    dialect: database.dialect,
+    knex,
+  });
+  // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
+  // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
+  // Knex bindings collapses a single row into a bare value.
+  const joinBindings: Array<string | number | boolean> = [];
+  const joinTerms: string[] = [];
+  for (const value of parentValues) {
+    const leaf = Array.isArray(value) ? value[value.length - 1] : value;
+    joinTerms.push('?? = ?');
+    joinBindings.push(childKey, leaf as string | number | boolean);
+  }
+  childQuery.whereRaw(`(${joinTerms.join(' or ')})`, joinBindings);
+  applyOrders(childQuery, relation.orders);
+  if (relation.limit !== undefined) {
+    childQuery.limit(resolveLimit(relation.limit, constraints.maxRows) ?? relation.limit);
+  }
+  if (relation.offset !== undefined) childQuery.offset(relation.offset);
+
+  const children = (await childQuery) as Record<string, unknown>[];
+  foldKeys(children);
+  const hidden = new Set(childRequired);
+
+  // Resolve deeper embeds before stitching this level. Join keys that are not
+  // part of the output are still present at this point.
+  const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
+  if (nested.length > 0 && children.length > 0) {
+    await Promise.all(
+      nested.map((nestedRelation) =>
+        embedRelation(database, schema, childTable, children, nestedRelation, constraints),
+      ),
+    );
+  }
+
+  const grouped = groupBy(children, childKey);
+  const shaped = new Map<Record<string, unknown>, Record<string, unknown>>();
+  for (const child of children) shaped.set(child, shapeRow(child, relation, childKey, hidden));
+  for (const parent of parents) {
+    const key = String(parent[parentKey]);
+    const matches = grouped.get(key) ?? [];
+    if (isSingle) {
+      const match = matches[0];
+      parent[relation.alias] = match ? shaped.get(match) ?? null : null;
+    } else {
+      parent[relation.alias] = matches.map((match) => shaped.get(match) ?? {});
+    }
+  }
+}
+
+/**
+ * Resolves an aggregate embed (`comments(count)`).
+ *
+ * PostgREST compiles it to a `LEFT JOIN` on the parent followed by a grouped
+ * `count(*)` over the parent's key, which has three observable consequences,
+ * all reproduced here:
+ *
+ * - the count is grouped by the child's foreign key; a parent without
+ *   children keeps an empty group and renders as an array with a single 0;
+ * - a parent-child pair that matches several rows is counted once per distinct
+ *   child row, exactly like `count(*)` after the join;
+ * - the value is always an array of one row: `[{"count": N}]`.
+ */
+async function embedCounts(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  childTable: TableMeta,
+  parents: Record<string, unknown>[],
+  relation: RelationNode,
+  children: SelectNode[],
+  childKey: string,
+  parentKey: string,
+  isSingle: boolean,
+  childFilters: FilterNode | null,
+  constraints: Constraints,
+): Promise<void> {
+  const knex = database.knex;
+  const columns = childTable.columns.map((column) => column.name);
+  const key = assertIdentifier(childKey);
+  const filters = filterForEntity(resolve(childFilters), new Set(columns));
+
+  const countQuery = knex(childTable.name)
+    .select(knex.raw('count(*) as ??', ['anygrest_count']))
+    .select(key)
+    .groupBy(knex.raw('??', [key]));
+  applyFilters(countQuery, filters, { dialect: database.dialect, knex });
+  const rows = (await countQuery) as Record<string, unknown>[];
+  foldKeys(rows);
+
+  const counts = new Map<string, number>();
+  for (const row of rows) {
+    const value = row[childKey];
+    if (value === null || value === undefined) continue;
+    counts.set(String(value), Number(row.anygrest_count ?? 0));
+  }
+
+  // Nested embeds inside an aggregate select are resolved per child row, so the
+  // child rows are fetched only when the select asks for them.
+  const nested = children.filter((node): node is RelationNode => node.kind === 'relation');
+  const groupedChildren = new Map<string, Record<string, unknown>[]>();
+  if (nested.length > 0) {
+    const childRequired = [...requiredJoinKeys(schema, childTable, nested)];
+    const nestedQuery = knex(childTable.name).select(
+      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true),
+    );
+    applyFilters(nestedQuery, filters, { dialect: database.dialect, knex });
+    const nestedRows = (await nestedQuery) as Record<string, unknown>[];
+    foldKeys(nestedRows);
+    for (const [value, list] of groupBy(nestedRows, childKey)) groupedChildren.set(value, list);
+    await Promise.all(
+      nested.map((nestedRelation) =>
+        embedRelation(
+          database,
+          schema,
+          childTable,
+          nestedRows,
+          nestedRelation,
+          constraints,
+        ),
+      ),
+    );
+  }
+
+  for (const parent of parents) {
+    const value = parent[parentKey];
+    // A parent without any matching child still gets an array with one zero:
+    // the count is the cardinality of the (filtered) child set.
+    const count = value === null || value === undefined ? 0 : counts.get(String(value)) ?? 0;
+    if (isSingle) {
+      parent[relation.alias] = null;
+      continue;
+    }
+    const entry: Record<string, unknown> = {};
+    for (const node of children) {
+      if (node.kind === 'column') entry[node.alias || 'count'] = count;
+    }
+    for (const node of nested) {
+      const matches = groupedChildren.get(String(value)) ?? [];
+      entry[node.alias] = matches.map((match) => match[node.alias] ?? {});
+    }
+    parent[relation.alias] = [entry];
+  }
+}
+
+/*
+ * Oracle reports unquoted identifiers upper-case (`TITLE`), while the table
+ * metadata anygrest queries by is lower-case; fold the keys in place so every
+ * later lookup (`row[pk]`, shaping, embeds) sees the names it uses.
+ */
+function foldKeys(rows: Record<string, unknown>[]): void {
+  for (const row of rows) {
+    if (!Object.keys(row).some((key) => key !== key.toLowerCase())) continue;
+    const folded = caseInsensitiveKeys(row) as Record<string, unknown>;
+    for (const key of Object.keys(row)) delete row[key];
+    Object.assign(row, folded);
+  }
+}
+
+/**
+ * Keeps the requested columns (stripping internal join/filter keys) and always
+ * exposes nested relation keys.
+ */
+function shapeRow(
+  row: Record<string, unknown>,
+  relation: RelationNode,
+  columnKey: string,
+  hidden: ReadonlySet<string>,
+): Record<string, unknown> {
+  const hasStar = relation.children.some((node) => node.kind === 'column' && node.column === '*');
+  const requested = new Set<string>();
+  for (const node of relation.children) {
+    if (node.kind !== 'column' || node.column === '*') continue;
+    requested.add(node.alias || node.column);
+  }
+  const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
+
+  const copy: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (key !== columnKey && hidden.has(key) && !requested.has(key)) continue;
+    if (hasStar || requested.has(key)) copy[key] = value;
+    // Nested embeds were already stitched onto the row.
+    if (nested.some((child) => child.alias === key)) copy[key] = value;
+  }
+  for (const child of nested) if (!(child.alias in copy)) copy[child.alias] = [];
+  return copy;
+}
+
+function requiredFilterKeys(filters: FilterNode | null, columns: string[], select: SelectNode[]): string[] {
+  const keys: string[] = [];
+  const visit = (node: FilterNode | null): void => {
+    if (!node) return;
+    if (node.kind === 'condition') {
+      if (columns.includes(node.column) && !keys.includes(node.column) && !isProjected(select, node.column)) {
+        keys.push(node.column);
+      }
+      return;
+    }
+    if (node.kind === 'logic') {
+      for (const child of node.children) visit(child);
+      return;
+    }
+    visit(node.child);
+  };
+  visit(filters);
+  return keys;
+}
+
+function requiredOrderKeys(orders: OrderNode[], columns: string[], select: SelectNode[]): string[] {
+  return orders
+    .filter(
+      (order) => !order.foreignTable && columns.includes(order.column) && !isProjected(select, order.column),
+    )
+    .map((order) => order.column);
+}
+
+/** Join key columns that must be fetched to stitch embedded relations. */
+function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectNode[]): string[] {
+  const columns = new Set(table.columns.map((column) => column.name));
+  const keys: string[] = [];
+  for (const node of select) {
+    if (node.kind !== 'relation') continue;
+    const meta = schema.reference(table.name, node.table, node.hints, node.alias);
+    if (!meta) continue;
+    const key = meta.forward ? meta.meta.sourceColumn : meta.meta.targetColumn;
+    // The key is projected once: a value already selected (or aliased to the
+    // same name) serves as the join key, and a duplicate column name becomes an
+    // array on SQL Server.
+    if (!columns.has(key) || keys.includes(key)) continue;
+    if (isProjected(select, key)) continue;
+    keys.push(key);
+  }
+  return keys;
+}
+
+function isProjected(select: SelectNode[], name: string): boolean {
+  return select.some(
+    (node) =>
+      node.kind === 'column' &&
+      ((node.alias ?? node.column) === name || (node.column === '*' && !node.alias)),
+  );
+}
+
+function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[]): void {
+  // SQL Server refuses a column repeated in `order by`.
+  const seen = new Set<string>();
+  for (const order of orders) {
+    if (order.foreignTable) continue;
+    const key = `${order.column}:${order.ascending}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    qb.orderBy(assertIdentifier(order.column), order.ascending ? 'asc' : 'desc');
+  }
+}
+
+function resolveLimit(limit: number | undefined, maxRows: number | undefined): number | undefined {
+  if (limit === undefined) return maxRows;
+  if (maxRows === undefined) return limit;
+  return Math.min(limit, maxRows);
+}
+
+function groupBy(rows: Record<string, unknown>[], key: string): Map<string, Record<string, unknown>[]> {
+  const grouped = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const value = row[key];
+    if (value === null || value === undefined) continue;
+    const id = String(value);
+    const list = grouped.get(id);
+    if (list) list.push(row);
+    else grouped.set(id, [row]);
+  }
+  return grouped;
+}
+
+function uniqueValues(rows: Record<string, unknown>[], key: string): Array<string | number | boolean> {
+  const values = new Set<string | number | boolean>();
+  for (const row of rows) {
+    const value = row[key];
+    if (value === null || value === undefined) continue;
+    values.add(value as string | number | boolean);
+  }
+  return [...values];
+}

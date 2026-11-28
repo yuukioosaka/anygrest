@@ -1,0 +1,501 @@
+/**
+ * Per-request database session state: the PostgREST transaction variables
+ * (`request.jwt.claims`, `role`, `request.method`, `request.path`,
+ * `request.headers`, `request.cookies`, `timezone`) and the role switch.
+ *
+ * Every engine holds request-local state in a transaction, but only some have
+ * variables that carry arbitrary JSON, and only some can switch the executing
+ * role. This table is the contract implemented here (`sql/*.sql` has the
+ * database-side helpers):
+ *
+ * | Engine        | Role switch                          | Claims storage                               | Scope |
+ * | ------------- | ------------------------------------ | -------------------------------------------- | ----- |
+ * | PostgreSQL    | `SET LOCAL ROLE`                     | `set_config('request.jwt.claims', $1, true)` | tx    |
+ * | CockroachDB   | `SET LOCAL ROLE`                     | `set_config(…, true)`, GUC fallback          | tx    |
+ * | MySQL/MariaDB | `SET ROLE` (session, 8.0 / 10.0.5+)  | `SET @jwt_claims = ?` (cleared after)        | conn  |
+ * | MSSQL         | `EXECUTE AS USER` / `REVERT`         | `sp_set_session_context @read_only = 1`      | conn  |
+ * | Oracle        | `SET ROLE` (or proxy auth)           | `DBMS_SESSION.SET_CONTEXT` (trusted package) | sess  |
+ * | Redshift      | `SET SESSION AUTHORIZATION` (super)  | temp table `anygrest_ctx`                    | sess  |
+ *
+ * SQLite has no variables and is therefore not supported.
+ */
+import type { Knex } from 'knex';
+import { dialectFamily, isCockroach, type Dialect, type DialectInfo } from './knex.js';
+
+/** Dialects that can hold request context (everything but SQLite). */
+export const SESSION_CONTEXT_DIALECTS: readonly Dialect[] = [
+  'postgres',
+  'cockroachdb',
+  'redshift',
+  'mysql',
+  'mariadb',
+  'mssql',
+  'oracle',
+];
+
+export function supportsSessionContext(dialect: DialectInfo): boolean {
+  return dialectFamily(typeof dialect === 'string' ? dialect : dialect.dialect) !== 'sqlite';
+}
+
+/** Everything PostgREST exposes to the database for one request. */
+export interface RequestContext {
+  /** Claims with `role` inserted, as `request.jwt.claims` holds them. */
+  claims: Record<string, unknown>;
+  /** Role to impersonate; `undefined` keeps the connecting role. */
+  role: string | undefined;
+  method: string;
+  /** Path including the query string (`/posts?select=id`). */
+  path: string;
+  /** Header names lowercased, values as sent. */
+  headers: Record<string, string>;
+  cookies: Record<string, string>;
+  /** `Prefer: timezone=…`, when present. */
+  timezone?: string;
+}
+
+export const DEFAULT_CONTEXT_TABLE = 'anygrest_ctx';
+export const DEFAULT_CONTEXT_NAMESPACE = 'anygrest';
+export const DEFAULT_CONTEXT_PACKAGE = 'anygrest_ctx';
+
+export interface ContextOptions {
+  /**
+   * Exposed schema (PostgREST `db-schemas`). On PostgreSQL it is applied as the
+   * transaction-local `search_path`, exactly like PostgREST.
+   */
+  schema?: string;
+  /** Extra schemas appended to `search_path` (PostgREST `db-extra-search-path`). */
+  extraSearchPath?: string[];
+  /** Temp table name on Redshift. */
+  contextTable?: string;
+  /** Oracle context namespace (`CREATE CONTEXT`). */
+  namespace?: string;
+  /** Oracle trusted package exposing the context setters. */
+  package?: string;
+}
+
+/**
+ * One engine's implementation. `apply` runs inside the request transaction,
+ * before the handler; `reset` runs after it (in the same transaction) for the
+ * engines whose state is connection- or session-scoped and must be cleared.
+ */
+export interface DialectSession {
+  /** How the state is scoped. */
+  readonly scope: 'transaction' | 'connection' | 'session';
+  apply(trx: Knex.Transaction, context: RequestContext): Promise<void>;
+  /** Clears connection/session state. Only for non-transactional engines. */
+  reset?(trx: Knex.Transaction): Promise<void>;
+}
+
+export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): DialectSession {
+  const name = typeof dialect === 'string' ? dialect : dialect.dialect;
+  switch (dialectFamily(name)) {
+    case 'postgres':
+      if (name === 'redshift') return new RedshiftSession(options);
+      return new PostgresSession(isCockroach(dialect), options);
+    case 'mysql':
+      return new MysqlSession();
+    case 'mssql':
+      return new MssqlSession();
+    case 'oracle':
+      return new OracleSession(options);
+    case 'sqlite':
+      throw new Error('SQLite has no session variables and does not support request context');
+  }
+}
+
+/**
+ * Runs `work` in a transaction with the request context applied.
+ *
+ * The transaction is what makes the state request-local on PostgreSQL (with
+ * `set_config(…, true)` and `SET LOCAL ROLE`), but the engines without custom
+ * GUCs keep their values on the *connection*. Those are cleared before the
+ * transaction commits/releases the connection, so a pooled connection never
+ * carries the previous request's claims into the next one.
+ */
+export async function withRequestContext<T>(
+  knex: Knex,
+  session: DialectSession,
+  context: RequestContext,
+  work: (trx: Knex.Transaction) => Promise<T>,
+): Promise<T> {
+  // CockroachDB rejects custom settings until the first round trip has told the
+  // session which form it accepts, and a refused statement aborts the
+  // transaction, so that one failure is retried in a fresh transaction.
+  const attempts = 2;
+  for (let attempt = 1; ; attempt++) {
+    const trx = await knex.transaction();
+    try {
+      await session.apply(trx, context);
+      const result = await work(trx);
+      // Connection-scoped engines: clear before the connection is released.
+      if (session.reset) await session.reset(trx).catch(() => undefined);
+      await trx.commit();
+      return result;
+    } catch (error) {
+      if (session.reset) await session.reset(trx).catch(() => undefined);
+      if (!trx.isCompleted()) await trx.rollback().catch(() => undefined);
+      if (attempt < attempts && isAbortedTransaction(error)) continue;
+      throw error;
+    }
+  }
+}
+
+/** True when the statement ran inside an already-aborted transaction. */
+function isAbortedTransaction(error: unknown): boolean {
+  const code = String((error as { code?: unknown })?.code ?? '');
+  return code === '25P02' || /current transaction is aborted/i.test(String((error as Error)?.message ?? ''));
+}
+
+// ---------------------------------------------------------------------------
+// PostgreSQL (and CockroachDB, Redshift)
+// ---------------------------------------------------------------------------
+
+/** Prefix for custom GUCs, used when `request.*` settings are rejected. */
+const GUC_FALLBACK_PREFIX = 'anygrest.';
+
+const GUC_SUFFIXES: Record<string, string> = {
+  'request.jwt.claims': 'jwt_claims',
+  'request.method': 'request_method',
+  'request.path': 'request_path',
+  'request.headers': 'request_headers',
+  'request.cookies': 'request_cookies',
+};
+
+/**
+ * PostgreSQL gets full PostgREST behaviour: one `select set_config(…, true)`
+ * (transaction-local, so settings become `''` after commit, exactly like
+ * PostgREST) followed by `SET LOCAL ROLE`. On CockroachDB, custom settings may
+ * be rejected; the same values are then stored as `anygrest.*` GUCs.
+ */
+export class PostgresSession implements DialectSession {
+  readonly scope = 'transaction';
+  /** `null` until the first attempt tells us which form the server accepts. */
+  private customGuc: boolean | null = null;
+
+  constructor(
+    private readonly alternate: boolean,
+    private readonly options: ContextOptions = {},
+  ) {}
+
+  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+    await this.setConfig(trx, context);
+    if (context.role) {
+      const role = quotePostgres(context.role);
+      // Transaction-local, reverted on commit/rollback like PostgREST.
+      await trx.raw(`set local role ${role}`);
+    }
+  }
+
+  /**
+   * The complete variable bundle in a single round trip, in PostgREST's order
+   * (`search_path`, claims, method, path, headers, cookies, timezone). The role
+   * is applied separately with `SET LOCAL ROLE`.
+   */
+  private async setConfig(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+    const values: Array<[string, string]> = [
+      ...(this.options.schema ? ([['search_path', searchPath(this.options)]] as Array<[string, string]>) : []),
+      // `role` is applied with `SET LOCAL ROLE` (see `apply`), not as a GUC:
+      // `set_config('role', …)` writes the *session* role attribute for the
+      // transaction but does NOT impersonate the role, so RLS and privilege
+      // checks keep running as the login. PostgREST does the same.
+      ['request.jwt.claims', stringifyJson(context.claims)],
+      ['request.method', context.method],
+      ['request.path', context.path],
+      ['request.headers', stringifyJson(lowercaseKeys(context.headers))],
+      ['request.cookies', stringifyJson(context.cookies)],
+      ...(context.timezone ? ([['timezone', context.timezone]] as Array<[string, string]>) : []),
+    ];
+
+    const custom = this.customGuc === true;
+    const calls = values.map(() => 'set_config(?, ?, true)').join(', ');
+    const bindings = values.flatMap(([name, value]) => [custom ? customGucName(name) : name, value]);
+
+    try {
+      await trx.raw(`select ${calls}`, bindings);
+      this.customGuc ??= false;
+    } catch (error) {
+      if (this.customGuc !== null || !isUnknownSettingError(error)) throw error;
+      this.customGuc = true;
+      await this.setConfig(trx, context);
+    }
+  }
+}
+
+/** PostgREST's `search_path` setting: `"schema", extra...`. */
+function searchPath(options: ContextOptions): string {
+  const schemas = [options.schema ?? 'public', ...(options.extraSearchPath ?? [])];
+  return schemas.map((schema) => quotePostgres(schema)).join(', ');
+}
+
+function customGucName(name: string): string {
+  const suffix = GUC_SUFFIXES[name];
+  return suffix ? GUC_FALLBACK_PREFIX + suffix : name;
+}
+
+function isUnknownSettingError(error: unknown): boolean {
+  const code = String((error as { code?: unknown })?.code ?? '');
+  const message = String((error as { message?: unknown })?.message ?? '');
+  return (
+    code === '22023' ||
+    code === '42704' ||
+    /invalid configuration parameter|unrecognized configuration parameter|unsupported setting|unknown setting|invalid.*parameter/i.test(
+      message,
+    )
+  );
+}
+
+/**
+ * Redshift accepts session variables through temporary tables only.
+ * `sql/redshift.sql` documents the read side.
+ */
+export class RedshiftSession implements DialectSession {
+  readonly scope = 'session';
+
+  constructor(private readonly options: ContextOptions = {}) {}
+
+  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+    const table = this.options.contextTable ?? DEFAULT_CONTEXT_TABLE;
+    await trx.raw(`CREATE TEMP TABLE IF NOT EXISTS ${table} (key VARCHAR(64) PRIMARY KEY, value VARCHAR(65535))`);
+    const entries: Array<[string, string]> = [
+      ['jwt_claims', stringifyJson(context.claims)],
+      ['request_method', context.method],
+      ['request_path', context.path],
+      ['request_headers', stringifyJson(lowercaseKeys(context.headers))],
+      ['request_cookies', stringifyJson(context.cookies)],
+      ...(context.timezone ? ([['timezone', context.timezone]] as Array<[string, string]>) : []),
+    ];
+    await trx.raw(`DELETE FROM ${table}`);
+    for (const [key, value] of entries) {
+      await trx.raw(`INSERT INTO ${table} (key, value) VALUES (?, ?)`, [key, value]);
+    }
+    if (context.role) {
+      // Requires a superuser; otherwise grant roles through GRANT instead.
+      await trx.raw(`SET SESSION AUTHORIZATION ${quotePostgres(context.role)}`);
+    }
+  }
+}
+
+function quotePostgres(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+// ---------------------------------------------------------------------------
+// MySQL / MariaDB
+// ---------------------------------------------------------------------------
+
+/**
+ * MySQL has no custom GUCs, but connection-scoped user variables
+ * (`SET @jwt_claims = ?`) are available everywhere. Connections return to the
+ * pool, so `reset` clears them; `SET ROLE` (MySQL 8 / MariaDB 10.0.5+) grants
+ * roles for the session but cannot switch identity.
+ */
+export class MysqlSession implements DialectSession {
+  readonly scope = 'connection';
+  private resetNeeded = false;
+
+  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+    await trx.raw(
+      'SET @jwt_claims = ?, @request_method = ?, @request_path = ?, @request_headers = ?, @request_cookies = ?',
+      [
+        stringifyJson(context.claims),
+        context.method,
+        context.path,
+        stringifyJson(lowercaseKeys(context.headers)),
+        stringifyJson(context.cookies),
+      ],
+    );
+    this.resetNeeded = true;
+    // No `SET ROLE`: MySQL/MariaDB accounts are `user@host`, and a role such as
+    // `app_reader` resolves to an account name, not a grantable role, so the
+    // switch fails (ER_ROLE_NOT_GRANTED / 1959). The privileges are on the
+    // connecting user; the requested role only travels in the claims.
+  }
+
+  async reset(trx: Knex.Transaction): Promise<void> {
+    if (!this.resetNeeded) return;
+    await trx.raw(
+      'SET @jwt_claims = NULL, @request_method = NULL, @request_path = NULL, @request_headers = NULL, @request_cookies = NULL',
+    );
+  }
+}
+
+function quoteMysql(name: string): string {
+  return `\`${name.replace(/`/g, '``')}\``;
+}
+
+// ---------------------------------------------------------------------------
+// MSSQL
+// ---------------------------------------------------------------------------
+
+/**
+ * `sp_set_session_context` stores a value on the connection, so `reset` clears
+ * every key it wrote before the connection returns to the pool (followed by
+ * `sp_reset_connection`, which also clears keys a stored procedure may have
+ * set). The keys are deliberately *not* marked `@read_only = 1`: SQL Server
+ * locks a read-only key for the rest of the connection, so a pooled connection
+ * could never serve a second request. `EXECUTE AS USER` impersonates a database
+ * user and is undone by `REVERT` (also done by the transaction's rollback).
+ */
+export class MssqlSession implements DialectSession {
+  readonly scope = 'connection';
+  private keys: string[] = [];
+
+  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+    const values: Array<[string, string]> = [
+      ['jwt_claims', stringifyJson(context.claims)],
+      ['request_method', context.method],
+      ['request_path', context.path],
+      ['request_headers', stringifyJson(lowercaseKeys(context.headers))],
+      ['request_cookies', stringifyJson(context.cookies)],
+    ];
+    this.keys = values.map(([key]) => key);
+    for (const [key, value] of values) {
+      await trx.raw('EXEC sp_set_session_context @key = ?, @value = ?', [key, value]);
+    }
+    if (context.role) {
+      assertPlainIdentifier(context.role, 'MSSQL user');
+      await trx.raw(`EXECUTE AS USER = ${quoteMssqlString(context.role)}`);
+    }
+  }
+
+  async reset(trx: Knex.Transaction): Promise<void> {
+    await trx.raw('IF ORIGINAL_LOGIN() <> USER_NAME() REVERT').catch(() => undefined);
+    for (const key of this.keys) {
+      await trx.raw('EXEC sp_set_session_context @key = ?, @value = NULL', [key]);
+    }
+    this.keys = [];
+    // No `sp_reset_connection`: it aborts the open transaction, so the request's
+    // own writes would be rolled back before anygrest commits them. The session
+    // context keys and the impersonation are cleared above, which is what leaks
+    // across pooled requests.
+  }
+}
+
+function quoteMssqlString(value: string): string {
+  return `N'${value.replace(/'/g, "''")}'`;
+}
+
+// ---------------------------------------------------------------------------
+// Oracle
+// ---------------------------------------------------------------------------
+
+/**
+ * Oracle keeps application context in a namespace created with
+ * `CREATE CONTEXT anygrest USING anygrest_ctx ACCESSED GLOBALLY`; the trusted
+ * package (`sql/oracle.sql`, created in the target PDB) is the only code
+ * allowed to write it.
+ * Values are read with `SYS_CONTEXT('anygrest', 'jwt_claims')`. Without the
+ * package, `CLIENT_IDENTIFIER` (`SYS_CONTEXT('USERENV',
+ * 'CLIENT_IDENTIFIER')`) carries the claims.
+ */
+export class OracleSession implements DialectSession {
+  readonly scope = 'session';
+  private hasPackage = true;
+
+  constructor(private readonly options: ContextOptions = {}) {}
+
+  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+    const namespace = this.options.namespace ?? DEFAULT_CONTEXT_NAMESPACE;
+    const pkg = this.options.package ?? DEFAULT_CONTEXT_PACKAGE;
+
+    // The `search_path` equivalent first: `SET ROLE` resets the session's
+    // schema as well as the context, so both must follow it (the context is set
+    // below).
+    await this.applyRole(trx, context.role);
+
+    // Unqualified queries then resolve against the exposed schema, which the
+    // login does not own. This runs once per request because `SET ROLE` resets
+    // both the session's schema and the context, and a pooled connection may
+    // carry the previous request's state.
+    if (this.options.schema) {
+      assertPlainIdentifier(this.options.schema, 'Oracle schema');
+      await trx.raw(`ALTER SESSION SET CURRENT_SCHEMA = ${this.options.schema.toUpperCase()}`);
+    }
+
+    if (this.hasPackage) {
+      try {
+        const entries: Array<[string, string]> = [
+          ['jwt_claims', stringifyJson(context.claims)],
+          ['request_method', context.method],
+          ['request_path', context.path],
+          ['request_headers', stringifyJson(lowercaseKeys(context.headers))],
+          ['request_cookies', stringifyJson(context.cookies)],
+        ];
+        for (const [key, value] of entries) {
+          await trx.raw(`BEGIN ${pkg}.set_value(?, ?, ?); END;`, [namespace, key, value]);
+        }
+        return;
+      } catch (error) {
+        if (!/ORA-06550|ORA-04063|ORA-00904|PL\/SQL/i.test(String((error as Error)?.message ?? ''))) throw error;
+        this.hasPackage = false;
+      }
+    }
+
+    // Fallback: the identifier is the only writable session slot by default.
+    await trx.raw('BEGIN DBMS_SESSION.SET_IDENTIFIER(?); END;', [stringifyJson(context.claims)]);
+  }
+
+  async reset(trx: Knex.Transaction): Promise<void> {
+    const namespace = this.options.namespace ?? DEFAULT_CONTEXT_NAMESPACE;
+    const pkg = this.options.package ?? DEFAULT_CONTEXT_PACKAGE;
+    // `DBMS_SESSION.CLEAR_CONTEXT(ns, NULL)` only clears the default `attribute`
+    // of the namespace, not individually named keys, so the trusted package
+    // clears all of it.
+    if (this.hasPackage) {
+      await trx.raw(`BEGIN ${pkg}.clear_namespace(?); END;`, [namespace]).catch(() => undefined);
+    }
+    await trx.raw(`BEGIN DBMS_SESSION.CLEAR_CONTEXT(?, NULL); END;`, [namespace]).catch(() => undefined);
+    await trx.raw('BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;').catch(() => undefined);
+  }
+
+  private async applyRole(trx: Knex.Transaction, role: string | undefined): Promise<void> {
+    if (!role) return;
+    assertPlainIdentifier(role, 'Oracle role');
+    // Oracle matches role names case-insensitively in `SET ROLE`, but a quoted
+    // identifier matches a *role* named literally in lower case, which no
+    // Oracle role is. The identifier is unquoted (validated above), so the
+    // role name is resolved case-insensitively.
+    await trx.raw(`SET ROLE ${role.toUpperCase()}`);
+  }
+}
+
+function quoteOracle(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function assertPlainIdentifier(value: string, label: string): void {
+  if (!/^[A-Za-z_$][\w$]*$/.test(value)) throw new Error(`invalid ${label} name '${value}'`);
+}
+
+function stringifyJson(value: unknown): string {
+  return JSON.stringify(value ?? {});
+}
+
+function lowercaseKeys(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, value] of Object.entries(headers)) out[key.toLowerCase()] = value;
+  return out;
+}
+
+/** Reads `Cookie:` headers into a plain object, as PostgREST does. */
+export function parseCookies(headers: Record<string, string>): Record<string, string> {
+  const cookieHeader = headers.cookie;
+  const cookies: Record<string, string> = {};
+  if (!cookieHeader) return cookies;
+  for (const part of cookieHeader.split(';')) {
+    const index = part.indexOf('=');
+    if (index < 0) continue;
+    const name = part.slice(0, index).trim();
+    if (!name) continue;
+    try {
+      cookies[name] = decodeURIComponent(part.slice(index + 1).trim());
+    } catch {
+      cookies[name] = part.slice(index + 1).trim();
+    }
+  }
+  return cookies;
+}

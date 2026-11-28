@@ -1,0 +1,19 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler"
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts", "examples/**/*.ts"],
+  "exclude": [
+    "examples/**/node_modules",
+    "examples/nextjs/app/**",
+    "examples/nextjs/next.config.ts",
+    "examples/nextjs/lib/seed.ts",
+    "examples/bun/**",
+    "examples/deno/**",
+    "examples/platforms/cloudflare-worker/**",
+    "examples/platforms/vercel/**",
+    "dist"
+  ]
+}
