@@ -285,7 +285,25 @@ export function splitTopLevel(input: string, separator = ','): string[] {
 
 export function parseSelect(input: string, options: ParseOptions = {}): SelectNode[] {
   const trimmed = input.trim();
-  if (trimmed === '' || trimmed === '*') {
+  // An empty `select` (or a `*`) asks for every column. Only a parenthesised
+  // embed can ask for none (`name()`).
+  if (trimmed === '') return [{ kind: 'column', column: '*', alias: '*' }];
+  return parseSelectNodes(trimmed, options);
+}
+
+/**
+ * The select list of a parenthesised embed: `name()` selects nothing, and its
+ * children are an empty list, which PostgREST renders as no key at all
+ * (`Plan.hs:735-746` `rsEmptyEmbed`).
+ */
+function parseSelectChildren(input: string, options: ParseOptions): SelectNode[] {
+  const trimmed = input.trim();
+  if (trimmed === '') return [];
+  return parseSelectNodes(trimmed, options);
+}
+
+function parseSelectNodes(trimmed: string, options: ParseOptions): SelectNode[] {
+  if (trimmed === '*') {
     return [{ kind: 'column', column: '*', alias: '*' }];
   }
 
@@ -517,7 +535,11 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   }
   const relatedTable = related?.table ?? table;
   const relatedHints = related?.hints ?? hints;
-  const children = parseSelect(body, { ...options, depth: depth + 1, colonSeparated: true });
+  const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
+  // `name(*)` keeps the parser's long-standing all-columns node; only an
+  // empty list (`name()`) means the embed selects no column.
+  if (children.length === 0 && body.trim() === '*') children.push({ kind: 'column', column: '*', alias: '*' });
+  if (body.trim() === '') children.length = 0;
   const aggregates = children.filter((node) => node.kind === 'column' && node.aggregate).length;
   if (aggregates > 0 && (aggregates > 1 || children.some((node) => node.kind === 'relation'))) {
     // PostgREST's aggregate is a single `count(*)`: a nested embed or a second

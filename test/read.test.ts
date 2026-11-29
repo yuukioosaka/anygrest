@@ -16,7 +16,7 @@ import { parseFilters, parseSelect } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
 import { executeRead } from '../src/sql/read.ts';
 import { connectDatabase } from '../src/db/knex.ts';
-import { parseFilters, resolvePlaceholder } from '../src/query/parser.ts';
+import { resolvePlaceholder } from '../src/query/parser.ts';
 import {
   buildSelectList,
   columnType,
@@ -418,5 +418,46 @@ describe('embed error precedence (partitioned tables)', () => {
     const { status, body } = await request('/not_a_table?select=*');
     assert.equal(status, 404);
     assert.equal((body as { code: string }).code, 'PGRST205');
+  });
+});
+
+/**
+ * An embed whose select names nothing renders no key at all — not `[]` and not
+ * `null` — because `Plan.hs:735-748` trims the empty select items before the
+ * query is built, so the relation is never read. With `!inner` the embed still
+ * restricts the parent, and here too only the empty select is trimmed: the
+ * embed's own filters are applied, so a parent whose rows the filter excludes
+ * is dropped (`QuerySpec.hs:1651-1700`).
+ */
+describe('embeds that select nothing', () => {
+  it('renders no key for an embed with an empty select', async () => {
+    const { status, body } = await request('/users?select=id,posts()');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+  });
+
+  it('keeps the key when the embed selects a column, empty or not', async () => {
+    const { status, body } = await request('/users?select=id,posts(id)');
+    assert.equal(status, 200);
+    const rows = body as Array<{ id: number; posts: Array<{ id: number }> }>;
+    assert.deepEqual(rows.map((row) => row.posts.length), [2, 1, 0]);
+  });
+
+  it('drops a parent with no related row under !inner', async () => {
+    // Grace Hopper has no post, so `!inner` excludes her.
+    const { status, body } = await request('/users?select=id,posts!inner()');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [{ id: 1 }, { id: 2 }]);
+  });
+
+  it('applies the embed filters of an empty !inner embed', async () => {
+    // Only Alan Turing has a post with that title; reading the empty embed as
+    // "always survives" would keep all three users.
+    const filtered = await request('/users?select=id,posts!inner()&posts.title=eq.On%20Computable%20Numbers');
+    assert.equal(filtered.status, 200);
+    assert.deepEqual(filtered.body, [{ id: 2 }]);
+    // Control: without `!inner` the same filter keeps every user.
+    const control = await request('/users?select=id,posts()&posts.title=eq.On%20Computable%20Numbers');
+    assert.deepEqual(control.body, [{ id: 1 }, { id: 2 }, { id: 3 }]);
   });
 });
