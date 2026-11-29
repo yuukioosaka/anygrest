@@ -1,25 +1,39 @@
 import type { Knex as KnexInstance } from 'knex';
-import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
+import type { ComputedColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import type { Dialect } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { ConditionNode, FilterNode } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { castExpression, computedExpression, columnType as selectColumnType, findComputedColumn, jsonExpression } from './select.js';
+import { assertIdentifier, castExpression, computedExpression, columnType as selectColumnType, findComputedColumn, jsonExpression } from './select.js';
 
 /**
  * The filter options of a table: its columns' types (for the `(any)` / `(all)`
  * arrays) and its computed columns (a filter key naming one compares the
  * function's value).
+ *
+ * Every caller goes through here so that domain handling (PostgREST wraps
+ * filter literals in the domain's `text -> domain` parser; see
+ * `PostgREST/Plan.hs` `withTextParse`) can never drift apart from the call
+ * sites again.
  */
 export function tableFilterOptions(
   database: { dialect: Dialect; knex: KnexInstance },
   table: TableMeta,
-): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn'> {
+  schema?: Pick<SchemaCache, 'textParser'>,
+): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn' | 'textParser'> {
+  const byName = new Map(table.columns.map((column) => [column.name.toLowerCase(), column] as const));
+  const textParser = schema
+    ? (column: string) => {
+      const stored = byName.get(column.toLowerCase());
+      return stored ? schema.textParser(stored) : null;
+    }
+    : undefined;
   return {
     dialect: database.dialect,
     knex: database.knex,
     columns: columnTypes(table.columns),
     columnType: selectColumnType(table),
+    ...(textParser ? { textParser } : {}),
     computedColumn: (column: string) => {
       if (table.columns.some((stored) => stored.name === column)) return undefined;
       const computed = findComputedColumn(table, column);
@@ -29,7 +43,6 @@ export function tableFilterOptions(
 }
 
 const MAX_FILTER_DEPTH = 10;
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 
 /** Removes conditions that do not belong to `columns` (they target embedded relations). */
 export function filterForEntity(filters: FilterNode | null, columns: Set<string>): FilterNode | null {
@@ -107,6 +120,14 @@ export interface ApplyFiltersOptions {
   knex: KnexInstance;
   /** Optional table qualifier, e.g. the primary table alias. */
   prefix?: string;
+  /**
+   * The data representation text parser of a column (`text -> <domain>`), or
+   * `null` when its type has none. PostgREST parses a filter value through it
+   * (`Plan.hs` `withTextParse`, `SqlFragment.hs` `pgFmtUnknownLiteralForField`),
+   * so a domain column is filtered on its own text form (`label_color=eq.000100`)
+   * rather than on the base type's input syntax.
+   */
+  textParser?: (column: string) => string | null;
   /**
    * Columns of the entity being filtered, keyed by name. A text search uses the
    * type of its column: `json`/`jsonb` are searched through their text form,
@@ -220,9 +241,9 @@ function renderFilter(node: FilterNode, options: ApplyFiltersOptions): { sql: st
 }
 
 function qualify(options: ApplyFiltersOptions, column: string): string {
-  if (!IDENTIFIER.test(column)) {
-    throw AnygrestError.badRequest(`invalid column identifier '${column}'`, 'Column names must match [A-Za-z_$][A-Za-z0-9_$]*');
-  }
+  // The name is quoted at every use site, so any PostgreSQL identifier passes;
+  // `assertIdentifier` only refuses what could not be one (see `sql/select.ts`).
+  assertIdentifier(column);
   return options.prefix ? `${options.prefix}.${column}` : column;
 }
 
@@ -259,6 +280,11 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath)
       : placeholder(options, column);
   const cast = condition.cast ? castExpression(options.knex, expression, condition.cast) : expression;
+  // The value a comparison is made with: a domain column's text parser, applied
+  // to the literal exactly as written (`pgFmtUnknownLiteralForField`), or the
+  // plain placeholder. It is built here rather than bound, because
+  // `<parser>(<placeholder>)` is the parser's own call, not a bare literal.
+  const comparison = options.textParser?.(condition.column) ?? null;
   // A computed column has no stored form, so every comparison goes through the
   // raw expression; the plain builders would name a column that does not exist.
   const forced = condition.cast !== undefined || condition.jsonPath !== undefined || computed !== undefined;
@@ -266,12 +292,70 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   // `?id::text=eq.1` compares the cast expression, so the plain builders are
   // used only when the filter does not ask for one.
   const compare = (sqlOperator: string): void => {
+    if (comparison) {
+      qb.whereRaw(`${cast} ${sqlOperator} ${comparison}(?)`, [value as string]);
+      return;
+    }
     qb.whereRaw(`${cast} ${sqlOperator} ?`, [value as string]);
   };
   // A raw boolean expression (`col @@ to_tsquery(?)`) is already a predicate.
   const rawPredicate = (sql: string): void => {
     qb.whereRaw(sql, [value as string]);
   };
+
+  // With a text parser the engine would compare a parameter of unknown type
+  // against the domain (which has no such operator), so every operator goes
+  // through the parser's own result.
+  if (comparison && !textSearchVariant(written)) {
+    switch (operator) {
+      case 'eq':
+        compare('=');
+        return;
+      case 'neq':
+        compare('<>');
+        return;
+      case 'gt':
+        compare('>');
+        return;
+      case 'gte':
+        compare('>=');
+        return;
+      case 'lt':
+        compare('<');
+        return;
+      case 'lte':
+        compare('<=');
+        return;
+      case 'like':
+        qb.whereRaw(`${cast} LIKE ${comparison}(?)`, [value as string]);
+        return;
+      case 'ilike':
+        if (nativeIlike(options.dialect)) {
+          qb.whereRaw(`${cast} ILIKE ${comparison}(?)`, [value as string]);
+        } else {
+          qb.whereRaw(`LOWER(${cast}) LIKE LOWER(${comparison}(?))`, [value as string]);
+        }
+        return;
+      case 'in': {
+        const list = Array.isArray(value) ? [...value] : [value];
+        const nonNull = list.filter((item) => item !== null) as string[];
+        const hasNull = list.some((item) => item === null);
+        const terms = nonNull.map(() => `${cast} = ${comparison}(?)`);
+        if (hasNull) terms.push(`${cast} is null`);
+        if (terms.length === 0) {
+          qb.whereRaw('1 = 0');
+          return;
+        }
+        qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
+        return;
+      }
+      case 'isdistinct':
+        qb.whereRaw(`${cast} IS DISTINCT FROM ${comparison}(?)`, [value as string]);
+        return;
+      default:
+        break;
+    }
+  }
 
   switch (operator) {
     case 'eq':
@@ -312,15 +396,20 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       const list = Array.isArray(value) ? [...value] : [value];
       const nonNull = list.filter((item) => item !== null) as string[];
       const hasNull = list.some((item) => item === null);
-      // `in` is compiled to an OR list rather than
+      // `in.()` is an empty set. Whitespace-only is the same thing, but an empty
+      // *element* (`in.( ,3,4)`) is a value like any other: it reaches the
+      // engine, whose own cast refuses it (`22P02 ... integer: ""`,
+      // `QuerySpec.hs` "only returns an empty result set if the in value is empty").
+      const isEmpty = nonNull.length === 0 && !hasNull && list.length === 0;
+      if (isEmpty) {
+        qb.whereRaw('1 = 0');
+        return;
+      }
+      // `in` is compiled to an OR list (what PostgREST emits) rather than
       // `IN (...)`, because SQL Server rejects an `IN` statement that sits in a
       // group (`where (a in (?) and b in (?))`), which embeds need.
       const terms = nonNull.map(() => `${cast} = ?`);
       if (hasNull) terms.push(`${cast} is null`);
-      if (terms.length === 0) {
-        qb.whereRaw('1 = 0');
-        return;
-      }
       qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
       return;
     }
@@ -522,10 +611,9 @@ function quantifierOperator(operator: string): string {
 }
 
 function placeholder(options: ApplyFiltersOptions, column: string): string {
-  if (column.includes('.')) {
-    const [table, name] = column.split('.');
-    return `${wrap(options, table!)}.${wrap(options, name!)}`;
-  }
+  // The name is one identifier whatever it holds: a dotted column
+  // (`"a.dotted.column"`) keeps its dots, and the only qualifier is the alias
+  // `qualify` already added.
   return wrap(options, column);
 }
 
@@ -616,6 +704,12 @@ function textSearchConfig(operator: string): string | undefined {
  *   text first. PostgREST reaches the same signature through the `text`
  *   intermediate representation, which casts the field (`withTextParse` in
  *   `Plan.hs:389`).
+ *
+ * Both checks read the *resolved* type (`columnType`), which is a domain's
+ * recursive base type (`Catalog/Query.hs` `baseTypesCte`, the `colType`
+ * PostgREST plans with). Testing the declared name instead would miss a domain
+ * over `json`/`tsvector`: `to_tsvector(domain_of_json)` is not a call
+ * PostgreSQL can resolve, and a `tsvector` domain needs no wrapper at all.
  */
 function textSearchField(
   options: ApplyFiltersOptions,
@@ -625,7 +719,10 @@ function textSearchField(
   const column = placeholder(options, qualify(options, condition.column));
   const type = columnType(options, condition.column);
   if (type === 'tsvector') return column;
-  const argument = type === 'json' || type === 'jsonb' ? `${column}::text` : column;
+  // `format_type` may carry a modifier (`character varying(10)`), so the check
+  // is on the bare name.
+  const base = type.replace(/\(.*$/, '').trim();
+  const argument = base === 'json' || base === 'jsonb' ? `${column}::text` : column;
   const dictionary = config ? `'${config.replace(/'/g, "''")}', ` : '';
   return `to_tsvector(${dictionary}${argument})`;
 }

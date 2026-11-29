@@ -21,6 +21,11 @@ import type { TableMeta } from '../db/schema.js';
  *
  * Everything here is PostgreSQL-family only: the other engines never lost the
  * driver's native values, so their rows are returned untouched.
+ *
+ * A **domain** column with a data representation never reaches this module: its
+ * JSON form comes from the domain's own cast function, applied in the query
+ * (`db/schema.ts` `outputFormatter`, `sql/select.ts`). The column keeps the
+ * `data_type` of its base type for the other decisions (`sql/filters.ts`).
  */
 
 /** Integral types, which PostgreSQL writes as JSON numbers. */

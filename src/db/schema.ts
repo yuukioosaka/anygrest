@@ -16,6 +16,11 @@ import {
 
 export interface ColumnMeta {
   name: string;
+  /**
+   * The column's type as `format_type` reports it — the domain name for a column
+   * declared with one (`public.color`). PostgREST's `colNominalType`
+   * (`Catalog/Table.hs`); a data representation is looked up by this name.
+   */
   dataType: string;
   nullable: boolean;
   defaultValue: unknown;
@@ -147,12 +152,63 @@ export class SchemaCache {
     readonly tables: Map<string, TableMeta>,
     readonly functions: Map<string, FunctionMeta[]> = new Map(),
     schema = DEFAULT_SCHEMA,
+    /** PostgreSQL: the text parsers and JSON formatters of the domains in `columns`. */
+    readonly representations: Map<string, DataRepresentation> = new Map(),
   ) {
     this.schema = schema;
   }
 
   table(name: string): TableMeta | undefined {
     return this.tables.get(name);
+  }
+
+  /**
+   * The function that turns a column into its JSON form, or `null` when the
+   * column's type has no `<type> -> json` representation.
+   *
+   * A plain type has none: `to_json(text)` is the engine's own conversion, not
+   * a user formatter. A domain has one when it declares the cast — which is how
+   * `label_color` is rendered `"#000100"` rather than `256`
+   * (`Plan.hs` `withOutputFormat`, `SqlFragment.hs` `pgFmtTableCoerce`).
+   */
+  outputFormatter(column: Pick<ColumnMeta, 'dataType'>): string | null {
+    return this.representation(column, 'json')?.castFunction ?? null;
+  }
+
+  /**
+   * The function that parses a text literal for the column, or `null` when the
+   * column's type has no `text -> <type>` representation (the engine's input
+   * function is then used, as for every plain type).
+   *
+   * `Plan.hs` `withTextParse`: a filter value on a domain column is parsed by
+   * the domain's own function, so `select=id&label_color=eq.000100` and
+   * `label_color=in.(000100,01E240)` work on the domain's text form.
+   */
+  textParser(column: Pick<ColumnMeta, 'dataType'>): string | null {
+    return this.representation(column, 'text', true)?.castFunction ?? null;
+  }
+
+  /**
+   * The function that parses a JSON body value for the column, or `null` when
+   * the column's type has no `json -> <type>` representation.
+   *
+   * `Plan.hs` `withJsonParse`: a written value reaches the engine as JSON and
+   * is then parsed into the domain by its own function, so it accepts the form
+   * the response shows.
+   */
+  jsonParser(column: Pick<ColumnMeta, 'dataType'>): string | null {
+    return this.representation(column, 'json', true)?.castFunction ?? null;
+  }
+
+  private representation(
+    column: Pick<ColumnMeta, 'dataType'>,
+    targetType: 'json' | 'text',
+    reverse = false,
+  ): DataRepresentation | null {
+    const type = column.dataType?.toLowerCase();
+    if (!type || this.representations.size === 0) return null;
+    // `"color json"` is `color -> json`; reversed asks for `json -> color`.
+    return this.representations.get(`${reverse ? targetType : type} ${reverse ? type : targetType}`) ?? null;
   }
 
   /** Candidate functions for `/rpc/:name` (overloads share a name). */
@@ -485,7 +541,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     }
   }
 
-  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options));
+  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options), raw.representations);
 }
 
 /**
@@ -699,12 +755,25 @@ interface RawRelation {
   capabilities: TableCapabilities;
 }
 
+/**
+ * One entry of the data representation map (`Catalog/Representations.hs`
+ * `DataRepresentation`): an `IMPLICIT` cast function from `sourceType` to
+ * `targetType`. Both are `format_type` names (`color`, `json`, `"text/csv"`).
+ */
+export interface DataRepresentation {
+  sourceType: string;
+  targetType: string;
+  /** The function, schema-qualified (`public.isodate_to_json`). */
+  castFunction: string;
+}
 interface RawSchema {
   columns: Map<string, ColumnMeta[]>;
   primaryKeys: Map<string, string[]>;
   foreignKeys: ForeignKeyRow[];
   /** Keyed by lower-case name; absent entries are plain tables. */
   relations: Map<string, RawRelation>;
+  /** The data representations of the schema, keyed by lower-case `<source> <target>`. */
+  representations?: Map<string, DataRepresentation>;
   /** Domain (nominal type name) -> its base type name; only domains with a base. */
   baseTypes?: Map<string, string>;
   /** Computed columns of each relation, keyed by lower-case relation name. */
@@ -758,13 +827,22 @@ function makeColumn(row: ColumnInfoRow): ColumnMeta {
  * filter, so keys, unique columns and foreign keys are read from `pg_catalog`.
  *
  * `?` is the schema to read; an empty string means `current_schema()`.
+ *
+ * A partition *child* is not a table of its own in the schema cache. PostgREST's
+ * `tablesSqlQuery` ends with the same condition (`SchemaCache.hs:702`,
+ * `AND not c.relispartition`), and its partition specs depend on it:
+ * `car_models_default?select=…` and `car_model_sales_202101?select=…` are
+ * answered `PGRST205`, never with rows, and a partition can be embedded neither
+ * as a parent nor as a child (`QuerySpec.hs:951-1007`, "cannot request a
+ * partition as parent"). The parent (`relkind = 'p'`) stays in the cache, and it
+ * already covers its children's rows, so no rows are lost.
  */
 
 const PG_COLUMNS_SQL = `
   SELECT c.relname AS "table",
          a.attname AS "name",
          format_type(a.atttypid, a.atttypmod) AS "dataType",
-         NOT a.attnotnull AS "nullable",
+         NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS "nullable",
          pg_get_expr(d.adbin, d.adrelid) AS "defaultValue",
          (a.attidentity <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval%') AS "isGenerated",
          COALESCE(pk.is_primary, false) AS "isPrimaryKey",
@@ -772,6 +850,7 @@ const PG_COLUMNS_SQL = `
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  JOIN pg_type t ON t.oid = a.atttypid
   LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
   LEFT JOIN (
     SELECT i.indrelid, a2.attname, true AS is_primary
@@ -787,6 +866,7 @@ const PG_COLUMNS_SQL = `
   ) uq ON uq.indrelid = c.oid AND uq.attname = a.attname
   WHERE n.nspname = ${PG_SCOPE}
     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND NOT c.relispartition
   ORDER BY c.relname, a.attnum
 `;
 
@@ -873,6 +953,35 @@ const PG_FK_SQL = `
   ORDER BY con.conname, sa.attnum
 `;
 
+/*
+ * The data representations: an `IMPLICIT` cast function between a domain and
+ * `json` or `text` (`Catalog/Query.hs` `dataRepresentations`). PostgREST reads
+ * them as `castsourcetype -> casttargettype -> castfunc` and consults them for
+ * three things: rendering a selected column (`<domain> -> json`), parsing a
+ * filter value (`text -> <domain>`) and accepting a JSON body value
+ * (`json -> <domain>`, see `Plan.hs` `withOutputFormat` / `withTextParse` /
+ * `withJsonParse`). A plain type's `text` cast is its input function and is
+ * never listed here.
+ *
+ * Only an `IMPLICIT` cast is a representation (`c.castcontext = 'i'`), and the
+ * function must be executable by the login: a domain whose parser the role
+ * cannot call is not usable as a filter.
+ */
+const PG_DATA_REPRESENTATIONS_SQL = `
+  SELECT c.castsource::regtype::text AS "sourceType",
+         c.casttarget::regtype::text AS "targetType",
+         c.castfunc::regproc::text AS "castFunction"
+  FROM pg_catalog.pg_cast c
+  JOIN pg_catalog.pg_type src_t ON c.castsource = src_t.oid
+  JOIN pg_catalog.pg_type dst_t ON c.casttarget = dst_t.oid
+  WHERE c.castcontext = 'i'
+    AND c.castmethod = 'f'
+    AND has_function_privilege(c.castfunc, 'execute')
+    AND (
+      (src_t.typtype = 'd' AND c.casttarget IN ('json'::regtype, 'text'::regtype))
+      OR (dst_t.typtype = 'd' AND c.castsource IN ('json'::regtype, 'text'::regtype))
+    )
+`;
 async function readPostgresSchema(
   db: Knex,
   options: { cockroach?: boolean; schema?: string } = {},
@@ -900,6 +1009,18 @@ async function readPostgresSchema(
       relations.set(String(row.table).toLowerCase(), capabilities);
     }
   }
+  // The representations are keyed by the column's declared (nominal) type, one
+  // row per (source, target) pair: a domain with both a `text` parser and a
+  // `json` formatter contributes two.
+  const representations = new Map<string, DataRepresentation>();
+  for (const row of await queryRows<Record<string, unknown>>(db, PG_DATA_REPRESENTATIONS_SQL)) {
+    const representation = {
+      sourceType: String(row.sourceType),
+      targetType: String(row.targetType),
+      castFunction: String(row.castFunction),
+    };
+    representations.set(`${representation.sourceType} ${representation.targetType}`.toLowerCase(), representation);
+  }
   // The domain -> base type map, consulted for `ColumnMeta.baseType`
   // (`baseTypesCte` in PostgREST, `Catalog/Query.hs:18`).
   const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
@@ -909,6 +1030,7 @@ async function readPostgresSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
     relations,
+    representations,
     baseTypes,
     computedColumns,
   );
@@ -1037,6 +1159,21 @@ async function readMysqlSchema(db: Knex): Promise<RawSchema> {
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mysql', '');
   return buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations);
+}
+
+/**
+ * Quotes a name read from the catalogue — a domain or a routine — as a
+ * schema-qualified identifier, every part verbatim (`Catalog/Identifiers.hs`
+ * `escapeIdent`: wrap in `"` and double a `"`). The domain columns come
+ * schema-qualified (`"public"."color"`), so a domain the search path cannot
+ * see (the login's path has no `public`) still resolves.
+ */
+function quoteDomainName(name: string): string {
+  if (name.startsWith('"')) return name;
+  return name
+    .split('.')
+    .map((part) => `"${part.replace(/"/g, '""')}"`)
+    .join('.');
 }
 
 /** Reads the view catalogue of an engine (none for PostgreSQL family / SQLite). */
@@ -1285,6 +1422,7 @@ function buildRawSchema(
   columnRows: ColumnInfoRow[],
   foreignKeys: ForeignKeyRow[],
   relations: Map<string, RawRelation> = new Map(),
+  representations?: Map<string, DataRepresentation>,
   baseTypes: Map<string, string> = new Map(),
   computedColumns: Map<string, ComputedColumnMeta[]> = new Map(),
 ): RawSchema {
@@ -1294,8 +1432,24 @@ function buildRawSchema(
   for (const row of columnRows) {
     // Oracle reports unquoted identifiers upper-case; keys are the lower-case REST names.
     const table = row.table.toLowerCase();
+    // Known limitation: the schema cache is keyed by the lower-case REST name, so
+    // two relations that differ only in case share one entry and the last row read
+    // wins, silently. The spec fixtures have exactly two such pairs —
+    // `test."Foo"` / `test.foo` and `test."Surr_Gen_Default_Upsert"` /
+    // `test.surr_gen_default_upsert` — and `/foo` therefore resolves to the wrong
+    // table. It is invisible to the specs today because the only spec exercising a
+    // capitalised name reaches it through its lower-case view
+    // (`/foos?select=*,bars(*)`, `QuerySpec.hs:1094-1095`).
+    //
+    // Exposed table count of the `test` schema, which is how the collision is
+    // measured: 274 non-partition relations − 3 with no column the cache can see
+    // (`ov_json`, `private_table`, `rollen`) − 2 pairs collapsed by case = 269.
+    // Making this map case-sensitive means doing the same to `columns`,
+    // `primaryKeys`, `relations` and `computedColumns`, and to every lookup that
+    // reads them, so it is deliberately left as a separate change.
     const list = columns.get(table) ?? [];
-    list.push(makeColumn(row));
+    const column = makeColumn(row);
+    list.push(column);
     columns.set(table, list);
     if (row.isPrimaryKey) {
       const pk = primaryKeys.get(table) ?? [];
@@ -1304,7 +1458,15 @@ function buildRawSchema(
     }
   }
 
-  return { columns, primaryKeys, foreignKeys, relations, baseTypes, computedColumns };
+  return {
+    columns,
+    primaryKeys,
+    foreignKeys,
+    relations,
+    baseTypes,
+    computedColumns,
+    ...(representations ? { representations } : {}),
+  };
 }
 
 async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {

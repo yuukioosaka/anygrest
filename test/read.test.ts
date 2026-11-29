@@ -395,3 +395,24 @@ describe('range / array operators (F)', () => {
     assert.deepEqual(bindingsOf('cs.[1,2]'), ['[1,2]']);
   });
 });
+
+describe('embed error precedence (partitioned tables)', () => {
+  it('answers an unknown embedded relation with PGRST200, not PGRST205', async () => {
+    // PostgREST resolves the root with `findTable`, the only producer of
+    // `PGRST205` (`Plan.hs:216-222`, `Plan.hs:894-898`), and resolves an
+    // embedded name with `findRel`, which answers an unknown one with
+    // `PGRST200` (`Plan.hs:643-650`). A partition child is absent from the
+    // schema cache like any other unknown relation, so embedding one is a 400
+    // "Could not find a relationship" — the reason upstream's partition specs
+    // expect PGRST200 there (`QuerySpec.hs:971-1006`).
+    const { status, body } = await request('/users?select=name,not_a_table(name)');
+    assert.equal(status, 400);
+    assert.equal((body as { code: string }).code, 'PGRST200');
+  });
+
+  it('still answers an unknown root table with PGRST205', async () => {
+    const { status, body } = await request('/not_a_table?select=*');
+    assert.equal(status, 404);
+    assert.equal((body as { code: string }).code, 'PGRST205');
+  });
+});

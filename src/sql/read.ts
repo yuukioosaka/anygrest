@@ -15,7 +15,18 @@ import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
 import { matchesFilter } from './matcher.js';
 import { rowSerializer } from './serialize.js';
-import { assertIdentifier, buildSelectList, columnType, computedExpression, findComputedColumn, isComputedColumn, isProjectedColumn, shapeSelectOrder, splitAggregates } from './select.js';
+import {
+  assertIdentifier,
+  buildSelectList,
+  columnFormatter,
+  columnType,
+  computedExpression,
+  findComputedColumn,
+  isComputedColumn,
+  isProjectedColumn,
+  shapeSelectOrder,
+  splitAggregates,
+} from './select.js';
 
 const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? resolvePlaceholder(filters) : null);
 
@@ -312,7 +323,7 @@ async function readEntity(
   // `Preferences.hs:240-250`; only the value differs, never its absence).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, tableFilterOptions(database, table));
+    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
     const [raw] = await countQuery;
     // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
@@ -326,8 +337,8 @@ async function readEntity(
     ...(options.extraColumns ?? []).filter((column) => columns.has(column)),
   ];
   const hidden = new Set(required);
-  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required));
-  applyFilters(qb, filters, tableFilterOptions(database, table));
+  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema)));
+  applyFilters(qb, filters, tableFilterOptions(database, table, schema));
   applyOrders(database, table, qb, options.orders);
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
@@ -652,38 +663,33 @@ async function embedRelation(
   relation: RelationNode,
   constraints: Constraints,
 ): Promise<void> {
+  // The relationship is resolved *before* the child's own existence is checked.
+  // PostgREST's `wrappedReadPlan` (`Plan.hs:216-222`) looks the root table up
+  // with `findTable`, which is the only producer of `PGRST205`, and then builds
+  // the whole plan from the schema cache: an embedded name is resolved by
+  // `findRel` (`Plan.hs:643-650`), which answers an unknown one with
+  // `PGRST200` "Could not find a relationship between …". That is what makes a
+  // partition child — absent from the cache, like any other unknown relation —
+  // a 400 with a "Perhaps you meant" hint rather than a 404
+  // (`QuerySpec.hs:971-1006`, "cannot request partitions as children from a
+  // partitioned table").
+  let relationMeta = schema.reference(
+    parentTable.name,
+    relation.table,
+    relation.hints,
+    relation.alias,
+    relation.cardinality,
+  );
   // A many-to-many embed (the target table named without a hint, through a
   // junction table) is joined on the junction (`Plan.hs` `getJoinConditions`,
   // the `M2M` case): the junction rows are the embedded rows, and the related
-  // table is embedded inside each of them. A junction table named as the
-  // parent's own table (`users_tasks(...)`) is a plain embed of that table.
-  let relationMeta = hasRelation(parentTable, relation.table)
-    ? safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias)
-    : undefined;
-  // Every many-to-many relation starts from the table that owns its source
-  // foreign key; from the related table the reverse direction is mirrored and
-  // the junction is joined on the parent's own end (`projects?select=*,users(...)`).
-  // A relation taken from this table's own list is forward even when the
-  // reference had to be looked up again above.
+  // table is embedded inside each of them.
   const junctionRelation =
     relationMeta?.meta.junction !== undefined &&
     (relationMeta.forward || parentTable.forward.includes(relationMeta.meta));
   if (junctionRelation) {
     await embedJunction(database, schema, parentTable, parents, relation, constraints);
     return;
-  }
-  if (relation.hints?.length) {
-    relationMeta = schema.reference(
-      parentTable.name,
-      relation.table,
-      relation.hints,
-      relation.alias,
-      relation.cardinality,
-    );
-    if (relationMeta?.meta.junction && relationMeta.forward) {
-      await embedJunction(database, schema, parentTable, parents, relation, constraints);
-      return;
-    }
   }
 
   const childTable = schema.table(relation.table);
@@ -714,6 +720,7 @@ async function embedRelation(
     if (!embedded) throw AnygrestError.notFound(relation.table);
     return embedRelation(database, schema, parentTable, parents, { ...relation, table: embedded.name }, constraints);
   }
+  if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
 
   // Forward relation (many-to-one): parent.fk -> child.pk
   // Reverse relation (one-to-many): parent.pk <- child.fk
@@ -787,14 +794,14 @@ async function embedRelation(
   // paged in the child's key order so the result is deterministic.
   const childOrders = relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
   const childQuery = knex(childTable.name).select(
-    buildSelectList(childTable, relation.children, knex, undefined, childRequired),
+    buildSelectList(childTable, relation.children, knex, undefined, childRequired, false, columnFormatter(schema)),
   );
   // An `!inner` join the request matched nothing in returns no rows at all, so
   // it is an engine filter. The other joins are LEFT upstream (a parent keeps
   // its row, with an empty embed), and an in-memory filter below keeps the two
   // the same.
   const joinFilters = relation.joinType === 'inner' ? childFilters : null;
-  applyFilters(childQuery, joinFilters, tableFilterOptions(database, childTable));
+  applyFilters(childQuery, joinFilters, tableFilterOptions(database, childTable, schema));
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
   // Knex bindings collapses a single row into a bare value.
@@ -917,7 +924,7 @@ async function embedCounts(
     .select(knex.raw('count(*) as ??', ['anygrest_count']))
     .select(key)
     .groupBy(knex.raw('??', [key]));
-  applyFilters(countQuery, filters, tableFilterOptions(database, childTable));
+  applyFilters(countQuery, filters, tableFilterOptions(database, childTable, schema));
   const rows = (await countQuery) as Record<string, unknown>[];
   foldKeys(rows);
 
@@ -935,9 +942,9 @@ async function embedCounts(
   if (nested.length > 0) {
     const childRequired = [...requiredJoinKeys(schema, childTable, nested)];
     const nestedQuery = knex(childTable.name).select(
-      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true),
+      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true, columnFormatter(schema)),
     );
-    applyFilters(nestedQuery, filters, tableFilterOptions(database, childTable));
+    applyFilters(nestedQuery, filters, tableFilterOptions(database, childTable, schema));
     const nestedRows = (await nestedQuery) as Record<string, unknown>[];
     foldKeys(nestedRows);
     for (const [value, list] of groupBy(nestedRows, childKey)) groupedChildren.set(value, list);

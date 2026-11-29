@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseOrder, parsePrefer, parseQuery, parseSelect } from '../src/query/parser.ts';
+import { parseFilters, parseOrder, parsePrefer, parseQuery, parseSelect } from '../src/query/parser.ts';
 import type { LogicNode, RelationNode } from '../src/query/ast.ts';
 
 describe('parseSelect', () => {
@@ -42,7 +42,47 @@ describe('parseSelect', () => {
     assert.equal(aggregate?.kind, 'column');
     assert.equal((aggregate as { aggregate?: string }).aggregate, 'count');
   });
+
+  it('reads a quoted name as one identifier, whatever it holds', () => {
+    // `pFieldName` takes a quoted value before any unquoted alternative
+    // (`QueryParams.hs:385-398`), so `"a.dotted.column"` is one column and not
+    // a path, and `::`/`->` inside the quotes are part of the name.
+    assert.deepEqual(parseSelect('"a.dotted.column"'), [
+      { kind: 'column', column: 'a.dotted.column', alias: 'a.dotted.column' },
+    ]);
+    assert.deepEqual(parseSelect('":arr->ow::cast"'), [
+      { kind: 'column', column: ':arr->ow::cast', alias: ':arr->ow::cast' },
+    ]);
+    assert.deepEqual(parseSelect('"  col  w  space  "'), [
+      { kind: 'column', column: '  col  w  space  ', alias: '  col  w  space  ' },
+    ]);
+  });
+
+  it('unescapes a doubled quote in a quoted name', () => {
+    assert.deepEqual(parseSelect('"a""b"'), [{ kind: 'column', column: 'a"b', alias: 'a"b' }]);
+  });
 });
+
+describe('parseFilters', () => {
+  it('reads a blank list as the empty set, but a blank element as a value', () => {
+    // `in.()` and `in.(    )` select nothing; `in.( ,3,4)` asks the engine to
+    // compare with `''` too, which it refuses itself (`QuerySpec.hs`).
+    assert.deepEqual(inValue('id=in.()'), []);
+    assert.deepEqual(inValue('id=in.(    )'), []);
+    assert.deepEqual(inValue('id=in.( ,3,4)'), ['', '3', '4']);
+    assert.deepEqual(inValue('id=in.(3,4)'), ['3', '4']);
+  });
+
+  it('unescapes a quoted filter key', () => {
+    const filters = parseFilters(new URLSearchParams('"a.dotted.column"=eq.1'));
+    assert.equal((filters as unknown as { column: string }).column, 'a.dotted.column');
+  });
+});
+
+/** The `in` value of the one-condition filter tree `parseFilters` builds. */
+function inValue(query: string): unknown {
+  return (parseFilters(new URLSearchParams(query)) as unknown as { value: unknown }).value;
+}
 
 describe('parseQuery', () => {
   it('parses filters, logic, order and pagination', () => {
