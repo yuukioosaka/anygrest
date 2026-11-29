@@ -249,6 +249,12 @@ export interface EmbeddedControl {
    * value for the callers that only need one.
    */
   filterList?: Array<[string, string]>;
+  duplicateKeys?: string[];
+  /**
+   * The name the request used for the embed (`the_tasks.order` on
+   * `the_tasks:tasks`): `PGRST108` quotes it, not the resolved table.
+   */
+  requestedName?: string;
 }
 
 /**

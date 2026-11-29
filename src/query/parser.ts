@@ -191,8 +191,31 @@ export interface ParseOptions {
    * relation of the parent at that depth (so `a->>b` JSON paths still parse).
    */
   isRelationDepth?: (name: string, depth: number) => boolean;
+  /**
+   * Maps a relation name that is not a table of the schema (a foreign key
+   * constraint, an fk column, a junction table) to the table it relates to and
+   * the hint that selects it.
+   */
+  resolveTable?: (name: string, depth: number) => { table: string; hints?: string[] } | undefined;
   /** Nesting depth of the node being parsed (0 = routed table's select). */
   depth?: number;
+  /**
+   * Names the request planned as embedding controls (`the_tasks.order` on
+   * `the_tasks:tasks`): their dotted keys are controls, not filters, even when
+   * the name resolves to a different table than the embed's alias.
+   */
+  isControlName?: (name: string) => boolean;
+  /**
+   * Keys the request planned as embedding controls, matched whole
+   * (`the_tasks.order=body.desc` on `the_tasks:comments`). Their values are
+   * control arguments, not filter values.
+   */
+  isControlKey?: (key: string) => boolean;
+  /**
+   * The whole request's control names, for keys outside the select tree (a
+   * top-level `or=` term): `the_tasks.order` is not a column condition there.
+   */
+  isRequestControl?: (key: string) => boolean;
 }
 
 export function parseQuery(search: URLSearchParams, options: ParseOptions = {}): QueryAST {
@@ -304,6 +327,12 @@ function aliasSeparator(input: string): number {
  * engine as written, so an unknown type is the engine's own error (`42704`).
  */
 export function splitCast(input: string): { column: string; cast?: string } {
+  // `id::text=eq.1` arrives whole from the query string: the value is not part
+  // of the column's cast.
+  if (input.includes('::')) {
+    const equal = input.indexOf('=');
+    if (equal !== -1 && input.indexOf('::') < equal) input = input.slice(0, equal);
+  }
   const start = input.indexOf('::');
   if (start === -1) return { column: input };
   const column = input.slice(0, start);
@@ -408,6 +437,10 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     : options.isRelation
       ? options.isRelation(table)
       : true;
+  // A relation name borrowed from the schema is not the embedded table: the
+  // embed selects the related table's columns (`?select=projects(*)` beside
+  // `projects_client_id_fkey`, `Plan.hs` legacy target names).
+  const related = isRelation && options.resolveTable ? options.resolveTable(table, depth) : undefined;
   if (!isRelation) {
     throw new QueryParseError(
       `Could not find a relationship between the requested and embedded resource '${table}'`,
@@ -415,6 +448,8 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
       'PGRST200',
     );
   }
+  const relatedTable = related?.table ?? table;
+  const relatedHints = related?.hints ?? hints;
   const children = parseSelect(body, { ...options, depth: depth + 1, colonSeparated: true });
   const aggregates = children.filter((node) => node.kind === 'column' && node.aggregate).length;
   if (aggregates > 0 && (aggregates > 1 || children.some((node) => node.kind === 'relation'))) {
@@ -426,12 +461,12 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   return {
     kind: 'relation',
     alias: alias ?? table,
-    table,
+    table: relatedTable,
     children,
     joinType,
     ...(cardinality ? { cardinality } : {}),
     orders: [],
-    ...(hints.length > 0 ? { hints } : {}),
+    ...(relatedHints.length > 0 ? { hints: relatedHints } : {}),
   };
 }
 
@@ -509,14 +544,35 @@ export function isControlKey(key: string, isRelation?: (name: string) => boolean
   // `not.and` / `not.or` are reserved as a whole, before the embed check.
   if (key === 'not.and' || key === 'not.or') return true;
   const head = key.slice(0, dot);
-  // A dotted key that names an embed is its control; anything else (`data.x`)
-  // is a filter key on a column, whatever the column is called.
-  return isRelation ? isRelation(head) : false;
+  // A dotted key that names an embed, or a logic group of an embed
+  // (`comments.not.or`, whose whole head is `comments.not`), is its control;
+  // anything else (`data.x`) is a filter key on a column, whatever the column
+  // is called.
+  const rest = key.slice(dot + 1);
+  if (!isRelation) return false;
+  return isRelation(head) || (LOGIC_PARAMS.has(rest) && isRelation(logicHead(head)));
+}
+
+/** The name a control key starts with: `the_tasks.order` -> `the_tasks`. */
+function controlHead(key: string): string {
+  const dot = key.indexOf('.');
+  return key.slice(0, dot === -1 ? key.length : dot);
+}
+
+/** The relation a logic-group key names: `comments.not` -> `comments`. */
+function logicHead(head: string): string {
+  return head.slice(0, head.length - '.not'.length).trim();
 }
 
 export function parseFilters(search: URLSearchParams, options: ParseOptions = {}): FilterNode | null {
   const conditions: FilterNode[] = [];
   const isRelation = options.isRelation;
+  const isControlName = options.isControlName;
+  const isPlannedControl = options.isControlKey;
+  // A control of an embed carries the name the request planned
+  // (`my_projects.name.eq.Engines` is `my_projects.or=`'s term).
+  const controlsEmbedded = (name: string): boolean =>
+    isRelation !== undefined && (isRelation(name) || (isControlName !== undefined && isControlName(name)));
 
   // PostgREST parses every `(key, value)` pair on its own (`pRequestFilter`,
   // QueryParams.hs:247-259) and the plan builder prepends each filter as a
@@ -528,7 +584,10 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     if (RESERVED_PARAMS.has(key)) {
       // A logic term over an embedded column (`or=(comments.body.eq.x)`) belongs
       // to the embedded resource, not to the routed table.
-      if (referencesEmbedded(rawValue, isRelation)) continue;
+      if (referencesEmbedded(rawValue, controlsEmbedded)) continue;
+      // A logic group of an aliased embed (`or=(the_tasks.order.asc)`) is the
+      // embed's control, planned with the embed.
+      if (isControlName !== undefined && referencesControl(rawValue, isControlName)) continue;
       if (key === 'and' || key === 'or') {
         // PostgREST applies every `or=`/`and=` parameter, so repeated trees are
         // AND-ed together instead of replacing each other.
@@ -542,7 +601,7 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     }
     // A control of an embed (`comments.order`, `x.select`); validated with the
     // embed itself.
-    if (isControlKey(key, isRelation)) continue;
+    if (isControlKey(key, isRelation) || (isPlannedControl !== undefined && isPlannedControl(key))) continue;
     // `apikey` is carried by clients such as supabase-js on every request; an
     // instance that does not authenticate from it ignores the parameter.
     if (key === 'apikey' && !rawValue.includes('.')) continue;
@@ -554,7 +613,7 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     }
     const { column: source, jsonPath } = splitJsonPath(key);
     const { column, cast } = splitCast(source);
-    const condition = parseCondition(column, rawValue);
+    const condition = parseCondition(column, rawValue, operatorOverride(key));
     conditions.push({
       ...condition,
       ...(jsonPath ? { jsonPath } : {}),
@@ -637,7 +696,9 @@ function parseLogicChild(entry: string, options: ParseOptions): FilterNode | nul
  */
 function parseLogicTerm(key: string, value: string, options: ParseOptions): FilterNode | null {
   const name = key.slice(0, key.indexOf('.'));
-  if (referencesEmbedded(`${name}.${key}.`, options.isRelation)) return null;
+  // `key` is `embed.column` here, so the name counts when it is an embed or an
+  // embed the request planned under an alias (`my_projects:projects(...)`).
+  if (options.isRelation?.(name) || options.isControlName?.(name)) return null;
   return parseConditionWithPath(key, value);
 }
 
@@ -675,6 +736,19 @@ function parseLogicNodeOrLeaf(value: string, options: ParseOptions): FilterNode 
  * `not.(comments.body.eq.x)`: the whole tree belongs to the embedded resource,
  * so nothing is left for this level.
  */
+/**
+ * The operator written with the column (`id::int.eq.1`, PostgREST's
+ * `pRequestFilter` casting form): the value is what follows the operator.
+ * Without it the whole key is the column (`data.a=eq.x`).
+ */
+function operatorOverride(key: string): FilterOperator | undefined {
+  if (!key.includes('::')) return undefined;
+  const dot = key.indexOf('.');
+  if (dot === -1) return undefined;
+  const operator = key.slice(dot + 1);
+  return FILTER_OPERATORS.has(operator) ? (operator as FilterOperator) : undefined;
+}
+
 function lazyLogic(operator: string, value: string, options: ParseOptions): FilterNode | null {
   return parseLogicNode(operator, value, false, options);
 }
@@ -928,9 +1002,20 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
   for (const [key, value] of search.entries()) {
     const dot = key.indexOf('.');
     if (dot === -1) continue;
-    const table = key.slice(0, dot);
-    const rest = key.slice(dot + 1);
+    // `<embed>.not.or` names the embed with its first two segments.
+    let table = key.slice(0, dot);
+    let rest = key.slice(dot + 1);
     if (table === 'not') continue;
+    if (rest.startsWith('not.')) {
+      table = key.slice(0, key.indexOf('.', dot + 1));
+      if (table === 'not' || LOGIC_PARAMS.has(table.slice(table.lastIndexOf('.') + 1))) {
+        // Not an embed: a column named like a logic keyword (`not.order=...`).
+        table = key.slice(0, dot);
+        rest = key.slice(dot + 1);
+      } else {
+        rest = key.slice(table.length + 1);
+      }
+    }
 
     const control: EmbeddedControl = controls.get(table) ?? { table, filters: {}, logic: [] };
     if (rest === 'select') control.select = value;
@@ -950,14 +1035,31 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
   return [...controls.values()];
 }
 
-export function applyEmbeddings(nodes: SelectNode[], controls: EmbeddedControl[]): void {
+export function applyEmbeddings(
+  nodes: SelectNode[],
+  controls: EmbeddedControl[],
+  options: {
+    isRelationDepth?: ParseOptions['isRelationDepth'];
+    startDepth?: number;
+    resolveTable?: ParseOptions['resolveTable'];
+  } = {},
+): void {
   for (const control of controls) {
     for (const node of nodes) {
       if (node.kind !== 'relation') continue;
       const matches = node.alias === control.table || node.table === control.table;
       if (!matches) continue;
 
-      if (control.select) node.children = parseSelect(control.select, {});
+      if (control.select) {
+        // The control's own select nests from the embed it shapes, which may
+        // carry its own relations (`users.select=tasks(projects(*))`).
+        node.children = parseSelect(control.select, {
+          colonSeparated: false,
+          ...(options.isRelationDepth ? { isRelationDepth: options.isRelationDepth } : {}),
+          ...(options.startDepth !== undefined ? { depth: options.startDepth } : {}),
+          ...(options.resolveTable ? { resolveTable: options.resolveTable } : {}),
+        });
+      }
       node.orders = parseOrder(control.order);
       const limit = parseNonNegativeInt(control.limit, 'limit');
       const offset = parseNonNegativeInt(control.offset, 'offset');
@@ -982,6 +1084,14 @@ export function parseEmbeddedFilters(control: EmbeddedControl): FilterNode | nul
 const LOGIC_PARAMS = new Set(['or', 'and', 'not.or', 'not.and']);
 
 /** True when a logic value references an embedded column (`comments.body.eq.x`). */
+/** Whether a logic tree names a control of an embed (`the_tasks.order`). */
+function referencesControl(value: string, isControl: (name: string) => boolean): boolean {
+  for (const name of dottedPrefixes(value)) {
+    if (isControl(name)) return true;
+  }
+  return false;
+}
+
 export function referencesEmbedded(value: string, isRelation: ((name: string) => boolean) | undefined): boolean {
   if (!isRelation) return false;
   for (const name of dottedPrefixes(value)) {

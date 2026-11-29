@@ -1,6 +1,6 @@
 import type { Knex as KnexInstance } from 'knex';
 import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex.js';
-import type { SchemaCache, TableMeta } from '../db/schema.js';
+import type { RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type {
   ColumnNode,
@@ -13,6 +13,7 @@ import type {
 } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
+import { matchesFilter } from './matcher.js';
 import { rowSerializer } from './serialize.js';
 import { assertIdentifier, buildSelectList, columnType, computedExpression, findComputedColumn, isComputedColumn, isProjectedColumn, shapeSelectOrder, splitAggregates } from './select.js';
 
@@ -65,6 +66,13 @@ export interface ReadResult {
 
 interface Constraints {
   embeddedFilters: Map<string, FilterNode>;
+  /**
+   * Filters of a many-to-many embed. PostgREST joins the junction and the
+   * related table in one query, so the embed's filters and `!inner` drop the
+   * whole related row; the junction row survives only when the related row is
+   * selected, which this map expresses to the inner embed.
+   */
+  junctionFilters?: Map<string, FilterNode>;
   maxRows?: number;
 }
 
@@ -139,17 +147,27 @@ function buildEmbeddedFilterMap(
 
   for (const control of controls ?? []) {
     const relation = findRelationNode(select, control.table);
-    // PostgREST refuses a control that names no embedded resource (`PGRST108`).
-    if (!relation) throw notAnEmbeddedResource(control.table, select);
+    // PostgREST refuses a control that names no embedded resource (`PGRST108`),
+    // quoting the name the request used (`the_tasks.order` on an alias).
+    if (!relation) throw notAnEmbeddedResource(control.requestedName ?? control.table, select);
     const target = schema.table(relation.table);
     if (!target) continue;
     const columns = new Set(target.columns.map((column) => column.name));
-    // The map carries only the column filters (`?comments.body=eq.x`), a
-    // repeated key included: upstream keeps every pair and ANDs them
-    // (`qsFilters` -> `addFilterToLogicForest`, Plan.hs:1248-1249), so
+    const key = relation.alias;
+    // The map carries the column filters (`?comments.body=eq.x`), a repeated
+    // key included: upstream keeps every pair and ANDs them (`qsFilters` ->
+    // `addFilterToLogicForest`, Plan.hs:1248-1249), so
     // `?comments.id=eq.1&comments.id=eq.2` is two conditions, not one.
     const filters = filtersFromParams(control.filters, columns, control.filterList);
-    if (filters) map.set(relation.alias, filters);
+    if (filters) map.set(key, andAll([map.get(key) ?? null, filters]));
+    // The control's `or=` / `and=` groups are the embed's filter tree, read
+    // here (as PostgREST reads the embedded resource's own logic tree) and not
+    // only from the select node, so a tree this map cannot resolve (a `not.`
+    // group, a term naming a nested embed) is not silently dropped.
+    const groups = relation.filters ?? null;
+    if (!groups) continue;
+    const resolved = filterForEntity(resolve(groups), columns);
+    if (resolved) map.set(key, andAll([map.get(key) ?? null, resolved]));
   }
 
   // A control (above) wins over the ambient parameter for the same embed.
@@ -160,9 +178,9 @@ function buildEmbeddedFilterMap(
   }
 
   // Ambient logic groups (`comments.or=(...)`, one entry per repeated
-  // parameter, `Map<embed, FilterNode[]>`) come from `applyLogicGroups`; a
-  // `QueryAST` built by hand can still pass them here, combined with what each
-  // embed already has (every group AND-ed).
+  // parameter, keyed by embed) come from `applyLogicGroups`; a `QueryAST` built
+  // by hand can still pass them here, combined with what each embed already
+  // has (every group AND-ed).
   for (const relation of relationNodes(select)) {
     const controlled = (controls ?? []).some((control) => control.table === relation.alias);
     if (controlled || relation.alias !== relation.table) continue;
@@ -171,9 +189,10 @@ function buildEmbeddedFilterMap(
     map.set(relation.alias, andAll([map.get(relation.alias) ?? null, ...groups]));
   }
 
-  // The `?<embed>.or=` groups of every embed (repeated ones kept) are AND-ed
-  // with its column filters.
+  // The `?<embed>.or=` groups of every embed the request does not write as a
+  // control (`embeddings` is optional) are AND-ed with its column filters.
   for (const relation of relationNodes(select)) {
+    if ((controls ?? []).some((control) => control.table === relation.alias)) continue;
     const groups = relation.filters ?? null;
     if (!groups) continue;
     const target = schema.table(relation.table);
@@ -203,7 +222,54 @@ function relationNodes(nodes: SelectNode[]): RelationNode[] {
   return found;
 }
 
+function missingRelation(parent: TableMeta, name: string): AnygrestError {
+  const supported = [
+    ...new Set(
+      [...parent.forward, ...parent.reverse].map((rel) =>
+        rel.sourceTable === parent.name ? rel.targetTable : rel.sourceTable,
+      ),
+    ),
+  ];
+  return new AnygrestError(
+    400,
+    'PGRST200',
+    `Could not find a relationship between '${parent.name}' and '${name}' in the schema cache`,
+    null,
+    `Supported relations: ${supported.join(', ') || 'none'}`,
+  );
+}
+
+/** True when `name` is a table related to `parent` in either direction. */
+function hasRelation(parent: TableMeta, name: string): boolean {
+  return [...parent.forward, ...parent.reverse].some((rel) =>
+    rel.sourceTable === parent.name ? rel.targetTable === name : rel.sourceTable === name,
+  );
+}
+
+/** A relation lookup that reports a missing relation instead of throwing. */
+function safeReference(
+  schema: SchemaCache,
+  table: string,
+  alias: string,
+  hints: readonly string[] | undefined,
+  embed: string,
+  cardinality?: RelationNode['cardinality'],
+): RelationReference | undefined {
+  try {
+    return schema.reference(table, alias, hints, embed, cardinality);
+  } catch (error) {
+    // A hint that matches nothing is reported like a missing relation, with the
+    // relations the parent does have as the hint.
+    const parent = schema.table(table);
+    if (error instanceof AnygrestError && error.code === 'PGRST200' && parent) {
+      throw missingRelation(parent, alias);
+    }
+    throw error;
+  }
+}
+
 function notAnEmbeddedResource(name: string, select: SelectNode[]): AnygrestError {
+
   const embedded = select
     .filter((node): node is RelationNode => node.kind === 'relation')
     .map((node) => node.alias)
@@ -316,22 +382,220 @@ async function readEntity(
   };
 }
 
-/** True when the select tree asks for `count` (so the embed drops empty parents). */
-function hasAggregate(select: SelectNode[]): boolean {
-  return splitAggregates(select).counts.length > 0;
+/**
+ * Resolves a many-to-many embed (`users?select=*,tasks(*)` through `users_tasks`).
+ *
+ * PostgREST joins the parent to the junction table and the junction table to
+ * the related table (`getJoinConditions`, the `M2M` case), with the related
+ * table embedded inside every junction row. The junction rows are fetched here
+ * (the parent's fk side first, then the target's) and the related table is
+ * embedded into them by a regular relation embed, so nested embeds and the
+ * `!inner` / filter / order controls keep working on both levels.
+ */
+async function embedJunction(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  parents: Record<string, unknown>[],
+  relation: RelationNode,
+  constraints: Constraints,
+): Promise<void> {
+  const knex = database.knex;
+  // An explicit hint may name the junction table or one of its foreign keys
+  // (`tasks!users_tasks`); the embed's table is the related table, which is
+  // neither, so the hint alone selects the many-to-many relation.
+  const hint = relation.hints?.length ? relation.hints[relation.hints.length - 1]! : undefined;
+  let reference =
+    hint !== undefined && schema.table(hint) !== undefined
+      ? safeReference(schema, parentTable.name, hint, [hint], relation.alias)
+      : undefined;
+  if (!reference?.meta.junction) {
+    reference = safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias);
+  }
+  const junction = reference?.meta.junction;
+  if (!reference || !junction) throw missingRelation(parentTable, relation.table);
+  // From the reverse side of the pair the parent is the junction's target, and
+  // the related table is the junction's source table.
+  const forward = parentTable.forward.includes(reference.meta);
+  const childTable = schema.table(forward ? reference.meta.targetTable : reference.meta.sourceTable);
+  if (!childTable) throw AnygrestError.notFound(relation.table);
+  const junctionTable = schema.table(junction.table);
+  if (!junctionTable) throw AnygrestError.notFound(junction.table);
+
+  // `tasks(count)` counts the related rows of each parent, exactly like the
+  // plain one-to-many embed: the junction rows are the counted rows.
+  const aggregates = splitAggregates(relation.children);
+  if (aggregates.counts.length > 0) {
+    const near = forward ? junction.sourceColumns : junction.targetColumns;
+    const parentKey = near[0]?.column ?? reference.meta.sourceColumn;
+    const junctionKey = near[0]?.foreignColumn ?? parentKey;
+    const aggregateItems = [...aggregates.counts, ...relation.children.filter((node) => node.kind === 'relation')];
+    await embedCounts(
+      database,
+      schema,
+      junctionTable,
+      parents,
+      relation,
+      aggregateItems,
+      junctionKey,
+      parentKey,
+      relation.cardinality === 'one',
+      constraints.embeddedFilters.get(relation.alias) ?? null,
+      constraints,
+    );
+    return;
+  }
+
+  // The parent's key is the source side of the relation (`users.id`); the
+  // junction rows carry it as their source-side foreign key (`users_tasks.user_id`).
+  // From the reverse side the pair is mirrored: the parent is the junction's
+  // target (`projects.id` ↔ `users_projects.project_id`).
+  const near = forward ? junction.sourceColumns : junction.targetColumns;
+  const parentKey = near[0]?.column ?? reference.meta.sourceColumn;
+  const junctionKey = near[0]?.foreignColumn ?? parentKey;
+  if (parents.length === 0) return;
+  const isSingle = relation.cardinality === 'one';
+  const values = uniqueValues(parents, parentKey);
+  if (values.length === 0) {
+    for (const parent of parents) parent[relation.alias] = isSingle ? null : [];
+    return;
+  }
+
+  const columns = [...new Set([junctionKey, ...junctionTable.columns.map((column) => column.name)])];
+  const childFilters = constraints.embeddedFilters.get(relation.alias) ?? null;
+  const query = knex(junctionTable.name).select(columns);
+  const terms: string[] = [];
+  const bindings: Array<string | number | boolean> = [];
+  for (const value of values) {
+    const leaf = Array.isArray(value) ? value[value.length - 1] : value;
+    terms.push('?? = ?');
+    bindings.push(junctionKey, leaf as string | number | boolean);
+  }
+  query.whereRaw(`(${terms.join(' or ')})`, bindings);
+  // The junction rows are ordered by the related table's key, like PostgREST's
+  // implicit join order.
+  for (const pair of junction.targetColumns ?? []) query.orderBy(pair.foreignColumn, 'asc');
+  const rows = (await query) as Record<string, unknown>[];
+  foldKeys(rows);
+
+  // The related table is embedded into each junction row, joined on the
+  // related table's own key and shaped by the request's own select; the
+  // junction's foreign key to it is what the embed matches on. The embed's
+  // `order` is applied to the related rows below, once they are folded out of
+  // the junction rows, so the columns it reads are selected under a private
+  // alias and dropped again afterwards.
+  const orderColumns = requiredOrderKeys(
+    childTable,
+    relation.orders ?? [],
+    childTable.columns.map((column) => column.name),
+    relation.children,
+  );
+  const orderAlias = (column: string): string => `${ORDER_COLUMN_PREFIX}${column}`;
+  const orderChildren: SelectNode[] = orderColumns.length
+    ? [...relation.children, ...orderColumns.map((column): ColumnNode => ({ kind: 'column', column, alias: orderAlias(column) }))]
+    : relation.children;
+  // The embed's `order` / `limit` / `offset` are applied to the related rows
+  // below, once they are folded out of the junction rows (PostgREST orders the
+  // joined rows, and ranges each parent's), so the inner embed fetches them
+  // whole rather than paging the junction-to-related join.
+  const relatedNode: RelationNode = {
+    kind: 'relation',
+    alias: relation.alias,
+    table: childTable.name,
+    children: orderChildren,
+    joinType: relation.joinType,
+    orders: [],
+    cardinality: 'one',
+    hints: [junction.targetName],
+    ...(childFilters ? { filters: childFilters } : {}),
+  };
+  const nestedConstraints: Constraints = childFilters
+    ? {
+        ...constraints,
+        junctionFilters: new Map([...(constraints.junctionFilters ?? []), [relation.alias, childFilters]]),
+      }
+    : constraints;
+  await embedRelation(database, schema, junctionTable, rows, relatedNode, nestedConstraints);
+  // The junction rows are grouped by the parent's foreign key before the
+  // junction columns are dropped; the group key is what stitches the parents.
+  const grouped = groupByRows(rows, junctionKey);
+  // PostgREST projects the related row, not the junction row: the embed is the
+  // `users_tasks` → `tasks` join with `tasks.*` on the select list. A junction
+  // row whose related row the filters excluded is not part of the result.
+  for (const [key, matches] of [...grouped]) {
+    const kept: Record<string, unknown>[] = [];
+    for (const match of matches) {
+      const related = match[relation.alias];
+      const value = Array.isArray(related) ? related[0] ?? null : related ?? null;
+      if (value === null || value === undefined) continue;
+      kept.push(value as Record<string, unknown>);
+    }
+    if (kept.length === 0) grouped.delete(key);
+    else grouped.set(key, kept);
+  }
+  // The embed's `order` applies to the related rows, inside each parent
+  // (PostgREST orders the joined `tasks.*` rows, not the junction's), and
+  // `limit` / `offset` range each parent's rows after that order. Without an
+  // `order` the junction rows are already ordered by the related table's key,
+  // which is the order PostgREST's join produces.
+  for (const [key, related] of grouped) {
+    const sorted = relation.orders && relation.orders.length > 0 ? orderBy(related, relation.orders, orderAlias) : related;
+    grouped.set(key, range(sorted, relation.offset, relation.limit, constraints.maxRows));
+  }
+  for (const related of grouped.values()) {
+    for (const row of related) {
+      for (const column of orderColumns) delete row[orderAlias(column)];
+    }
+  }
+  for (const parent of parents) {
+    const matches = grouped.get(String(parent[parentKey])) ?? [];
+    parent[relation.alias] = isSingle ? matches[0] ?? null : matches;
+  }
+}
+
+/** The `offset` / `limit` slice of one parent's rows (`db-max-rows` bounded). */
+function range(
+  rows: Record<string, unknown>[],
+  offset: number | undefined,
+  limit: number | undefined,
+  maxRows: number | undefined,
+): Record<string, unknown>[] {
+  const start = offset ?? 0;
+  const count = resolveLimit(limit, maxRows);
+  return count === undefined ? rows.slice(start) : rows.slice(start, start + count);
 }
 
 /**
- * A parent row survives an `!inner` embed when the embed produced a match, and
- * always drops an aggregate embed that produced no group (PostgREST's grouped
- * embed is an inner join against the parent).
+ * Orders rows by the embed's `order` terms, stable across equal keys. The
+ * columns are read under the alias they were selected with, because an order
+ * column the request did not select must not appear in the result.
  */
-function matchesInner(row: Record<string, unknown>, relations: RelationNode[]): boolean {
-  return relations.every((relation) => {
-    const value = row[relation.alias];
-    if (value === undefined) return false;
-    if (relation.joinType !== 'inner') return true;
-    return Array.isArray(value) ? value.length > 0 : value !== null && value !== undefined;
+function orderBy(
+  rows: Record<string, unknown>[],
+  orders: readonly OrderNode[],
+  alias: (column: string) => string,
+): Record<string, unknown>[] {
+  if (orders.length === 0) return rows;
+  const terms = [...orders].reverse();
+  return [...rows].sort((left, right) => {
+    for (const term of terms) {
+      const key = alias(term.column);
+      const a = left[key] ?? left[term.column];
+      const b = right[key] ?? right[term.column];
+      // PostgREST's PostgreSQL default: NULLs sort last ascending and first
+      // descending, unless the term says otherwise.
+      const aNull = a === null || a === undefined;
+      const bNull = b === null || b === undefined;
+      if (aNull || bNull) {
+        if (aNull && bNull) continue;
+        const nullsFirst = term.nulls !== undefined ? term.nulls === 'first' : !term.ascending;
+        return (aNull ? 1 : -1) * (nullsFirst ? -1 : 1);
+      }
+      if (a === b) continue;
+      const order = (a as string | number) < (b as string | number) ? -1 : 1;
+      return term.ascending ? order : -order;
+    }
+    return 0;
   });
 }
 
@@ -362,6 +626,24 @@ function shapeTopLevel(
   }
 }
 
+/** True when the select tree asks for `count` (so the embed drops empty parents). */
+function hasAggregate(select: SelectNode[]): boolean {
+  return splitAggregates(select).counts.length > 0;
+}
+
+/**
+ * A parent row survives an `!inner` embed when the embed produced a match, and
+ * always drops an aggregate embed that produced no group (PostgREST's grouped
+ * embed is an inner join against the parent).
+ */
+function matchesInner(row: Record<string, unknown>, relations: RelationNode[]): boolean {
+  return relations.every((relation) => {
+    const value = row[relation.alias];
+    if (value === undefined) return false;
+    if (relation.joinType !== 'inner') return true;
+    return Array.isArray(value) ? value.length > 0 : value !== null && value !== undefined;
+  });
+}
 async function embedRelation(
   database: DatabaseClient,
   schema: SchemaCache,
@@ -370,38 +652,81 @@ async function embedRelation(
   relation: RelationNode,
   constraints: Constraints,
 ): Promise<void> {
-  const childTable = schema.table(relation.table);
-  if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
-
-  const relationMeta = schema.reference(
-    parentTable.name,
-    relation.table,
-    relation.hints,
-    relation.alias,
-    relation.cardinality,
-  );
-  if (!relationMeta) {
-    throw new AnygrestError(
-      400,
-      'PGRST200',
-      `Could not find a relationship between '${parentTable.name}' and '${relation.table}' in the schema cache`,
-      null,
-      `Supported relations: ${schema.supportedRelations(parentTable.name)}`,
+  // A many-to-many embed (the target table named without a hint, through a
+  // junction table) is joined on the junction (`Plan.hs` `getJoinConditions`,
+  // the `M2M` case): the junction rows are the embedded rows, and the related
+  // table is embedded inside each of them. A junction table named as the
+  // parent's own table (`users_tasks(...)`) is a plain embed of that table.
+  let relationMeta = hasRelation(parentTable, relation.table)
+    ? safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias)
+    : undefined;
+  // Every many-to-many relation starts from the table that owns its source
+  // foreign key; from the related table the reverse direction is mirrored and
+  // the junction is joined on the parent's own end (`projects?select=*,users(...)`).
+  // A relation taken from this table's own list is forward even when the
+  // reference had to be looked up again above.
+  const junctionRelation =
+    relationMeta?.meta.junction !== undefined &&
+    (relationMeta.forward || parentTable.forward.includes(relationMeta.meta));
+  if (junctionRelation) {
+    await embedJunction(database, schema, parentTable, parents, relation, constraints);
+    return;
+  }
+  if (relation.hints?.length) {
+    relationMeta = schema.reference(
+      parentTable.name,
+      relation.table,
+      relation.hints,
+      relation.alias,
+      relation.cardinality,
     );
+    if (relationMeta?.meta.junction && relationMeta.forward) {
+      await embedJunction(database, schema, parentTable, parents, relation, constraints);
+      return;
+    }
+  }
+
+  const childTable = schema.table(relation.table);
+  // An embed name that is a relation (a hint such as `fk_users_tasks`) embeds
+  // the table that relation points to; a name that is neither a table nor a
+  // relation of the parent is `PGRST200` before any SQL is built.
+  const viaRelation = childTable === undefined && hasRelation(parentTable, relation.table);
+  const targetTable = childTable ?? (viaRelation ? schema.table(relation.table) : undefined);
+  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table);
+  // A named embed of a table stays on the table's own foreign keys: the
+  // junction's edges are intermediate rows, not the embed's content.
+  relationMeta =
+    (childTable ? schema.plainReference(parentTable.name, relation.table, relation.hints) : undefined) ??
+    schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+  if (!relationMeta) {
+    throw missingRelation(parentTable, relation.table);
+  }
+  // The reverse side of a many-to-many pair is the junction table's rows seen
+  // one-to-many; the pair keeps its source table in the metadata, so the
+  // direction comes from this table's own relation list instead. A plain
+  // reference picks its own direction, and the pair may be listed in both.
+  if (!relationMeta.forward && relationMeta.meta.junction !== undefined) {
+    relationMeta = { meta: relationMeta.meta, forward: parentTable.forward.includes(relationMeta.meta) };
+  }
+  if (!childTable) {
+    // Not a table: the embed stands for the relation's target.
+    const embedded = schema.table(relationMeta.meta.targetTable);
+    if (!embedded) throw AnygrestError.notFound(relation.table);
+    return embedRelation(database, schema, parentTable, parents, { ...relation, table: embedded.name }, constraints);
   }
 
   // Forward relation (many-to-one): parent.fk -> child.pk
   // Reverse relation (one-to-many): parent.pk <- child.fk
   const isForward = relationMeta.forward;
   const meta = relationMeta.meta;
+  // The parent's key is the first column of the foreign key: a composite key's
+  // later columns are not part of the parent row's identity.
   const parentKey = isForward ? meta.sourceColumn : meta.targetColumn;
   const childKey = isForward ? meta.targetColumn : meta.sourceColumn;
   // `!one` / `!many` win over the inferred direction (PostgREST lets a request
   // force the shape of the embed).
   const isSingle =
-    relation.cardinality !== undefined
-      ? relation.cardinality === 'one'
-      : isForward || meta.cardinality === 'one';
+    relation.cardinality !== undefined ? relation.cardinality === 'one' : isForward || meta.cardinality === 'one';
   if (parents.length === 0) return;
 
   const parentValues = uniqueValues(parents, parentKey);
@@ -415,6 +740,11 @@ async function embedRelation(
   const childSelectKeys = [childKey, parentKey].filter((key) => keys.includes(key));
 
   const childFilters = constraints.embeddedFilters.get(relation.alias) ?? null;
+  // As the inner half of a many-to-many embed (`embedJunction`), the related
+  // rows have to match the embed's filters: PostgREST joins the junction and
+  // the related table in one query, so a filtered-out related row also drops
+  // the junction row it came from.
+  const junctionFilter = constraints.junctionFilters?.get(relation.alias) ?? null;
 
   /*
    * An aggregate embed (`comments(count)`) is a grouped query in PostgREST: the
@@ -455,12 +785,16 @@ async function embedRelation(
   const childRequired = childHidden.includes(childKey) ? childHidden : [...childHidden, childKey];
   // A per-parent window orders by the embed's own order; an unordered embed is
   // paged in the child's key order so the result is deterministic.
-  const childOrders =
-    relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
+  const childOrders = relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
   const childQuery = knex(childTable.name).select(
     buildSelectList(childTable, relation.children, knex, undefined, childRequired),
   );
-  applyFilters(childQuery, childFilters, tableFilterOptions(database, childTable));
+  // An `!inner` join the request matched nothing in returns no rows at all, so
+  // it is an engine filter. The other joins are LEFT upstream (a parent keeps
+  // its row, with an empty embed), and an in-memory filter below keeps the two
+  // the same.
+  const joinFilters = relation.joinType === 'inner' ? childFilters : null;
+  applyFilters(childQuery, joinFilters, tableFilterOptions(database, childTable));
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
   // Knex bindings collapses a single row into a bare value.
@@ -503,6 +837,19 @@ async function embedRelation(
   foldKeys(children);
   const hidden = new Set(childHidden);
   for (const child of children) delete child[WINDOW_RANK];
+  if (childFilters && joinFilters === null) {
+    const columns = new Set(childTable.columns.map((column) => column.name));
+    const filters = filterForEntity(resolve(childFilters), columns) ?? childFilters;
+    children = children.filter((child) => matchesFilter(child, filters));
+  }
+
+  // As the inner half of a many-to-many embed, a related row the filters
+  // excluded takes its junction row with it (PostgREST's single join).
+  if (junctionFilter) {
+    const columns = new Set(childTable.columns.map((column) => column.name));
+    const filters = filterForEntity(resolve(junctionFilter), columns) ?? junctionFilter;
+    children = children.filter((child) => matchesFilter(child, filters));
+  }
 
   // Resolve deeper embeds before stitching this level. Join keys that are not
   // part of the output are still present at this point.
@@ -718,10 +1065,19 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
     if (node.kind !== 'relation') continue;
     const meta = schema.reference(table.name, node.table, node.hints, node.alias);
     if (!meta) continue;
-    const key = meta.forward ? meta.meta.sourceColumn : meta.meta.targetColumn;
-    // The join key is projected once: a value already selected (or aliased to
-    // the same name) serves as the join key, and a duplicate column name becomes
-    // an array on SQL Server.
+    // A many-to-many pair is joined through its junction table, which carries
+    // both ends' keys under its own names.
+    const junction = meta.meta.junction;
+    const key =
+      junction !== undefined
+        ? (meta.forward ? junction.sourceColumns : junction.targetColumns)[0]?.column
+        : meta.forward
+          ? meta.meta.sourceColumn
+          : meta.meta.targetColumn;
+    if (key === undefined) continue;
+    // The key is projected once: a value already selected (or aliased to the
+    // same name) serves as the join key, and a duplicate column name becomes an
+    // array on SQL Server.
     if (!columns.has(key) || keys.includes(key)) continue;
     if (isProjected(table, select, key)) continue;
     keys.push(key);
@@ -792,6 +1148,8 @@ function applyOrders(
 const MAX_ROW = Number.MAX_SAFE_INTEGER;
 /** Name of the hidden per-parent rank column an embed with a range projects. */
 const WINDOW_RANK = '__anygrest_rn';
+/** Private alias of an order column a many-to-many embed reads but does not select. */
+const ORDER_COLUMN_PREFIX = '__anygrest_order_';
 /** Aliases of the wrappers that apply the per-parent window (never returned). */
 const WINDOW_SOURCE = '__anygrest_window';
 const WINDOW_PAGE = '__anygrest_page';
@@ -876,6 +1234,28 @@ function groupBy(rows: Record<string, unknown>[], key: string): Map<string, Reco
   const grouped = new Map<string, Record<string, unknown>[]>();
   for (const row of rows) {
     const value = row[key];
+    if (value === null || value === undefined) continue;
+    const id = String(value);
+    const list = grouped.get(id);
+    if (list) list.push(row);
+    else grouped.set(id, [row]);
+  }
+  return grouped;
+}
+
+/**
+ * Groups rows by a key, optionally reading the key from a different property
+ * than the one the rows are collected under (`groupByRows(rows, "parent_id")`
+ * is `groupBy`; a second key groups projected values).
+ */
+function groupByRows(
+  rows: Record<string, unknown>[],
+  key: string,
+  rowKey = key,
+): Map<string, Record<string, unknown>[]> {
+  const grouped = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const value = row[rowKey];
     if (value === null || value === undefined) continue;
     const id = String(value);
     const list = grouped.get(id);
