@@ -1,44 +1,85 @@
-import type { Database } from '../db/knex.js';
+import type { DbHandle } from '../db/knex.js';
 import { caseInsensitiveKeys } from '../db/knex.js';
 import type { FunctionMeta, SchemaCache } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
+import { filterForEntity } from './filters.js';
+import {
+  bodyArguments,
+  buildCall,
+  mediaOf,
+  readCall,
+  resolveFunction,
+  rpcQueryParameters,
+  typeOf,
+  type Media,
+  type RpcArguments,
+} from './rpc-read.js';
 
 export interface RpcResult {
-  /** Rows of the result; a scalar call yields a single anonymous value. */
+  /** The rows to render; a scalar call yields a single anonymous value. */
   rows: Record<string, unknown>[];
   /** `true` when the function returns a single value instead of rows. */
   scalar: boolean;
+  /** `true` for a `SETOF <scalar>`: every row is one unnamed value. */
+  setScalar?: boolean;
+  /** `true` for a `void` function (204, no body). */
+  void: boolean;
+  /** How many rows the call produced (the total for `Prefer: count=`). */
+  total: number | null;
+}
+
+/** What a `POST /rpc/:name` body contributes beyond the query string. */
+export interface RpcBody {
+  /** `Content-Type` header value (defaults to `application/json`). */
+  contentType?: string | null;
+  /** Parsed JSON value for `application/json` bodies (from `readJsonBody`). */
+  json?: unknown;
+  /** Raw body text for every other media type. */
+  text?: string | null;
+}
+
+/** Call options; the body is passed separately for backwards compatibility. */
+export interface RpcOptions extends RpcBody {
+  count?: 'exact' | 'planned' | 'estimated' | null;
+  /** `Accept: application/vnd.pgrst.object+json` — one object, not an array. */
+  object?: boolean;
 }
 
 /**
- * Calls a function exposed at `/rpc/:name`, mirroring PostgREST.
+ * Calls a function exposed at `/rpc/:name`, mirroring PostgREST v12.
  *
- * - `GET` resolves the arguments from the query string and `POST` from the JSON
- *   body (a body array is passed positionally, matching PostgREST).
- * - `GET` requires a `STABLE` / `IMMUTABLE` function (`PGRST101` otherwise).
- * - Scalars and single rows are returned as-is; `SETOF` / `TABLE` results are
- *   arrays, in the order the function produces them.
+ * - The query string is split between function arguments and result controls
+ *   (`ApiRequest/QueryParams.hs:141-161`, `Plan.hs:276-327`).
+ * - `GET`/`HEAD` only reach `STABLE` / `IMMUTABLE` functions (`PGRST101`
+ *   otherwise, `RpcSpec.hs:1070-1071`).
+ * - The call is wrapped in a derived table so `select`, filters, `order`,
+ *   `limit`/`offset` and `Prefer: count=` apply to its rows
+ *   (`QueryBuilder.hs:193-238`).
+ * - Argument values are never interpolated into SQL; a `::type` is added only
+ *   from a validated PostgreSQL type name (`rpc-types.ts`).
  */
 export async function callFunction(
-  database: Database,
+  database: DbHandle,
   schema: SchemaCache,
   name: string,
   query: URLSearchParams,
   body: unknown,
   method: string,
+  options: RpcOptions = {},
 ): Promise<RpcResult> {
-  const candidates = schema.functionCandidates(name);
-  if (candidates.length === 0) {
-    throw new AnygrestError(
-      404,
-      'PGRST202',
-      `Could not find the function public.${name}(${queryKeys(query).join(', ')}) in the schema cache`,
-      `Searched for the function public.${name} with parameters ${queryKeys(query).join(', ') || '(none)'} but no matches were found in the schema cache.`,
-    );
+  const upper = method.toUpperCase();
+  const media = mediaOf(options.contentType ?? null);
+
+  // PostgREST answers every method but GET/HEAD/POST on a routine with
+  // `PGRST101` (`ApiRequest.hs:183-196`).
+  if (upper !== 'GET' && upper !== 'HEAD' && upper !== 'POST') {
+    throw new AnygrestError(405, 'PGRST101', `Cannot use the ${upper} method on RPC`);
   }
 
-  const resolved = resolveOverload(candidates, query, body, name);
-  if (resolved.function.volatile && method === 'GET') {
+  const args = requestArguments(query, body, media, options.text ?? null, upper);
+  const match = resolveFunction(schema, name, args, upper);
+
+  if (match.fn.volatile && upper !== 'POST') {
     throw new AnygrestError(
       405,
       'PGRST101',
@@ -48,117 +89,193 @@ export async function callFunction(
     );
   }
 
-  // Positional `?` placeholders are rewritten by Knex for every dialect, so the
-  // call site never has to know the engine's bind syntax. Only the supplied
-  // arguments are bound; the trailing ones keep their database defaults.
-  const supplied = resolved.args.length;
-  const placeholders = resolved.function.arguments.slice(0, supplied).map((argument) => `?::${argument.type}`);
-  const sql = `select * from ${database.knex.client.wrapIdentifier(name)}(${placeholders.join(', ')})`;
-  const binds = resolved.args as Array<string | number | boolean | null>;
+  const table = returnTable(schema, match.fn);
+  // A scalar is returned as one `pgrst_scalar` column (`QueryBuilder.hs:195-196`),
+  // which the read path can filter, order and paginate but not project from.
+  const scalarResult = !table;
+  const pseudo = scalarResult && match.fn.setReturning ? SCALAR_COLUMN : undefined;
+  const controls = args.query;
+  if (args.body.filters) {
+    controls.filters = controls.filters
+      ? ({ kind: 'logic', operator: 'and', negated: false, children: [controls.filters, args.body.filters] } as typeof controls.filters)
+      : args.body.filters;
+  }
+  if (!table && !pseudo && (controls.selectExplicit || controls.filters !== null || controls.orders.length > 0)) {
+    // A single scalar has no columns to select, filter or order by.
+    throw new AnygrestError(
+      400,
+      'PGRST102',
+      `Cannot use 'select', 'order' or filter query parameters on ${schema.schema}.${name}: it does not return a set of rows`,
+    );
+  }
+  if (pseudo && controls.selectExplicit) {
+    throw new AnygrestError(
+      400,
+      'PGRST102',
+      `Cannot use 'select' on ${schema.schema}.${name}: a set of scalars has only the '${SCALAR_COLUMN}' column`,
+    );
+  }
+
+  const call = buildCall(database, match, schema.schema, pseudo ? SCALAR_COLUMN : 't', !pseudo && !table);
+  const single = options.object === true; // `Accept: application/vnd.pgrst.object+json`
+  const isVoid = (match.fn.returnType ?? '').toLowerCase() === 'void';
 
   try {
-    const raw = await database.knex.raw(sql, binds);
-    const rows = unwrapRows(raw).map((row) => caseInsensitiveKeys(row) as Record<string, unknown>);
-    if (resolved.function.setReturning) return { rows, scalar: false };
-    if (rows.length === 0) return { rows: [], scalar: !resolved.function.composite };
-    if (resolved.function.composite) return { rows, scalar: false };
-    // A scalar function returns a single column with the function's name.
-    return { rows: rows.slice(0, 1), scalar: true };
+    if (!table || isVoid) {
+      if (!pseudo) {
+        const rows = await rawCall(database, call);
+        if (isVoid) return { rows: [], scalar: false, void: true, total: null };
+        // A composite-returning function yields no row when it returns NULL
+        // (RpcSpec.hs): a singular request needs one row to coerce, and a
+        // set-returning one has an empty result.
+        // A call that produced no row is dropped; a NULL composite (decoded by
+        // the driver into a row of nulls) is an empty result too.
+        const found = rows.filter(
+          (row) =>
+            't' in row
+              ? row.t !== null && row.t !== undefined
+              : Object.values(row).some((value) => value !== null && value !== undefined),
+        );
+        if (single && found.length !== 1) {
+          throw new AnygrestError(
+            406,
+            'PGRST116',
+            'Cannot coerce the result to a single JSON object',
+            `The result contains ${found.length} rows`,
+          );
+        }
+        return { rows: found.slice(0, 1), scalar: true, void: false, total: found.length };
+      }
+      const result = await readCall(
+        database,
+        call,
+        {
+          select: [{ kind: 'column', column: '*', alias: '*' }],
+          filters: filterForEntity(controls.filters, new Set([SCALAR_COLUMN])),
+          orders: controls.orders,
+          ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
+          ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+          ...(options.count ? { count: options.count } : {}),
+          single,
+        },
+        scalarTable(match.fn),
+      );
+      return {
+        rows: result.rows.map((row) => scalarRow(row)),
+        scalar: true,
+        setScalar: true,
+        void: false,
+        total: result.count ?? null,
+      };
+    }
+
+    const filters = filterForEntity(
+      controls.filters,
+      new Set(table.columns.map((column) => column.name)),
+    );
+    const result = await readCall(
+      database,
+      call,
+      {
+        select: controls.select,
+        filters,
+        orders: controls.orders,
+        ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
+        ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+        ...(options.count ? { count: options.count } : {}),
+        single,
+      },
+      table,
+    );
+    return {
+      rows: result.rows,
+      scalar: single,
+      void: false,
+      total: options.count ? result.count : (result.count ?? null),
+    };
   } catch (error) {
+    if (error instanceof AnygrestError) throw error;
     throw translateDbError(error, database.dialect);
   }
 }
 
-interface ResolvedCall {
-  function: FunctionMeta;
-  args: unknown[];
+/**
+ * Merges the query string with the request body. The body of a `POST` is
+ * parsed per `Content-Type` (`Payload.hs:41-63`); a JSON body already parsed by
+ * the caller is reused so the raw text is not needed for it.
+ */
+function requestArguments(
+  query: URLSearchParams,
+  body: unknown,
+  media: Media,
+  text: string | null,
+  method: string,
+): RpcArguments {
+  const parsed = rpcQueryParameters(query, method !== 'POST');
+  if (method !== 'POST') {
+    return { query: parsed, body: { named: new Map(), raw: null, isJsonObject: false }, media, method };
+  }
+  const raw = text ?? (media === 'json' && body !== undefined && body !== null ? JSON.stringify(body) : null);
+  return { query: parsed, body: bodyArguments(raw, media), media, method };
+}
+
+/** `pgrst_scalar` — the column a scalar/`SETOF scalar` result is returned as. */
+export const SCALAR_COLUMN = 'pgrst_scalar';
+
+/** The single-column table a `SETOF <scalar>` result is read as. */
+function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: string }> } {
+  return { name: fn.name, columns: [{ name: SCALAR_COLUMN }] };
+}
+
+/** `{ pgrst_scalar: 1 }` → `{ t: 1 }`, so each row renders as a bare value. */
+function scalarRow(row: Record<string, unknown>): Record<string, unknown> {
+  return { t: row[SCALAR_COLUMN] };
+}
+
+/** The exposed table a function returns rows of (columns can be projected). */function returnTable(
+  schema: SchemaCache,
+  fn: FunctionMeta,
+): { name: string; columns: Array<{ name: string }> } | undefined {
+  if (!fn.setReturning && !fn.composite) return undefined;
+  const raw = (fn.returnType ?? '').toLowerCase().replace(/^setof\s+/, '');
+  // `returnType` is `format_type(...)`: unqualified inside `search_path`, but
+  // `schema.table` when the schema is not on it.
+  const name = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
+  const table = schema.table(name);
+  return table ? { name: table.name ?? name, columns: table.columns } : undefined;
+}
+
+/** The PostgreSQL type of every argument, for the OpenAPI document. */
+export function argumentTypes(fn: FunctionMeta): string[] {
+  return fn.arguments.map((argument) => typeOf(argument) ?? 'unknown');
 }
 
 /**
- * Picks the overload that every supplied argument can satisfy: named arguments
- * fill the declared argument names (PostgREST's `?arg=value` and JSON object
- * body), an array body is passed positionally.
+ * Runs a call whose result is not a set of rows (`TaskRow`/`ScalarRow` in
+ * `QueryBuilder.hs:196`, `:214-217`). The driver decodes a `record` out
+ * parameter into whatever column it likes, and a scalar into `t`, so the
+ * values are read from the result's text form (`scalar`/`text`) instead.
  */
-function resolveOverload(candidates: FunctionMeta[], query: URLSearchParams, body: unknown, name: string): ResolvedCall {
-  const named = new Map<string, unknown>(queryKeys(query).map((key) => [key, coerce(query.get(key))]));
-  let positional: unknown[] | null = null;
-  if (Array.isArray(body)) {
-    positional = body as unknown[];
-  } else if (body && typeof body === 'object') {
-    for (const [key, value] of Object.entries(body as Record<string, unknown>)) {
-      named.set(key.toLowerCase(), value);
+async function rawCall(database: DbHandle, call: { sql: string; bindings: unknown[] }): Promise<Record<string, unknown>[]> {
+  // `buildCall(…, value)` returns one `t` column holding the call's result as
+  // JSON, so the driver always has a value it can decode.
+  const result = (await database.knex.raw(call.sql, call.bindings as never[])) as unknown;
+  const raw = ((result as { rows?: unknown[] })?.rows ?? result) as unknown;
+  if (!Array.isArray(raw)) return [];
+  return raw.map((row) => {
+    const value = (row as { t?: unknown } | null)?.t;
+    // `null` is kept so the caller can tell "the routine returned NULL" from
+    // "the routine returned nothing".
+    if (value === null) return { t: null };
+    if (value === undefined) return {};
+    // Only a composite arrives as JSON text; a scalar is the value itself.
+    const parsed = typeof value === 'string' && /^\s*[[{]/.test(value) ? JSON.parse(value) : value;
+    // A NULL composite arrives as an object whose members are all null.
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const entries = Object.values(parsed as Record<string, unknown>);
+      if (entries.length > 0 && entries.every((entry) => entry === null)) return { t: null };
+      return { t: caseInsensitiveKeys(parsed) as Record<string, unknown> };
     }
-  }
-  const supplied = [...named.keys()];
-  const matches: ResolvedCall[] = [];
-
-  for (const candidate of candidates) {
-    if (positional) {
-      if (positional.length > candidate.arguments.length) continue;
-      if (positional.length < candidate.arguments.length && !candidate.hasDefaults && !candidate.variadic) continue;
-      matches.push({ function: candidate, args: positional });
-      continue;
-    }
-    const known = new Set(candidate.arguments.map((argument) => argument.name).filter(Boolean));
-    const unknown = supplied.filter((key) => !known.has(key));
-    if (unknown.length > 0) continue;
-    if (supplied.length < candidate.arguments.length && !candidate.hasDefaults && !candidate.variadic) continue;
-    matches.push({
-      function: candidate,
-      // Only the supplied arguments are bound, so the database defaults apply to
-      // the rest (passing `null` would override them).
-      args: candidate.arguments
-        .filter((argument) => argument.name !== null && named.has(argument.name))
-        .map((argument) => named.get(argument.name!)),
-    });
-  }
-
-  if (matches.length === 0) {
-    throw new AnygrestError(
-      404,
-      'PGRST202',
-      `Could not find the function public.${name}(${supplied.join(', ')}) in the schema cache`,
-      'The supplied arguments do not match any overload of the function.',
-    );
-  }
-  if (matches.length > 1) {
-    const signatures = matches.map((match) => describeSignature(match.function)).join(', ');
-    throw new AnygrestError(
-      300,
-      'PGRST203',
-      'Could not choose the best candidate function between: ' + signatures,
-      null,
-      'Try renaming the parameters or the function itself in the database so function overloading can be resolved',
-    );
-  }
-  return matches[0]!;
-}
-
-function describeSignature(fn: FunctionMeta): string {
-  return `public.${fn.name}(${fn.arguments.map((argument) => `${argument.name ?? '?'} => ${argument.type}`).join(', ')})`;
-}
-
-/** Query-string values are always text; JSON-looking values are decoded. */
-function coerce(value: string | null): unknown {
-  if (value === null) return null;
-  if (value.startsWith('{') || value.startsWith('[')) {
-    try {
-      return JSON.parse(value);
-    } catch {
-      return value;
-    }
-  }
-  return value;
-}
-
-function queryKeys(query: URLSearchParams): string[] {
-  return [...query.keys()].filter((key) => key !== 'select').map((key) => key.toLowerCase());
-}
-
-function unwrapRows(result: unknown): unknown[] {
-  if (Array.isArray(result) && Array.isArray(result[0])) return result[0] as unknown[];
-  if (result && typeof result === 'object' && Array.isArray((result as { rows?: unknown[] }).rows)) {
-    return (result as { rows: unknown[] }).rows;
-  }
-  return Array.isArray(result) ? (result as unknown[]) : [];
+    return { t: parsed };
+  });
 }
