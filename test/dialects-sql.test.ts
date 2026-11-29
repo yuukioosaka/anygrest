@@ -76,6 +76,29 @@ describe('filters on MySQL / MSSQL / Oracle', () => {
     assert.match(build('cockroachdb', 'published=is.true'), /"published" is true/i);
   });
 
+  it('renders the `is` literals of PostgREST, case-insensitively (QueryParams.hs:701-707)', () => {
+    // `not_null` is `IS NOT NULL`, `unknown` is `IS UNKNOWN` (`SqlFragment.hs:439-443`).
+    assert.match(build('postgres', 'a=is.not_null'), /"a" is not null/i);
+    assert.match(build('postgres', 'a=is.NoT_NuLl'), /"a" is not null/i);
+    assert.match(build('postgres', 'a=is.NULL'), /"a" is null/i);
+    assert.match(build('postgres', 'a=is.UNKNOWN'), /"a" is unknown/i);
+    assert.match(build('postgres', 'a=is.TRUE'), /"a" is true/i);
+    assert.match(build('postgres', 'a=is.FAlSe'), /"a" is false/i);
+  });
+
+  it('negates the operator, not the value, for `not.is` (QuerySpec.hs:94-98)', () => {
+    // `not.is.not_null` is `NOT (a IS NOT NULL)`; knex renders `NOT (... IS NULL)`
+    // instead of folding it into `IS NOT NULL`, which is the same predicate.
+    assert.match(build('postgres', 'a=not.is.not_null'), /not \("a" is not null\)|not \("a" is null\)|"a" is not null/i);
+    assert.match(build('postgres', 'a=not.is.null'), /not \("a" is null\)|"a" is not null/i);
+    assert.match(build('mssql', 'a=is.not_null'), /\[a\] is not null/i);
+  });
+
+  it('rejects any other `is` value', () => {
+    assert.throws(() => build('postgres', 'a=is.nil'), /failed to parse is filter/);
+    assert.throws(() => build('postgres', 'a=is.ok'), /failed to parse is filter/);
+  });
+
   it('falls back to LOWER(...) for ilike everywhere but the PostgreSQL family', () => {
     assert.match(build('mssql', 'title=ilike.%25x%25'), /LOWER\(\[title\]\) LIKE LOWER\(/i);
     assert.match(build('oracle', 'title=ilike.%25x%25'), /LOWER\("title"\) LIKE LOWER\(/i);

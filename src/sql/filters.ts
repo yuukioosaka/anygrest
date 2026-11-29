@@ -265,9 +265,18 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       return;
     }
     case 'is':
-      if (value === null) {
+      if (condition.trilean === 'unknown') {
+        // PostgREST's `IsTriUnknown` is `IS UNKNOWN` (SqlFragment.hs:443), the
+        // third truth value of a boolean column.
+        qb.whereRaw(`${cast} IS UNKNOWN`);
+      } else if (value === null) {
         if (forced) qb.whereRaw(`${cast} is null`);
         else qb.whereNull(column);
+      } else if (value === 'not_null') {
+        // `not_null` is `IS NOT NULL`, not a negation of the operator
+        // (`IsNotNull` in QueryParams.hs:703).
+        if (forced) qb.whereRaw(`${cast} is not null`);
+        else qb.whereNotNull(column);
       } else if (booleanLiterals(options.dialect)) {
         qb.whereRaw(`${cast} ${value === true ? 'IS TRUE' : 'IS FALSE'}`);
       } else {

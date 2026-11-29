@@ -41,7 +41,12 @@ export class AnygrestError extends Error {
   }
 
   toJSON(): ErrorBody {
-    return { code: this.code, details: this.details, hint: this.hint, message: this.message };
+    return {
+      code: responseCode(this.code),
+      details: this.details,
+      hint: this.hint,
+      message: this.message,
+    };
   }
 
   static notFound(relation: string): AnygrestError {
@@ -112,6 +117,19 @@ export class AnygrestError extends Error {
   }
 }
 
+/**
+ * The `code` a response body carries. Only a 5-character SQLSTATE and the
+ * `PGRST` family (`PGRST001`, `PGRST100`-`PGRST999`, `PGRSTX00`) are
+ * PostgREST codes; anything else would be an implementation leak, so it
+ * becomes PostgREST's opaque internal error (`code (SQL.ClientError _)` in
+ * `Error.hs:490`).
+ */
+const RESPONSE_CODE = /^(?:[0-9A-Z]{5}|PGRST(?:X|[0-9])[0-9]{2})$/;
+
+export function responseCode(code: string): string {
+  return RESPONSE_CODE.test(code) ? code : 'PGRSTX00';
+}
+
 /** PostgreSQL SQLSTATE → HTTP status, mirroring PostgREST's `mapSQLtoHTTP`. */
 function sqlStateStatus(state: string): number {
   switch (state) {
@@ -119,7 +137,6 @@ function sqlStateStatus(state: string): number {
       return 400;
     case '23503':
     case '23505':
-    case '23P01':
       return 409;
     case '25006':
       return 405;
@@ -136,8 +153,10 @@ function sqlStateStatus(state: string): number {
     // row returned by a subquery") is 500, not a client error.
     case '21000':
       return 500;
-    // `42703`/`22023`: a column the schema cache should have known is a client
-    // error; the role in the token not existing is `401` (`Error.hs:552-557`).
+    case '42P17':
+      return 500;
+    // `22023`: a value the engine rejects is a client error; the role in the
+    // token not existing is `401` (`Error.hs:552-557`), handled below.
     case '22023':
       return 400;
     default:
@@ -173,42 +192,92 @@ function sqlStateStatus(state: string): number {
 }
 
 /**
- * The `message`/`details` for a recognised SQLSTATE. It is a fixed text (never
- * the driver's), because drivers prefix their message with the rendered
- * statement, which PostgREST never exposes.
+ * The `message`/`details`/`hint` for a SQLSTATE PostgREST special-cases. It is
+ * a fixed text (never the driver's), because drivers prefix their message with
+ * the rendered statement, which PostgREST never exposes. Every other SQLSTATE
+ * carries the engine's own text verbatim (`Error.hs:490-520`).
  */
-function sqlStateBody(state: string): { message: string; details: string | null } {
+function sqlStateBody(
+  state: string,
+): { message: string; details: string | null; hint: string | null } | null {
   switch (state) {
     case '23505':
-      return { message: 'duplicate key value violates unique constraint', details: null };
+      return { message: 'duplicate key value violates unique constraint', details: null, hint: null };
     case '23503':
-      return { message: 'insert or update violates foreign key constraint', details: null };
-    case '23P01':
-      return { message: 'conflicting key value violates exclusion constraint', details: null };
+      return { message: 'insert or update violates foreign key constraint', details: null, hint: null };
     case '23514':
-      return { message: 'value violates a check constraint', details: null };
+      return { message: 'value violates a check constraint', details: null, hint: null };
     case '23502':
-      return { message: 'null value violates not-null constraint', details: null };
+      return { message: 'null value violates not-null constraint', details: null, hint: null };
     case '22P02':
-      return { message: 'invalid input syntax', details: null };
+      return { message: 'invalid input syntax', details: null, hint: null };
     case '22001':
-      return { message: 'value too long for type', details: null };
+      return { message: 'value too long for type', details: null, hint: null };
     case '22003':
-      return { message: 'numeric value out of range', details: null };
+      return { message: 'numeric value out of range', details: null, hint: null };
     case '21000':
-      return { message: 'cardinality violation', details: null };
+      return { message: 'cardinality violation', details: null, hint: null };
     case '42501':
-      return { message: 'permission denied for table', details: null };
-    case '21000':
-      return { message: 'violates cardinality constraint', details: null };
+      return { message: 'permission denied for table', details: null, hint: null };
     default:
-      return { message: 'database error', details: null };
+      return null;
   }
 }
 
 function constraint(state: string): AnygrestError {
   const body = sqlStateBody(state);
-  return new AnygrestError(sqlStateStatus(state), state, body.message, body.details, null);
+  return new AnygrestError(
+    sqlStateStatus(state),
+    state,
+    body?.message ?? 'database error',
+    body?.details ?? null,
+    body?.hint ?? null,
+  );
+}
+
+/**
+ * A SQLSTATE anygrest does not special-case, rendered the way PostgREST does
+ * (`message (SQL.ResultError (SQL.ServerError _ m _ _))`): the engine's own
+ * `message`, `details` and `hint` verbatim, with the SQLSTATE as `code` and
+ * the status of `mapSQLtoHTTP` (`Error.hs:490-590`).
+ */
+function engineFailure(
+  state: string,
+  error: DriverError,
+  message: string,
+): AnygrestError {
+  // `22023` "role ... does not exist" is a bad credential, not a bad request.
+  const status =
+    state === '22023' && /^role\b/.test(message) && /does not exist$/.test(message)
+      ? 401
+      : sqlStateStatus(state);
+  // `detail` is `pg`'s field; Oracle's driver reports `details`.
+  return new AnygrestError(status, state, message, engineText(error.detail, error.details), engineText(error.hint));
+}
+
+/** A driver's `details`/`hint` as text (`detail` on `pg`, an object on Oracle). */
+function engineText(...values: unknown[]): string | null {
+  const text = firstText(...values);
+  if (text !== null) return text;
+  for (const value of values) {
+    if (value !== null && value !== undefined && typeof value === 'object') return JSON.stringify(value);
+  }
+  return null;
+}
+
+/**
+ * The engine's message without the statement knex renders in front of it
+ * (`select ... - invalid input syntax for type integer: "x"`; PostgreSQL also
+ * uses ` - ` inside a message, but no reason it starts with reads like SQL).
+ * PostgREST never echoes the statement.
+ */
+export function stripStatement(message: string): string {
+  const marker = message.indexOf(' - ');
+  if (marker === -1) return message;
+  if (/\b(?:select|insert|update|delete|with)\b/i.test(message.slice(0, marker))) {
+    return message.slice(marker + 3);
+  }
+  return message;
 }
 
 /** The first value that is a non-empty string; `null` otherwise. */
@@ -331,6 +400,10 @@ export function translateDbError(
     if (state === '21000' && /requires a WHERE clause/i.test(message)) {
       return new AnygrestError(400, state, 'violates cardinality constraint');
     }
+    // Every other SQLSTATE PostgREST does not special-case keeps the engine's
+    // own `message`/`details`/`hint` (`Error.hs:490-520`), minus the statement
+    // the driver put in front of it.
+    if (!sqlStateBody(state)) return engineFailure(state, err, stripStatement(message));
     return constraint(state);
   }
 

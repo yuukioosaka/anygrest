@@ -137,6 +137,30 @@ describe('unknown filter columns (F8 / F28)', () => {
   });
 });
 
+describe('the `is` filter (PostgREST trilean values)', () => {
+  it('accepts every literal case-insensitively over HTTP', async () => {
+    const expect = async (path: string, ids: number[]): Promise<void> => {
+      const { status, body } = await request(path);
+      assert.equal(status, 200, path);
+      assert.deepEqual((body as Array<{ id: number }>).map((row) => row.id), ids, path);
+    };
+    await expect('/posts?select=id&body=is.not_null&order=id.asc', [1, 3]);
+    await expect('/posts?select=id&body=is.NoT_NuLl&order=id.asc', [1, 3]);
+    await expect('/posts?select=id&body=is.NULL', [2]);
+    await expect('/posts?select=id&body=not.is.not_null', [2]);
+    await expect('/posts?select=id&published=is.TRUE&order=id.asc', [1, 3]);
+    await expect('/posts?select=id&published=is.FAlSe', [2]);
+    await expect('/posts?select=id&body=is.null', [2]);
+  });
+
+  it('rejects a value that is not null/not_null/true/false/unknown', async () => {
+    const { status, body } = await request('/posts?body=is.nil');
+    assert.equal(status, 400);
+    assert.equal(errorOf(body).code, 'PGRST100');
+    assert.match(errorOf(body).message, /failed to parse is filter/);
+  });
+});
+
 describe('literal type checking on SQLite (F6)', () => {
   it('rejects a literal that cannot be compared with an integer column', async () => {
     const { status, body } = await request('/users?id=lt.abc');
