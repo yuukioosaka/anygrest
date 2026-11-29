@@ -53,6 +53,9 @@ const anygrest: Anygrest = await createAnygrest(
     context: { schema: process.env.ANYGREST_SCHEMA ?? 'test', extraSearchPath: ['public'] },
     // `db-pre-request`; the suite sets it per spec (`test.load_safeupdate`).
     preRequest: process.env.ANYGREST_PRE_REQUEST,
+    // `url-use-legacy-target-names` (`Plan.hs:1094-1108`): `specLegacyTargetNames`
+    // runs the suite with it off.
+    urlUseLegacyTargetNames: process.env.PGRST_URL_USE_LEGACY_TARGET_NAMES !== 'false',
     maxRows: Number(process.env.MAX_ROWS ?? 1000),
   },
 );
