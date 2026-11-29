@@ -1,3 +1,4 @@
+import type { Knex as KnexInstance } from 'knex';
 import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex.js';
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
@@ -12,11 +13,13 @@ import type {
 } from '../query/ast.js';
 import { resolvePlaceholder } from '../query/parser.js';
 import { applyFilters, filterForEntity, filtersFromParams } from './filters.js';
-import { assertIdentifier, buildSelectList, splitAggregates } from './select.js';
+import { assertIdentifier, buildSelectList, shapeSelectOrder, splitAggregates } from './select.js';
 
 const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? resolvePlaceholder(filters) : null);
 
 type FilterQueryBuilder = Parameters<typeof applyFilters>[0];
+/** A compiled raw expression (one of which opens a transaction). */
+type RawSql = { toSQL(): unknown };
 
 export interface ReadOptions {
   /** Filters targeting this entity only (overrides the AST filters). */
@@ -234,7 +237,10 @@ async function readEntity(
 
   // Strip internal keys only after embeds consumed them. Embeds may add
   // properties to rows, but the returned objects are the same references.
-  shapeTopLevel(rows, select, hidden);
+  shapeTopLevel(result, select, hidden);
+  // A column kept under a private alias (it would have shadowed, or been
+  // shadowed by, another name) goes back to its request position.
+  result = result.map((row) => shapeSelectOrder(row, select));
 
   // The count describes the rows a `!inner` filter kept, and an emptied result
   // is itself the (single) inner relation's result.
@@ -282,7 +288,7 @@ function shapeTopLevel(
   const requested = new Set(
     select
       .filter((node): node is ColumnNode => node.kind === 'column')
-      .map((node) => node.alias || node.column),
+      .map((node) => node.alias || node.jsonPath?.key || node.column),
   );
   for (const row of rows) {
     for (const column of Object.keys(row)) {
@@ -374,12 +380,19 @@ async function embedRelation(
   // Child filters and orders are applied to the same builder the select list is
   // built from, so columns they reference (e.g. `comments.body=eq.x` or
   // `order=created_at`) stay available when shaping rows.
-  const childRequired = [
+  const childHidden = [
     ...childSelectKeys,
     ...requiredJoinKeys(schema, childTable, relation.children),
     ...requiredFilterKeys(childFilters, keys, relation.children),
     ...requiredOrderKeys(relation.orders, keys, relation.children),
   ];
+  // The window's partition key is the child's foreign key: it must be in this
+  // level's output (hidden again by `hidden`), and it is the only column added.
+  const childRequired = childHidden.includes(childKey) ? childHidden : [...childHidden, childKey];
+  // A per-parent window orders by the embed's own order; an unordered embed is
+  // paged in the child's key order so the result is deterministic.
+  const childOrders =
+    relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
   const childQuery = knex(childTable.name).select(
     buildSelectList(childTable, relation.children, knex, undefined, childRequired),
   );
@@ -398,15 +411,36 @@ async function embedRelation(
     joinBindings.push(childKey, leaf as string | number | boolean);
   }
   childQuery.whereRaw(`(${joinTerms.join(' or ')})`, joinBindings);
-  applyOrders(childQuery, relation.orders);
-  if (relation.limit !== undefined) {
-    childQuery.limit(resolveLimit(relation.limit, constraints.maxRows) ?? relation.limit);
-  }
-  if (relation.offset !== undefined) childQuery.offset(relation.offset);
 
-  const children = (await childQuery) as Record<string, unknown>[];
+  // `limit` / `offset` of an embed apply to each parent, not to the whole child
+  // set: a global `LIMIT` gives the first parent `n` children and the rest a
+  // truncated or empty list. The range becomes a `row_number()` window
+  // partitioned by the child's foreign key (supported by every engine anygrest
+  // targets, SQLite 3.25+ included).
+  // Knex quotes an identifier binding as one name and re-splits it on commas, so
+  // each `order by` term is an identifier (direction and nulls order are SQL).
+  const rank = knex.raw('row_number() over (partition by ?? order by ??) as ??', [
+    childKey,
+    windowTerms(knex, childOrders, childKey),
+    WINDOW_RANK,
+  ] as unknown as string[]);
+  const fetchLimit = resolveLimit(relation.limit, constraints.maxRows);
+  const offset = relation.offset ?? 0;
+  const wins = relation.limit !== undefined || relation.offset !== undefined;
+  // `comments.limit=0` selects no child (PostgREST returns empty arrays).
+  let children: Record<string, unknown>[] = [];
+  if (relation.limit !== 0) {
+    children = (await fetchChildren(
+      database,
+      childQuery,
+      rank,
+      wins ? { limit: fetchLimit, offset } : null,
+      childOrders,
+    )) as Record<string, unknown>[];
+  }
   foldKeys(children);
-  const hidden = new Set(childRequired);
+  const hidden = new Set(childHidden);
+  for (const child of children) delete child[WINDOW_RANK];
 
   // Resolve deeper embeds before stitching this level. Join keys that are not
   // part of the output are still present at this point.
@@ -419,9 +453,14 @@ async function embedRelation(
     );
   }
 
+  const nestedAliases = new Set(nested.map((node) => node.alias));
   const grouped = groupBy(children, childKey);
   const shaped = new Map<Record<string, unknown>, Record<string, unknown>>();
-  for (const child of children) shaped.set(child, shapeRow(child, relation, childKey, hidden));
+  for (const child of children) {
+    const copy = shapeSelectOrder(shapeRow(child, relation, childKey, hidden), relation.children);
+    for (const alias of nestedAliases) if (alias in child) copy[alias] = child[alias];
+    shaped.set(child, copy);
+  }
   for (const parent of parents) {
     const key = String(parent[parentKey]);
     const matches = grouped.get(key) ?? [];
@@ -556,7 +595,7 @@ function shapeRow(
   const requested = new Set<string>();
   for (const node of relation.children) {
     if (node.kind !== 'column' || node.column === '*') continue;
-    requested.add(node.alias || node.column);
+    requested.add(node.alias || node.jsonPath?.key || node.column);
   }
   const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
 
@@ -626,16 +665,104 @@ function isProjected(select: SelectNode[], name: string): boolean {
   );
 }
 
-function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[]): void {
-  // SQL Server refuses a column repeated in `order by`.
+/** Drops the accumulated `order by` of a builder (`clear` keeps its shape). */
+function clearOrders(qb: FilterQueryBuilder): void {
+  const builder = qb as unknown as { clear(value: string): unknown };
+  builder.clear('order');
+}
+
+/**
+ * Applies the request's order. `qualifier` names the sub-query an outer select
+ * reads from, so its `order by` is not ambiguous with the inner one.
+ */
+function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[], qualifier?: string): void {
+  // One term per column: SQL Server refuses a column repeated in `order by`, and
+  // a column that merely names the window's partition key adds nothing.
   const seen = new Set<string>();
   for (const order of orders) {
     if (order.foreignTable) continue;
-    const key = `${order.column}:${order.ascending}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    qb.orderBy(assertIdentifier(order.column), order.ascending ? 'asc' : 'desc');
+    if (seen.has(order.column)) continue;
+    seen.add(order.column);
+    const column = assertIdentifier(order.column);
+    qb.orderBy(qualifier ? `${qualifier}.${column}` : column, order.ascending ? 'asc' : 'desc');
   }
+}
+
+/** Bounds a window whose `limit` is only `db-max-rows` (or unset: no bound). */
+const MAX_ROW = Number.MAX_SAFE_INTEGER;
+/** Name of the hidden per-parent rank column an embed with a range projects. */
+const WINDOW_RANK = '__anygrest_rn';
+/** Aliases of the wrappers that apply the per-parent window (never returned). */
+const WINDOW_SOURCE = '__anygrest_window';
+const WINDOW_PAGE = '__anygrest_page';
+
+/**
+ * The window's `order by` terms: the embed's order, or the fallback column.
+ * Each term is a quoted column, its direction and the nulls order.
+ */
+function windowTerms(
+  knex: KnexInstance,
+  orders: OrderNode[],
+  fallback: string,
+): Array<string | RawSql> {
+  const terms: Array<string | RawSql> = [];
+  for (const order of orders) {
+    if (order.foreignTable) continue;
+    assertIdentifier(order.column);
+    // The direction / nulls order are fixed keywords, never request input.
+    const suffix = order.ascending ? 'asc' : 'desc';
+    const nulls = order.nulls ? ` nulls ${order.nulls}` : '';
+    terms.push(knex.raw(`?? ${suffix}${nulls}`, [order.column]));
+  }
+  return terms.length > 0 ? terms : [`${fallback} asc`];
+}
+
+interface EmbedWindow {
+  /** Rows kept per parent (`limit`, or `db-max-rows`); `undefined` is `ALL`. */
+  limit?: number;
+  /** Rows skipped per parent. */
+  offset: number;
+}
+
+/**
+ * Runs an embed's child query, either plainly (no `limit` / `offset`) or through
+ * the per-parent window: the child query is ranked by `row_number()` over the
+ * foreign key, and only the rows whose rank lies in `[offset, offset + limit]`
+ * are returned.
+ *
+ * The window is evaluated before the range, and the outer query only filters on
+ * the rank: a server that only has `TOP` (SQL Server) cannot nest a limited
+ * subquery, which this shape never does.
+ */
+async function fetchChildren(
+  database: DatabaseClient,
+  childQuery: FilterQueryBuilder,
+  rank: RawSql,
+  window: EmbedWindow | null,
+  orders: OrderNode[],
+): Promise<unknown[]> {
+  if (!window) {
+    applyOrders(childQuery, orders);
+    return childQuery as unknown as Promise<unknown[]>;
+  }
+  // The outer `order by` names the columns through the sub-query's alias: the
+  // inner `order by` of the same column would make a bare name ambiguous.
+  const from = (source: FilterQueryBuilder, alias: string): FilterQueryBuilder =>
+    database.knex.from(database.knex.raw('(?) as ??', [source, alias])).select('*');
+  const ranked = childQuery.select(rank);
+  // The inner order is the window's own `order by`; repeating it outside would
+  // be ambiguous over the window's `order by` column (PostgreSQL).
+  clearOrders(childQuery);
+  const bounded = from(ranked, WINDOW_SOURCE).where(
+    WINDOW_RANK,
+    '<=',
+    window.limit === undefined ? MAX_ROW : window.limit + window.offset,
+  );
+  applyOrders(bounded, orders, WINDOW_SOURCE);
+  if (window.offset === 0) return bounded as unknown as Promise<unknown[]>;
+  const paged = from(bounded, WINDOW_PAGE).where(WINDOW_RANK, '>', window.offset);
+  applyOrders(paged, orders, WINDOW_PAGE);
+  return paged as unknown as Promise<unknown[]>;
 }
 
 function resolveLimit(limit: number | undefined, maxRows: number | undefined): number | undefined {
