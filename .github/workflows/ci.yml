@@ -32,17 +32,17 @@ jobs:
 
       - run: npm ci
 
-      # `test/frameworks.test.ts` imports the package the way a consumer does,
-      # through `examples/*/node_modules/anygrest`, so both links must exist
-      # before the tests and `dist/` must be built first.
+      # `test/frameworks.test.ts` and the Next.js example import the package
+      # through `examples/*/node_modules/anygrest`, and both typecheck and the
+      # tests resolve it through `dist/`, so link it *and* build before either.
       - name: Link the package into the examples
         run: |
           mkdir -p examples/express/node_modules examples/nextjs/node_modules
           ln -sfn "$PWD" examples/express/node_modules/anygrest
           ln -sfn "$PWD" examples/nextjs/node_modules/anygrest
 
-      - run: npm run typecheck
       - run: npm run build
+      - run: npm run typecheck
       - run: npm test
 
   integration:

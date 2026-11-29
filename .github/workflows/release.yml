@@ -32,8 +32,8 @@ jobs:
             exit 1
           fi
 
-      - run: npm run typecheck
       - run: npm run build
+      - run: npm run typecheck
 
       # Publishes an artifact that only differs by `dist/`, so the unit suite is
       # worth re-running before it goes out. The integration and PostgREST spec
