@@ -250,16 +250,21 @@ function missingRelation(parent: TableMeta, name: string, schema?: Pick<SchemaCa
 }
 
 /**
- * The `PGRST200` hint of a missing embed (`Error.hs` `noRelBetweenHint`): the
- * child is matched against the parent's relations — never a relation the
- * request could have used — and, only when no relation of that name exists at
- * all, the parent is matched against the tables of the schema.
+ * The `PGRST200` hint of a missing embed (`Error.hs:324-337`
+ * `noRelBetweenHint`): the child is matched against the parent's relations, and
+ * only when the parent itself is not a relation of the schema is the parent
+ * matched against every relation name.
+ *
+ * Upstream returns `Nothing` — no hint at all — when nothing is close enough,
+ * so the fallback here is `null` rather than a list of relations: PostgREST
+ * sends no hint in that case, and the schema-qualified `Supported relations`
+ * list belongs to `AmbiguousRelBetween` (`Error.hs:283`), not to this error.
  */
 export function missingRelationHint(
   parent: TableMeta,
   name: string,
   schema?: Pick<SchemaCache, 'table'> & { readonly tables?: ReadonlyMap<string, TableMeta> },
-): string {
+): string | null {
   const related = [
     ...new Set(
       [...parent.forward, ...parent.reverse].map((rel) =>
@@ -267,67 +272,154 @@ export function missingRelationHint(
       ),
     ),
   ];
-  const child = closestName(related, name);
+  // `suggestChild` drops a candidate whose weight is exactly 1.0, i.e. the
+  // child already names a relation: the request then has a hint problem, not a
+  // typo, and upstream gives no suggestion (`Error.hs:336-337`).
+  const child = suggest(related, name, true);
   if (child !== undefined) return `Perhaps you meant '${child}' instead of '${name}'.`;
-  const tables = schema?.tables;
-  if (tables && !tables.has(parent.name)) {
-    const suggestion = closestName([...tables.keys()], parent.name);
+  // `findParent` is `Nothing` when the parent is a relation of the schema; the
+  // parent suggestion only runs otherwise (`Error.hs:327-334`).
+  if (schema?.table(parent.name) === undefined) {
+    const suggestion = suggest(
+      [...(schema?.tables?.values() ?? [])].map((table) => table.name),
+      parent.name,
+      false,
+    );
     if (suggestion !== undefined) return `Perhaps you meant '${suggestion}' instead of '${parent.name}'.`;
   }
-  return `Supported relations: ${related.join(', ') || 'none'}`;
+  return null;
 }
 
 /**
- * The name closest to `name` among `candidates`, when it is close enough to be
- * a plausible typo: at least half the characters match, in order (the
- * `Data.FuzzySet` similarity upstream is a ratio, so a name sharing nothing with
- * a candidate is not suggested). Like `Fuzzy.getOne`, the most similar name
- * wins; the edit distance and then the name break ties.
+ * `Fuzzy.getOne` (`Data.FuzzySet` 0.2.4) over `candidates`: the single closest
+ * name, or `undefined` when none reaches the minimum score.
+ *
+ * `exactIsExcluded` reproduces `suggestChild`, which discards a match whose
+ * weight is exactly 1.0 (`Error.hs:337`); `suggestParent` keeps it.
  */
-function closestName(candidates: readonly string[], name: string): string | undefined {
-  let best: string | undefined;
-  let bestScore: [number, number, number, string] | undefined;
-  for (const candidate of candidates) {
-    const similarityScore = similarity(name, candidate);
-    if (similarityScore < 0.5) continue;
-    const score: [number, number, number, string] = [
-      -similarityScore,
-      levenshtein(name, candidate),
-      candidate.length,
-      candidate,
-    ];
-    if (
-      bestScore === undefined ||
-      score[0] < bestScore[0] ||
-      (score[0] === bestScore[0] &&
-        (score[1] < bestScore[1] ||
-          (score[1] === bestScore[1] &&
-            (score[2] < bestScore[2] || (score[2] === bestScore[2] && score[3] < bestScore[3])))))
-    ) {
-      best = candidate;
-      bestScore = score;
-    }
-  }
-  return best;
+function suggest(candidates: readonly string[], name: string, exactIsExcluded: boolean): string | undefined {
+  // `suggestChild` takes the head of `Fuzzy.get` after dropping the exact
+  // matches, so an exact name wins the whole set and leaves the rest out.
+  const matches = fuzzyGet(candidates, name).filter((match) => !(exactIsExcluded && match.score === 1));
+  return matches[0]?.name;
 }
 
-/** The share of `left` that matches `right` in order (`difflib`-style ratio). */
-function similarity(left: string, right: string): number {
-  if (left === right) return 1;
-  if (left.length === 0 || right.length === 0) return 0;
-  // Longest common subsequence length.
-  let previous = new Array<number>(right.length + 1).fill(0);
-  for (let row = 1; row <= left.length; row++) {
-    const current = new Array<number>(right.length + 1).fill(0);
-    for (let column = 1; column <= right.length; column++) {
-      current[column] =
-        left[row - 1] === right[column - 1]
-          ? previous[column - 1]! + 1
-          : Math.max(previous[column]!, current[column - 1]!);
-    }
-    previous = current;
+/** `getOne = getOneWithMinScore 0.33` (`Data.FuzzySet` 0.2.4). */
+const FUZZY_MIN_SCORE = 0.33;
+
+/**
+ * `Data.FuzzySet.defaultSet = emptySet 2 3 True`: bigrams and trigrams, with the
+ * Levenshtein-distance rescoring enabled.
+ */
+const GRAM_SIZE_LOWER = 2;
+const GRAM_SIZE_UPPER = 3;
+
+/**
+ * `getMatches` keeps only the first 50 cosine-similarity candidates before it
+ * rescores them (`Data.FuzzySet.Internal`).
+ */
+const MAX_CANDIDATES = 50;
+
+/**
+ * `Fuzzy.get` (`Data.FuzzySet` 0.2.4) over the whole set: the candidates that
+ * score at least the minimum, closest first.
+ *
+ * The score is decided per gram size for the entire set, which matters: the
+ * `exactSet` lookup short-circuits `getWithMinScore` to the one exact entry,
+ * and `getWithMinScore` keeps the first gram size that yields any match, so a
+ * candidate that only matches at a finer gram size is never scored.
+ */
+function fuzzyGet(candidates: readonly string[], name: string): Array<{ name: string; score: number }> {
+  // `key = Text.toLower value` (`Data.FuzzySet`): the search string is
+  // lower-cased before it reaches the set, and `exactSet` answers at once.
+  const query = name.toLowerCase();
+  const exact = candidates.filter((candidate) => candidate.toLowerCase() === query);
+  if (exact.length > 0) return exact.map((candidate) => ({ name: candidate, score: 1 }));
+  // `sizes = reverse (enumFromTo lower upper)`: trigrams are tried first, and
+  // `getWithMinScore` `find`s the first gram size that yields any match.
+  for (let size = GRAM_SIZE_UPPER; size >= GRAM_SIZE_LOWER; size--) {
+    const scored = cosineScores(query, candidates, size);
+    if (scored.length === 0) continue;
+    // With Levenshtein enabled, `getMatches` takes the top 50 by cosine
+    // similarity, rescores them with `distance` (`Util.distance`) against the
+    // stored `normalizedEntry`, and `getMatches` filters `score >= minScore`.
+    scored.sort((left, right) => right.score - left.score);
+    return scored
+      .slice(0, MAX_CANDIDATES)
+      .map((entry) => ({ name: entry.name, score: normalizedLevenshtein(query, entry.name.toLowerCase()) }))
+      .filter((entry) => entry.score >= FUZZY_MIN_SCORE)
+      .sort((left, right) => right.score - left.score);
   }
-  return (2 * previous[right.length]!) / (left.length + right.length);
+  return [];
+}
+
+/**
+ * The cosine similarity of the `size`-gram vectors of the query and each
+ * candidate (`Data.FuzzySet.Internal.matches` and `fun`), for the candidates
+ * that share at least one gram.
+ */
+function cosineScores(
+  query: string,
+  candidates: readonly string[],
+  size: number,
+): Array<{ name: string; score: number }> {
+  const queryVector = gramVector(query, size);
+  const queryMagnitude = Math.sqrt([...queryVector.values()].reduce((sum, count) => sum + count * count, 0));
+  if (queryMagnitude === 0) return [];
+  const scored: Array<{ name: string; score: number }> = [];
+  for (const candidate of candidates) {
+    const entryVector = gramVector(candidate, size);
+    const entryMagnitude = Math.sqrt([...entryVector.values()].reduce((sum, count) => sum + count * count, 0));
+    if (entryMagnitude === 0) continue;
+    let dot = 0;
+    for (const [gram, count] of queryVector) dot += (entryVector.get(gram) ?? 0) * count;
+    if (dot === 0) continue;
+    scored.push({ name: candidate, score: dot / (queryMagnitude * entryMagnitude) });
+  }
+  return scored;
+}
+
+/**
+ * `Data.FuzzySet.Internal.gramVector`: the number of times each `size`-gram
+ * occurs in the normalised name once it is enclosed in hyphens.
+ */
+function gramVector(value: string, size: number): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const gram of grams(value, size)) counts.set(gram, (counts.get(gram) ?? 0) + 1);
+  return counts;
+}
+
+/**
+ * `Data.FuzzySet.Internal.grams`: `size`-long substrings of the normalised name
+ * enclosed in hyphens, from offset 0 to `length - size`.
+ */
+function grams(value: string, size: number): string[] {
+  const enclosed = `-${fuzzyNormalized(value)}-`;
+  const found: string[] = [];
+  for (let offset = 0; offset <= enclosed.length - size; offset++) {
+    found.push(enclosed.slice(offset, offset + size));
+  }
+  return found;
+}
+
+/**
+ * `Data.FuzzySet.Util.normalized`: lower-case, keeping alphanumerics, spaces and
+ * commas.
+ */
+function fuzzyNormalized(value: string): string {
+  return [...value.toLowerCase()].filter((char) => /[\p{Alphabetic}\p{Nd} ]|,/u.test(char)).join('');
+}
+
+/**
+ * `Data.FuzzySet.Util.distance` = `Data.Text.Metrics.levenshteinNorm`: `1` for
+ * identical names, otherwise `1 - distance / max(length a, length b)`
+ * (`Data.Text.Metrics` `norm`).
+ */
+function normalizedLevenshtein(left: string, right: string): number {
+  const distance = levenshtein(left, right);
+  if (distance === 0) return 1;
+  const longest = Math.max(left.length, right.length);
+  return 1 - distance / longest;
 }
 
 /** Insertions, deletions and substitutions between two names. */
