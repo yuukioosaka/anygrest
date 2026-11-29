@@ -233,9 +233,12 @@ export async function createAnygrest(
   // Hono's `c.json` sends a bare `application/json`; every JSON body here is the
   // PostgREST one, with the charset and an explicit byte length.
   //
-  // A path no route matched is not one of PostgREST's resources — the root,
-  // `/<table>`, or `/rpc/<name>` — and `getResource` answers `PGRST125`
-  // (ApiRequest.hs:177-186; `Error.hs:124,171,198`).
+  // The root, `/<table>` and `/rpc/<name>` all have routes, so a request that
+  // reaches this handler has a path `getResource` cannot serve. The root is one
+  // of PostgREST's resources (`ApiRequest.hs:177-184`), but anygrest's router
+  // matches it itself, so what lands here is a depth-2-or-greater path — the
+  // `_ -> Left InvalidResourcePath` case — and it answers `PGRST125`
+  // (`Error.hs:124,171,198`).
   app.notFound((c) =>
     jsonResponse(
       { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
@@ -390,10 +393,7 @@ function quoteRoutine(dialect: Dialect, name: string): string {
 }
 
 async function loadSchema(database: DatabaseClient, options: AnygrestOptions): Promise<SchemaCache> {
-  const schema = await introspectSchema(database.knex, database.dialect, {
-    schema: options.context?.schema,
-    ...(options.context?.extraSearchPath ? { extraSearchPath: options.context.extraSearchPath } : {}),
-  });
+  const schema = await introspectSchema(database.knex, database.dialect, { schema: options.context?.schema });
   if (!options.tables) return schema;
 
   const predicate =

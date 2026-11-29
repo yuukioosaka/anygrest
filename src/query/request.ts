@@ -161,18 +161,17 @@ export function parseReadQuery(
   // still a control: `parseEmbeddings` plans it, and reading it as a filter
   // here would fail parsing before the embed could refuse it (`PGRST108`).
   const plannedControls = new Set(controlKeys(search, table, schema));
-  // An embedded `order` is a control (`parseEmbeddings`), never a filter of the
-  // embed or of the routed table: `pRequestOrder`'s value is planned as an order
-  // list only (QueryParams.hs:169,273-278), so its terms' columns are never
-  // read as filter keys.
-  const orderControls = sqlOrderControls(search);
-  const orderControlKeys = new Set(orderControls.flatMap((control) => [...control.keys]));
+  // An embedded `order` is a control (`parseEmbeddings`): `pRequestOrder`'s
+  // value is planned as an order list only (QueryParams.hs:169,273-278), so
+  // `comments.order` is not a filter key. The column names inside the list are
+  // filters of that embed like any other key, so they are validated there.
+  const orderKeys = new Set(sqlOrderControls(search));
   const query = parseQuery(search, {
     ...options,
     ...(aliases.size > 0 ? { isControlName: (name: string) => aliases.has(name) } : {}),
-    ...(plannedControls.size > 0 || orderControlKeys.size > 0
+    ...(plannedControls.size > 0 || orderKeys.size > 0
       ? {
-          isControlKey: (key: string) => plannedControls.has(key) || orderControlKeys.has(key),
+          isControlKey: (key: string) => plannedControls.has(key) || orderKeys.has(key),
         }
       : {}),
   });
@@ -201,39 +200,23 @@ export function parseReadQuery(
   // PostgREST plans every filter (root and embedded) before building SQL, so an
   // unknown column or a duplicated key is refused there too. Root filters were
   // already planned by `parseQuery`; only the controls are checked here.
-  validateFilterRequest(ast, search, schema, orderControls.map((control) => control.table));
+  validateFilterRequest(ast, search, schema);
   return ast;
 }
 
 /**
- * The `<embed>.order` controls of a request, with the parameter keys their
- * terms would otherwise look like (`comments.order` names the column `order` of
- * `comments`; `comments.name` is a filter of that embed). A term may only skip
- * the filter planner while the control names an embedded resource, which is the
- * condition that raises `PGRST108` (`sql/read.ts`) when it does not.
+ * The `<embed>.order` control keys of a request (`comments.order`,
+ * `the_tasks.order`), the only keys whose value is an order list. The terms
+ * inside the list are not keys; a `comments.name.eq.x` term reaches the
+ * planner like any other parameter.
  */
-function sqlOrderControls(search: URLSearchParams): Array<{ table: string; keys: Set<string> }> {
-  const controls = new Map<string, Set<string>>();
-  for (const [key, value] of search.entries()) {
+function sqlOrderControls(search: URLSearchParams): string[] {
+  const keys: string[] = [];
+  for (const key of search.keys()) {
     const dot = key.lastIndexOf('.');
-    if (dot === -1 || key.slice(dot + 1) !== 'order' || key.slice(0, dot).includes('.')) continue;
-    let orders: ReturnType<typeof parseOrder>;
-    try {
-      orders = parseOrder(value);
-    } catch {
-      continue;
-    }
-    const table = key.slice(0, dot);
-    const keys = controls.get(table) ?? new Set<string>();
-    for (const order of orders) {
-      // The name as written: `the_tasks.order=tasks.name.desc` reads the
-      // column of `tasks`, not of the alias.
-      const name = order.foreignTable ?? order.column;
-      if (name !== '') keys.add(`${table}.${name}`);
-    }
-    controls.set(table, keys);
+    if (dot !== -1 && key.slice(dot + 1) === 'order' && !key.slice(0, dot).includes('.')) keys.push(key);
   }
-  return [...controls].map(([table, keys]) => ({ table, keys }));
+  return keys;
 }
 
 /**
@@ -299,13 +282,8 @@ function validateFilterRequest(
   query: QueryAST,
   search: URLSearchParams,
   schema?: Pick<SchemaCache, 'table'>,
-  orderControls: readonly string[] = [],
 ): void {
   if (!schema) return;
-  // An `<embed>.order` control names an embedded resource, or the request is
-  // refused with `PGRST108` when the read is planned (`sql/read.ts`); its terms
-  // are orders, not filters, so they are not planned as columns here.
-  if (orderControls.some((name) => findRelation(query.select, name) !== undefined)) return;
   const dialect = (schema as { dialect?: string }).dialect ?? 'postgres';
   const isRelation = relationMatcher(query.table, schema);
   const entityFilters: Array<{ table: string; filters: FilterNode | null }> = [
@@ -357,6 +335,15 @@ function validateFilterRequest(
   for (const control of query.embeddings ?? []) {
     const filters = parseEmbeddedFilters(control);
     if (filters) entityFilters.push({ table: control.table, filters });
+    // `comments.order=name.desc` names a column of `comments` that must exist
+    // even though its parameter is planned as an order list (QueryParams.hs:169,
+    // 273-278); `pRequestOrder` reads the same field grammar as a filter key.
+    // An alias (`a:tasks`) has no columns to check: the planner resolves the
+    // embed's name first and the request fails there if it does not.
+    const ordered = aliasNames.has(control.requestedName ?? control.table)
+      ? null
+      : embedOrderFilters(control);
+    if (ordered) entityFilters.push({ table: control.requestedName ?? control.table, filters: ordered });
   }
   for (const [table, filters] of query.ambientFilters ?? []) {
     entityFilters.push({ table, filters });
@@ -371,6 +358,23 @@ function validateFilterRequest(
 /** The relation a `<embed>.not.or` control names: `comments.not` -> `comments`. */
 function logicHead(head: string): string {
   return head.endsWith('.not') ? head.slice(0, head.length - '.not'.length) : head;
+}
+
+/**
+ * The columns an embedded `order` control names, planned as conditions so an
+ * unknown one is refused rather than read as a filter or dropped. Only the
+ * columns are kept; a direction or nulls part is not a key of its own.
+ */
+function embedOrderFilters(control: { order?: string }): FilterNode | null {
+  const params = new URLSearchParams();
+  for (const term of (control.order ?? '').split(',')) {
+    const trimmed = term.trim();
+    if (trimmed === '') continue;
+    // `comments.order=name.desc`: the column is the first field of the term.
+    params.append(trimmed.split('.')[0] ?? '', 'eq.');
+  }
+  if ([...params.keys()].length === 0) return null;
+  return parseFilters(params);
 }
 
 /** Whether a parameter was already planned with an embedded table. */
