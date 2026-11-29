@@ -1113,7 +1113,14 @@ function pgKind(relkind: unknown): RelationKind {
  * position, not only the first one. The arrays are expanded with ordinality so
  * that the position (`k.ord`) pairs `conkey` with `confkey` and the attribute
  * lookups match exactly one row each (`allM2OandO2ORels` of `SchemaCache.hs`
- * pairs them the same way).
+ * pairs them the same way). The rows are ordered by that position rather than
+ * by `sa.attnum`, which is where the column happens to sit in the table: on
+ * `test.b` (`c2, c1`) a key declared `(c1, c2)` has `attnum` 2 before 1, and
+ * sorting by it would pair every column with the wrong partner.
+ *
+ * The order becomes observable only once an embed joins on every pair; today
+ * `read.ts` joins on `sourceColumn`/`targetColumn` alone, so a composite key
+ * still matches on its first pair (see `s12-handoff.md`).
  *
  * Like PostgREST (`allM2OandO2ORels`, `traint.conparentid = 0`): a constraint
  * cloned onto a partition is not a relationship of its own. The clone lives on
@@ -1139,7 +1146,7 @@ const PG_FK_SQL = `
   JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.scol
   JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = con.confkey[k.ord]
   WHERE con.contype = 'f' AND con.conparentid = 0 AND n.nspname = ${PG_SCOPE}
-  ORDER BY con.conname, sa.attnum
+  ORDER BY con.conname, k.ord
 `;
 
 /*
