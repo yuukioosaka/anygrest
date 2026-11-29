@@ -132,8 +132,20 @@ const DDL = `
     '\\x0123ab', '{"a":[1,true]}', '{1,2}'
   ), (2, 2, 1.0, 1, 'two', null, null, null, null, null, null, null);
   create function ${SCHEMA}.scalar_big() returns bigint language sql immutable as $$ select 9007199254740993::bigint $$;
+  create table ${SCHEMA}.numbers (
+    id bigint primary key,
+    amount numeric
+  );
+  insert into ${SCHEMA}.numbers values (4000000000000001, 1000.31);
+  create table ${SCHEMA}.links (
+    id bigint primary key,
+    number_id bigint references ${SCHEMA}.numbers(id),
+    label text
+  );
+  insert into ${SCHEMA}.links values (1, 4000000000000001, 'the one');
   grant usage on schema ${SCHEMA} to postgrest_test_anonymous;
   grant select, insert, update, delete on ${SCHEMA}.scalars to postgrest_test_anonymous;
+  grant select on ${SCHEMA}.numbers, ${SCHEMA}.links to postgrest_test_anonymous;
   grant execute on function ${SCHEMA}.scalar_big() to postgrest_test_anonymous;
 `;
 
@@ -214,6 +226,15 @@ if (!SERVER_URL) {
       const { body, text } = await request('/scalars?select=img,doc,tags,label&id=eq.1');
       assert.deepEqual(body, [{ img: '\\x0123ab', doc: { a: [1, true] }, tags: [1, 2], label: 'one' }]);
       assert.ok(text.includes('"img":"\\\\x0123ab"'), text);
+    });
+
+    it('serializes a `(*)` embed with the child table\'s types', async () => {
+      // PostgREST expands the embed's `*` into the child's columns and renders
+      // them through `json_agg` like a top-level row (`Plan.hs` `expandStars`),
+      // so `id` is the JSON number, not the driver's text. The value is beyond
+      // 2^53 so a lost conversion would show as a rounded number.
+      const { body } = await request('/links?select=id,number:numbers(*)');
+      assert.deepEqual(body, [{ id: 1, number: { id: 4000000000000001, amount: 1000.31 } }]);
     });
 
     it('applies the same conversion to a write representation and an RPC result', async () => {

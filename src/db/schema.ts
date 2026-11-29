@@ -172,7 +172,7 @@ export class SchemaCache {
    * (`Plan.hs` `withOutputFormat`, `SqlFragment.hs` `pgFmtTableCoerce`).
    */
   outputFormatter(column: Pick<ColumnMeta, 'dataType'>): string | null {
-    return this.representation(column, 'json')?.castFunction ?? null;
+    return this.representation(column, 'json')?.castProcedure ?? null;
   }
 
   /**
@@ -185,7 +185,7 @@ export class SchemaCache {
    * `label_color=in.(000100,01E240)` work on the domain's text form.
    */
   textParser(column: Pick<ColumnMeta, 'dataType'>): string | null {
-    return this.representation(column, 'text', true)?.castFunction ?? null;
+    return this.representation(column, 'text', true)?.castProcedure ?? null;
   }
 
   /**
@@ -197,7 +197,7 @@ export class SchemaCache {
    * the response shows.
    */
   jsonParser(column: Pick<ColumnMeta, 'dataType'>): string | null {
-    return this.representation(column, 'json', true)?.castFunction ?? null;
+    return this.representation(column, 'json', true)?.castProcedure ?? null;
   }
 
   private representation(
@@ -763,8 +763,14 @@ interface RawRelation {
 export interface DataRepresentation {
   sourceType: string;
   targetType: string;
-  /** The function, schema-qualified (`public.isodate_to_json`). */
+  /**
+   * The function as `regprocedure` spells it: schema-qualified, with its
+   * argument type — `public.isodate(json)`. The argument is what resolves an
+   * overloaded function: the same `"json"` implements every domain's formatter.
+   */
   castFunction: string;
+  /** The function's name, schema-qualified (`public.isodate`). */
+  castProcedure: string;
 }
 interface RawSchema {
   columns: Map<string, ColumnMeta[]>;
@@ -970,7 +976,7 @@ const PG_FK_SQL = `
 const PG_DATA_REPRESENTATIONS_SQL = `
   SELECT c.castsource::regtype::text AS "sourceType",
          c.casttarget::regtype::text AS "targetType",
-         c.castfunc::regproc::text AS "castFunction"
+         c.castfunc::regprocedure::text AS "castFunction"
   FROM pg_catalog.pg_cast c
   JOIN pg_catalog.pg_type src_t ON c.castsource = src_t.oid
   JOIN pg_catalog.pg_type dst_t ON c.casttarget = dst_t.oid
@@ -981,6 +987,7 @@ const PG_DATA_REPRESENTATIONS_SQL = `
       (src_t.typtype = 'd' AND c.casttarget IN ('json'::regtype, 'text'::regtype))
       OR (dst_t.typtype = 'd' AND c.castsource IN ('json'::regtype, 'text'::regtype))
     )
+  ORDER BY 1, 2, 3
 `;
 async function readPostgresSchema(
   db: Knex,
@@ -1014,10 +1021,14 @@ async function readPostgresSchema(
   // `json` formatter contributes two.
   const representations = new Map<string, DataRepresentation>();
   for (const row of await queryRows<Record<string, unknown>>(db, PG_DATA_REPRESENTATIONS_SQL)) {
+    // `regprocedure` renders `schema.name(argtype)`; the call site needs the
+    // bare, schema-qualified name.
+    const castFunction = String(row.castFunction);
     const representation = {
       sourceType: String(row.sourceType),
       targetType: String(row.targetType),
-      castFunction: String(row.castFunction),
+      castFunction,
+      castProcedure: castFunction.replace(/\(.*\)$/, ''),
     };
     representations.set(`${representation.sourceType} ${representation.targetType}`.toLowerCase(), representation);
   }
