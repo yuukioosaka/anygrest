@@ -73,7 +73,7 @@ describe('dialect compilation', () => {
   it('refuses a dictionary that is not a bare identifier', () => {
     // The grammar only reads `[\w$]+` inside the parentheses; a quote, a
     // parenthesis or a space cannot become SQL text.
-    for (const dictionary of ['bad%27%3B%20drop', 'a%2Cb', 'a%20b', 'a)', 'a%0A']) {
+    for (const dictionary of ['bad%27%3B%20drop', 'a%2Cb', 'a%20b', 'a)', 'a)(b', 'a%0A']) {
       assert.throws(() => build('postgres', `title=fts(${dictionary}).x`), /failed to parse filter/);
     }
   });
