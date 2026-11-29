@@ -1518,12 +1518,15 @@ export function legacyTargetNames(
 }
 
 /**
- * The `Warning` header value for legacy target names (`Response.hs`
- * `readPlanWarning`): `299 PostgRESTvX.Y "…Update \`tasks\` to \`the_tasks\`…"`.
+ * The `Warning` header value for legacy target names (`App.hs:288-296`
+ * `warningHeaders`, `Plan.hs:187-189` `readPlanWarning`):
+ * `299 PostgRESTvX.Y "…Update \`tasks\` to \`the_tasks\`…"`. `agent` is the
+ * already-derived `PostgRESTvX.Y` (`Version.hs` `prettyVersion`, see `app.ts`
+ * `warningAgent`).
  */
 export function legacyTargetNameWarning(
   names: Array<{ written: string; alias: string }>,
-  version: string,
+  agent: string,
 ): string | undefined {
   if (names.length === 0) return undefined;
   const message = names
@@ -1534,7 +1537,7 @@ export function legacyTargetNameWarning(
         `Update \`${written}\` to \`${alias}\` in query string filters, orders or limits.`,
     )
     .join(' ');
-  return `299 PostgRESTv${version} "${message}"`;
+  return `299 ${agent} "${message}"`;
 }
 
 /** `PGRST108`: the request named an embedded resource it does not embed. */
