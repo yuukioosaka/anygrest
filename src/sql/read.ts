@@ -12,7 +12,7 @@ import type {
   SelectNode,
 } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { applyFilters, filterForEntity, filtersFromParams } from './filters.js';
+import { applyFilters, columnTypes, filterForEntity, filtersFromParams } from './filters.js';
 import { rowSerializer } from './serialize.js';
 import { assertIdentifier, buildSelectList, shapeSelectOrder, splitAggregates } from './select.js';
 
@@ -280,7 +280,7 @@ async function readEntity(
   ];
   const hidden = new Set(required);
   const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required));
-  applyFilters(qb, filters, { dialect: database.dialect, knex });
+  applyFilters(qb, filters, { dialect: database.dialect, knex, columns: columnTypes(table.columns) });
   applyOrders(qb, options.orders);
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
@@ -482,6 +482,7 @@ async function embedRelation(
   applyFilters(childQuery, childFilters, {
     dialect: database.dialect,
     knex,
+    columns: columnTypes(childTable.columns),
   });
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
@@ -591,7 +592,7 @@ async function embedCounts(
     .select(knex.raw('count(*) as ??', ['anygrest_count']))
     .select(key)
     .groupBy(knex.raw('??', [key]));
-  applyFilters(countQuery, filters, { dialect: database.dialect, knex });
+  applyFilters(countQuery, filters, { dialect: database.dialect, knex, columns: columnTypes(childTable.columns) });
   const rows = (await countQuery) as Record<string, unknown>[];
   foldKeys(rows);
 
@@ -611,7 +612,7 @@ async function embedCounts(
     const nestedQuery = knex(childTable.name).select(
       buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true),
     );
-    applyFilters(nestedQuery, filters, { dialect: database.dialect, knex });
+    applyFilters(nestedQuery, filters, { dialect: database.dialect, knex, columns: columnTypes(childTable.columns) });
     const nestedRows = (await nestedQuery) as Record<string, unknown>[];
     foldKeys(nestedRows);
     for (const [value, list] of groupBy(nestedRows, childKey)) groupedChildren.set(value, list);

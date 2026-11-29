@@ -389,14 +389,203 @@ describe('JSON bodies carry the charset and a byte Content-Length (H9)', () => {
 });
 
 describe('errors carry the protocol headers (H16)', () => {
-  it('sends CORS, Vary and Content-Profile on 404 and 4xx errors (H16)', async () => {
+  it('sends CORS and Vary on 404 and 4xx errors (H16)', async () => {
     for (const [path, status] of [['/nope', 404], ['/posts?select=missing', 400]] as const) {
       const response = await request(path, { headers: ORIGIN });
       assert.equal(response.status, status, path);
       assert.equal(response.headers.get('access-control-allow-origin'), '*', path);
       assert.equal(response.headers.get('vary'), 'Accept, Prefer, Range', path);
-      assert.equal(response.headers.get('content-profile'), 'public', path);
       await response.text();
     }
+  });
+
+  it('sends Content-Profile on an error once the request negotiated a profile (H-3)', async () => {
+    const response = await request('/posts?select=missing', {
+      headers: { ...ORIGIN, 'accept-profile': 'public' },
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.headers.get('content-profile'), 'public');
+    await response.text();
+  });
+});
+
+describe('Content-Profile (H-3)', () => {
+  it('omits Content-Profile when only a single schema is exposed', async () => {
+    // PostgREST sends the header only when the schema was negotiated by a
+    // profile header, or when several schemas make the default one a
+    // negotiation (`ApiRequest.hs:210-227`, `Response.hs:263-268`).
+    for (const init of [{}, { headers: ORIGIN }]) {
+      const response = await request('/posts?select=id', init);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('content-profile'), null);
+      await response.text();
+    }
+  });
+
+  it('sends Content-Profile when the request names the exposed schema', async () => {
+    const response = await request('/posts?select=id', { headers: { 'accept-profile': 'public' } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-profile'), 'public');
+    await response.text();
+  });
+
+  it('sends Content-Profile on a write that names it', async () => {
+    const response = await request('/posts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'content-profile': 'public', prefer: 'return=minimal' },
+      body: JSON.stringify({ user_id: 1, title: 'profile', published: 0 }),
+    });
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get('content-profile'), 'public');
+    await response.text();
+  });
+});
+
+describe('Content-Location (H-2)', () => {
+  it('sets Content-Location with alphabetized params', async () => {
+    // PostgREST QuerySpec.hs "Sets Content-Location with alphabetized params".
+    const response = await request('/posts?title=eq.x&id=neq.1&select=id', { headers: { prefer: 'count=exact' } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-location'), '/posts?id=neq.1&select=id&title=eq.x');
+    await response.text();
+  });
+
+  it('omits the question mark when there are no params', async () => {
+    // PostgREST QuerySpec.hs "Omits question mark when there are no params".
+    const response = await request('/posts');
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-location'), '/posts');
+    await response.text();
+  });
+
+  it('does not add Content-Location to a mutation', async () => {
+    // A write answers `Location` / `Content-Range` instead (`Response.hs:97-111`).
+    const response = await request('/posts?id=eq.1', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ published: 0 }),
+    });
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get('content-location'), null);
+    await response.text();
+  });
+});
+
+describe('Accept negotiation and CSV (H-1)', () => {
+  it('rejects an Accept no handler produces, listing the entries as sent', async () => {
+    // PostgREST QuerySpec.hs "fails on bad accept type"; the accepted types are
+    // the request's own entries, in order (`Error.hs:104,184`).
+    const response = await request('/posts', { headers: { accept: 'text/unknowntype' } });
+    assert.equal(response.status, 406);
+    assert.deepEqual(await body(response), {
+      message: 'None of these media types are available: text/unknowntype',
+      code: 'PGRST107',
+      details: null,
+      hint: null,
+    });
+  });
+
+  it('serves JSON for */* and for an unknown type followed by */*', async () => {
+    // PostgREST QuerySpec.hs "accepts */*" and "prefers an available type".
+    for (const accept of ['*/*', 'text/unknowntype, */*']) {
+      const response = await request('/posts?select=id', { headers: { accept } });
+      assert.equal(response.status, 200, accept);
+      assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+      assert.ok(Array.isArray(await response.json()));
+    }
+  });
+
+  it('serves CSV in client order when it is asked for first', async () => {
+    // PostgREST QuerySpec.hs "accepts text/csv before */*".
+    const response = await request('/posts?select=id&id=eq.1', { headers: { accept: 'text/csv, */*' } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/csv; charset=utf-8');
+    assert.equal(await response.text(), 'id\n1');
+  });
+
+  it('serves CSV after an unknown type and with a version parameter', async () => {
+    // PostgREST QuerySpec.hs "accepts a known type after an unknown one" and
+    // "serves CSV with a media type parameter".
+    for (const accept of ['text/unknowntype, text/csv', 'text/csv; version=1']) {
+      const response = await request('/posts?select=id&id=eq.1', { headers: { accept } });
+      assert.equal(response.status, 200, accept);
+      assert.equal(response.headers.get('content-type'), 'text/csv; charset=utf-8');
+      assert.equal(await response.text(), 'id\n1');
+    }
+  });
+
+  it('writes the header line from the first row and quotes like COPY ... CSV', async () => {
+    // `asCsvF` (`Query/SqlFragment.hs:208-222`) keeps the header and strips the
+    // braces of each row's JSON; PostgreSQL's CSV quoting stays.
+    const response = await request('/posts?select=title,published&id=eq.1', { headers: { accept: 'text/csv' } });
+    assert.equal(response.status, 200);
+    const [header, first] = (await response.text()).split('\n');
+    assert.equal(header, 'title,published');
+    assert.match(first ?? '', /,/);
+  });
+
+  it('answers 406 for CSV on a routine, which only produces JSON', async () => {
+    const response = await request('/rpc/none', { headers: { accept: 'text/csv' } });
+    assert.equal(response.status, 406);
+    assert.equal((await body(response)).code, 'PGRST107');
+  });
+});
+
+describe('nulls=stripped (H-1)', () => {
+  // PostgREST NullsStripSpec.hs: the `nulls=stripped` parameter of both PGRST
+  // vendor types is a media type of its own, with its own Content-Type.
+  it('strips nulls from an array document and says so in Content-Type', async () => {
+    const response = await request('/users?select=id,name&id=gte.3&order=id.asc', {
+      headers: { accept: 'application/vnd.pgrst.array+json;nulls=stripped' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(
+      response.headers.get('content-type'),
+      'application/vnd.pgrst.array+json;nulls=stripped; charset=utf-8',
+    );
+    const rows = (await response.json()) as Array<Record<string, unknown>>;
+    assert.ok(rows.length > 0);
+    for (const row of rows) {
+      for (const value of Object.values(row)) assert.notEqual(value, null);
+    }
+  });
+
+  it('strips nulls from a single object', async () => {
+    const response = await request('/users?select=id,name,bio&id=eq.2', {
+      headers: { accept: 'application/vnd.pgrst.object+json;nulls=stripped' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(
+      response.headers.get('content-type'),
+      'application/vnd.pgrst.object+json;nulls=stripped; charset=utf-8',
+    );
+    assert.deepEqual(await body(response), { id: 2, name: 'Alan Turing' });
+  });
+
+  it('keeps nulls without the parameter', async () => {
+    const response = await request('/users?select=id,bio&id=eq.2', {
+      headers: { accept: 'application/vnd.pgrst.array+json' },
+    });
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.deepEqual(await response.json(), [{ id: 2, bio: null }]);
+  });
+
+  it('strips nulls from the row a write returns', async () => {
+    const response = await request('/users?select=id,bio', {
+      method: 'POST',
+      headers: {
+        accept: 'application/vnd.pgrst.object+json;nulls=stripped',
+        prefer: 'return=representation',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ name: 'Stripped Writer', email: 'stripped@example.com', bio: null }),
+    });
+    assert.equal(response.status, 201);
+    assert.equal(
+      response.headers.get('content-type'),
+      'application/vnd.pgrst.object+json;nulls=stripped; charset=utf-8',
+    );
+    const written = await body(response);
+    assert.deepEqual(written, { id: 4 });
   });
 });

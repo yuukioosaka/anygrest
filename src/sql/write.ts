@@ -2,7 +2,7 @@ import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
-import { applyFilters, filterForEntity } from './filters.js';
+import { applyFilters, columnTypes, filterForEntity } from './filters.js';
 import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
@@ -669,7 +669,7 @@ export async function updateRows(
   const filters = filterForEntity(query.filters, filterColumns);
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
-  const selectionOptions = { dialect: database.dialect, knex: database.knex };
+  const selectionOptions = { dialect: database.dialect, knex: database.knex, columns: columnTypes(table.columns) };
 
   try {
     const selection = needsRowSelection(database, table, query)
@@ -806,7 +806,7 @@ export async function deleteRows(
   const filters = filterForEntity(query.filters, new Set(columns));
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
-  const selectionOptions = { dialect: database.dialect, knex: database.knex };
+  const selectionOptions = { dialect: database.dialect, knex: database.knex, columns: columnTypes(table.columns) };
 
   try {
     const bounded = needsRowSelection(database, table, query);
@@ -905,7 +905,7 @@ async function countMatching(
   predicate: SelectionPredicate | null,
 ): Promise<number> {
   const qb = ctx.database.knex(table.name).count<Array<Record<string, unknown>>>({ c: '*' });
-  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex });
+  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex, columns: columnTypes(table.columns) });
   whereSelection(qb, predicate);
   const [row] = await qb;
   const value = row ? (caseInsensitiveKeys(row) as { c?: number | string }).c : 0;
@@ -1341,7 +1341,7 @@ function idFilter(
   const pk = primaryKeys(table)[0];
   if (!pk) return;
   const sub = database.knex(table.name).select(pk);
-  applyFilters(sub, filters, { dialect: database.dialect, knex: database.knex });
+  applyFilters(sub, filters, { dialect: database.dialect, knex: database.knex, columns: columnTypes(table.columns) });
   sub.limit(limit);
   qb.whereIn(pk, sub);
 }
@@ -1356,7 +1356,7 @@ async function selectKeys(
   const pk = primaryKeys(table)[0];
   if (!pk) return [];
   const qb = database.knex(table.name).select(pk);
-  applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex });
+  applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex, columns: columnTypes(table.columns) });
   for (const order of orders) qb.orderBy(order.column, order.ascending ? 'asc' : 'desc');
   if (limit !== undefined) qb.limit(limit);
   const rows = (await qb) as Array<Record<string, unknown>>;
@@ -1385,7 +1385,7 @@ async function awaitWithCount(
   if (deleted.length > 0 || primaryKeys(table).length === 0) return { rows: deleted, count: deleted.length };
   const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
   const qb = ctx.database.knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex });
+  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex, columns: columnTypes(table.columns) });
   const [row] = await qb;
   return { rows: deleted, count: Number((row && (caseInsensitiveKeys(row) as { c?: number | string }).c) ?? 0) };
 }
