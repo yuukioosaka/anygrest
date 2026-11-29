@@ -1204,15 +1204,21 @@ function buildRawSchema(
   for (const row of columnRows) {
     // Oracle reports unquoted identifiers upper-case; keys are the lower-case REST names.
     const table = row.table.toLowerCase();
-    // The schema cache is keyed by the lower-case REST name, so two relations that
-    // differ only in case (`test."Foo"` and `test.foo` both exist in the spec
-    // fixtures) share one entry and the last one read wins. That is the shape the
-    // rest of the cache assumes — `columns`, `primaryKeys`, `relations` and
-    // `computedColumns` are all keyed the same way — and the specs reach the
-    // capitalised one through its lower-case view (`/foos?select=*,bars(*)`,
-    // `QuerySpec.hs:1094-1095`), so the collision is invisible there. Making the
-    // cache case-sensitive is a separate change: it would have to touch every one
-    // of those maps and every lookup at once.
+    // Known limitation: the schema cache is keyed by the lower-case REST name, so
+    // two relations that differ only in case share one entry and the last row read
+    // wins, silently. The spec fixtures have exactly two such pairs —
+    // `test."Foo"` / `test.foo` and `test."Surr_Gen_Default_Upsert"` /
+    // `test.surr_gen_default_upsert` — and `/foo` therefore resolves to the wrong
+    // table. It is invisible to the specs today because the only spec exercising a
+    // capitalised name reaches it through its lower-case view
+    // (`/foos?select=*,bars(*)`, `QuerySpec.hs:1094-1095`).
+    //
+    // Exposed table count of the `test` schema, which is how the collision is
+    // measured: 274 non-partition relations − 3 with no column the cache can see
+    // (`ov_json`, `private_table`, `rollen`) − 2 pairs collapsed by case = 269.
+    // Making this map case-sensitive means doing the same to `columns`,
+    // `primaryKeys`, `relations` and `computedColumns`, and to every lookup that
+    // reads them, so it is deliberately left as a separate change.
     const list = columns.get(table) ?? [];
     const column = makeColumn(row);
     list.push(column);

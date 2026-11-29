@@ -704,6 +704,12 @@ function textSearchConfig(operator: string): string | undefined {
  *   text first. PostgREST reaches the same signature through the `text`
  *   intermediate representation, which casts the field (`withTextParse` in
  *   `Plan.hs:389`).
+ *
+ * Both checks read the *resolved* type (`columnType`), which is a domain's
+ * recursive base type (`Catalog/Query.hs` `baseTypesCte`, the `colType`
+ * PostgREST plans with). Testing the declared name instead would miss a domain
+ * over `json`/`tsvector`: `to_tsvector(domain_of_json)` is not a call
+ * PostgreSQL can resolve, and a `tsvector` domain needs no wrapper at all.
  */
 function textSearchField(
   options: ApplyFiltersOptions,
@@ -713,7 +719,10 @@ function textSearchField(
   const column = placeholder(options, qualify(options, condition.column));
   const type = columnType(options, condition.column);
   if (type === 'tsvector') return column;
-  const argument = type === 'json' || type === 'jsonb' ? `${column}::text` : column;
+  // `format_type` may carry a modifier (`character varying(10)`), so the check
+  // is on the bare name.
+  const base = type.replace(/\(.*$/, '').trim();
+  const argument = base === 'json' || base === 'jsonb' ? `${column}::text` : column;
   const dictionary = config ? `'${config.replace(/'/g, "''")}', ` : '';
   return `to_tsvector(${dictionary}${argument})`;
 }

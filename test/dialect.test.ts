@@ -176,3 +176,46 @@ describe('range operand rendering', () => {
     assert.deepEqual(bindings('tags=adj.(3,10]'), ['(3,10]']);
   });
 });
+
+
+describe('text search on a domain column', () => {
+  /** Renders `payload=fts.ada` with the type information given for `payload`. */
+  const render = (column: { dataType: string; baseType?: string }): string => {
+    const db: Knex = knex({ client: 'pg' });
+    return applyFilters(db('docs').select('*'), parseFilters(new URLSearchParams('payload=fts.ada')), {
+      dialect: 'postgres',
+      knex: db,
+      columns: new Map([['payload', column]]),
+    })
+      .toSQL()
+      .toNative()
+      .sql;
+  };
+
+  it('casts a domain over json/jsonb to text, exactly as the plain type', () => {
+    // `to_tsvector(<jsonb>)` has no such function: PostgREST reaches the `text`
+    // signature through the `text` intermediate representation, which casts the
+    // field (`Plan.hs:389`). The recursive base type decides (`baseTypesCte`,
+    // `Catalog/Query.hs:18-58`), not the declared name.
+    for (const base of ['json', 'jsonb']) {
+      assert.match(render({ dataType: `public.${base}_doc`, baseType: base }), /to_tsvector\("payload"::text\) @@/i, base);
+      // A domain and its plain type render identically: one code path.
+      assert.equal(render({ dataType: `public.${base}_doc`, baseType: base }), render({ dataType: base }));
+    }
+  });
+
+  it('leaves a domain over tsvector unwrapped, like the plain type', () => {
+    // `Plan.hs:353-356` clears `cfToTsVector` for a `tsvector` column; a domain
+    // over one is that same column, so a `to_tsvector` wrapper would both change
+    // the meaning and be rejected by `@@`.
+    assert.match(render({ dataType: 'public.tsvec', baseType: 'tsvector' }), /where \(\("payload" @@ to_tsquery/i);
+    assert.equal(render({ dataType: 'public.tsvec', baseType: 'tsvector' }), render({ dataType: 'tsvector' }));
+  });
+
+  it('never casts a domain whose base type is not json-like', () => {
+    // A domain over `text` needs no cast, and one over an integer keeps the
+    // engine's own `to_tsvector` resolution.
+    assert.equal(render({ dataType: 'public.title', baseType: 'text' }), render({ dataType: 'text' }));
+    assert.match(render({ dataType: 'public.title', baseType: 'text' }), /to_tsvector\("payload"\) @@/i);
+  });
+});
