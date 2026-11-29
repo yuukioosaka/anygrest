@@ -662,8 +662,25 @@ async function handleRpc(
 /** The `Allow` methods of a table route; any other method is a `PGRST117`. */
 const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
-/** The `Warning: 299` agent string, `PostgRESTvX.Y` (`QuerySpec.hs:1340`). */
-const VERSION = '17.0';
+/**
+ * The PostgREST version anygrest answers as (`postgrest.cabal:3` `version: 17`),
+ * which the suite builds its `Warning: 299` agent from (`QuerySpec.hs:1340`).
+ */
+const POSTGREST_VERSION = '17';
+
+/**
+ * `PostgRESTvX.Y` for the `Warning: 299` agent, derived like `Version.hs`
+ * `prettyVersion`: the first two version components joined by `.`, plus
+ * ` (pre-release)` when there is only one component (`isPreRelease`). `App.hs:294`
+ * then drops every space, so a pre-release is `PostgRESTv17(pre-release)`.
+ */
+function warningAgent(version: string): string {
+  const parts = version.split('.');
+  const pretty = parts.length === 1 ? `${parts[0]} (pre-release)` : parts.slice(0, 2).join('.');
+  return `PostgRESTv${pretty.replaceAll(' ', '')}`;
+}
+
+const WARNING_AGENT = warningAgent(POSTGREST_VERSION);
 
 /**
  * `PGRST108` for a legacy target name when `url-use-legacy-target-names` is
@@ -854,7 +871,7 @@ function readResponse(
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
   // A legacy target name (`tasks.order` on `the_tasks:tasks`) is allowed with a
   // `Warning: 299` (`Plan.hs:1099-1108`, `Response.hs`); the config disables it.
-  const warning = legacy ? legacyTargetNameWarning(legacy.legacyNames, VERSION) : undefined;
+  const warning = legacy ? legacyTargetNameWarning(legacy.legacyNames, WARNING_AGENT) : undefined;
   if (warning !== undefined) headers.set('warning', warning);
   // Every read carries `Content-Range`; it is only fully known with a count.
   const { status, contentRange } = rangeStatus(offset, result.rows.length, result.count, partial);

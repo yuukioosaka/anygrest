@@ -169,7 +169,9 @@ describe('embedded logic groups', () => {
     assert.equal(allowed.status, 200);
     const warning = allowed.headers.get('warning');
     assert.ok(warning, 'a legacy target name must carry a Warning header');
-    assert.match(warning, /^299 PostgRESTv[0-9.]+ "/);
+    // `postgrest.cabal` declares one version component, so `prettyVersion` tags
+    // it a pre-release (`Version.hs`) and `App.hs:294` drops the spaces.
+    assert.match(warning, /^299 PostgRESTv17\(pre-release\) "/);
     assert.match(warning, /Update `child_entities` to `my_children`/);
     // The embed is filtered, so only entity 1 keeps a child.
     assert.deepEqual(allowed.body, [
