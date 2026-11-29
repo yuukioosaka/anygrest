@@ -518,7 +518,15 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       const patterns = (Array.isArray(value) ? value : [value]).filter((item): item is string => item !== null);
       const insensitive = operator.startsWith('ilike');
       const every = operator.endsWith('(allof)');
-      if (patterns.length === 0) return;
+      // An empty list has no `LIKE` to issue. `ANY` over an empty set matches
+      // nothing and `ALL` over an empty set matches everything
+      // (`SqlFragment.hs:456-459` renders `LIKE ANY('{}')` / `LIKE ALL('{}')`),
+      // so emit the same constant instead of leaving the filter out (which
+      // matched everything for `anyof` too).
+      if (patterns.length === 0) {
+        qb.whereRaw(every ? '1 = 1' : '1 = 0');
+        return;
+      }
       qb.where((sub: KnexInstance.QueryBuilder) => {
         patterns.forEach((pattern, index) => {
           const method = every || index === 0 ? 'whereRaw' : 'orWhereRaw';

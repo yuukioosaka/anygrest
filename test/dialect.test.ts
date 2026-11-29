@@ -26,6 +26,12 @@ describe('dialect compilation', () => {
     assert.match(build('postgres', 'title=like(anyof).(%25a%25,%25b%25)'), /\(\("?title"? LIKE \$1 or "?title"? LIKE \$2\)\)/i);
     assert.match(build('postgres', 'title=like(allof).(%25a%25,%25b%25)'), /"title" LIKE \$1 and "title" LIKE \$2/i);
     assert.match(build('mysql', 'title=ilike(anyof).(%25a%25)'), /LOWER\(`title`\) LIKE LOWER\(/i);
+    // The dotted spelling compiles to the same list of `LIKE`s.
+    assert.match(build('postgres', 'title=like.anyof.{%25a%25,%25b%25}'), /"title" LIKE \$1 or "title" LIKE \$2/i);
+    assert.match(build('postgres', 'title=not.like.allof.{%25a%25,%25b%25}'), /not \(\("?title"? LIKE \$1 and "?title"? LIKE \$2\)\)/i);
+    // An empty list is `ANY` / `ALL` over an empty set: no row / every row.
+    assert.match(build('postgres', 'title=like(anyof).{}'), /where \(1 = 0\)/i);
+    assert.match(build('postgres', 'title=like(allof).{}'), /where \(1 = 1\)/i);
     assert.match(build('postgres', 'title=match.^a'), /"title" ~ \$1/i);
     assert.match(build('postgres', 'title=imatch.^a'), /"title" ~\* \$1/i);
     assert.match(build('mysql', 'title=match.^a'), /`title` REGEXP \?/i);

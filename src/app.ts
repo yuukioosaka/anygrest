@@ -887,12 +887,14 @@ function readResponse(
   const response = csv
     ? csvResponse(result.rows, { status, headers })
     : single
-      ? result.rows[0]
-        ? jsonResponse(
-            mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
-            { status, headers },
-          )
-        : jsonResponse(singularNoRows(), { status: 406, headers })
+      ? result.rows.length === 0
+        ? jsonResponse(singularNoRows(), { status: 406, headers })
+        : result.rows.length > 1
+          ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
+          : jsonResponse(
+              mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
+              { status, headers },
+            )
       : jsonResponse(rows, { status, headers });
   return head ? headResponse(response) : response;
 }
@@ -976,7 +978,7 @@ function singularNoRows(): Record<string, unknown> {
     code: 'PGRST116',
     details: 'The result contains 0 rows',
     hint: null,
-    message: 'JSON object requested, multiple (or no) rows returned',
+    message: 'Cannot coerce the result to a single JSON object',
   };
 }
 
@@ -985,7 +987,7 @@ function singularMultiple(rows: number): Record<string, unknown> {
     code: 'PGRST116',
     details: `The result contains ${rows} rows`,
     hint: null,
-    message: 'JSON object requested, multiple (or no) rows returned',
+    message: 'Cannot coerce the result to a single JSON object',
   };
 }
 

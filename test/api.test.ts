@@ -100,6 +100,31 @@ describe('GET /:table', () => {
     const notAnyof = await request('/users?name=not.like(anyof).(%25Ada%25,%25Grace%25)&order=id.asc');
     assert.deepEqual((notAnyof.body as Array<{ name: string }>).map((row) => row.name), ['Alan Turing']);
 
+    // `allof` needs *every* pattern to match: one pattern alone is not enough.
+    const allofNoMatch = await request('/users?name=ilike(allof).(%25Ada%25,%25Turing%25)');
+    assert.deepEqual(allofNoMatch.body, []);
+
+    // The `{…}` array form is what postgrest-js sends (`.likeAnyOf`).
+    const bracesAnyof = await request('/users?name=like(anyof).{%25Ada%25,%25Grace%25}&order=id.asc');
+    assert.deepEqual((bracesAnyof.body as Array<{ name: string }>).map((row) => row.name), ['Ada Lovelace', 'Grace Hopper']);
+
+    // The dotted spelling (`like.anyof.{…}`) is the same list operator, not a
+    // literal `like` pattern that silently matches nothing.
+    const dottedAnyof = await request('/users?name=like.anyof.{%25Ada%25,%25Grace%25}&order=id.asc');
+    assert.deepEqual((dottedAnyof.body as Array<{ name: string }>).map((row) => row.name), ['Ada Lovelace', 'Grace Hopper']);
+
+    // Without a `{…}` / `(…)` list the dotted spelling is a clear error, not an
+    // empty result.
+    const dottedBad = await request('/users?name=like.anyof.Ada');
+    assert.equal(dottedBad.status, 400);
+
+    // An empty list follows ANY / ALL over an empty set: `anyof` matches no row,
+    // `allof` every row. Neither may drop the predicate and match everything.
+    const anyofEmpty = await request('/users?name=like(anyof).{}');
+    assert.deepEqual(anyofEmpty.body, []);
+    const allofEmpty = await request('/users?name=like(allof).{}&select=id&order=id.asc');
+    assert.deepEqual((allofEmpty.body as Array<{ id: number }>).map((row) => row.id), [1, 2, 3]);
+
     const distinct = await request('/users?id=isdistinct.1&order=id.asc');
     assert.deepEqual((distinct.body as Array<{ id: number }>).map((row) => row.id), [2, 3]);
 
@@ -474,6 +499,48 @@ describe('GET /:table', () => {
     });
     assert.equal(missing.status, 406);
     assert.equal((missing.body as { code: string }).code, 'PGRST116');
+  });
+
+  it('rejects a singular read that returns more than one row (PGRST116)', async () => {
+    // Upstream `Error.hs:190,211`: message "Cannot coerce the result to a
+    // single JSON object", details "The result contains N rows".
+    const many = await request('/users?select=id', {
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(many.status, 406);
+    assert.deepEqual(many.body, {
+      details: 'The result contains 3 rows',
+      message: 'Cannot coerce the result to a single JSON object',
+      code: 'PGRST116',
+      hint: null,
+    });
+
+    // The count is the rows actually fetched, so `limit=1` is still a 1-row
+    // result and answers `200`.
+    const limited = await request('/users?select=id&limit=1', {
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(limited.status, 200);
+    assert.deepEqual(limited.body, { id: 1 });
+
+    // `nulls=stripped` behaves the same way.
+    const stripped = await request('/users?select=id', {
+      headers: { accept: 'application/vnd.pgrst.object+json;nulls=stripped' },
+    });
+    assert.equal(stripped.status, 406);
+    assert.deepEqual(stripped.body, {
+      details: 'The result contains 3 rows',
+      message: 'Cannot coerce the result to a single JSON object',
+      code: 'PGRST116',
+      hint: null,
+    });
+
+    // `HEAD` negotiates the same type and still reports the `406`.
+    const head = await app.request('http://localhost/users?select=id', {
+      method: 'HEAD',
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(head.status, 406);
   });
 
   it('serves only the schema named by the profile headers', async () => {

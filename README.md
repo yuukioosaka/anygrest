@@ -361,11 +361,10 @@ would work there because it only runs on PostgreSQL.
 
 ### API surface
 
-- **`Accept: application/vnd.pgrst.object+json` on a read is only checked for an
-  empty result.** 0 rows answers `406 PGRST116`, and 1 row answers the object, but
-  many rows answer `200` with the first row instead of
-  `406 PGRST116 "Cannot coerce the result to a single JSON object"`. Writes and
-  `/rpc` reject multiple rows correctly.
+- **`Accept: application/vnd.pgrst.object+json` on a read rejects anything but
+  exactly one row** with `406 PGRST116 "Cannot coerce the result to a single JSON
+  object"` and `details: "The result contains N rows"`, matching upstream. A
+  `?limit=1` that fetches one row answers `200`.
 - **`OPTIONS` answers from a static allow-list** rather than the per-request
   method set, so a `HEAD`-only table and a writable one look the same.
 - **`db-schemas` (several served schemas) is not replicated.** One schema per
@@ -373,11 +372,14 @@ would work there because it only runs on PostgreSQL.
 
 ### Query language
 
-- **`like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` do not
-  parse.** They answer `400 PGRST100` instead of matching any of the patterns.
-  The unquantified spelling is also affected: `like.anyof.{…}` matches nothing
-  at all rather than erroring. `match` / `imatch` / `isdistinct` and the `not.`
-  prefix on any operator do work.
+- **`like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` are an
+  anygrest extension.** Upstream PostgREST has only the `(any)` / `(all)`
+  quantifiers (`last_name=like(any).{O*,P*}`). anygrest accepts both spellings,
+  and the dotted `like.anyof.{…}` form as well; `like(any)` and `like(all)` are
+  the upstream-compatible ones. A list spelling with no `{…}` / `(…)` operand is
+  `400 PGRST100` rather than a silent empty result.
+- **Empty pattern lists follow `ANY`/`ALL` over an empty set**: `like(anyof).{}`
+  matches no row and `like(allof).{}` matches every row.
 - **Array and range operators (`cs`, `cd`, `ov`, `sl`, `sr`, `nxr`, `nxl`,
   `adj`) are not implemented.** A list operand such as `tags=cs.{1,2}` reaches
   the driver as separate scalars, which PostgreSQL rejects (`22P02`).

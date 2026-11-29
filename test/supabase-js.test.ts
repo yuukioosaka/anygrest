@@ -179,7 +179,7 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     assert.ok(error);
     assert.equal(status, 406);
     assert.equal(error.code, 'PGRST116');
-    assert.equal(error.message, 'JSON object requested, multiple (or no) rows returned');
+    assert.equal(error.message, 'Cannot coerce the result to a single JSON object');
     assert.equal(error.details, 'The result contains 0 rows');
     // 406s are passed through verbatim, so a JSON `null` hint stays `null`
     // (postgrest-js only defaults a missing `hint` to "").
