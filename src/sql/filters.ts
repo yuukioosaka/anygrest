@@ -679,7 +679,12 @@ function regexpOperator(dialect: Dialect, insensitive: boolean): string {
  * as an invalid configuration rather than as an unknown operator.
  */
 function textSearchVariant(operator: string): boolean {
-  return /^(?:fts|plfts|phfts|wfts)(?:\(.*\))?$/.test(operator);
+  const openParen = operator.indexOf('(');
+  const base = openParen === -1 ? operator : operator.slice(0, openParen);
+  if (base !== 'fts' && base !== 'plfts' && base !== 'phfts' && base !== 'wfts') {
+    return false;
+  }
+  return openParen === -1 || (operator.endsWith(')') && openParen === operator.lastIndexOf('('));
 }
 
 /**
@@ -694,9 +699,9 @@ function textSearchConfig(operator: string): string | undefined {
   // Whatever sits between the operator and the final `)` is the dictionary:
   // a value carrying its own parentheses must be checked (and refused), not
   // read as "no dictionary".
-  const match = /^.*?\((.*)\)$/.exec(operator);
-  if (!match) return undefined;
-  const config = match[1]!;
+  const openParen = operator.indexOf('(');
+  if (openParen === -1 || !operator.endsWith(')')) return undefined;
+  const config = operator.slice(openParen + 1, -1);
   // Explicit ranges rather than `\w` / `^…$`: neither a `NUL` nor a trailing
   // newline may slip through (`^[\w$]+$` accepts both).
   if (!/^[A-Za-z0-9_$]+$/.test(config)) {
@@ -811,7 +816,9 @@ function textSearchQuery(dialect: Dialect, operator: string): string {
   }
   const config = textSearchConfig(operator);
   const term = config ? `'${config.replace(/'/g, "''")}', ?::text` : '?::text';
-  switch (operator.replace(/\(.*\)$/, '')) {
+  const openParen = operator.indexOf('(');
+  const variant = openParen === -1 ? operator : operator.slice(0, openParen);
+  switch (variant) {
     case 'fts':
       return `to_tsquery(${term})`;
     case 'plfts':
