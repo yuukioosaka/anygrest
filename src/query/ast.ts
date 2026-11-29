@@ -50,6 +50,12 @@ export interface RelationNode {
   orders: OrderNode[];
   limit?: number;
   offset?: number;
+  /**
+   * `?<embed>.or=(…)` groups written in the query string, every occurrence kept
+   * (they are AND-ed). They are resolved per embed after the select is parsed,
+   * which is what a repeat can target. Not produced by `parseSelect`.
+   */
+  filters?: FilterNode;
 }
 
 export type SelectNode = ColumnNode | RelationNode;
@@ -154,6 +160,12 @@ export interface OrderNode {
   foreignTable?: string;
 }
 
+/** One `?<embed>.or=(…)` / `.and=` / `.not.or=` / `.not.and=` parameter. */
+export interface LogicGroup {
+  key: 'or' | 'and' | 'not.or' | 'not.and';
+  value: string;
+}
+
 export interface EmbeddedControl {
   /** Foreign table name (or alias) the control applies to. */
   table: string;
@@ -162,17 +174,65 @@ export interface EmbeddedControl {
   limit?: string;
   offset?: string;
   filters: Record<string, string>;
-  /** Embedded logic (`comments.or=(...&or=(...)`) keyed by `or` / `and` / `not.or` / `not.and`. */
-  logic: Record<string, string>;
+  /**
+   * Embedded logic (`comments.or=(...)`) as parsed, one entry per parameter, so
+   * a repeated group is AND-ed instead of replacing the previous one. It is
+   * applied to the relation as `RelationNode.filters`.
+   */
+  logic?: LogicGroup[];
+  /**
+   * Filter keys written more than once (`comments.id=eq.1&comments.id=eq.2`).
+   * `filters` keeps the first value; this list makes the repetition a `400`
+   * instead of silently dropping a condition.
+   */
+  duplicateKeys?: string[];
 }
 
-/** Subset of the `Prefer` header relevant to PostgREST compatibility. */
+/**
+ * Subset of the `Prefer` header relevant to PostgREST compatibility.
+ *
+ * Only the **first** occurrence of a preference counts (PostgREST's
+ * `Preferences.fromHeaders` keeps the first: `parsePrefs` is
+ * `head $ mapMaybe …` over the header order, `Preferences.hs:167-169`, and its
+ * doctest `tx=commit, tx=rollback` yields `Commit`), and a value outside the
+ * accepted set is *not* applied but reported in `invalidPreferences`
+ * (`Preferences.hs:162-166`).
+ */
 export interface PreferOptions {
   returnRepresentation: boolean;
   returnMinimal: boolean;
+  /**
+   * `alignedInsertColumns`: a batch was reduced to the columns all its rows
+   * share. `missing=ignore` is not in PostgREST's accepted set
+   * (`Preferences.hs:145-151`), so it is reported as invalid (P5) but keeps
+   * this behaviour for the callers that already relied on it.
+   */
+  missingIgnore?: boolean;
+  /** `return=headers-only` (`Preferences.hs:225-231`). */
+  returnHeadersOnly: boolean;
+  /** `return=` as sent (`Preferences.hs:225-231`); the flags above derive from it. */
+  returnPreference?: 'representation' | 'minimal' | 'headers-only';
   count: 'exact' | 'planned' | 'estimated' | null;
+  /** `missing=` as sent; `missing=ignore` is accepted but has no AST behaviour. */
   missing: 'default' | 'null' | 'ignore';
+  missingPreference?: 'default' | 'null' | 'ignore';
   resolution: 'merge-duplicates' | 'ignore-duplicates' | null;
+  /**
+   * `handling=` (`Preferences.hs:137`), default `lenient` when not sent.
+   * PostgREST only *rejects* invalid preferences when `handling=strict` is
+   * sent (`ApiRequest.hs:122`); whether strict is treated as the effective
+   * default for errors is the request layer's decision.
+   */
+  handling: 'strict' | 'lenient';
+  /**
+   * Tokens of the `Prefer` header PostgREST does not accept, so a `400
+   * PGRST122` can be raised under `handling=strict` (`Preferences.hs:235-238`,
+   * `Error.hs:195/215`).
+   */
+  invalidPreferences?: string[];
+  /** `max-affected=` as sent (`Preferences.hs:231-233`), for write guards. */
+  maxAffected?: number;
+  /** `db-max-rows` from the server options (not a header preference). */
   maxRows?: number;
 }
 
@@ -189,11 +249,20 @@ export interface QueryAST {
   embeddings?: EmbeddedControl[];
   /** Filters that every embed of the named table receives (`comments.body=eq.x`). */
   ambientFilters?: Map<string, FilterNode>;
+  /**
+   * Logic groups (`comments.or=(...)`) that target an embed, one entry per
+   * repeated parameter, so `comments.or=(a)&comments.or=(b)` keeps both trees.
+   */
+  ambientLogic?: Map<string, FilterNode[]>;
   /** Column helpers such as `on_conflict=id`. */
   onConflict?: string[];
   columns?: string[];
   /** `Prefer: missing=` — how an insert treats columns a row leaves out. */
   missing?: 'default' | 'null' | 'ignore';
+  /** `Prefer: handling=…` as sent. */
+  handling?: 'strict' | 'lenient';
+  /** Tokens of `Prefer` PostgREST does not accept (`PGRST122` under strict). */
+  invalidPreferences?: string[];
 }
 
 export interface MutationAST {
