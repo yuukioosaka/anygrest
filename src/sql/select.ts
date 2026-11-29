@@ -37,19 +37,49 @@ export function assertIdentifier(name: string): string {
  * types are mapped onto its affinities (`int` → `integer`, `jsonb` →
  * `text`, …) instead of being rejected with 42704.
  */
-export function castExpression(knex: KnexInstance, expression: string, type: string): string {
+export function castExpression(knex: KnexInstance, expression: string, type: string, name?: string): string {
+  return castItem(knex, expression, type, name, false);
+}
+
+/**
+ * A cast item, with `forceText` making the result text in PostgreSQL too.
+ *
+ * `select=myId:id` must answer `{"myId":1}`: PostgREST reads the row through
+ * `json_agg`, which writes an `int8` as the JSON number, while the driver hands
+ * back int8 as the raw string `"1"` (see `PG_TEXT_TYPE_OIDS`). So an item that
+ * is renamed from a bigint column is cast to text, and stamped `PGRST_JSON_NUMBER`
+ * so `serialize` gives it back as a number.
+ */
+export function castItem(
+  knex: KnexInstance,
+  expression: string,
+  type: string,
+  name: string | undefined,
+  forceText: boolean,
+): string {
   if (!CAST_TYPE.test(type)) {
     throw AnygrestError.badRequest(`invalid cast type "${type}"`, 'Use a plain PostgreSQL type name');
   }
-  if (!isSqlite(knex)) return `${expression}::${type}`;
+  // A PostgreSQL cast has no name of its own: the wire field would read
+  // `id::text`, not `id`. PostgREST names the item (`pgFmtSelectItem` emits
+  // `AS <column>`), so the alias is passed in here.
+  if (!isSqlite(knex)) {
+    const cast = `${expression}::${forceText ? 'text' : type}`;
+    if (name === undefined) return cast;
+    // `jsonb`: PostgreSQL then writes `1` where `text` would write `"1"`.
+    const stamp = forceText ? '::jsonb' : '';
+    return `${cast}${stamp} as ${wrapIdentifier(knex, name)}`;
+  }
 
-  const name = type.toLowerCase().replace(/\s+/g, ' ').trim();
+  const lowerType = type.toLowerCase().replace(/\s+/g, ' ').trim();
+  const item = (target: string): string =>
+    name === undefined ? `CAST(${expression} AS ${target})` : `CAST(${expression} AS ${target}) AS ${wrapIdentifier(knex, name)}`;
   // Arrays stay JSON text: SQLite has no array type, and the value is already
   // stored as its text form.
-  if (/\[\]$/.test(type.trim())) return `CAST(${expression} AS text)`;
-  const mapped = SQLITE_CAST_TYPES.get(name);
-  if (mapped) return `CAST(${expression} AS ${mapped})`;
-  if (SQLITE_CAST_NAMES.has(name)) return `CAST(${expression} AS ${name})`;
+  if (/\[\]$/.test(type.trim())) return item('text');
+  const mapped = SQLITE_CAST_TYPES.get(lowerType);
+  if (mapped) return item(mapped);
+  if (SQLITE_CAST_NAMES.has(lowerType)) return item(lowerType);
 
   throw new AnygrestError(
     400,
@@ -404,28 +434,36 @@ export function buildSelectList(
         // `pgFmtApplyCast` over `pgFmtTableCoerce`), so `label_color::text` is
         // the formatter's JSON text, `"\"#000000\""`, not the domain's `0`.
         const formatterFunction = formatter?.(column) ?? null;
+        const target = node.alias || column.name;
         const expression = castExpression(
           knex,
           formatterFunction
             ? `${formatterFunction}(${knex.client.wrapIdentifier(source, {}) as string})`
             : (knex.client.wrapIdentifier(source, {}) as string),
           node.cast,
+          target,
         );
-        // Some drivers (SQL Server) keep the last duplicate of a repeated
-        // column name as an array; a name already projected keeps its first
-        // value and this one gets a private name.
-        list.push(
-          knex.raw(`?? as ??`, [
-            knex.raw(expression),
-            aliased ? (duplicateTarget ? renamedProjection(target, list) : target) : column.name,
-          ]),
-        );
+        // The cast expression carries its own `AS <name>` (see
+        // `castExpression`) and is SQL, not an identifier: pushed as a raw
+        // fragment, or Knex would quote it as a string.
+        list.push(knex.raw(expression));
         continue;
       }
       if (aliased) {
         // A second alias (`a:id,b:id`) keeps its own name: the alias is a
         // distinct requested column, unlike a plain key repeated internally.
-        list.push(projected(knex, column, prefix, aliased.alias, formatter));
+        // An `int8` column has no other way to reach the JSON: the driver reads
+        // it as text, so it is cast on the way out (`castItem`) unless the
+        // request already casts it.
+        // `format_type` names this type `bigint`, not `int8`.
+        const isBigInt = /^(big)?int8$|^bigint$/.test(column.dataType.toLowerCase());
+        if (!isBigInt || formatter?.(column)) {
+          list.push(projected(knex, column, prefix, aliased.alias, formatter));
+        } else {
+          list.push(
+            knex.raw(castItem(knex, wrapIdentifier(knex, source), 'int8', aliased.alias, true)),
+          );
+        }
       } else {
         // A repeated name is projected as it is. PostgREST writes a plain item
         // with no alias at all (`pgFmtSelectItem`, `Query/SqlFragment.hs`:
@@ -477,11 +515,11 @@ export function shapeSelectOrder(
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate) continue;
     const name = node.alias || node.jsonPath?.key || node.column;
-    // A column whose name collides is fetched under a private alias only when
-    // that alias is there (see `outputNameTaken`); a JSON path is always
-    // projected under its key, whatever the node's own alias says.
-    const privateKey = `__anygrest_${node.alias || node.column}`;
-    const source = node.jsonPath || !(privateKey in row) ? name : privateKey;
+    // A selected item is fetched under `name` itself: a plain column keeps its
+    // own name, an alias is its `AS`, and a cast is given `AS <name>` (see
+    // `buildSelectList`). A JSON path is projected under its key whatever the
+    // node's own alias says.
+    const source = node.jsonPath ? name : node.alias || node.column;
     if (!(source in row)) continue;
     // A name already used by an earlier item is dropped, as PostgREST does:
     // `pgFmtAs` (`Query/SqlFragment.hs`) emits the requested alias verbatim and
