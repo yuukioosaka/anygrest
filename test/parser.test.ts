@@ -91,6 +91,22 @@ describe('parseQuery', () => {
     assert.equal(node.children.length, 2);
   });
 
+  it('parses the trilean `is` literals case-insensitively', () => {
+    const parse = (value: string) => parseQuery(new URLSearchParams({ a: value })).filters as {
+      operator: string;
+      value: unknown;
+      trilean?: string;
+    };
+    assert.equal(parse('is.not_null').value, 'not_null');
+    assert.equal(parse('is.NoT_NuLl').value, 'not_null');
+    assert.equal(parse('is.NULL').value, null);
+    assert.equal(parse('is.TRUE').value, true);
+    assert.equal(parse('is.FAlSe').value, false);
+    assert.equal(parse('is.UnKnOwN').trilean, 'unknown');
+    assert.equal(parse('not.is.not_null').operator, 'not.is');
+    assert.throws(() => parse('is.nil'), /failed to parse is filter/);
+  });
+
   it('parses repeated or= trees as separate AND-ed groups', () => {
     const query = parseQuery(new URLSearchParams('or=(id.eq.1)&or=(name.eq.Ada)'));
     const filters = query.filters as LogicNode;

@@ -636,10 +636,17 @@ export function parseCondition(column: string, rawValue: string, operatorOverrid
     );
   }
 
-  const { value, raw } = parseValue(operator, rest);
+  const { value, trilean, raw } = parseValue(operator, rest);
   // `like` / `ilike` read `*` as the SQL wildcard (`%`); a `%` the client sent
   // stays one, so only `*` is rewritten (SqlFragment.hs:429-430,455).
-  return { kind: 'condition', column, operator, value: applyStarWildcard(operator, value), raw };
+  return {
+    kind: 'condition',
+    column,
+    operator,
+    value: applyStarWildcard(operator, value),
+    ...(trilean ? { trilean } : {}),
+    raw,
+  };
 }
 
 function isPatternList(operator: FilterOperator): boolean {
@@ -681,7 +688,7 @@ function normalizeOperator(operator: string): FilterOperator {
 function parseValue(
   operator: FilterOperator,
   rest: string,
-): { value: ConditionNode['value']; raw: string } {
+): { value: ConditionNode['value']; trilean?: ConditionNode['trilean']; raw: string } {
   const anyof = operator.endsWith('(anyof)') || operator.endsWith('(allof)');
   if (operator === 'in' || operator === 'not.in' || anyof) {
     // PostgREST's `pSingleVal` takes the rest of the value as is; for the
@@ -701,11 +708,18 @@ function parseValue(
   }
 
   if (operator === 'is' || operator === 'not.is') {
+    // PostgREST's `pIsVal` (`QueryParams.hs:701-707`): the trilean literals are
+    // case-insensitive, and `not_null` is `IS NOT NULL` (not a negated value).
+    // `unknown` is SQL's third truth value (`IS UNKNOWN`).
     const normalized = rest.trim().toLowerCase();
     if (normalized === 'null') return { value: null, raw: rest };
+    if (normalized === 'not_null') return { value: 'not_null', raw: rest };
     if (normalized === 'true') return { value: true, raw: rest };
     if (normalized === 'false') return { value: false, raw: rest };
-    throw new QueryParseError(`failed to parse is filter, expected null/true/false but got '${rest}'`);
+    if (normalized === 'unknown') return { value: null, trilean: 'unknown', raw: rest };
+    throw new QueryParseError(
+      `failed to parse is filter, expected null/not_null/true/false/unknown but got '${rest}'`,
+    );
   }
 
   return { value: unquote(rest), raw: rest };

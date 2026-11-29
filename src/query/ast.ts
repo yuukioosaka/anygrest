@@ -129,6 +129,8 @@ export interface ConditionNode {
   operator: FilterOperator;
   /** Parsed value: string, null, array (for `in`) or boolean. */
   value: string | null | boolean | Array<string | null>;
+  /** The `is` literal a `FilterOperator` cannot express (`IS UNKNOWN`). */
+  trilean?: 'unknown';
   /** Raw value as written in the query (kept for diagnostics). */
   raw: string;
 }
