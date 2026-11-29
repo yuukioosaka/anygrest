@@ -275,9 +275,9 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   // so the qualified name is replaced by the call. A JSON access
   // (`data->>name`) is part of the expression too; a cast written on the key
   // (`data->>name::int`) applies to the accessed value either way.
-  const computed = options.computedColumn?.(condition.column);
+  const computed = computedExpressionOf(options, condition.column);
   const expression = computed
-    ? `(${computedExpression(options.knex, undefined, options.table ?? { name: computed.table }, computed)})`
+    ? `(${computed})`
     : condition.jsonPath
       ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath)
       : placeholder(options, column);
@@ -713,11 +713,30 @@ function textSearchConfig(operator: string): string | undefined {
  * over `json`/`tsvector`: `to_tsvector(domain_of_json)` is not a call
  * PostgreSQL can resolve, and a `tsvector` domain needs no wrapper at all.
  */
+/**
+ * The name a filter key reads: a computed column compares the function's value,
+ * so the key is written as the call (`QuerySpec.hs:587-600`). The call is the
+ * only form of the name that exists, so it is also what a text-search field
+ * uses instead of a column.
+ */
+function computedExpressionOf(options: ApplyFiltersOptions, column: string): string | null {
+  const computed = options.computedColumn?.(column);
+  if (!computed) return null;
+  return computedExpression(options.knex, undefined, options.table ?? { name: computed.table }, computed);
+}
+
+/**
+ * The field of a text-search predicate. A computed column is called on the row
+ * and is not a column, so it is never wrapped in `to_tsvector` a second time;
+ * its return type decides nothing here.
+ */
 function textSearchField(
   options: ApplyFiltersOptions,
   condition: ConditionNode,
   config: string | undefined,
 ): string {
+  const computed = computedExpressionOf(options, condition.column);
+  if (computed) return `(${computed})`;
   const column = placeholder(options, qualify(options, condition.column));
   const type = columnType(options, condition.column);
   if (type === 'tsvector') return column;

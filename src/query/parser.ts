@@ -461,7 +461,8 @@ function parseColumnItem(entry: string): ColumnNode {
   const { column: source, jsonPath } = splitJsonPath(rest);
   const { column: written, cast } = splitCast(source);
   const column = unquoteIdentifier(written);
-  if (!quoted && column.indexOf('.') !== -1) {
+  const notQualifiedColumn = !quoted && column.indexOf('.') !== -1;
+  if (notQualifiedColumn && jsonPath !== undefined) {
     throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
   }
   const aggregate: 'count' | undefined = rest === 'count' ? 'count' : undefined;
@@ -473,6 +474,13 @@ function parseColumnItem(entry: string): ColumnNode {
   return {
     kind: 'column',
     column,
+    // A name with a `.` in it is a column of a function that takes the row
+    // type of a composite return type (`text_search_vector.tsearch_to_tsvector`,
+    // the fixtures' "works with tsvector computed fields"): PostgREST looks
+    // the whole written name up in the row type's columns, and the output key
+    // is the name as written (`Plan.hs:336-344` `resolveTableFieldName`,
+    // `Query.hs` `pgStmt` projection).
+    ...(notQualifiedColumn ? { qualifiedName: unquoteIdentifier(written) } : {}),
     alias: alias ?? (aggregate ? 'count' : jsonPath ? jsonPath.key : column),
     ...(aggregate ? { aggregate } : {}),
     ...(jsonPath ? { jsonPath } : {}),

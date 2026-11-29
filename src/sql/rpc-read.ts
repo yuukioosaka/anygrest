@@ -659,24 +659,26 @@ export function rpcProjection(
     );
   }
   const columns = new Set(table.columns.map((column) => column.name));
-  // The computed columns of the row type: the call returns rows of a relation
-  // whose functions apply to each of them (`QuerySpec.hs:888-896`).
-  const computed = table.computedColumns ?? computedColumnsOf(table.name, schema);
+  // The computed columns of the *return type* — the relation the call's rows
+  // have the type of (`QuerySpec.hs:888-896`), looked up in the schema cache,
+  // never the column list of the derived table the call is read from.
+  const computed = computedColumnsOf(table, schema);
   const items: ProjectionItem[] = [];
   for (const node of select) {
     if (node.kind !== 'column' || node.column === '*') continue;
     if (!columns.has(node.column)) {
-      const match = computed.find((entry) => entry.name === node.column);
+      // `resolveTableFieldName` (`Plan.hs:336-344`): the name is looked up
+      // whole in the row type's columns; a name with a `.` is a function that
+      // takes the row type as its argument (`text_search_vector`), which the
+      // projection calls on the derived row.
+      const wanted = node.qualifiedName ?? node.column;
+      const match = computed.find((entry) => entry.name === wanted);
       if (!match) {
-        throw new AnygrestError(
-          400,
-          '42703',
-          `column ${table.name}.${node.column} does not exist`,
-        );
+        throw new AnygrestError(400, '42703', `column ${table.name}.${node.column} does not exist`);
       }
       items.push({
-        column: node.column,
-        as: node.alias || node.column,
+        column: wanted,
+        as: node.alias || wanted,
         single: false,
         count: false,
         scalar: false,
@@ -702,10 +704,10 @@ export function rpcProjection(
  * unexposed relation has no entry either.
  */
 function computedColumnsOf(
-  name: string,
+  table: { name: string; computedColumns?: ComputedColumnMeta[] },
   schema: Pick<SchemaCache, 'table'> | undefined,
 ): ComputedColumnMeta[] {
-  return schema?.table(name)?.computedColumns ?? [];
+  return table.computedColumns ?? schema?.table(table.name)?.computedColumns ?? [];
 }
 
 // ---------------------------------------------------------------------------
@@ -937,7 +939,8 @@ function rpcFilterOptions(
   schema?: Pick<SchemaCache, 'table'>,
 ): Pick<ApplyFiltersOptions, 'columns' | 'columnType' | 'computedColumn' | 'table'> {
   if (!table) return {};
-  const computed = table.computedColumns ?? computedColumnsOf(table.name, schema);
+  // The computed columns of the return type, as `rpcProjection` finds them.
+  const computed = computedColumnsOf(table, schema);
   return {
     columns: columnTypes(table.columns.map((column) => ({ ...column, dataType: column.dataType ?? '' }))),
     columnType: columnType(table),

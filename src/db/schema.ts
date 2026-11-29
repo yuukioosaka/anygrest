@@ -619,31 +619,34 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     const first = rows[0]!;
     const sourceTable = String(first.sourceTable ?? '');
     const targetTable = String(first.targetTable ?? '');
-    const source = tables.get(sourceTable.toLowerCase());
-    const target = tables.get(targetTable.toLowerCase());
+    // The relations map is keyed by the exact `relname` (`key()`), so an
+    // identifier with upper-case letters (`"Escap3e;"`) has to be looked up as
+    // it is spelled, not lower-cased (`SchemaCache.hs:101`).
+    const source = tables.get(sourceTable);
+    const target = tables.get(targetTable);
     if (!source || !target) continue;
 
-    const sourceColumn = source.columns.find((c) => c.name === String(first.sourceColumn).toLowerCase());
+    const sourceColumn = source.columns.find((c) => c.name === String(first.sourceColumn));
     if (!sourceColumn) continue;
 
     if (!sourceColumn.isPrimaryKey) {
-      sourceColumn.foreignKey = { table: target.name, column: String(first.targetColumn).toLowerCase() };
+      sourceColumn.foreignKey = { table: target.name, column: String(first.targetColumn) };
     }
     // PostgREST refines a many-to-one into a one-to-one (`O2O`) when the fk
     // columns are the whole of a primary key / unique key of the source table
     // (`SchemaCache.hs` `allM2OandO2ORels`), not only when one column is unique.
-    const keyColumns = rows.map((fk) => String(fk.sourceColumn).toLowerCase());
+    const keyColumns = rows.map((fk) => String(fk.sourceColumn));
     const isToOne = keyColumns.length > 0 ? isUniqueKey(source, keyColumns) : sourceColumn.isUnique;
     const relation: RelationMeta = {
       name: String(first.name ?? ''),
       sourceTable: source.name,
       sourceColumn: sourceColumn.name,
       targetTable: target.name,
-      targetColumn: String(first.targetColumn).toLowerCase(),
+      targetColumn: String(first.targetColumn),
       cardinality: isToOne ? 'one' : 'many',
       columns: rows.map((fk) => ({
-        column: String(fk.sourceColumn).toLowerCase(),
-        foreignColumn: String(fk.targetColumn).toLowerCase(),
+        column: String(fk.sourceColumn),
+        foreignColumn: String(fk.targetColumn),
       })),
     };
     source.forward.push(relation);
@@ -680,7 +683,17 @@ function relKeyColumns(relation: RelationMeta): Set<string> {
   const columns = new Set<string>([`${table}.${relation.sourceColumn}`]);
   const target = relation.targetTable;
   columns.add(`${target}.${relation.targetColumn}`);
-  return new Set([...columns].map((column) => column.toLowerCase()));
+  return new Set([...columns].map(matchableName));
+}
+
+/**
+ * An identifier the way the engine compares it: PostgreSQL keeps a quoted name
+ * as written (`"Escap3e;"`), while its unquoted names are already lower-case,
+ * so the folded form serves both — the other engines' maps are folded whole
+ * (`foldRawSchema`).
+ */
+function matchableName(name: string): string {
+  return name.toLowerCase();
 }
 
 /** Whether `paired` holds another relation of the same constraint and columns. */
@@ -871,10 +884,10 @@ function isJunctionKey(junction: TableMeta | undefined, relation: RelationMeta):
 
 /** Whether the columns are exactly a primary key or a unique key of the table. */
 function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
-  const key = [...new Set(columns)].sort();
+  const key = [...new Set(columns.map(matchableName))].sort();
   if (key.length === 0) return false;
   const same = (candidate: readonly string[]): boolean => {
-    const unique = [...new Set(candidate)].sort();
+    const unique = [...new Set(candidate.map(matchableName))].sort();
     return unique.length === key.length && unique.every((column, index) => column === key[index]);
   };
   if (table.primaryKey.length > 0 && same(table.primaryKey)) return true;
@@ -918,12 +931,12 @@ function addManyToManyRelations(tables: Map<string, TableMeta>): void {
     const junction = tables.get(first.sourceTable);
     if (!junction) continue;
     if (junction.primaryKey.length === 0) continue;
-    const primaryKey = new Set(junction.primaryKey.map((column) => column.toLowerCase()));
+    const primaryKey = new Set(junction.primaryKey.map(matchableName));
     // `S.isSubsetOf jtCols pkCols`: every column of the foreign key is a
     // primary-key column. A composite key needs all of its columns in the key.
     const inPrimaryKey = (relation: RelationMeta): boolean => {
       const columns = relation.columns ?? [{ column: relation.sourceColumn }];
-      return columns.length > 0 && columns.every(({ column }) => primaryKey.has(column.toLowerCase()));
+      return columns.length > 0 && columns.every(({ column }) => primaryKey.has(matchableName(column)));
     };
     if (!inPrimaryKey(first)) continue;
     for (const second of byTable.get(junction.name) ?? []) {
@@ -1330,7 +1343,14 @@ async function readPostgresSchema(
 const PG_COMPUTED_COLUMNS_SQL = `
   SELECT c.relname AS "table",
          p.proname AS "functionName",
-         format_type(p.prorettype, NULL) AS "returnType"
+         format_type(p.prorettype, NULL) AS "returnType",
+         -- The planner only resolves a scalar it can evaluate per row: a
+         -- subquery cannot appear here (check_srf_call_placement), so a
+         -- function selected as a column is not a second form. Volatility is
+         -- NOT a criterion: the fixtures' text_search_vector() is VOLATILE and
+         -- still selectable ("works with tsvector computed fields"); only the
+         -- preparation-time acceptance of a parameter-dependent scalar matters.
+         p.proretset AS "setReturning"
   FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
   JOIN pg_type arg ON arg.oid = p.proargtypes[0]
@@ -1339,8 +1359,6 @@ const PG_COMPUTED_COLUMNS_SQL = `
   WHERE n.nspname = ${PG_SCOPE}
     AND p.pronargs = 1
     AND p.prokind = 'f'
-    AND NOT (p.proretset)
-    AND p.provolatile <> 'v'
     AND NOT (COALESCE(p.proargmodes::text[], ARRAY[]::text[]) && ARRAY['o', 'b', 't']::text[])
     AND NOT EXISTS (SELECT 1 FROM pg_type WHERE oid = p.prorettype AND typtype IN ('c', 'p'))
     AND NOT EXISTS (
