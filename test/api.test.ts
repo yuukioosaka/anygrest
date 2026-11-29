@@ -742,10 +742,10 @@ describe('mutations', () => {
     });
     assert.equal(ignored.status, 201);
     // SQLite cannot tell a skipped row from an upserted one without
-    // `RETURNING`, so the ignored row is read back by its conflict target.
-    // The row is identified by `on_conflict=email`, which the insert body does
-    // not carry: the read-back filters by the conflict target, not the payload.
-    assert.deepEqual(ignored.body, [{ id: 50, name: 'After' }]);
+    // `RETURNING`, and the skipped row is identified by `on_conflict=email`,
+    // which the select does not carry: the representation falls back to the
+    // payload row, as PostgREST's `locationF`/insert CTE does.
+    assert.deepEqual(ignored.body, [{ name: 'Duplicate', email: 'upsert@example.com' }]);
 
     const unchanged = await request('/users?email=eq.upsert@example.com&select=name');
     assert.deepEqual(unchanged.body, [{ name: 'After' }]);
