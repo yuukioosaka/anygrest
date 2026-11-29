@@ -246,6 +246,7 @@ Every folder under [`examples/`](examples) is a runnable setup (dev script, conf
 | Cloudflare Workers | [`examples/platforms/cloudflare-worker`](examples/platforms/cloudflare-worker) | `export default { fetch }` + `wrangler.toml` |
 | Vercel (Function / Edge) | [`examples/platforms/vercel`](examples/platforms/vercel) | `api/[...path].ts` + `vercel.json` |
 | PostgreSQL + RLS + JWT | [`examples/postgres`](examples/postgres) | `DATABASE_URL=… JWT_SECRET=… npm run dev:postgres` (roles, policies and `request.jwt.claims`) |
+| MySQL / MariaDB + JWT | [`examples/mysql`](examples/mysql) | `DATABASE_URL=… JWT_SECRET=… npm run dev:mysql` (roles, `@jwt_claims` and an ownership view) |
 
 Run the end-to-end checks against the HTTP servers:
 
