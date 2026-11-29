@@ -763,57 +763,84 @@ function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
   return same(table.columns.filter((column) => column.isUnique).map((column) => column.name));
 }
 
-/** A junction table joins two tables: more foreign keys than that are not one. */
-const MAX_JUNCTION_FOREIGN_KEYS = 2;
-
 /**
- * Many-to-many relations, as PostgREST's `addM2MRels` (`SchemaCache.hs`
- * `addM2MRels`): a table with foreign keys to two other tables whose columns
- * are all part of its primary key joins those two tables. Every order pair of
- * such keys is a relation, so a junction with three keys joins each pair of
- * them; both directions are added and carry the junction table's name, which
- * is what a `!hint` (`tasks!users_tasks`) or the junction table itself selects
- * (`Query.hs` `matchJunction`).
+ * Many-to-many relations, as PostgREST's `addM2MRels` (`SchemaCache.hs:515-533`):
+ * for every pair of foreign keys of a table that are distinct constraints and
+ * whose columns are a subset of the table's primary key (`S.isSubsetOf jtCols
+ * pkCols`), the two foreign tables get a relation that names the junction.
+ *
+ * Upstream is a list comprehension over the *whole* constraint list, keyed by
+ * `(table, constraint)`, and it reads primary keys from the immutable table map.
+ * It therefore never observes a relation it has itself added, and has no limit
+ * on how many foreign keys a junction may have — the subset test is the only
+ * filter. This keeps that shape: the foreign-key relations are snapshotted
+ * first, then the many-to-many ones are derived from the snapshot, so the
+ * result cannot depend on the order the tables are visited.
  */
 function addManyToManyRelations(tables: Map<string, TableMeta>): void {
-  for (const junction of tables.values()) {
+  // Every foreign-key relation, before any many-to-many one is added — this is
+  // upstream's `rels` argument, a list it never appends to.
+  const foreignKeys: RelationMeta[] = [];
+  for (const table of tables.values()) {
     // PostgREST only looks at tables: relations come from `pg_constraint`.
-    if (junction.kind && junction.kind !== 'table') continue;
+    if (table.kind && table.kind !== 'table') continue;
+    foreignKeys.push(...table.forward);
+  }
+
+  // `indexedRels = HM.fromListWith (<>) $ fmap (relTable &&& pure) rels`.
+  const byTable = new Map<string, RelationMeta[]>();
+  for (const relation of foreignKeys) {
+    const existing = byTable.get(relation.sourceTable);
+    if (existing) existing.push(relation);
+    else byTable.set(relation.sourceTable, [relation]);
+  }
+
+  const added: Array<{ source: TableMeta; target: TableMeta; relation: RelationMeta }> = [];
+  for (const first of foreignKeys) {
+    const junction = tables.get(first.sourceTable);
+    if (!junction) continue;
     if (junction.primaryKey.length === 0) continue;
-    if (junction.forward.length === 0 || junction.forward.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
-
     const primaryKey = new Set(junction.primaryKey.map((column) => column.toLowerCase()));
-    const keyFks = junction.forward.filter((fk) => {
-      const columns = fk.columns ?? [{ column: fk.sourceColumn }];
-      return columns.length > 0 && columns.every(({ column }) => primaryKey.has(column));
-    });
-    if (keyFks.length < 2 || keyFks.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
-
-    for (const first of keyFks) {
-      for (const second of keyFks) {
-        if (first === second) continue;
-        const source = tables.get(first.targetTable);
-        const target = tables.get(second.targetTable);
-        if (!source || !target) continue;
-        const relation: RelationMeta = {
+    // `S.isSubsetOf jtCols pkCols`: every column of the foreign key is a
+    // primary-key column. A composite key needs all of its columns in the key.
+    const inPrimaryKey = (relation: RelationMeta): boolean => {
+      const columns = relation.columns ?? [{ column: relation.sourceColumn }];
+      return columns.length > 0 && columns.every(({ column }) => primaryKey.has(column.toLowerCase()));
+    };
+    if (!inPrimaryKey(first)) continue;
+    for (const second of byTable.get(junction.name) ?? []) {
+      // `cons1 /= cons2`: two distinct constraints, never one paired with itself.
+      if (second.name === first.name) continue;
+      if (!inPrimaryKey(second)) continue;
+      const source = tables.get(second.targetTable);
+      const target = tables.get(first.targetTable);
+      if (!source || !target) continue;
+      added.push({
+        source,
+        target,
+        relation: {
           name: junction.name,
           sourceTable: source.name,
-          sourceColumn: first.sourceColumn,
+          sourceColumn: second.sourceColumn,
           targetTable: target.name,
-          targetColumn: second.sourceColumn,
+          targetColumn: first.sourceColumn,
           cardinality: 'many',
           junction: {
             table: junction.name,
-            sourceName: first.name,
-            targetName: second.name,
-            sourceColumns: relationPairs(first),
-            targetColumns: relationPairs(second),
+            sourceName: second.name,
+            targetName: first.name,
+            sourceColumns: relationPairs(second),
+            targetColumns: relationPairs(first),
           },
-        };
-        source.forward.push(relation);
-        target.reverse.push(relation);
-      }
+        },
+      });
     }
+  }
+
+  // Applied only once every pair is known, so no lookup above can see them.
+  for (const { source, target, relation } of added) {
+    source.forward.push(relation);
+    target.reverse.push(relation);
   }
 }
 

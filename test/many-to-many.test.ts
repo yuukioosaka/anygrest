@@ -111,12 +111,14 @@ describe('many-to-many relations', () => {
     ]);
   });
 
-  it('lists the junction table among the supported relations', async () => {
+  it('sends no hint for an embed nothing is close to', async () => {
     const { status, body } = await request('/users?select=id,nope(id)');
     assert.equal(status, 400);
-    const error = body as { code: string; hint: string };
+    const error = body as { code: string; hint: string | null };
     assert.equal(error.code, 'PGRST200');
-    assert.match(error.hint, /Supported relations: projects, users_projects/);
+    // `noRelBetweenHint` answers `Nothing` when no name reaches the fuzzy
+    // threshold (`Error.hs:324-337`), so the hint is null rather than a list.
+    assert.equal(error.hint, null);
   });
 });
 

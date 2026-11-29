@@ -4,6 +4,7 @@ import type { Hono } from 'hono';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
+import { missingRelationHint } from '../src/sql/read.ts';
 
 /*
  * Composite foreign keys and junction tables keyed by more than their two
@@ -167,15 +168,35 @@ describe('missing embeds', () => {
       error.details,
       "Searched for a foreign key relationship between 'models' and 'dealer' in the schema 'public', but no matches were found.",
     );
+    // `dealers` is the closest name among this fixture's relations.
     assert.equal(error.hint, "Perhaps you meant 'dealers' instead of 'dealer'.");
   });
 
-  it('lists the relations when no name is close', async () => {
+  it('sends no hint when the embed names a relation exactly', async () => {
+    // `suggestChild` drops a weight of exactly 1.0 (`Error.hs:336-337`): when
+    // the name is already a relation PostgREST suggests nothing rather than
+    // naming a different one. `models` reaches `dealers` through `sales`, so
+    // `dealers` is an exact relation name here.
+    const models = anygrest.schema.table('models')!;
+    assert.equal(missingRelationHint(models, 'dealers', anygrest.schema), null);
+  });
+
+  it('sends no hint when no name is close', async () => {
+    // Below the `getOne` floor of 0.33 (`Data.FuzzySet`), so `noRelBetweenHint`
+    // answers `Nothing` and the hint is null.
     const { status, body } = await request('/models?select=name,nope(name)');
+    assert.equal(status, 400);
+    const error = body as { code: string; hint: string | null };
+    assert.equal(error.code, 'PGRST200');
+    assert.equal(error.hint, null);
+  });
+
+  it('suggests the closest name for a misspelt relation', async () => {
+    const { status, body } = await request('/models?select=name,dealerz(name)');
     assert.equal(status, 400);
     const error = body as { code: string; hint: string };
     assert.equal(error.code, 'PGRST200');
-    assert.match(error.hint, /^Supported relations: /);
+    assert.equal(error.hint, "Perhaps you meant 'dealers' instead of 'dealerz'.");
   });
 
   it('names the partition child a key of its partition parent does not resolve to', async () => {
