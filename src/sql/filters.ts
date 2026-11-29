@@ -21,10 +21,12 @@ export function tableFilterOptions(
   table: TableMeta,
   schema?: Pick<SchemaCache, 'textParser'>,
 ): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn' | 'textParser'> {
-  const byName = new Map(table.columns.map((column) => [column.name.toLowerCase(), column] as const));
   const textParser = schema
     ? (column: string) => {
-      const stored = byName.get(column.toLowerCase());
+      // The filter key reaches this map under the name the request wrote, which
+      // is the column's own on an engine that keeps the case of a name.
+      const stored = table.columns.find((candidate) => candidate.name === column)
+        ?? table.columns.find((candidate) => candidate.name.toLowerCase() === column.toLowerCase());
       return stored ? schema.textParser(stored) : null;
     }
     : undefined;

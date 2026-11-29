@@ -25,6 +25,24 @@ import {
 import type { FilterSchema, ParseOptions } from './parser.js';
 
 /**
+ * The path of a request exactly as it was sent, still percent-encoded.
+ *
+ * wai splits the path before decoding it (`ApiRequest.hs:113` passes
+ * `pathInfo req` to `getResource`), so a `%2F` stays inside the segment it was
+ * written in. The fetch `Request` keeps the URL it was built with in `url`, and
+ * Hono's `getPath` (`hono/dist/utils/url.js`) slices the path out of that string
+ * without decoding it — only `new URL().pathname` would normalise escapes away —
+ * so this is the raw path, and a request that was handed over already decoded
+ * (`/a b`) keeps its spaces.
+ */
+export function rawRequestPath(request: Request): string {
+  const url = request.url;
+  const start = url.charCodeAt(0) === 47 ? 0 : url.indexOf('/', url.indexOf(':') + 4);
+  const end = url.slice(start).search(/[?#]/);
+  return end === -1 ? url.slice(start) : url.slice(start, start + end);
+}
+
+/**
  * The query string of a request, every name and value percent-decoded once.
  *
  * `URLSearchParams` drops the pairs of a malformed query entirely, whereas
@@ -775,7 +793,7 @@ export function relationDepthMatcher(
     }
 
     const isColumn =
-      parent !== undefined && parent.columns.some((column) => column.name === name.toLowerCase());
+      parent !== undefined && parent.columns.some((column) => column.name === name);
     if (isColumn || depth === 0) {
       // A column on the parent, or a filter-like name at the top level.
       path.push(name);

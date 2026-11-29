@@ -58,7 +58,7 @@ import {
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parsePrefer } from './query/parser.js';
-import { parseReadQuery, parseRequest, searchParamsOf } from './query/request.js';
+import { parseReadQuery, parseRequest, rawRequestPath, searchParamsOf } from './query/request.js';
 import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
@@ -193,13 +193,9 @@ export async function createAnygrest(
   });
 
   app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
-    // The table is the first segment of the *raw* path, decoded on its own
-    // (`ApiRequest.hs:113,177-185`: wai's `pathInfo` splits on `/` and then
-    // decodes each segment), so `/Escap3e%3B%20Workaround2` names one table and
-    // a decoded `%2F` is never a second segment.
-    const request = requestWithDecodedPath(c.req.raw);
-    const table = request.segments[0] ?? '';
-    c.req.raw = request.request;
+    // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
+    // `getResource [table]`), see `requestPathSegments`.
+    const [table = ''] = requestPathSegments(c.req.raw);
     if (!session) return handleRequest(c, database, schema, table, options, protocolFor(c, schema, options));
 
     // PostgREST runs every request in a transaction and applies the request
@@ -217,9 +213,7 @@ export async function createAnygrest(
   // Every method is routed: an unsupported one must reach `callFunction` to
   // answer `405 PGRST101` (`ApiRequest.hs:183-196`), not Hono's 404.
   app.all('/rpc/:name', async (c) => {
-    const request = requestWithDecodedPath(c.req.raw);
-    const name = request.segments[1] ?? '';
-    c.req.raw = request.request;
+    const [, name = ''] = requestPathSegments(c.req.raw);
     if (!session) return handleRpc(c, database, schema, name, protocolFor(c, schema, options));
 
     const context = buildRequestContext(c, options.jwt);
@@ -273,30 +267,24 @@ export async function createAnygrest(
 }
 
 /**
- * The request with its path decoded segment by segment, and those segments.
+ * The segments of the request path, each percent-decoded on its own.
  *
  * wai splits the path *before* decoding it (`ApiRequest.hs:113` passes
  * `pathInfo req` to `getResource`), so `/Escap3e%3B%20Workaround2` names one
- * segment — the table `Escap3e; Workaround2` — and a `%2F` stays inside the
- * name it was written in, where the `URL` class would turn it into a separator.
- * The routes and the parsed query string read the URL, so they get the decoded
- * path: `select="Just A Server Model"` then reaches the select parser as one
- * quoted name. The query string is kept byte for byte, because the parser
- * decodes every name and value on its own (`QueryParams.hs:179`).
+ * segment — the table `Escap3e; Workaround2` — and a `%2F` stays inside the name
+ * it was written in.
+ *
+ * The path itself comes from `rawRequestPath`: `new URL(request.url).pathname`
+ * is the wrong text to split, because the `URL` parser turns `%2F` into a
+ * separator and re-encodes what it does not allow. A path a server hands over
+ * already decoded (`/a b/c`) has no escape left to protect and splits at its
+ * `/` like any other.
+ *
+ * Only the table is read this way. The routes match on Hono's own decoded path
+ * (`/:table`, `/rpc/:name`), and the query string goes to `searchParamsOf`.
  */
-function requestWithDecodedPath(request: Request): { request: Request; segments: string[] } {
-  const url = new URL(request.url);
-  const raw = (request as { rawPath?: unknown }).rawPath;
-  const rawPath = typeof raw === 'string' ? raw : url.pathname;
-  const segments = decodePathSegments(rawPath);
-  const trailing = /\/$/.test(rawPath) && segments.length > 0 ? '/' : '';
-  const path = segments.map((segment) => encodeURIComponent(segment)).join('/');
-  return { request: new Request(`${url.origin}/${path}${trailing}${url.search}`, request), segments };
-}
-
-/** `/a%20b/c` -> `['a b', 'c']`: split first, decoded after. */
-function decodePathSegments(rawPath: string): string[] {
-  const trimmed = rawPath.replace(/^\/+/, '').replace(/\/+$/, '');
+function requestPathSegments(request: Request): string[] {
+  const trimmed = rawRequestPath(request).replace(/^\/+/, '').replace(/\/+$/, '');
   return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
 }
 

@@ -53,7 +53,7 @@ after(async () => {
 });
 
 describe('a table name with reserved characters (weird requests)', () => {
-  it('splits the raw path before decoding each segment', async () => {
+  it('splits the request path before decoding each segment', async () => {
     // `Escap3e%3B%20Workaround2` is one segment; the `;` and the space belong
     // to the name, they are not a second path segment.
     const { status, body } = await request('/Escap3e%3B%20Workaround2?select=so6meIdColumn&order=so6meIdColumn.asc');
@@ -63,6 +63,29 @@ describe('a table name with reserved characters (weird requests)', () => {
     // The decoded name re-split into two segments used to answer 404 for `Escap3e;`.
     const twoSegments = await request('/Escap3e%3B/Workaround2?select=so6meIdColumn');
     assert.equal(twoSegments.status, 404);
+  });
+
+  it('reads the request URL as sent, escapes and all', async () => {
+    // The handler splits the path of the fetch `Request` before decoding it, so
+    // the `%20` keeps the table name in one segment instead of splitting it.
+    const response = await app.request('http://localhost/Escap3e%3B%20Workaround2?select=so6meIdColumn');
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), [{ so6meIdColumn: 1 }, { so6meIdColumn: 2 }]);
+  });
+
+  it('keeps an escaped slash inside the name it was written in', async () => {
+    // wai splits `pathInfo` before decoding, so `%2F` never starts a second
+    // segment: with the name deleted from the cache it is still that name that
+    // is missing (`PGRST205`), not a table called `Escap3e%3B`.
+    const table = anygrest.schema.tables.get('Escap3e; Workaround2')!;
+    anygrest.schema.tables.delete('Escap3e; Workaround2');
+    try {
+      const { status, body } = await request('/Escap3e%3B%2FWorkaround2?select=so6meIdColumn');
+      assert.equal(status, 404);
+      assert.match((body as { message: string }).message, /'public\.Escap3e;\/Workaround2'/);
+    } finally {
+      anygrest.schema.tables.set('Escap3e; Workaround2', table);
+    }
   });
 
   it('reads a quoted column that has spaces in select, order and filter', async () => {
