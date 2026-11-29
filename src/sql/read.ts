@@ -1310,6 +1310,18 @@ async function embedRelation(
   // the same.
   const joinFilters = relation.joinType === 'inner' ? childFilters : null;
   applyFilters(childQuery, joinFilters, tableFilterOptions(database, childTable, schema));
+  // A filter on a domain column cannot be left to the in-memory comparison: the
+  // row carries the column's `<domain> -> json` form (`#000100`), while the
+  // operand is the domain's `text` form (`000100`), and only the engine's own
+  // `parser` bridges them (`fmt(col) <op> parser(value)`, `SqlFragment.hs`
+  // `pgFmtFilter`). The child query is a query of its own, so the filter goes
+  // in its `WHERE` instead; a parent whose children all drop out keeps its row
+  // with an empty embed, which is what the in-memory filter produced too.
+  const domainFilters = joinFilters === null ? filtersOnFormattedDomain(childTable, childFilters, schema) : null;
+  applyFilters(childQuery, domainFilters, tableFilterOptions(database, childTable, schema));
+  const domainFilterColumns = new Set(
+    filterConditions(domainFilters).map((condition) => condition.column),
+  );
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
   // Knex bindings collapses a single row into a bare value.
@@ -1382,7 +1394,10 @@ async function embedRelation(
   if (childFilters && joinFilters === null) {
     const columns = new Set(childTable.columns.map((column) => column.name));
     const filters = filterForEntity(resolve(childFilters), columns) ?? childFilters;
-    children = children.filter((child) => matchesFilter(child, filters));
+    // A condition on a domain column was already applied in SQL (see above);
+    // the remaining ones compare the projected values, which is what they read.
+    const remaining = withoutConditions(filters, domainFilterColumns);
+    if (remaining) children = children.filter((child) => matchesFilter(child, remaining));
   }
 
   // As the inner half of a many-to-many embed, a related row the filters
@@ -1655,6 +1670,65 @@ function shapeRow(
   }
   for (const child of nested) if (!(child.alias in copy)) copy[child.alias] = [];
   return copy;
+}
+
+/**
+ * The part of `filters` whose columns the child query projects through a
+ * `<domain> -> json` formatter, so the comparison has to run in the engine.
+ *
+ * The engine compares `fmt(col) <op> parser(value)`; this reads the columns
+ * that a filter condition names and keeps the ones with a formatter.
+ */
+function filtersOnFormattedDomain(
+  childTable: TableMeta,
+  filters: FilterNode | null,
+  schema: SchemaCache,
+): FilterNode | null {
+  const columns = new Set(childTable.columns.map((column) => column.name));
+  const resolved = filterForEntity(resolve(filters), columns);
+  return withoutConditions(
+    resolved,
+    new Set(
+      filterConditions(resolved)
+        .filter((condition) => isFormattedDomain(childTable, condition.column, schema))
+        .map((condition) => condition.column),
+    ),
+    true,
+  );
+}
+
+/** Whether the column is projected through a `<domain> -> json` formatter. */
+function isFormattedDomain(table: TableMeta, column: string, schema: SchemaCache): boolean {
+  const stored = table.columns.find((candidate) => candidate.name === column);
+  return stored !== undefined && schema.outputFormatter(stored) !== null;
+}
+
+/**
+ * `filters` with every condition on one of `columns` removed, or `null` when
+ * nothing is left. With `invert`, the conditions *on* those columns are kept
+ * and the rest dropped instead.
+ */
+function withoutConditions(
+  filters: FilterNode | null,
+  columns: ReadonlySet<string>,
+  invert = false,
+): FilterNode | null {
+  if (!filters) return null;
+  if (columns.size === 0) return invert ? null : filters;
+  if (filters.kind === 'condition') {
+    const named = columns.has(filters.column);
+    return named === invert ? filters : null;
+  }
+  if (filters.kind === 'not') {
+    const child = withoutConditions(filters.child, columns, invert);
+    return child ? { kind: 'not', child } : null;
+  }
+  const children = filters.children
+    .map((child) => withoutConditions(child, columns, invert))
+    .filter((child): child is FilterNode => child !== null);
+  if (children.length === 0) return null;
+  if (children.length === 1) return children[0]!;
+  return { ...filters, children };
 }
 
 /** Every condition of a filter tree, negation and logic included. */
