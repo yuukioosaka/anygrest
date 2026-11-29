@@ -247,8 +247,8 @@ function outputName(node: ColumnNode): string {
  *   (`n:note,data->>note` is `{n, note}`). Written on its own (`note,data->>note`)
  *   it keeps the key, which is upstream's shape: the tail reads `note` and the
  *   plain item projects `note`, so PostgreSQL's own column naming decides and one
- *   value wins. Renaming that pair (`note_2`) is an anygrest invention; a request
- *   that wants both says so with an alias (`jsonNote:data->>note`).
+ *   value wins. Neither item is renamed for it; a request that wants both says
+ *   so with an alias (`jsonNote:data->>note`).
  * - A plain column written after another item took its name keeps the column's
  *   own name, so `shapeSelectOrder` can qualify it (`email:id,id` is `{email, id}`).
  */
@@ -394,8 +394,8 @@ export function buildSelectList(
         list.push(knex.raw('?? as ??', [source, aliased.alias]));
       } else if (output !== column.name) {
         // A JSON tail wrote the name first, so the column keeps its value under a
-        // private alias and `shapeSelectOrder` places it back in request order
-        // (`note,data->>note` is `{note, note_2}`).
+        // private alias; `shapeSelectOrder` reads it back and the tail wins the
+        // key itself (`note,data->>note` answers the tail's `note`).
         const privateKey = renamedProjection(column.name, list);
         list.push(knex.raw('?? as ??', [source, privateKey]));
       } else {
@@ -427,9 +427,14 @@ export function buildSelectList(
  * The select list keeps every requested value under a unique alias, so a column
  * that a JSON path or another alias would have shadowed is fetched under a
  * private name. This moves each request item back to its output name, in
- * request order, so `select=email:id,id` is `{email, id}` and `select=note,data->>note`
- * keeps both the column and the JSON value (the later one qualified as
- * `note_1`, since JSON object keys are unique).
+ * request order, so `select=note,data->>note` keeps the column and the JSON
+ * value that `n:note` and `jsonNote:data->>note` ask for by name.
+ *
+ * A name the answer already holds keeps its first value and the later item is
+ * dropped: PostgREST writes the requested aliases verbatim and numbers nothing
+ * (`pgFmtSelectItem` -> `pgFmtAs`, `Query/SqlFragment.hs`), so `select=id,id` is
+ * `SELECT id, id` and one `id` is in the object. A request that wants both
+ * values of a repeated name aliases them apart.
  *
  * `*` selects and aggregate selects return the row as fetched.
  */
@@ -441,10 +446,6 @@ export function shapeSelectOrder(
     return row;
   }
   const ordered: Record<string, unknown> = {};
-  // A name already used (`note`, `note_2`, …) is qualified from the second
-  // occurrence on: JSON object keys are unique, and both a colliding computed
-  // column and a column repeated by the request (`id,id`) need their own key.
-  const uses = new Map<string, number>();
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate) continue;
     const name = sharedOutputName(node.alias || node.jsonPath?.key || node.column, node, select);
@@ -453,9 +454,8 @@ export function shapeSelectOrder(
     const privateKey = `__anygrest_${node.alias || node.jsonPath?.key || node.column}`;
     const source = privateKey in row ? privateKey : name;
     if (!(source in row)) continue;
-    const seen = (uses.get(name) ?? 0) + 1;
-    uses.set(name, seen);
-    ordered[seen === 1 ? name : `${name}_${seen}`] = row[source];
+    if (Object.hasOwn(ordered, name)) continue;
+    ordered[name] = row[source];
   }
   return ordered;
 }

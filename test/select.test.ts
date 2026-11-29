@@ -180,11 +180,11 @@ describe('alias and key collisions keep every column (R9 / R10)', () => {
     // PostgREST writes a JSON tail under its key with no alias of its own
     // (`pgFmtSelectItem`, `Query/SqlFragment.hs`), so this request names `note`
     // twice and PostgreSQL's own column naming decides which value that key
-    // holds. anygrest does not invent a `note_2` for it; a request that wants
-    // both names the tail explicitly (the next test).
+    // holds. anygrest renames neither item; a request that wants both names the
+    // tail explicitly (the next test).
     const { status, body } = await request('/posts?select=id,note,data->>note&order=id.asc&limit=1');
     assert.equal(status, 206);
-    assert.deepEqual(body, [{ id: 1, note: 'json note', note_2: 'json note' }]);
+    assert.deepEqual(body, [{ id: 1, note: 'json note' }]);
   });
 
   it('keeps a renamed column next to the JSON key that uses its name (R10)', async () => {
@@ -221,11 +221,11 @@ describe('select alias names the output (PostgREST "rename simple column")', () 
     assert.deepEqual(cast.body, [{ myId: '1' }]);
   });
 
-  it('keeps both values of an item repeated under the same name', async () => {
-    // `id,id` is one projection: PostgREST renders both items into one JSON
-    // object, and anygrest keeps the second copy qualified (`id_2`).
+  it('collapses an item repeated under the same name (id,id)', async () => {
+    // `id,id` is `SELECT id, id` upstream (`pgFmtSelectItem` renames nothing),
+    // so the JSON object holds one `id`.
     const { body } = await request('/posts?select=id,id&order=id.asc&limit=1');
-    assert.deepEqual(body, [{ id: 1, id_2: 1 }]);
+    assert.deepEqual(body, [{ id: 1 }]);
   });
 
   it('renames inside an embed', async () => {
