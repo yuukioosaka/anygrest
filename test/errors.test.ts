@@ -276,6 +276,16 @@ describe('translateDbError', () => {
     assert.equal(error.code, 'PGRST500');
   });
 
+  it('handles long SQLite messages with repeated casts while checking missing functions', () => {
+    const casts = '::'.repeat(1000);
+    const error = translateDbError(
+      { code: 'SQLITE_ERROR', message: `select ${casts} - no such column: nope` },
+      'sqlite',
+      'posts',
+    );
+    assert.equal(error.code, 'PGRST204');
+  });
+
   it('never re-words an AnygrestError raised by anygrest itself', () => {
     // `sql/select.ts` raises a plain `42703` with its own message; the
     // translator must not turn it into an engine-text `PGRST204`.

@@ -389,9 +389,9 @@ export function evaluateClaimsPath(claims: Claims, expression: string): unknown 
       continue;
     }
 
-    match = /^\[\s*\*?\s*\]/.exec(rest) ?? /^\s*\.\s*\*\s*/.exec(rest);
-    if (match) {
-      index += match[0].length;
+    const wildcardLength = matchWildcardSegment(rest);
+    if (wildcardLength !== undefined) {
+      index += wildcardLength;
       continue;
     }
 
@@ -416,6 +416,32 @@ export function evaluateClaimsPath(claims: Claims, expression: string): unknown 
   }
 
   return current;
+}
+
+function matchWildcardSegment(rest: string): number | undefined {
+  let index = 0;
+
+  if (rest[index] === '[') {
+    index += 1;
+    index = skipJsonPathWhitespace(rest, index);
+    if (rest[index] === '*') index += 1;
+    index = skipJsonPathWhitespace(rest, index);
+    if (rest[index] === ']') return index + 1;
+    return undefined;
+  }
+
+  index = skipJsonPathWhitespace(rest, index);
+  if (rest[index] !== '.') return undefined;
+  index += 1;
+  index = skipJsonPathWhitespace(rest, index);
+  if (rest[index] !== '*') return undefined;
+  index += 1;
+  return skipJsonPathWhitespace(rest, index);
+}
+
+function skipJsonPathWhitespace(value: string, index: number): number {
+  while (index < value.length && /\s/.test(value[index]!)) index += 1;
+  return index;
 }
 
 function findRecursive(value: unknown, key: string): unknown {

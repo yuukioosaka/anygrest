@@ -4,10 +4,24 @@ import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
+import { projectedAlias } from '../src/sql/select.ts';
 
 let database: Database;
 let anygrest: Anygrest;
 let app: AnygrestApp;
+
+describe('projected alias extraction', () => {
+  it('handles quoted aliases and whitespace without a regular expression', () => {
+    assert.equal(projectedAlias('select "id" as "user_id"'), 'user_id');
+    assert.equal(projectedAlias('select `id` AS `user_id`'), 'user_id');
+    assert.equal(projectedAlias('select [id] as [user_id]'), 'user_id');
+  });
+
+  it('handles long runs of whitespace safely', () => {
+    const sql = `select id${' '.repeat(20_000)}as${' '.repeat(20_000)}alias_name`;
+    assert.equal(projectedAlias(sql), 'alias_name');
+  });
+});
 
 async function request(
   path: string,
