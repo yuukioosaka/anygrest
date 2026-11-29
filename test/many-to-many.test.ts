@@ -226,16 +226,28 @@ describe('embedding controls', () => {
     assert.equal(status, 400);
     const error = body as { code: string; message: string; hint: string };
     assert.equal(error.code, 'PGRST108');
-    assert.equal(error.message, "'projects' is not an embedded resource in this request");
-    assert.equal(error.hint, "Verify that 'projects' is included in the 'select' query parameter.");
+    assert.equal(error.message, "'not_a_relation' is not an embedded resource in this request");
+    assert.equal(error.hint, "Verify that 'not_a_relation' is included in the 'select' query parameter.");
 
-    // A path two levels deep that the select does not embed is refused too,
-    // and the error names the embed the path starts from.
-    const deeper = await request(
+    // A path through an embed the select does not have stops there: the
+    // resource named is the first node missing from the select, not the leaf
+    // (`updateNode` descends one node per step, Plan.hs:1083-1086).
+    const missingParent = await request(
+      '/users?select=id,projects(id)&projects.users.not_a_relation.id=eq.1',
+    );
+    assert.equal(missingParent.status, 400);
+    assert.equal(
+      (missingParent.body as { message: string }).message,
+      "'users' is not an embedded resource in this request",
+    );
+    const nested = await request(
       '/users?select=id,projects(id,users(name))&projects.users.not_a_relation.id=eq.1',
     );
-    assert.equal(deeper.status, 400);
-    assert.equal((deeper.body as { message: string }).message, "'projects' is not an embedded resource in this request");
+    assert.equal(nested.status, 400);
+    assert.equal(
+      (nested.body as { message: string }).message,
+      "'not_a_relation' is not an embedded resource in this request",
+    );
 
     // A nested resource the select does embed keeps its filter.
     const embedded = await request('/users?select=id,projects(id,name)&projects.name=eq.Engines&order=id.asc');

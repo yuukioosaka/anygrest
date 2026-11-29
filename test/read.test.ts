@@ -456,6 +456,24 @@ describe('range / array operators (F)', () => {
   });
 });
 
+describe('an empty root select', () => {
+  it('reads every column, like `select=*`', async () => {
+    // `pRequestSelect` defaults to `*` only when the parameter is absent; an
+    // empty `select=` parses to no items, which PostgREST reads as all columns
+    // (`QuerySpec.hs:1704-1723`).
+    const empty = await request('/users?select=&order=id.asc');
+    const star = await request('/users?select=*&order=id.asc');
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.body, star.body);
+  });
+
+  it('still applies the filters of the request', async () => {
+    const { status, body } = await request('/users?select=&id=eq.2');
+    assert.equal(status, 200);
+    assert.deepEqual((body as Array<{ id: number }>).map((row) => row.id), [2]);
+  });
+});
+
 describe('embed error precedence (partitioned tables)', () => {
   it('answers an unknown embedded relation with PGRST200, not PGRST205', async () => {
     // PostgREST resolves the root with `findTable`, the only producer of

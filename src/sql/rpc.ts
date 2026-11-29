@@ -3,6 +3,7 @@ import { caseInsensitiveKeys } from '../db/knex.js';
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import { filterForEntity } from './filters.js';
+import { filterParseError, splitOperator } from '../query/parser.js';
 import {
   bodyArguments,
   buildCall,
@@ -14,6 +15,21 @@ import {
   type Media,
   type RpcArguments,
 } from './rpc-read.js';
+
+/**
+ * Query parameters that `pRequestFilter` never parses as filters
+ * (`QueryParams.hs:194-196`): `reserved`, and the embeddable `order`, `limit`,
+ * `offset`, `and`, `or` (matched on the last dot-separated word).
+ */
+const RPC_RESERVED = new Set(['select', 'columns', 'on_conflict']);
+const RPC_CONTROL_WORDS = new Set(['order', 'limit', 'offset', 'and', 'or']);
+
+/** Whether `pRequestFilter` skips the pair, i.e. `isFilter` is false. */
+function isRpcControlKey(key: string): boolean {
+  if (RPC_RESERVED.has(key)) return true;
+  const dot = key.lastIndexOf('.');
+  return RPC_CONTROL_WORDS.has(dot === -1 ? key : key.slice(dot + 1));
+}
 
 export interface RpcResult {
   /** The rows to render; a scalar call yields a single anonymous value. */
@@ -76,7 +92,17 @@ export async function callFunction(
     throw new AnygrestError(405, 'PGRST101', `Cannot use the ${upper} method on RPC`);
   }
 
-  const args = requestArguments(query, body, media, options.text ?? null, upper);
+  const args = requestArguments(query, body, media, options.text ?? null, upper, schema, name);
+  // Every parameter of the query string is handed to `findProc` as an argument
+  // key (`paramKeys = S.fromList $ fst <$> qsParams'`, `Plan.hs:238-241`), and
+  // `pRequestFilter isRpcRead` turns any leftover value without an operator
+  // into a `QPError` (`QueryParams.hs:260-271`). Both happen before the
+  // routine's volatility matters, so `/rpc/f?id=0` on `GET` is `400 PGRST100`
+  // and `/rpc/f` written with no parameter at all is `404 PGRST202`.
+  for (const [key, value] of query.entries()) {
+    if (isRpcControlKey(key)) continue;
+    if (!splitOperator(value)) throw filterParseError(value);
+  }
   const match = resolveFunction(schema, name, args, upper);
 
   if (match.fn.volatile && upper !== 'POST') {
@@ -212,8 +238,10 @@ function requestArguments(
   media: Media,
   text: string | null,
   method: string,
+  schema: SchemaCache,
+  name: string,
 ): RpcArguments {
-  const parsed = rpcQueryParameters(query, method !== 'POST');
+  const parsed = rpcQueryParameters(query, method !== 'POST', schema, name);
   if (method !== 'POST') {
     return { query: parsed, body: { named: new Map(), raw: null, isJsonObject: false }, media, method };
   }

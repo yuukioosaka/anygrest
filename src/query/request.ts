@@ -672,12 +672,15 @@ export function parseAmbientFiltersWithLogic(
       if (target && isRelation(target)) params.set(name, params.get(name) ?? {});
       return;
     }
-    // A two-segment key (`posts.comments.id`) names an embed of this embed.
+    // A two-segment key (`posts.comments.id`) names an embed of this embed. The
+    // path may stop at a step the select does not embed; the first step past
+    // the select's own tree is the resource `addFilters` names
+    // (`Plan.hs:1083-1086`), which is checked against the select when the
+    // filters are applied.
     if (rest.includes('.')) {
       const embedPath = segments.slice(0, -1);
-      const leaf = embedTarget(embedPath, schema, root.name);
-      const known = paths.get(leaf);
-      if (!known || embedPath.length > known.length) paths.set(leaf, embedPath);
+      const previous = paths.get(name);
+      if (!previous || embedPath.length > previous.length) paths.set(name, embedPath);
       return;
     }
     const controlPath = paths.get(name);
@@ -915,8 +918,10 @@ export function parseEmbeddings(
     // A control of a table the request does not embed (`users.name` on
     // `users`) is a mistake, reported as `PGRST108` by the caller.
     if (embed === 'not') continue;
-    // `comments.c.*` is a spread, not a control of this level.
-    if (segments.length > MAX_RELATION_NAME_SEGMENTS) continue;
+    // A longer key is still checked, so a path through embeds the select lacks
+    // is refused (`projects.users.not_a_relation.id`, `PGRST108`) instead of
+    // dropped; it only carries the path, no column filter of this embed.
+    const probeOnly = segments.length > MAX_RELATION_NAME_SEGMENTS;
     const rest =
       schema && segments.length > 1 && schema.table(segments[0]!) === undefined && !selectAliases(search).has(segments[0]!)
         ? namespaceParam(segments, schema).rest
@@ -929,7 +934,9 @@ export function parseEmbeddings(
     // carries a path, so it is not a column filter of this control
     // (`QueryParams.hs:165` `endingIn ["and","or"] . fst`).
     const tail = rest.slice(rest.lastIndexOf('.') + 1);
-    if (rest === 'select') control.select = value;
+    if (probeOnly) {
+      control.filterList = [...(control.filterList ?? []), [rest, value]];
+    } else if (rest === 'select') control.select = value;
     else if (rest === 'order') control.order = value;
     else if (rest === 'limit') control.limit = value;
     else if (rest === 'offset') control.offset = value;

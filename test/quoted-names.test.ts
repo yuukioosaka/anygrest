@@ -138,6 +138,7 @@ describe('a filter value without an operator (weird requests)', () => {
     const { status, body } = await request('/users?name=');
     assert.equal(status, 400);
     assert.equal((body as { code: string }).code, 'PGRST100');
-    assert.equal((body as { message: string }).message, 'failed to parse filter (name=)');
+    // `pRequestFilter` reports the value alone, with Parsec's position.
+    assert.equal((body as { message: string }).message, '"failed to parse filter ()" (line 1, column 1)');
   });
 });

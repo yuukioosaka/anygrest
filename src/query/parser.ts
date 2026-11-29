@@ -706,14 +706,20 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     // `apikey` is carried by clients such as supabase-js on every request; an
     // instance that does not authenticate from it ignores the parameter.
     if (key === 'apikey' && !rawValue.includes('.')) continue;
-    // PostgREST always parses the value of every non-reserved key as a filter
-    // (`pRequestFilter`, `QueryParams.hs:247-259`), and a value without an
-    // operator is `pSingleVal`'s own `fail "operator"` (`QueryParams.hs:260`,
-    // `failed to parse filter (<key>=<value>)`), not a filter silently dropped
-    // (which would make a PATCH hit every row). An empty value reaches
-    // `parseCondition`, which reports it the same way.
-    if (!rawValue.toLowerCase().startsWith('not.') && !splitOperator(rawValue)) {
-      throw new QueryParseError(`failed to parse filter (${key}=${rawValue})`);
+    // A group of a nested embed's own select (`children.gChildren.not.or=`) is
+    // parsed with that embed, by `pLogicPath`; the key is a path, not a filter
+    // of this tree, so its value is a group and never an operator expression.
+    if (/\.(?:not\.)?(?:and|or)$/.test(writtenKey)) continue;
+    // PostgREST parses only the *value* of a non-reserved key as a filter
+    // expression (`pRequestFilter`, `QueryParams.hs:259-271`: the tree path of
+    // the key is parsed first, then `parseFlt` runs on `v` alone). A value
+    // without an operator fails that parse, and `mapError` reports Parsec's
+    // position in the message with its own error text as the details
+    // (`QueryParams.hs:910-920`). A value that parses is read by
+    // `parseCondition`, which keeps the operator it finds.
+    if (!splitOperator(rawValue)) {
+      const failure = operationFailure(rawValue);
+      if (failure) throw failure;
     }
     const { column: source, jsonPath } = splitJsonPath(key);
     const { column, cast } = splitCast(source);
@@ -859,6 +865,161 @@ function lazyLogic(operator: string, value: string, options: ParseOptions): Filt
   return parseLogicNode(operator, value, false, options);
 }
 
+/** The operators `simpleOperator` names (`QueryParams.hs:215-225`), `not.` aside. */
+const SIMPLE_OPERATORS = [
+  'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'match', 'imatch',
+  'isdistinct', 'cs', 'cd', 'ov', 'sl', 'sr', 'nxr', 'nxl', 'adj',
+] as const;
+/** The operators `quantOperator` names (`QueryParams.hs:684-699`). */
+const QUANT_OPERATORS = ['eq', 'gte', 'gt', 'lte', 'lt', 'like', 'ilike', 'match', 'imatch'] as const;
+
+/** A Parsec failure at an absolute offset into the filter value. */
+interface ValueFailure {
+  at: number;
+  /** The `unexpected` token; absent for a failure that only expects. */
+  unexpected?: string;
+  expected?: string;
+  /**
+   * `try (void $ lookAhead …)` failed without a message of its own: Parsec
+   * merged it into the alternatives' failure instead of replacing it. When it
+   * is the furthest failure, `pOperation` failed without consuming input and
+   * its `<?> "operator (eq, gt, ...)"` label is the message.
+   */
+  silent?: boolean;
+}
+
+/** The `unexpected` token Parsec shows for the character at `index`. */
+function unexpectedToken(input: string, index: number): string {
+  const char = input[index];
+  if (char === undefined) return '';
+  // `SysUnExpect` prints a character as `P.show [c]` — the character itself,
+  // whatever its case (`noop.0` reports `"o"`, `Analytical` reports `"A"`).
+  if (char === ' ') return 'space';
+  if (char === '\t') return 'tab';
+  return `"${char}"`;
+}
+
+/**
+ * The failure of a `try`-wrapped alternative of `pOperation`
+ * (`QueryParams.hs:685-717`) that reached `offset`, or `null` when the
+ * operator and its delimiter were read (so `pSingleVal` follows).
+ */
+function alternativeFailure(rest: string, offset: number, input: string, inputOffset: number): ValueFailure | null {
+  if (rest[offset] === '.') return null;
+  if (offset === rest.length) return { at: input.length, silent: true };
+  return { at: inputOffset + offset, unexpected: unexpectedToken(rest, offset), expected: 'delimiter (.)' };
+}
+
+/**
+ * How `pOpExpr pSingleVal` (`QueryParams.hs:679-717`) fails on the filter
+ * value `input`, or `null` when it parses. `parseFlt` parses the value alone
+ * (`pRequestFilter`, `QueryParams.hs:259-271`), so every offset is relative to
+ * it.
+ *
+ * `pIn`, `pIs` and `pIsDist` are written without `try`: once one of their
+ * keywords is read, nothing else is tried and its own failure is the answer.
+ * The other alternatives are `try`-wrapped, so the furthest failure among them
+ * is the one Parsec keeps (`try` rethrows the error with the furthest
+ * position; a failure placed at end of input, from `eof`, is merged into the
+ * alternatives' at parse time and only surfaces when it is the only one).
+ */
+function valueFailure(input: string, i = 0): ValueFailure | null {
+  const rest = input.slice(i);
+  const lower = rest.toLowerCase();
+  const at = (offset: number): number => i + offset;
+  // `pOpExpr` reads a bare `not` and then wants the delimiter, before any
+  // operation (`QueryParams.hs:681`).
+  if (lower === 'not') return { at: input.length, unexpected: 'end of input', expected: 'delimiter (.)' };
+  if (lower.startsWith('in') && !lower.startsWith('isdistinct')) {
+    const after = rest.slice(2);
+    if (after.startsWith('.')) return null;
+    if (after.startsWith('(')) return { at: at(2), unexpected: '"("', expected: 'operator (eq, gt, ...)' };
+    if (after === '') return { at: input.length, unexpected: 'end of input', expected: 'operator (eq, gt, ...)' };
+    return { at: at(2), unexpected: unexpectedToken(rest, 2), expected: '"("' };
+  }
+  if (lower.startsWith('is') && !lower.startsWith('isdistinct')) {
+    const after = rest.slice(2);
+    if (after.startsWith('.')) return null;
+    if (after.startsWith('(')) return { at: at(2), unexpected: '"("', expected: 'operator (eq, gt, ...)' };
+    if (after === '') return { at: input.length, unexpected: 'end of input', expected: 'operator (eq, gt, ...)' };
+    return {
+      at: at(2),
+      unexpected: unexpectedToken(rest, 2),
+      expected: 'isVal: (null, not_null, true, false, unknown)',
+    };
+  }
+  if (lower.startsWith('isdistinct')) {
+    const after = rest.slice('isdistinct'.length);
+    if (after.startsWith('.')) return null;
+    if (after === '') return { at: input.length, unexpected: 'end of input', expected: 'operator (eq, gt, ...)' };
+    return { at: at('isdistinct'.length), unexpected: unexpectedToken(rest, 'isdistinct'.length), expected: 'end of input' };
+  }
+
+  const failures: ValueFailure[] = [];
+  const keep = (failure: ValueFailure | null): void => {
+    if (failure) failures.push(failure);
+  };
+  // `pFts`: `fts` / `plfts` / `phfts` / `wfts`, an optional `(config)` with a
+  // `pIdentifier` in it, then the delimiter and `pSingleVal`.
+  const ftsName = /^(?:plfts|phfts|wfts|fts)/i.exec(rest)?.[0];
+  if (ftsName) {
+    let offset = ftsName.length;
+    if (rest[offset] === '(') {
+      const close = rest.indexOf(')', offset);
+      const identifier = close === -1 ? '' : rest.slice(offset + 1, close);
+      if (close !== -1 && /^[A-Za-z0-9_ $]+$/.test(identifier)) offset = close + 1;
+    }
+    keep(alternativeFailure(rest, offset, input, i));
+  }
+  for (const name of SIMPLE_OPERATORS) {
+    if (!lower.startsWith(name)) continue;
+    if ((QUANT_OPERATORS as readonly string[]).includes(name) && (rest[name.length] === '(' || name.length >= 2)) {
+      // `between (char '(') (char ')') pQuantifier`, where the quantifier is
+      // `any` / `all` with an optional `not.` before it (`QueryParams.hs:696-699`).
+      const quantifier = /^\((?:not\.)?(?:any|all)\)/i.exec(rest.slice(name.length));
+      if (quantifier) {
+        keep(alternativeFailure(rest, name.length + quantifier[0].length, input, i));
+      } else if (rest[name.length] === '(') {
+        // The quantifier did not parse: `pQuantOp` then wants the delimiter,
+        // and `pOperation`'s own label is what Parsec reports
+        // (`cs(german).{1}` gives `unexpected "(" expecting operator (eq, gt, ...)`).
+        failures.push({ at: at(name.length), unexpected: unexpectedToken(rest, name.length), expected: 'operator (eq, gt, ...)' });
+      } else {
+        // Past the quantifier and its optional list: the delimiter is all that
+        // `pQuantOp` still wants (`fts(german` gives `unexpected "(" expecting
+        // delimiter (.)`).
+        keep(alternativeFailure(rest, name.length, input, i));
+      }
+      continue;
+    }
+    keep(alternativeFailure(rest, name.length, input, i));
+  }
+  if (failures.length === 0) return null;
+  let furthest = failures[0]!;
+  for (const failure of failures) if (failure.at >= furthest.at) furthest = failure;
+  if (furthest.at < input.length) return furthest;
+  const atEnd = failures.filter((failure) => failure.at === input.length && !failure.silent);
+  return atEnd.length > 0 ? atEnd[atEnd.length - 1]! : furthest;
+}
+
+/**
+ * The `QPError` of a filter value `parseFlt` cannot parse: the message carries
+ * Parsec's position and the details its error text (`translateError`,
+ * `QueryParams.hs:910-920`). `pOpExpr` first tries `not` and its delimiter, so
+ * the operation is parsed from after it once it was read.
+ */
+export function filterParseError(input: string, negated = false, found?: ValueFailure | null): QueryParseError {
+  const failure =
+    found ??
+    (negated && input.toLowerCase() === 'not'
+      ? { at: input.length, unexpected: 'end of input', expected: 'operator (eq, gt, ...)' }
+      : { at: 0, unexpected: unexpectedToken(input, negated ? 4 : 0), expected: '"not" or operator (eq, gt, ...)' });
+  const details =
+    (failure.unexpected ? `unexpected ${failure.unexpected} ` : '') +
+    `expecting ${failure.expected ?? 'operator (eq, gt, ...)'}`;
+  return new QueryParseError(`"failed to parse filter (${input})" (line 1, column 1)`, 400, 'PGRST100', details);
+}
+
 /** Parses `column=op.value`, where the caller already stripped the `column=` part. */
 export function parseCondition(writtenColumn: string, rawValue: string, operatorOverride?: FilterOperator): ConditionNode {
   // A quoted key (a column literally named `:arr->ow::cast`) names one column;
@@ -871,9 +1032,7 @@ export function parseCondition(writtenColumn: string, rawValue: string, operator
 
   if (!operator) {
     const parsed = splitOperator(rest);
-    if (!parsed) {
-      throw new QueryParseError(`failed to parse filter (${column}=${rawValue})`);
-    }
+    if (!parsed) throw filterParseError(rawValue, rawValue.toLowerCase().startsWith('not.'));
     operator = parsed.operator;
     rest = parsed.rest;
   }
@@ -933,12 +1092,52 @@ function applyStarWildcard(
  * suffix attached to its operator (`like(anyof)` contains no dot but does
  * contain parentheses, which end the operator).
  */
-function splitOperator(input: string): { operator: FilterOperator; rest: string } | null {
+export function splitOperator(input: string): { operator: FilterOperator; rest: string } | null {
   // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix,
-  // and `eq(not.any)` a negated quantifier (`QueryParams.hs:227-238`).
-  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|(?:not\.)?(?:any|all)|[A-Za-z_][\w ]*)\))?\./i.exec(input);
-  if (!match) return null;
-  return { operator: normalizeOperator(match[0].slice(0, -1)), rest: input.slice(match[0].length) };
+  // and `eq(not.any)` a negated quantifier (`QueryParams.hs:227-238`), so the
+  // operator may hold parentheses; the delimiter is the first dot after them.
+  const negated = input.startsWith('not.') ? 4 : 0;
+  const open = input.indexOf('(', negated);
+  const firstDot = input.indexOf('.', negated);
+  const delimiter = open !== -1 && firstDot > open ? input.indexOf('.', input.indexOf(')', open)) : firstDot;
+  if (delimiter <= 0 || firstDot === -1) return null;
+  const name = input.slice(0, delimiter);
+  const base = name.startsWith('not.') ? name.slice(4) : name;
+  if (!isOperationName(base)) return null;
+  return { operator: normalizeOperator(name) as FilterOperator, rest: input.slice(delimiter + 1) };
+}
+
+/** The operators `pOperation` knows (`QueryParams.hs:685-717`). */
+const OPERATION_NAMES = new Set<string>([
+  'in', 'is', 'isdistinct', 'fts', 'plfts', 'phfts', 'wfts', ...SIMPLE_OPERATORS,
+]);
+
+/**
+ * The operation a written `op(…)` names: `pFts` takes a configuration, the
+ * quantified operators an `any` / `all` (`QueryParams.hs:696-699`), and
+ * `anyof` / `allof` are the pattern lists `parseValue` reads.
+ */
+function isOperationName(base: string): boolean {
+  if (OPERATION_NAMES.has(base)) return true;
+  const group = /^([a-z_]+)\(.*\)$/i.exec(base);
+  if (!group) return false;
+  const name = group[1]!.toLowerCase();
+  if (['fts', 'plfts', 'phfts', 'wfts'].includes(name)) return true;
+  if ((QUANT_OPERATORS as readonly string[]).includes(name)) return true;
+  return /^i?like\((?:anyof|allof)\)$/.test(base.toLowerCase());
+}
+
+/**
+ * Checks `op.value` against `pOpExpr pSingleVal` (`QueryParams.hs:679-717`):
+ * the operator name, an optional `(…)` (`pFts` takes a configuration there,
+ * `pQuantOp` an `any`/`all`), the delimiter and the operand, which `pSingleVal`
+ * reads to the end. Returns the failure for {@link filterParseError}.
+ */
+function operationFailure(input: string): QueryParseError | null {
+  const failure = valueFailure(input);
+  if (!failure) return null;
+  // `pOpExpr` reads `not` and its delimiter first (`QueryParams.hs:680-682`).
+  return filterParseError(input, input.toLowerCase().startsWith('not.'), failure);
 }
 
 /**
@@ -2235,3 +2434,4 @@ function parseOptionalList(input: string | null): string[] | undefined {
   const items = splitTopLevel(input).map((item) => unquote(item));
   return items.length > 0 ? items : undefined;
 }
+
