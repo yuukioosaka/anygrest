@@ -621,12 +621,16 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     const targetTable = String(first.targetTable ?? '');
     // The relations map is keyed by the exact `relname` (`key()`), so an
     // identifier with upper-case letters (`"Escap3e;"`) has to be looked up as
-    // it is spelled, not lower-cased (`SchemaCache.hs:101`).
-    const source = tables.get(sourceTable);
-    const target = tables.get(targetTable);
+    // it is spelled, not lower-cased (`SchemaCache.hs:101`). An engine whose
+    // names are matched without regard to case keeps its relations under the
+    // folded name (`foldRawSchema`), so there the folded spelling is the key.
+    const lookup = (name: string): TableMeta | undefined =>
+      tables.get(name) ?? tables.get(name.toLocaleLowerCase());
+    const source = lookup(sourceTable);
+    const target = lookup(targetTable);
     if (!source || !target) continue;
 
-    const sourceColumn = source.columns.find((c) => c.name === String(first.sourceColumn));
+    const sourceColumn = findColumnMeta(source, String(first.sourceColumn));
     if (!sourceColumn) continue;
 
     if (!sourceColumn.isPrimaryKey) {
@@ -694,6 +698,11 @@ function relKeyColumns(relation: RelationMeta): Set<string> {
  */
 function matchableName(name: string): string {
   return name.toLowerCase();
+}
+
+/** The column of a table, spelled as the engine reports it or folded to match. */
+function findColumnMeta(table: TableMeta, name: string): ColumnMeta | undefined {
+  return table.columns.find((column) => column.name === name) ?? table.columns.find((column) => matchableName(column.name) === matchableName(name));
 }
 
 /** Whether `paired` holds another relation of the same constraint and columns. */

@@ -182,4 +182,22 @@ describe('views (introspectSchema surface)', () => {
       await knex.destroy();
     }
   });
+
+  it('infers the relation of a target table whose name is not lower-case', async () => {
+    // The foreign-key pass reads the target by the exact name the catalogue
+    // reports (`SchemaCache.hs:101`, a `HashMap` keyed by `TableName`), so a
+    // mixed-case name is not looked up folded — upstream's
+    // `/Escap3e;?select=*,ghostBusters(*)` ("will embed a collection").
+    const knex = createSqliteKnex();
+    try {
+      await knex.raw('CREATE TABLE "Escap3e;" ("so6meIdColumn" integer primary key)');
+      await knex.raw('CREATE TABLE "ghostBusters" ("escapeId" integer references "Escap3e;"("so6meIdColumn"))');
+      const cache = await introspectSchema(knex, 'sqlite');
+      assert.equal(cache.table('escap3e;')?.reverse.length, 1);
+      assert.equal(cache.table('ghostbusters')?.forward[0]?.targetTable, 'escap3e;');
+      assert.equal(cache.table('GhostBusters')?.forward[0]?.sourceColumn, 'escapeId');
+    } finally {
+      await knex.destroy();
+    }
+  });
 });
