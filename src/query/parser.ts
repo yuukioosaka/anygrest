@@ -1104,6 +1104,17 @@ export function splitOperator(input: string): { operator: FilterOperator; rest: 
   const name = input.slice(0, delimiter);
   const base = name.startsWith('not.') ? name.slice(4) : name;
   if (!isOperationName(base)) return null;
+  // `like.anyof.{…}` / `ilike.allof.{…}`: the dotted spelling of the pattern
+  // list (`like(anyof)` / `like(allof)`). Without it the parser reads
+  // `anyof.{…}` as the literal `like` pattern, which matches no row and hides
+  // a mistake behind an empty result. Read as the list operator, so a missing
+  // `{…}` / `(…)` operand is a clear error instead (`parseValue`).
+  const list = /^(like|ilike)$/i.exec(base) && /^(anyof|allof)\./.exec(input.slice(delimiter + 1));
+  if (list) {
+    const negatedPrefix = name.startsWith('not.') ? 'not.' : '';
+    const operator = `${negatedPrefix}${base.toLowerCase()}(${list[1]!.toLowerCase()})` as FilterOperator;
+    return { operator, rest: input.slice(delimiter + 1 + list[1]!.length + 1) };
+  }
   return { operator: normalizeOperator(name) as FilterOperator, rest: input.slice(delimiter + 1) };
 }
 
