@@ -684,7 +684,10 @@ function textSearchVariant(operator: string): boolean {
   if (base !== 'fts' && base !== 'plfts' && base !== 'phfts' && base !== 'wfts') {
     return false;
   }
-  return openParen === -1 || (operator.endsWith(')') && openParen === operator.lastIndexOf('('));
+  if (operator.includes('\n') || operator.includes('\r')) {
+    return false;
+  }
+  return openParen === -1 || operator.endsWith(')');
 }
 
 /**
