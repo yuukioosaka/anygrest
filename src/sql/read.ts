@@ -95,7 +95,7 @@ export async function executeRead(
   options: ReadOptions = {},
 ): Promise<ReadResult> {
   const table = schema.table(tableName);
-  if (!table) throw AnygrestError.notFound(tableName);
+  if (!table) throw AnygrestError.notFound(tableName, schema.schema);
 
   const constraints: Constraints = {
     embeddedFilters:
@@ -390,7 +390,7 @@ async function embedRelation(
   constraints: Constraints,
 ): Promise<void> {
   const childTable = schema.table(relation.table);
-  if (!childTable) throw AnygrestError.notFound(relation.table);
+  if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
 
   const relationMeta = schema.reference(
     parentTable.name,
@@ -405,7 +405,7 @@ async function embedRelation(
       'PGRST200',
       `Could not find a relationship between '${parentTable.name}' and '${relation.table}' in the schema cache`,
       null,
-      `Supported relations: ${[...parentTable.forward, ...parentTable.reverse].map((rel) => (rel.sourceTable === parentTable.name ? rel.targetTable : rel.sourceTable)).join(', ') || 'none'}`,
+      `Supported relations: ${schema.supportedRelations(parentTable.name)}`,
     );
   }
 

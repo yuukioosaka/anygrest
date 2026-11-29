@@ -24,6 +24,9 @@ async function body(response: Response): Promise<Record<string, unknown>> {
 
 const ORIGIN = { origin: 'http://example.com' };
 
+/** A title whose UTF-8 length (10 bytes) differs from its length in code units. */
+const MULTIBYTE = 'ü日本';
+
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
@@ -308,6 +311,80 @@ describe('rangeStatus unit rules (P9)', () => {
     assert.deepEqual(rangeStatus(0, 0, 3, true), { status: 206, contentRange: '*/3', lower: 0 });
     // `totalNotZero` is false for an empty table, so the range is `*` too.
     assert.deepEqual(rangeStatus(0, 0, 0, true), { status: 200, contentRange: '*/0', lower: 0 });
+  });
+});
+
+describe('JSON bodies carry the charset and a byte Content-Length (H9)', () => {
+  const byteLength = (text: string): number => Buffer.byteLength(text, 'utf8');
+
+  it('sends application/json; charset=utf-8 on a read and the OpenAPI document (H9)', async () => {
+    for (const path of ['/posts?select=id,title&order=id', '/']) {
+      const response = await request(path);
+      assert.equal(response.status, 200, path);
+      assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8', path);
+      await response.text();
+    }
+  });
+
+  it('sets Content-Length to the number of body bytes for a multi-byte payload (H9)', async () => {
+    const created = await request('/posts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: JSON.stringify({ user_id: 1, title: MULTIBYTE, published: 0 }),
+    });
+    assert.equal(created.status, 201);
+    const createdText = await created.text();
+    assert.ok(createdText.includes(MULTIBYTE));
+    assert.equal(created.headers.get('content-length'), String(byteLength(createdText)));
+
+    const read = await request('/posts?select=id,title&order=id');
+    const readText = await read.text();
+    assert.ok(readText.includes(MULTIBYTE));
+    assert.equal(read.headers.get('content-length'), String(byteLength(readText)));
+  });
+
+  it('sends the singular media type with the charset (H9)', async () => {
+    const response = await request('/posts?select=id&id=eq.1', {
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'application/vnd.pgrst.object+json; charset=utf-8');
+    const text = await response.text();
+    assert.equal(response.headers.get('content-length'), String(byteLength(text)));
+  });
+
+  it('sends an error body with the charset and its byte length (H9)', async () => {
+    const response = await request('/nope');
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    const text = await response.text();
+    assert.equal(response.headers.get('content-length'), String(byteLength(text)));
+  });
+
+  it('sends no Content-Length on a HEAD answer (H9)', async () => {
+    const response = await request('/posts?select=id&order=id', { method: 'HEAD' });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(response.headers.get('content-length'), null);
+    assert.equal(await response.text(), '');
+  });
+
+  it('keeps Content-Length: 0 on the OPTIONS answer (H9)', async () => {
+    const response = await request('/posts', { method: 'OPTIONS' });
+    assert.equal(response.headers.get('content-length'), '0');
+    await response.text();
+  });
+
+  it('sends a write body with the charset and its byte length (H9)', async () => {
+    const response = await request('/posts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: JSON.stringify({ user_id: 1, title: 'charset', published: 0 }),
+    });
+    assert.equal(response.status, 201);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    const text = await response.text();
+    assert.equal(response.headers.get('content-length'), String(byteLength(text)));
   });
 });
 

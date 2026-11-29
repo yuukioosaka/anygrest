@@ -1,4 +1,5 @@
 import type { Dialect } from './db/knex.js';
+import { DEFAULT_SCHEMA } from './db/schema.js';
 import { mssqlSqlState } from './errors/mssql.js';
 import { matchOracleColumn, oracleSqlState } from './errors/oracle.js';
 
@@ -44,11 +45,15 @@ export class AnygrestError extends Error {
     return { code: this.code, details: this.details, hint: this.hint, message: this.message };
   }
 
-  static notFound(relation: string): AnygrestError {
+  /**
+   * An unknown relation (`PGRST205`). The message names the schema the
+   * instance serves (`db-schemas`), not PostgREST's `public` default.
+   */
+  static notFound(relation: string, schema = DEFAULT_SCHEMA): AnygrestError {
     return new AnygrestError(
       404,
       'PGRST205',
-      `Could not find the table 'public.${relation}' in the schema cache`,
+      `Could not find the table '${schema}.${relation}' in the schema cache`,
     );
   }
 

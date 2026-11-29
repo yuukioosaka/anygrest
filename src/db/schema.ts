@@ -118,6 +118,22 @@ export class SchemaCache {
     return candidates.length === 1 ? candidates[0] : undefined;
   }
 
+  /**
+   * PostgREST's `Supported relations` hint of a `PGRST200`: the relation names
+   * the embed graph of `tableName` reaches, each qualified with the served
+   * schema (`Response.hs` `relNames`, e.g. `test.users_tasks, test.comments`).
+   * An empty list renders `none`.
+   */
+  supportedRelations(tableName: string): string {
+    const table = this.tables.get(tableName);
+    if (!table) return 'none';
+    const names = [...table.forward, ...table.reverse].map((rel) =>
+      rel.sourceTable === tableName ? rel.targetTable : rel.sourceTable,
+    );
+    const unique = [...new Set(names)];
+    return unique.length === 0 ? 'none' : unique.map((name) => `${this.schema}.${name}`).join(', ');
+  }
+
   /** Resolves a relation by its PostgREST alias, i.e. the target table (forward) or source table (reverse). */
   relation(tableName: string, alias: string): RelationMeta | undefined {
     return this.reference(tableName, alias)?.meta;

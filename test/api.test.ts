@@ -5,7 +5,7 @@ import { createAnygrest, type Anygrest } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
-import { translateDbError } from '../src/errors.ts';
+import { AnygrestError, translateDbError } from '../src/errors.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -517,6 +517,14 @@ describe('GET /:table', () => {
     const { status, body } = await request('/nope');
     assert.equal(status, 404);
     assert.equal((body as { code: string }).code, 'PGRST205');
+  });
+
+  // PostgREST names the schema it serves (`db-schemas`), not its `public` default.
+  it('names the served schema in PGRST205', async () => {
+    const { body } = await request('/nope');
+    assert.equal((body as { message: string }).message, "Could not find the table 'public.nope' in the schema cache");
+    assert.equal(anygrest.schemaName, 'public');
+    assert.equal(AnygrestError.notFound('faketable', 'test').message, "Could not find the table 'test.faketable' in the schema cache");
   });
 
   it('400s for unknown columns', async () => {
