@@ -373,7 +373,7 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
 const PG_SCOPE = `COALESCE(NULLIF(?, '')::text, current_schema())`;
 const PG_FUNCTIONS_SQL = `
   SELECT p.proname AS "name",
-         (SELECT array_agg(x ORDER BY x) FROM unnest(p.proargnames) x WHERE x IS NOT NULL) AS "argumentNames",
+         ARRAY(SELECT x FROM unnest(p.proargnames) WITH ORDINALITY AS t(x, i) WHERE x IS NOT NULL ORDER BY i) AS "argumentNames",
          ARRAY(SELECT format_type(t, NULL) FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
          format_type(p.prorettype, NULL) AS "returnType",
          p.proretset AS "setReturning",

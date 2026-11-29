@@ -127,17 +127,21 @@ export function isPreflight(request: Request): boolean {
 }
 
 /**
- * The `Allow` list for `OPTIONS /:table` (PostgREST `OptionsSpec.hs`):
- * `OPTIONS,GET,HEAD` followed by the methods the relation supports. anygrest
- * does not track triggers/grants, so a table is writable when it has a primary
- * key for `PUT` (PostgREST: `tableInsertable && tableUpdatable && hasPK`).
+ * The `Allow` list for `OPTIONS /:table` (PostgREST `Response.hs:222-230`):
+ * `OPTIONS,GET,HEAD`, then `POST`/`PUT`/`PATCH`/`DELETE` for the writes the
+ * relation supports. `PUT` needs an insertable and updatable relation with a
+ * primary key. A relation the engine calls read-only lists none of the writes.
  */
 export function tableAllow(schema: SchemaCache, tableName: string): string {
   const table = schema.table(tableName);
   if (!table) return TABLE_ALLOW;
-  const methods = ['OPTIONS,GET,HEAD', 'POST'];
-  if (table.primaryKey.length > 0) methods.push('PUT');
-  methods.push('PATCH', 'DELETE');
+  const methods = ['OPTIONS,GET,HEAD'];
+  if (table.readOnly !== true) {
+    if (table.insertable !== false) methods.push('POST');
+    if (table.insertable !== false && table.updatable !== false && table.primaryKey.length > 0) methods.push('PUT');
+    if (table.updatable !== false) methods.push('PATCH');
+    if (table.deletable !== false) methods.push('DELETE');
+  }
   return methods.join(',');
 }
 

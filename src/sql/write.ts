@@ -3,6 +3,7 @@ import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import { applyFilters, filterForEntity } from './filters.js';
+import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
 import { assertReplaceRequest } from './write-read.js';
 import { tuplesOf } from './values.js';
@@ -49,6 +50,11 @@ export interface WriteContext {
   maxRows?: number;
 }
 
+/** The Allow header a refused write reports (	ableAllow). */
+function allowOf(ctx: WriteContext, table: TableMeta): string {
+  return tableAllow(ctx.schema, table.name);
+}
+
 /**
  * Inserts one or more rows.
  *
@@ -63,6 +69,28 @@ export interface WriteContext {
  * into an upsert on the `?on_conflict=` columns (the primary key by default),
  * using `ON CONFLICT` where the engine has it and `MERGE` elsewhere.
  */
+/**
+ * Refuses a write the relation does not support: PostgREST only planned the
+ * writes its `OPTIONS` answer lists (`Response.hs:222-230`), so a write to a
+ * materialised view or a non-updatable view is the same `PGRST117` as any
+ * other method the path does not support.
+ */
+function assertWritable(
+  table: TableMeta,
+  action: 'insert' | 'update' | 'delete',
+  allow: string,
+): void {
+  if (table.readOnly !== true) return;
+  throw new AnygrestError(
+    405,
+    'PGRST117',
+    `Unsupported HTTP method: ${action === 'insert' ? 'POST' : action === 'update' ? 'PATCH' : 'DELETE'}`,
+    null,
+    null,
+    { allow },
+  );
+}
+
 export async function insertRows(
   ctx: WriteContext,
   table: TableMeta,
@@ -70,6 +98,7 @@ export async function insertRows(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
+  assertWritable(table, 'insert', allowOf(ctx, table));
   const { database } = ctx;
   const prepared = rows.map((row) => sanitizeWriteValues(table, row));
   // `Prefer: missing=` decides what a row omitting a column writes. The default
@@ -619,6 +648,7 @@ export async function updateRows(
   // the raw header is read here until app.ts passes them.
   preferHeader: string | null = null,
 ): Promise<MutationResult> {
+  assertWritable(table, 'update', allowOf(ctx, table));
   const { database } = ctx;
   const columns = table.columns.map((column) => column.name);
   const values = sanitizeWriteValues(table, patch);
@@ -758,6 +788,7 @@ export async function deleteRows(
   // See `updateRows`: the raw header stands in for g6's parsed preference.
   preferHeader: string | null = null,
 ): Promise<MutationResult> {
+  assertWritable(table, 'delete', allowOf(ctx, table));
   const { database } = ctx;
   const columns = table.columns.map((column) => column.name);
   const filters = filterForEntity(query.filters, new Set(columns));

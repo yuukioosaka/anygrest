@@ -34,7 +34,8 @@ function post(path: string, body: unknown, prefer: string): RequestInit {
 describe('framework adapters (mounted under a prefix)', () => {
   it('dispatches reads after stripping the mount prefix', async () => {
     const { status, body } = await call('/posts?select=id,title&order=id.asc&limit=2');
-    assert.equal(status, 200);
+    // `limit` slices the page, so it is a partial response (`RangeQuery.hs:126`).
+    assert.equal(status, 206);
     assert.deepEqual(body, [
       { id: 1, title: 'Intro to PostgREST' },
       { id: 2, title: 'Notes on SQL' },
