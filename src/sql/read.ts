@@ -144,13 +144,11 @@ function buildEmbeddedFilterMap(
     const target = schema.table(relation.table);
     if (!target) continue;
     const columns = new Set(target.columns.map((column) => column.name));
-    if (control.duplicateKeys && control.duplicateKeys.length > 0) {
-      throw duplicateEmbeddedKey(control.table, control.duplicateKeys[0]!);
-    }
-    // The map carries only the column filters (`?comments.body=eq.x`). The
-    // `?comments.or=` groups, repeated or not, are resolved onto the select
-    // node by `applyLogicGroups` (`RelationNode.filters`).
-    const filters = filtersFromParams(control.filters, columns);
+    // The map carries only the column filters (`?comments.body=eq.x`), a
+    // repeated key included: upstream keeps every pair and ANDs them
+    // (`qsFilters` -> `addFilterToLogicForest`, Plan.hs:1248-1249), so
+    // `?comments.id=eq.1&comments.id=eq.2` is two conditions, not one.
+    const filters = filtersFromParams(control.filters, columns, control.filterList);
     if (filters) map.set(relation.alias, filters);
   }
 
@@ -193,23 +191,6 @@ function andAll(nodes: Array<FilterNode | null | undefined>): FilterNode {
   return present.length === 1
     ? present[0]!
     : { kind: 'logic', operator: 'and', negated: false, children: present };
-}
-
-/**
- * A repeated `?<embed>.<col>=` key is rejected like a malformed query string:
- * the URL carries two conditions under one name, which PostgREST's grammar
- * cannot represent (a filter key is parsed once, `QueryParams.hs` reads every
- * `(key, value)` pair into the embed's filter tree), so `?comments.id=eq.1&
- * comments.id=eq.2` answers `400 PGRST100` instead of silently returning the
- * first or the last condition.
- */
-function duplicateEmbeddedKey(embed: string, key: string): AnygrestError {
-  return new AnygrestError(
-    400,
-    'PGRST100',
-    `duplicate key '${embed}.${key}' in the query string`,
-    `The parameter '${embed}.${key}' is repeated; use '${embed}.or=(${embed}.${key}.eq.a,${embed}.${key}.eq.b)' to combine values.`,
-  );
 }
 
 /** Every relation of the select tree, depth first. */

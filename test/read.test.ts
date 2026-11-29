@@ -1,6 +1,7 @@
 /**
- * Embed-control query parameters: a repeated `?<embed>.<col>=` key is refused
- * and every repeated `?<embed>.or=(...)` group is applied (H4, embed half).
+ * Embed-control query parameters: a repeated `?<embed>.<col>=` key is AND-ed
+ * and every repeated `?<embed>.or=(...)` group is applied, as PostgREST does
+ * (`qsFilters`, Plan.hs:1248-1249).
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
@@ -39,16 +40,26 @@ after(async () => {
 });
 
 describe('embedded filter keys (H4)', () => {
-  it('rejects a repeated <embed>.<col> key with 400', async () => {
-    const { status, body } = await request('/users?select=id,posts(id)&posts.id=eq.1&posts.id=eq.2');
-    assert.equal(status, 400);
-    assert.equal((body as { code: string }).code, 'PGRST100');
-    assert.match((body as { message: string }).message, /posts\.id/);
+  it('ANDs a repeated <embed>.<col> key', async () => {
+    // Both pairs reach the embed's `WHERE` forest (`qsFilters`,
+    // Plan.hs:1248-1249): `posts.id = 1` and `posts.id <> 2` keeps post 1.
+    const { status, body } = await request('/users?select=id,posts(id)&posts.id=eq.1&posts.id=neq.2');
+    assert.equal(status, 200);
+    const rows = body as Array<{ posts: Array<{ id: number }> }>;
+    assert.deepEqual(rows.flatMap((row) => row.posts).map((post) => post.id), [1]);
+    // Control: the second condition alone would keep posts 1 and 3.
+    const alone = await request('/users?select=id,posts(id)&posts.id=neq.2');
+    assert.deepEqual(
+      (alone.body as Array<{ posts: Array<{ id: number }> }>).flatMap((row) => row.posts).map((post) => post.id),
+      [1, 3],
+    );
   });
 
-  it('rejects a repeated key written as an ambient parameter', async () => {
-    const { status } = await request('/users?select=id,posts(id)&posts.user_id=eq.1&posts.user_id=eq.2');
-    assert.equal(status, 400);
+  it('ANDs a repeated key written as an ambient parameter', async () => {
+    const { status, body } = await request('/users?select=id,posts(id)&posts.user_id=eq.1&posts.user_id=neq.2');
+    assert.equal(status, 200);
+    const rows = body as Array<{ posts: Array<{ id: number }> }>;
+    assert.deepEqual(rows.flatMap((row) => row.posts).map((post) => post.id), [1, 2]);
   });
 
   it('keeps a single filter on an embed working', async () => {
@@ -234,37 +245,26 @@ describe('range / array operators (F)', () => {
     return (qb.toSQL() as unknown as { sql: string }).sql;
   };
 
-  it('renders each operator and binds the literal whole', () => {
-    const expected: Array<[string, string]> = [
-      ['cs', '@>'],
-      ['cd', '<@'],
-      ['ov', '&&'],
-      ['sl', '<<'],
-      ['sr', '>>'],
-      ['nxr', '&<'],
-      ['nxl', '&>'],
-      ['adj', '-|-'],
-    ];
-    // Every dialect gets the same operator text; the operand is one `?` with
-    // `{1,2}` bound whole, never a list of values.
-    // `adj` is written `operator(pg_catalog.-|- )`: `-|-` alone would be read by
-    // PostgreSQL's longest-match rule as the name `-||-`.
-    const operators: Record<string, string> = {
-      cs: '@>',
-      cd: '<@',
-      ov: '&&',
-      sl: '<<',
-      sr: '>>',
-      nxr: '&<',
-      nxl: '&>',
-      adj: 'operator(pg_catalog.-|-)',
-    };
+  // `simpleOperator` (SqlFragment.hs:131-138) spells every operator as is,
+  // `-|-` included: PostgreSQL has no `-||-`, so the bare name resolves.
+  const operators: Record<string, string> = {
+    cs: '@>',
+    cd: '<@',
+    ov: '&&',
+    sl: '<<',
+    sr: '>>',
+    nxr: '&<',
+    nxl: '&>',
+    adj: '-|-',
+  };
+
+  it('renders each operator bare, with one placeholder operand', () => {
     for (const dialect of ['postgres', 'sqlite', 'mssql'] as const) {
-      for (const [operator] of expected) {
+      for (const [operator, sqlOperator] of Object.entries(operators)) {
         const sql = compiled(`${operator}.{1,2}`, dialect);
         assert.ok(
-          sql.includes(`${operators[operator]} ?`),
-          `${operator} should bind its operand as ${operators[operator]} ? on ${dialect}: ${sql}`,
+          sql.includes(`${sqlOperator} ?`),
+          `${operator} should bind its operand as ${sqlOperator} ? on ${dialect}: ${sql}`,
         );
       }
     }
@@ -273,5 +273,21 @@ describe('range / array operators (F)', () => {
   it('negates a range operator with NOT', () => {
     const sql = compiled('not.cs.{2}', 'postgres');
     assert.match(sql, /not \("arr_data" @> \?\)/i);
+  });
+
+  it('binds the operand as written', () => {
+    // `pgFmtUnknownLiteralForField` (SqlFragment.hs:409-412) leaves `Op` values
+    // alone, so `cs.{2}` reaches PostgreSQL as a PostgreSQL array literal.
+    const bindingsOf = (value: string): unknown[] => {
+      const { knex } = clients.get('postgres')!;
+      const filters = resolvePlaceholder(parseFilters(new URLSearchParams({ arr_data: value }))!);
+      const qb = knex.select('id').from('items').where((builder: import('knex').Knex.QueryBuilder) =>
+        applyFilters(builder, filters, { knex, dialect: 'postgres' }),
+      );
+      return (qb.toSQL() as unknown as { bindings: unknown[] }).bindings;
+    };
+    assert.deepEqual(bindingsOf('cs.{2}'), ['{2}']);
+    assert.deepEqual(bindingsOf('cd.{1,2,4}'), ['{1,2,4}']);
+    assert.deepEqual(bindingsOf('cs.[1,2]'), ['[1,2]']);
   });
 });

@@ -85,18 +85,22 @@ describe('filter keys (F7 / E2)', () => {
     assert.doesNotMatch(JSON.stringify(body), /select |where |no such column/i);
   });
 
-  it('rejects a repeated filter key (H4)', async () => {
-    const { status, body } = await request('/users?id=eq.1&id=eq.2');
-    assert.equal(status, 400);
-    assert.equal(errorOf(body).code, 'PGRST100');
-    assert.match(errorOf(body).message, /failed to parse filter \(id=eq\.2\)/);
+  it('ANDs a repeated filter key, like PostgREST (I-4)', async () => {
+    // `qsFilters` keeps both pairs and `addFilterToLogicForest` ANDs them
+    // (Plan.hs:1248-1249), so the conditions are `id = 1` and `id <> 2`.
+    const { status, body } = await request('/users?select=id&id=eq.1&id=neq.2');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [{ id: 1 }]);
+    // Control: dropping the second condition would also return every user.
+    const alone = await request('/users?select=id&id=eq.1');
+    assert.deepEqual(alone.body, [{ id: 1 }]);
   });
 
-  it('names the value of the repeated key, like PostgREST (I-4)', async () => {
-    const { status, body } = await request('/users?id=eq.1&id=lt.5');
-    assert.equal(status, 400);
-    assert.equal(errorOf(body).code, 'PGRST100');
-    assert.equal(errorOf(body).message, "failed to parse filter (id=lt.5): the 'id' parameter is repeated");
+  it('ANDs a repeated not.or instead of rejecting it', async () => {
+    const { status, body } = await request('/users?select=id&not.or=(id.eq.2,id.eq.3)&not.or=(id.eq.1,id.eq.3)');
+    assert.equal(status, 200);
+    // NOT (id = 2 OR id = 3) AND NOT (id = 1 OR id = 3) keeps nobody.
+    assert.deepEqual(body, []);
   });
 
   it('reads quoted values of an in list (I-3)', async () => {

@@ -124,16 +124,33 @@ describe('parseQuery', () => {
     assert.throws(() => parseQuery(new URLSearchParams({ id: '' })), /failed to parse filter \(id=\)/);
   });
 
-  it('rejects a repeated filter key instead of AND-ing the two filters', () => {
-    assert.throws(
-      () => parseQuery(new URLSearchParams('id=eq.1&id=eq.2')),
-      /failed to parse filter \(id=eq.2\)/,
+  it('ANDs a repeated filter key, like PostgREST qsFilters', () => {
+    // `pRequestFilter` parses every pair on its own and the plan builder
+    // prepends each filter to the `WHERE` forest (`addFilterToLogicForest`,
+    // Plan.hs:1248-1249), so `id=eq.1&id=lt.5` is two conditions.
+    const filters = parseQuery(new URLSearchParams('id=eq.1&id=lt.5')).filters as LogicNode;
+    assert.equal(filters.kind, 'logic');
+    assert.equal(filters.operator, 'and');
+    assert.deepEqual(
+      filters.children.map((child) => (child as { operator: string; value: unknown }).operator),
+      ['eq', 'lt'],
     );
-    // The message names the value of the repeated key, as PostgREST reports the
-    // failing `pRequestFilter (k, v)`.
-    assert.throws(
-      () => parseQuery(new URLSearchParams('id=eq.1&id=lt.5')),
-      /failed to parse filter \(id=lt\.5\): the 'id' parameter is repeated/,
+    assert.deepEqual(
+      filters.children.map((child) => (child as { operator: string; value: unknown }).value),
+      ['1', '5'],
+    );
+  });
+
+  it('ANDs a repeated not.and / not.or instead of replacing it', () => {
+    // `logic = filter (endingIn ["and", "or"] …)` keeps every pair
+    // (QueryParams.hs:152-166), so both negated trees apply.
+    const filters = parseQuery(
+      new URLSearchParams('not.or=(id.eq.1,id.eq.2)&not.or=(id.eq.3,id.eq.4)'),
+    ).filters as LogicNode;
+    assert.equal(filters.operator, 'and');
+    assert.deepEqual(
+      filters.children.map((child) => (child as LogicNode).negated),
+      [true, true],
     );
   });
 

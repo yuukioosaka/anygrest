@@ -507,25 +507,16 @@ export function isControlKey(key: string, isRelation?: (name: string) => boolean
   return isRelation ? isRelation(head) : false;
 }
 
-/** Rejects the second occurrence of a key PostgREST parses only once. */
-function assertNotRepeated(key: string, seen: Set<string>, shown = key): void {
-  if (seen.has(key)) {
-    throw new QueryParseError(
-      `failed to parse filter (${shown}): the '${key}' parameter is repeated`,
-    );
-  }
-  seen.add(key);
-}
-
 export function parseFilters(search: URLSearchParams, options: ParseOptions = {}): FilterNode | null {
   const conditions: FilterNode[] = [];
   const isRelation = options.isRelation;
-  // PostgREST answers `PGRST100` when the same key is sent twice (the query
-  // string parser keeps a list, the plan builder a single filter per key),
-  // instead of AND-ing both filters. Repeated reserved parameters are ignored
-  // the same way PostgREST does (`order=` keeps the last value).
-  const seen = new Set<string>();
 
+  // PostgREST parses every `(key, value)` pair on its own (`pRequestFilter`,
+  // QueryParams.hs:247-259) and the plan builder prepends each filter as a
+  // statement of the `WHERE` forest (`addFilterToLogicForest`, Plan.hs:1248-1249),
+  // so a repeated key (`id=eq.1&id=lt.5`) is two AND-ed conditions. A repeated
+  // `not.and` / `not.or` is the same: `pRequestLogicTree` is applied to every
+  // `logic` entry (QueryParams.hs:152-166, `filter`, not `lookup`).
   for (const [key, rawValue] of search.entries()) {
     if (RESERVED_PARAMS.has(key)) {
       // A logic term over an embedded column (`or=(comments.body.eq.x)`) belongs
@@ -537,7 +528,6 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
         const node = parseLogicNode(key, rawValue, false, options);
         if (node) conditions.push(node);
       } else if (key === 'not.and' || key === 'not.or') {
-        assertNotRepeated(key, seen);
         const node = parseLogicNode(key.slice(4), rawValue, true, options);
         if (node) conditions.push(node);
       }
@@ -555,7 +545,6 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     if (rawValue === '' || (!rawValue.toLowerCase().startsWith('not.') && !splitOperator(rawValue))) {
       throw new QueryParseError(`failed to parse filter (${key}=${rawValue})`);
     }
-    assertNotRepeated(key, seen, `${key}=${rawValue}`);
     const { column: source, jsonPath } = splitJsonPath(key);
     const { column, cast } = splitCast(source);
     const condition = parseCondition(column, rawValue);
@@ -919,7 +908,10 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
     // A repeated `or=` group is kept, not overwritten (`H4`).
     else if (LOGIC_PARAMS.has(rest)) {
       control.logic = [...(control.logic ?? []), { key: rest as LogicGroup['key'], value }];
-    } else control.filters[rest] = value;
+    } else {
+      control.filters[rest] ??= value;
+      control.filterList = [...(control.filterList ?? []), [rest, value]];
+    }
     controls.set(table, control);
   }
 
@@ -945,7 +937,8 @@ export function applyEmbeddings(nodes: SelectNode[], controls: EmbeddedControl[]
 
 export function parseEmbeddedFilters(control: EmbeddedControl): FilterNode | null {
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(control.filters)) params.append(key, value);
+  // `filterList` keeps a repeated key twice; the logic groups follow.
+  for (const [key, value] of control.filterList ?? Object.entries(control.filters)) params.append(key, value);
   for (const { key, value } of control.logic ?? []) params.append(key, value);
   params.delete('select');
   params.delete('order');
