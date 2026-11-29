@@ -145,13 +145,23 @@ function qualify(options: ApplyFiltersOptions, column: string): string {
 }
 
 function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode, options: ApplyFiltersOptions): void {
-  const { operator } = condition;
+  const { operator: written } = condition;
 
-  if (operator.startsWith('not.')) {
-    const inner: ConditionNode = { ...condition, operator: operator.slice(4) as ConditionNode['operator'] };
+  if (written.startsWith('not.')) {
+    const inner: ConditionNode = { ...condition, operator: written.slice(4) as ConditionNode['operator'] };
     qb.whereNot((sub: KnexInstance.QueryBuilder) => applyCondition(sub, inner, options));
     return;
   }
+
+  // A text search is one predicate: `to_tsquery('<config>', ?)` carries the
+  // dictionary as SQL text, and Knex rewrites a grouped statement holding a
+  // quote as all-literal, so it is checked and rendered as a single expression.
+  if (textSearchVariant(written)) {
+    const predicate = textSearchPredicate(options, condition);
+    qb.whereRaw(predicate.sql, predicate.bindings);
+    return;
+  }
+  const operator = written;
 
   const column = qualify(options, condition.column);
   const { value } = condition;
@@ -234,13 +244,6 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     case 'isdistinct':
       qb.whereRaw(`${cast} IS DISTINCT FROM ?`, [value as string]);
       return;
-    case 'fts':
-    case 'plfts':
-    case 'phfts':
-    case 'wfts': {
-      rawPredicate(`${cast} @@ ${textSearchQuery(options.dialect, operator)}`);
-      return;
-    }
     case 'like(anyof)':
     case 'like(allof)':
     case 'ilike(anyof)':
@@ -276,10 +279,6 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       }
       return;
     default:
-      if (textSearchVariant(operator)) {
-        rawPredicate(`${cast} @@ ${textSearchQuery(options.dialect, operator)}`);
-        return;
-      }
       throw AnygrestError.badRequest(`unsupported operator '${operator}'`);
   }
 }
@@ -334,9 +333,56 @@ function regexpOperator(dialect: Dialect, insensitive: boolean): string {
   );
 }
 
-/** `fts` / `plfts` / `phfts` / `wfts`, with or without a `(config)` suffix. */
+/**
+ * `fts` / `plfts` / `phfts` / `wfts`, with or without a `(config)` suffix. A
+ * `(…)` that is not a bare identifier also selects this path, so it is reported
+ * as an invalid configuration rather than as an unknown operator.
+ */
 function textSearchVariant(operator: string): boolean {
   return /^(?:fts|plfts|phfts|wfts)(?:\(.*\))?$/.test(operator);
+}
+
+/**
+ * The dictionary of a text-search operator, `undefined` when none is given.
+ *
+ * It becomes a string literal in the SQL text, so anything but a bare
+ * identifier (`english`, `german`, `$cfg`) is refused: a value carrying a
+ * quote or a parenthesis would otherwise end the literal. This mirrors the
+ * grammar (`pIdentifier`), which only ever reads `[\w$]+` there.
+ */
+function textSearchConfig(operator: string): string | undefined {
+  // Whatever sits between the operator and the final `)` is the dictionary:
+  // a value carrying its own parentheses must be checked (and refused), not
+  // read as "no dictionary".
+  const match = /^.*?\((.*)\)$/.exec(operator);
+  if (!match) return undefined;
+  const config = match[1]!;
+  // Explicit ranges rather than `\w` / `^…$`: neither a `NUL` nor a trailing
+  // newline may slip through (`^[\w$]+$` accepts both).
+  if (!/^[A-Za-z0-9_$]+$/.test(config)) {
+    throw AnygrestError.badRequest(`invalid text search configuration '${config}'`);
+  }
+  return config;
+}
+
+/**
+ * A text-search condition as one raw predicate, `col @@ to_tsquery('<config>', ?)`.
+ *
+ * It is built here rather than through the generic compare path because Knex
+ * treats a grouped statement holding a quote as an all-literal one: the
+ * dictionary would never reach its `whereRaw` placeholder rewriting.
+ */
+function textSearchPredicate(
+  options: ApplyFiltersOptions,
+  condition: ConditionNode,
+): { sql: string; bindings: string[] } {
+  const { operator } = condition;
+  const function_ = textSearchQuery(options.dialect, operator);
+  const column = placeholder(options, qualify(options, condition.column));
+  const value = String(condition.value);
+  // Inside a group Knex keeps a quote-carrying statement unchanged only when
+  // the whole text is one parenthesised expression, so it is always wrapped.
+  return { sql: `(${column} @@ ${function_})`, bindings: [value] };
 }
 
 /**
@@ -360,7 +406,7 @@ function textSearchQuery(dialect: Dialect, operator: string): string {
       'Full-text search is only available on PostgreSQL (use like / ilike on this engine)',
     );
   }
-  const config = /\((.*)\)$/.exec(operator)?.[1];
+  const config = textSearchConfig(operator);
   const term = config ? `'${config.replace(/'/g, "''")}', ?::text` : '?::text';
   switch (operator.replace(/\(.*\)$/, '')) {
     case 'fts':

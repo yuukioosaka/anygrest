@@ -110,14 +110,16 @@ export type FilterOperator =
   | 'not.like(allof)'
   | 'not.ilike(anyof)'
   | 'not.ilike(allof)'
-  | 'fts'
-  | 'plfts'
-  | 'phfts'
-  | 'wfts'
-  | 'not.fts'
-  | 'not.plfts'
-  | 'not.phfts'
-  | 'not.wfts';
+  // Text search, optionally carrying a dictionary: `fts(english)` (the
+  // dictionary is checked for a bare identifier when the SQL is rendered).
+  | `fts${string}`
+  | `plfts${string}`
+  | `phfts${string}`
+  | `wfts${string}`
+  | `not.fts${string}`
+  | `not.plfts${string}`
+  | `not.phfts${string}`
+  | `not.wfts${string}`;
 
 export interface ConditionNode {
   kind: 'condition';

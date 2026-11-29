@@ -212,8 +212,9 @@ function selectOptions(
         colonSeparated: false,
         // Nested relations may be named by a top-level logic tree
         // (`or=(comments.body.eq.x,...)`); the matcher uses the routed table.
-        isRelation: (name: string) =>
-          relationMatcher(table, schema)(name) || schema.table(name) !== undefined,
+        // A bare table name is not a relation: `fts(<config>).<query>` reads
+        // like `schema.table`, so only names the routed table can embed count.
+        isRelation: relationMatcher(table, schema),
         isRelationDepth: relationDepthMatcher(
           table,
           schema,

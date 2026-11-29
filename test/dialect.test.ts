@@ -41,8 +41,49 @@ describe('dialect compilation', () => {
     assert.match(build('postgres', 'title=wfts.ada'), /websearch_to_tsquery\(\$1::text\)/i);
     // The search configuration is a string literal: unquoted, PostgreSQL reads it as a column.
     assert.match(build('postgres', 'title=fts(english).ada'), /to_tsquery\('english', \$1::text\)/i);
-    assert.match(build('postgres', 'title=not.fts.ada'), /not \("title" @@ to_tsquery\(\$1::text\)\)/i);
+    assert.match(build('postgres', 'title=not.fts.ada'), /not \(\("title" @@ to_tsquery\(\$1::text\)\)\)/i);
     assert.throws(() => build('mysql', 'title=fts.ada'), /not supported by mysql/);
+  });
+
+  it('takes the dictionary of every text-search operator, optionally', () => {
+    assert.match(build('postgres', 'title=fts(german).ada'), /to_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=plfts(german).ada'), /plainto_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=phfts(german).ada'), /phraseto_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=wfts(german).ada'), /websearch_to_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=phfts(german).Art%20Spass'), /phraseto_tsquery\('german', \$1::text\)/i);
+    assert.match(
+      build('postgres', 'title=not.phfts(german).ada'),
+      /not \(\("title" @@ phraseto_tsquery\('german', \$1::text\)\)\)/i,
+    );
+    // Without a dictionary the default configuration applies.
+    assert.match(build('postgres', 'title=phfts.ada'), /phraseto_tsquery\(\$1::text\)/i);
+  });
+
+  it('refuses a dictionary that is not a bare identifier', () => {
+    // The grammar only reads `[\w$]+` inside the parentheses; a quote, a
+    // parenthesis or a space cannot become SQL text.
+    for (const dictionary of ['bad%27%3B%20drop', 'a%2Cb', 'a%20b', 'a)', 'a%0A']) {
+      assert.throws(() => build('postgres', `title=fts(${dictionary}).x`), /failed to parse filter/);
+    }
+  });
+
+  it('re-checks a dictionary that reaches the renderer by another route', () => {
+    // The parser only lets `[A-Za-z0-9_$]+` through, so the renderer is the
+    // last line of defence; a NUL defeats a `\w` / `^…$` check, so it is here.
+    const db: Knex = knex({ client: 'pg' });
+    const render = (dictionary: string) =>
+      applyFilters(
+        db('posts').select('*'),
+        { kind: 'condition', column: 'title', operator: `fts(${dictionary})`, value: 'a', raw: 'a' },
+        { dialect: 'postgres', knex: db },
+      ).toSQL();
+    for (const dictionary of [`bad\u0000'); drop table x; --`, `bad'); drop table x; --`, 'bad; drop', 'a b', 'a)(b']) {
+      assert.throws(() => render(dictionary), /invalid text search configuration/, dictionary);
+    }
+    // Not even a recognised operator: `\r`/`\n` end the `$`-anchored match.
+    assert.throws(() => render('a\n'), /unsupported operator/);
+    // A valid dictionary with the same shape still renders, quoted.
+    assert.match(render('german').sql, /to_tsquery\('german', \?::text\)/);
   });
 
   it('renders is.null and is.true per dialect', () => {
