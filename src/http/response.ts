@@ -503,19 +503,27 @@ export interface ReadStatus {
 }
 
 /**
- * `rangeStatusHeader` (`RangeQuery.hs:105-130`): `206` when the returned page
+ * `rangeStatusHeader` (`RangeQuery.hs:96-113`): `206` when the returned page
  * is shorter than the table total, `416` when the page starts past the end,
- * `200` otherwise. `partial` marks a request whose page can legitimately be a
- * slice of the table (a `limit`/`offset`/`Range` was asked for). A page of
- * unknown total (no `count=`) is `206`: PostgREST's `queryTotal` is the page
- * itself, so `0 + rows - 1 < tableTotal` when the total is not known.
+ * `200` otherwise -- and `200` whenever the total is unknown (`rangeStatus _
+ * _ Nothing = status200`).
+ *
+ * Only the table total decides: `partial` is the top-level `Range`/`limit`/
+ * `offset` intersection PostgREST keeps as `vTopLevelRange`, which the status
+ * never consults (it stays in the signature because callers build it for the
+ * rest of the read: the window, the 416 check). `total` is `rsTableTotal`,
+ * whose `Nothing` means no count was asked for (`countF`,
+ * `SqlFragment.hs:521-532`): a bare `?limit=1` answers `200` with
+ * `Content-Range: 0-0/*`, not `206`. Query totals are never substituted for
+ * it, so an embedded request with a limit is `200` too.
  */
 export function rangeStatus(lower: number, rows: number, total: number | null, partial: boolean): ReadStatus {
+  void partial;
   const upper = lower + rows - 1;
   if (total !== null && lower > total) throw invalidRange(lower, total);
   const contentRange = contentRangeH(lower, upper, total);
-  if (total === null) return { status: partial ? 206 : 200, contentRange, lower };
-  const status = rows < total && partial ? 206 : 200;
+  if (total === null) return { status: 200, contentRange, lower };
+  const status = rows < total ? 206 : 200;
   return { status, contentRange, lower };
 }
 

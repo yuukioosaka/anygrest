@@ -135,13 +135,16 @@ describe('embedded filter keys (H4)', () => {
  * expected headers are PostgREST's:
  * `RangeQuery.hs:96-111` (`lower = offset`, `upper = lower + queryTotal - 1`,
  * 416 when `lower > total`, 206 when the served range is shorter than the
- * total, `*` only for an empty range) and `Response.hs:64-70` (GET/HEAD always
+ * total, 200 when the total is unknown, `*` only for an empty range) and
+ * `Response.hs:64-70` (GET/HEAD always
  * sends `Content-Range`, with the total only when `count=` was asked).
  */
 describe('paged reads (P9, paging half)', () => {
-  it('answers 206 with `0-<n-1>/*` for a page below the total without count', async () => {
+  it('answers 200 with `0-<n-1>/*` for a page below the total without count', async () => {
     const { status, headers } = await request('/posts?select=id&limit=2');
-    assert.equal(status, 206);
+    // No count means `rsTableTotal = Nothing` (`SqlFragment.hs:532`), so
+    // `rangeStatus _ _ Nothing = status200` (`RangeQuery.hs:107`).
+    assert.equal(status, 200);
     assert.equal(headers.get('content-range'), '0-1/*');
   });
 

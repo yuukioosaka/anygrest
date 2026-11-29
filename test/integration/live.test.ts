@@ -791,7 +791,9 @@ for (const target of targets) {
           const response = await hooked.app.request('http://localhost/posts?select=id&limit=1', {
             headers: { authorization: authorization(claims) },
           });
-          assert.equal(response.status, 206);
+          // A bare `limit` asks for no count, so the total is unknown
+          // (`RangeQuery.hs:107` `rangeStatus _ _ Nothing = status200`).
+          assert.equal(response.status, 200);
           const marker = await scalar(knex, `select current_setting('request.marker', true)`);
           assert.equal(marker, '', 'the setting ends with the transaction');
         });
