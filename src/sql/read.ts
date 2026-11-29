@@ -13,6 +13,7 @@ import type {
 } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { applyFilters, filterForEntity, filtersFromParams } from './filters.js';
+import { rowSerializer } from './serialize.js';
 import { assertIdentifier, buildSelectList, shapeSelectOrder, splitAggregates } from './select.js';
 
 const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? resolvePlaceholder(filters) : null);
@@ -289,6 +290,7 @@ async function readEntity(
   foldKeys(rows);
   const relations = select.filter((node): node is RelationNode => node.kind === 'relation');
   let result: Record<string, unknown>[] = rows;
+  const serialize = rowSerializer(database.dialect, table);
 
   // Relations are independent: fetch each batch in parallel.
   await Promise.all(
@@ -309,6 +311,11 @@ async function readEntity(
   // A column kept under a private alias (it would have shadowed, or been
   // shadowed by, another name) goes back to its request position.
   result = result.map((row) => shapeSelectOrder(row, select));
+  // This level's own values become their JSON form before anything is stitched
+  // or read again (a join key is compared as its text, see `uniqueValues`).
+  // PostgREST reads this through its `return=representation` CTE; `serialize`
+  // makes the payload of a write the representation read back of it.
+  for (const row of result) serialize(row);
 
   // The count describes the rows a `!inner` filter kept, and an emptied result
   // is itself the (single) inner relation's result.
@@ -723,9 +730,9 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
     const meta = schema.reference(table.name, node.table, node.hints, node.alias);
     if (!meta) continue;
     const key = meta.forward ? meta.meta.sourceColumn : meta.meta.targetColumn;
-    // The key is projected once: a value already selected (or aliased to the
-    // same name) serves as the join key, and a duplicate column name becomes an
-    // array on SQL Server.
+    // The join key is projected once: a value already selected (or aliased to
+    // the same name) serves as the join key, and a duplicate column name becomes
+    // an array on SQL Server.
     if (!columns.has(key) || keys.includes(key)) continue;
     if (isProjected(select, key)) continue;
     keys.push(key);

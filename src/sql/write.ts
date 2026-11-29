@@ -3,6 +3,7 @@ import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import { applyFilters, filterForEntity } from './filters.js';
+import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
 import { assertReplaceRequest } from './write-read.js';
@@ -231,7 +232,15 @@ export async function insertRows(
   }
   // The payload of a multi-row insert names no single row.
   const row = written.length === 1 && rowCovers(written[0]!, keyColumns) ? written[0]! : null;
-  return { rows: row ? [row] : selected.rows, count: selected.count, created };
+  if (!row) return { rows: selected.rows, count: selected.count, created };
+  // The payload was sent as a JS value (`Date`, `Buffer`, …), so its values are
+  // rendered from their text like the columns of a read.
+  const serialized: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(row)) {
+    const column = table.columns.find((candidate) => candidate.name === name);
+    serialized[name] = serializeValue(column, value);
+  }
+  return { rows: [serialized], count: selected.count, created };
 }
 
 /**
@@ -677,6 +686,9 @@ export async function updateRows(
       applyFilters(qb, filters, selectionOptions);
       whereSelection(qb, predicate);
       const result = await returningUpdate(database, qb, values, columns.length > 0 ? columns : ['*']);
+      // `RETURNING` reads the columns as text (see `applyPostgresTextParsers`),
+      // so the values are converted like a read's before they are rendered.
+      for (const row of result) serializeWrittenRow(database, table, row);
       // `RETURNING` cannot join the embeds, so relation columns of the select
       // are validated and then dropped (PostgREST reads the row back and can
       // join them; anygrest does not).
@@ -1423,3 +1435,4 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
 }
 
 export type { FilterNode };
+
