@@ -67,7 +67,7 @@
     "mysql2": "^3.11.5",
     "oracledb": "^6.10.0",
     "pg": "^8.13.1",
-    "sqlite3": "^5.1.7"
+    "sqlite3": "^6.0.1"
   },
   "keywords": [
     "postgrest",
