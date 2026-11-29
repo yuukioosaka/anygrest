@@ -58,7 +58,7 @@ import {
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parsePrefer } from './query/parser.js';
-import { parseReadQuery, parseRequest } from './query/request.js';
+import { parseReadQuery, parseRequest, rawRequestPath, searchParamsOf } from './query/request.js';
 import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
@@ -193,7 +193,9 @@ export async function createAnygrest(
   });
 
   app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
-    const table = c.req.param('table');
+    // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
+    // `getResource [table]`), see `requestPathSegments`.
+    const [table = ''] = requestPathSegments(c.req.raw);
     if (!session) return handleRequest(c, database, schema, table, options, protocolFor(c, schema, options));
 
     // PostgREST runs every request in a transaction and applies the request
@@ -211,13 +213,13 @@ export async function createAnygrest(
   // Every method is routed: an unsupported one must reach `callFunction` to
   // answer `405 PGRST101` (`ApiRequest.hs:183-196`), not Hono's 404.
   app.all('/rpc/:name', async (c) => {
-    const name = c.req.param('name');
-    if (!session) return handleRpc(c, database, schema, protocolFor(c, schema, options));
+    const [, name = ''] = requestPathSegments(c.req.raw);
+    if (!session) return handleRpc(c, database, schema, name, protocolFor(c, schema, options));
 
     const context = buildRequestContext(c, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
       withPreRequest(trx, database.dialect, options.preRequest, () =>
-        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, protocolFor(c, schema, options)),
+        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, name, protocolFor(c, schema, options)),
       ),
     );
   });
@@ -262,6 +264,37 @@ export async function createAnygrest(
       await database.knex.destroy();
     },
   };
+}
+
+/**
+ * The segments of the request path, each percent-decoded on its own.
+ *
+ * wai splits the path *before* decoding it (`ApiRequest.hs:113` passes
+ * `pathInfo req` to `getResource`), so `/Escap3e%3B%20Workaround2` names one
+ * segment — the table `Escap3e; Workaround2` — and a `%2F` stays inside the name
+ * it was written in.
+ *
+ * The path itself comes from `rawRequestPath`: `new URL(request.url).pathname`
+ * is the wrong text to split, because the `URL` parser turns `%2F` into a
+ * separator and re-encodes what it does not allow. A path a server hands over
+ * already decoded (`/a b/c`) has no escape left to protect and splits at its
+ * `/` like any other.
+ *
+ * Only the table is read this way. The routes match on Hono's own decoded path
+ * (`/:table`, `/rpc/:name`), and the query string goes to `searchParamsOf`.
+ */
+function requestPathSegments(request: Request): string[] {
+  const trimmed = rawRequestPath(request).replace(/^\/+/, '').replace(/\/+$/, '');
+  return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
+}
+
+/** One path segment: `%XX` read back alone, so a stray `%` cannot break the path. */
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
 /** The media type an `Accept` header asks for on a table route. */
@@ -394,7 +427,10 @@ async function handleRequest(
     throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
   }
 
-  const search = new URL(c.req.url).searchParams;
+  // PostgREST parses the *raw* query string and decodes every name and value
+  // on its own (`QueryParams.hs:179`), so a pair with a stray `%` or a repeated
+  // `select` still reaches the parser as it was written.
+  const search = searchParamsOf(new URL(c.req.url).search);
 
   try {
     if (method === 'GET' || method === 'HEAD') {
@@ -545,13 +581,19 @@ async function rpcBody(contentType: string | null, text: string | null): Promise
 /**
  * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
  */
-async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, protocol: ProtocolOptions): Promise<Response> {
-  const name = c.req.param('name') ?? '';
+async function handleRpc(
+  c: Context,
+  database: DbHandle,
+  schema: SchemaCache,
+  name: string,
+  protocol: ProtocolOptions,
+): Promise<Response> {
   const method = c.req.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine.
   if (method === 'OPTIONS') return infoResponse(c.req.raw, rpcAllow(schema, name), protocol);
 
   const url = new URL(c.req.url);
+  const search = searchParamsOf(url.search);
   // A routine call takes a JSON, form-urlencoded or bare text body
   // (`callFunction` parses all three), so the raw text is passed through.
   const contentType = c.req.raw.headers.get('content-type');
@@ -562,7 +604,7 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const text = method === 'POST' ? await c.req.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
-  const result = await callFunction(database, schema, name, url.searchParams, body, method, {
+  const result = await callFunction(database, schema, name, search, body, method, {
     ...(contentType !== null ? { contentType } : {}),
     ...(text !== null ? { text } : {}),
     ...(preferHeader ? { count: preferHeader.count } : {}),
@@ -574,10 +616,10 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   // reports when `count=` was asked for.
   // A table function's result is a page of a larger set, so it is a `206`; a
   // scalar routine answers the whole result (`Response.hs` `CallReadPlan`).
-  const setReturning = !result.scalar && (result.total !== null || url.searchParams.has('limit')
-    || url.searchParams.has('offset'));
+  const setReturning = !result.scalar && (result.total !== null || search.has('limit')
+    || search.has('offset'));
   const status = setReturning ? 206 : 200;
-  const start = Number(url.searchParams.get('offset') ?? 0);
+  const start = Number(search.get('offset') ?? 0);
   const contentRange = contentRangeH(start, start + result.rows.length - 1, result.total ?? result.rows.length);
   const headers = new Headers({
     'content-type': contentTypeOf(mediaType),

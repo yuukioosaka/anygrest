@@ -12,6 +12,7 @@
 import type { FilterNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import type { TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
+import { valueOf } from './values.js';
 
 /** What `Prefer: return=` asked for. PostgREST's default is `minimal`. */
 export type Representation = 'full' | 'headers-only' | 'minimal';
@@ -162,10 +163,9 @@ function contentLocationHeader(input: WriteResponseInput): string {
 function renderLocation(table: TableMeta, row: Record<string, unknown>, dialect: string): string | null {
   const keys = table.primaryKey;
   if (keys.length === 0) return null;
-  const lower = new Map(Object.entries(row).map(([name, value]) => [name.toLowerCase(), value]));
   const parts: string[] = [];
   for (const key of keys) {
-    const value = lower.get(key.toLowerCase());
+    const value = valueOf(row, key);
     if (value === null || value === undefined) return null;
     parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(`eq.${renderLocationValue(value, dialect)}`)}`);
   }
@@ -221,8 +221,8 @@ export function assertReplaceRequest(table: TableMeta, query: QueryAST, rows: Re
   }
   const keys = table.primaryKey;
   const filters = flatConditions(query.filters);
-  const filtered = new Set(filters.map((node) => node.column.toLowerCase()));
-  const expected = new Set(keys.map((key) => key.toLowerCase()));
+  const filtered = new Set(filters.map((node) => node.column));
+  const expected = new Set(keys);
   const same =
     keys.length > 0
     && filtered.size === expected.size
@@ -232,10 +232,9 @@ export function assertReplaceRequest(table: TableMeta, query: QueryAST, rows: Re
     throw replaceError(405, 'PGRST105', "Filters must include all and only primary key columns with 'eq' operators");
   }
   const [first = {}] = rows;
-  const lower = new Map(Object.entries(first).map(([name, value]) => [name.toLowerCase(), value]));
   for (const key of keys) {
-    const filter = filters.find((node) => node.column.toLowerCase() === key.toLowerCase())!;
-    const value = lower.get(key.toLowerCase());
+    const filter = filters.find((node) => node.column === key)!;
+    const value = valueOf(first, key);
     if (value !== undefined && String(value) !== String(filter.value)) {
       throw replaceError(400, 'PGRST115', 'Payload values do not match URL in primary key column(s)');
     }

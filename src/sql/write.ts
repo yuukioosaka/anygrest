@@ -7,7 +7,7 @@ import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
 import { assertReplaceRequest } from './write-read.js';
-import { tuplesOf } from './values.js';
+import { tuplesOf, valueOf } from './values.js';
 import {
   needsRowSelection,
   type RowSelection,
@@ -254,16 +254,20 @@ function pickSelected(row: Record<string, unknown>, select: SelectNode[] | undef
   for (const node of select) {
     if (node.kind !== 'column') return row;
     if (node.column === '*') return row;
-    names.add(node.column.toLowerCase());
+    names.add(node.column);
   }
   if (names.size === 0) return row;
-  return Object.fromEntries(Object.entries(row).filter(([name]) => names.has(name.toLowerCase())));
+  const shaped: Record<string, unknown> = {};
+  for (const name of names) {
+    const value = valueOf(row, name);
+    if (value !== undefined) shaped[name] = value;
+  }
+  return shaped;
 }
 
 /** `true` when `row` carries a value for every named column. */
 function rowCovers(row: Record<string, unknown>, columns: string[]): boolean {
-  const lower = new Set(Object.keys(row).map((name) => name.toLowerCase()));
-  return columns.every((column) => lower.has(column.toLowerCase()));
+  return columns.every((column) => valueOf(row, column) !== undefined);
 }
 
 /**
@@ -698,9 +702,10 @@ export async function updateRows(
       // `RETURNING` only reports the patched columns and the filters; a select
       // naming others is read back by primary key, exactly like the engines
       // without `RETURNING` do.
-      const projected = new Set(selected.flatMap((row) => Object.keys(row).map((key) => key.toLowerCase())));
+      const projected = new Set(selected.flatMap((row) => Object.keys(row)));
       const wantsWholeRow = selectedColumns(query.select).length === 0;
-      const complete = wantsWholeRow || selectedColumns(query.select).every((node) => projected.has(node.column.toLowerCase()));
+      const complete = wantsWholeRow
+        || selectedColumns(query.select).every((node) => projected.has(node.alias || node.column));
       if (!keyColumn || complete) {
         return { rows: selected, count: prefer.count === 'exact' ? result.length : null };
       }
@@ -777,7 +782,7 @@ async function rowExists(
   if (keys.length === 0 || row === undefined) return false;
   const qb = ctx.database.knex(table.name).count<Array<Record<string, unknown>>>({ c: '*' });
   for (const key of keys) {
-    const value = Object.entries(row).find(([name]) => name.toLowerCase() === key.toLowerCase())?.[1];
+    const value = Object.entries(row).find(([name]) => name === key)?.[1];
     if (value === undefined || value === null) return false;
     qb.where(key, value as never);
   }
@@ -1223,14 +1228,15 @@ function shapeSelected(
   // and an unaliased column keeps its own name (`node.alias` defaults to it).
   // A column the statement did not project (a `DELETE ... RETURNING` applies
   // its filter in a sub-select) is left out rather than written as `undefined`.
-  const values = new Map(entries.map(([key, value]) => [key.toLowerCase(), value] as const));
   const shaped: Record<string, unknown> = {};
   for (const node of selectedColumns(select)) {
     const name = node.alias || node.column;
     if (Object.hasOwn(shaped, name)) continue;
-    const source = values.has(node.column.toLowerCase()) ? node.column.toLowerCase() : name.toLowerCase();
-    if (!values.has(source)) continue;
-    shaped[name] = values.get(source);
+    // An unaliased column is read under its own name; a rename needs the value
+    // of a column the statement projected, so the alias is looked for too.
+    const projected = Object.hasOwn(row, node.column) || Object.hasOwn(row, name);
+    if (!projected) continue;
+    shaped[name] = Object.hasOwn(row, name) ? row[name] : row[node.column];
   }
   return shaped;
 }

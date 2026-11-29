@@ -668,9 +668,12 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     // instance that does not authenticate from it ignores the parameter.
     if (key === 'apikey' && !rawValue.includes('.')) continue;
     // PostgREST always parses the value of every non-reserved key as a filter
-    // (`pRequestFilter`), so `?bio=Analytical` or `?id` is `PGRST100`, never a
-    // filter that is silently dropped (which would make a PATCH hit every row).
-    if (rawValue === '' || (!rawValue.toLowerCase().startsWith('not.') && !splitOperator(rawValue))) {
+    // (`pRequestFilter`, `QueryParams.hs:247-259`), and a value without an
+    // operator is `pSingleVal`'s own `fail "operator"` (`QueryParams.hs:260`,
+    // `failed to parse filter (<key>=<value>)`), not a filter silently dropped
+    // (which would make a PATCH hit every row). An empty value reaches
+    // `parseCondition`, which reports it the same way.
+    if (!rawValue.toLowerCase().startsWith('not.') && !splitOperator(rawValue)) {
       throw new QueryParseError(`failed to parse filter (${key}=${rawValue})`);
     }
     const { column: source, jsonPath } = splitJsonPath(key);
@@ -1212,6 +1215,8 @@ export interface FilterSchema {
     columns: ReadonlyArray<{ name: string; dataType: string }>;
     computedColumns?: ReadonlyArray<{ name: string; returnType: string }>;
   } | undefined;
+  /** The cache key of a name (`SchemaCache.key`): the name itself where columns are case-sensitive. */
+  key?(name: string): string;
 }
 
 /**
@@ -1220,22 +1225,32 @@ export interface FilterSchema {
  * `QuerySpec.hs:587-600`), the function's return type standing in for a
  * stored column's type.
  */
-function columnsOf(entity: string, schema: FilterSchema): Map<string, FilterColumn> | undefined {
+function columnsOf(entity: string, schema: FilterSchema, exact: boolean): Map<string, FilterColumn> | undefined {
   const meta = schema.table(entity);
   if (!meta) return undefined;
+  // A column is named as the engine spells it: PostgreSQL keeps a quoted name's
+  // case (`"Just A Server Model"`), so `just a server model` is another name.
+  // Engines that compare identifiers without regard to case are read the way
+  // they always were (`SchemaCache.key`).
+  const key = (name: string): string => (exact ? name : name.toLowerCase());
   const columns = new Map<string, FilterColumn>();
   for (const column of meta.columns) {
     const dataType = String(column.dataType ?? '').toLowerCase();
-    columns.set(column.name.toLowerCase(), { dataType, json: /^(json|jsonb)$/.test(dataType) });
+    columns.set(key(column.name), { dataType, json: /^(json|jsonb)$/.test(dataType) });
   }
   // A stored column wins over a function of the same name.
   for (const computed of meta.computedColumns ?? []) {
-    const name = computed.name.toLowerCase();
+    const name = key(computed.name);
     if (columns.has(name)) continue;
     const dataType = String(computed.returnType ?? '').toLowerCase();
     columns.set(name, { dataType, json: /^(json|jsonb)$/.test(dataType) });
   }
   return columns;
+}
+
+/** Whether column names of this engine's schema are matched exactly. */
+function exactColumns(schema: FilterSchema): boolean {
+  return schema.key !== undefined && schema.key('A') !== 'a';
 }
 
 /** `comments.body` names the column `body` of the embed `comments`. */
@@ -1246,7 +1261,9 @@ function splitFilterKey(
 ): { path: string[]; column: string } {
   // The known column of this table wins over the path reading, so a quoted name
   // that holds dots (`"a.dotted.column"`) stays one column.
-  if (columnsOf(table, schema)?.has(key.toLowerCase())) return { path: [], column: key };
+  const exact = exactColumns(schema);
+  const keyOf = (name: string): string => (exact ? name : name.toLowerCase());
+  if (columnsOf(table, schema, exact)?.has(keyOf(key))) return { path: [], column: key };
   // A quoted name is one segment whatever it holds: `"a.dotted.column"` is a
   // column, not `a` → `dotted` → `column` (`pFieldName` reads a quoted value
   // before any of the unquoted alternatives, `QueryParams.hs:385-398`).
@@ -1255,7 +1272,7 @@ function splitFilterKey(
   const path: string[] = [];
   let current = table;
   for (const segment of segments) {
-    if (columnsOf(current, schema)?.has(segment.toLowerCase())) {
+    if (columnsOf(current, schema, exact)?.has(keyOf(segment))) {
       // Past a column: the rest is one (dotted) name, not an embed path.
       return { path, column: [...segments.slice(path.length), column].join('.') };
     }
@@ -1398,11 +1415,12 @@ export function validateFilters(
   visitFilters(filters, (condition) => {
     const { path, column } = splitFilterKey(condition.column, table, schema);
     const entity = path.length === 0 ? table : path[path.length - 1]!;
-    const columns = columnsOf(entity, schema);
+    const columns = columnsOf(entity, schema, exactColumns(schema));
     if (!columns) return;
+    const exact = exactColumns(schema);
     const json = condition.jsonPath !== undefined || column.includes('->');
     const name = (json ? column.split('->')[0]! : column).replace(/::[\w\s[\]]+$/, '').trim();
-    const meta = columns.get(name.toLowerCase());
+    const meta = columns.get(exact ? name : name.toLowerCase());
     if (!meta) {
       throw new QueryParseError(
         `Could not find the '${name}' column of '${entity}' in the schema cache`,

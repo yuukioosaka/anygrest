@@ -142,24 +142,59 @@ export interface FunctionMeta {
   hasDefaults: boolean;
 }
 
+/**
+ * Engines that match a relation name without regard to case. PostgreSQL (and
+ * CockroachDB / Redshift) keep an unquoted identifier lower-case while a quoted
+ * one keeps its spelling, so two relations can differ only in case and the
+ * request has to name the one it means.
+ */
+const CASE_INSENSITIVE_RELATIONS: ReadonlySet<Dialect> = new Set<Dialect>(['oracle', 'mssql', 'mysql', 'mariadb', 'sqlite']);
+
 export class SchemaCache {
   /** The schema this instance serves (`db-schemas`), e.g. `public`. */
   readonly schema: string;
 
+  /** The relations of the served schema, keyed by `key()`. */
+  readonly tables: Map<string, TableMeta>;
+
   constructor(
     readonly db: Knex,
     readonly dialect: Dialect,
-    readonly tables: Map<string, TableMeta>,
+    /** The relations, keyed by any spelling; they are re-keyed with `key()`. */
+    tables: ReadonlyMap<string, TableMeta>,
     readonly functions: Map<string, FunctionMeta[]> = new Map(),
     schema = DEFAULT_SCHEMA,
     /** PostgreSQL: the text parsers and JSON formatters of the domains in `columns`. */
     readonly representations: Map<string, DataRepresentation> = new Map(),
   ) {
     this.schema = schema;
+    // The map is keyed with `key()`; `name` is the spelling the request sees.
+    this.tables = new Map();
+    for (const [name, table] of tables) this.tables.set(this.key(name), table);
   }
 
+  /**
+   * The key of a relation name in the cache.
+   *
+   * A request addresses a relation by exactly the name the engine reports
+   * (`pg_class.relname`, `WITH UNIQUE "Escap3e;"`), so `"Escap3e; Workaround2"`
+   * answers only to its own spelling and `test."Foo"` no longer collides with
+   * `test.foo`. PostgREST keys its cache the same way (`SchemaCache.hs:101`:
+   * `HashMap Schema (HashMap TableName …)`, a `TableName` being the `relname`).
+   *
+   * PostgreSQL keeps an unquoted identifier lower-case, so a request that
+   * spells `Foo` for a table created as `foo` finds nothing. Engines that
+   * compare identifiers without regard to case — Oracle reports every unquoted
+   * name upper-case, SQL Server's collation, MySQL's `lower_case_table_names`
+   * and SQLite's `LIKE` — keep the lower-case key they always had.
+   */
+  key(name: string): string {
+    return CASE_INSENSITIVE_RELATIONS.has(this.dialect) ? name.toLowerCase() : name;
+  }
+
+  /** The relation the request names (see `key()`). */
   table(name: string): TableMeta | undefined {
-    return this.tables.get(name);
+    return this.tables.get(this.key(name));
   }
 
   /**
@@ -457,11 +492,14 @@ export interface IntrospectOptions {
 }
 
 export async function introspectSchema(db: Knex, dialect: Dialect, options: IntrospectOptions = {}): Promise<SchemaCache> {
-  const raw = await readRawSchema(db, dialect, options);
+  const format = typeof dialect === 'string' ? dialect : (dialect as { dialect: Dialect }).dialect;
+  const raw = foldRawSchema(await readRawSchema(db, dialect, options), format);
   const tables = new Map<string, TableMeta>();
 
   for (const [name, columns] of raw.columns) {
-    const key = name.toLowerCase();
+    // Relation names are keys exactly as the engine spells them (`key()`), so
+    // `"Escap3e; Workaround2"` and `escap3e; workaround2` are two relations.
+    const key = name;
     const relation = raw.relations.get(key);
     tables.set(key, {
       name: key,
@@ -499,15 +537,15 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     const sourceColumnName = String(fk.sourceColumn ?? '');
     const targetColumnName = String(fk.targetColumn ?? '');
     if (!sourceTable || !targetTable || !sourceColumnName || !targetColumnName) continue;
-    const source = tables.get(sourceTable.toLowerCase());
-    const target = tables.get(targetTable.toLowerCase());
+    const source = tables.get(sourceTable);
+    const target = tables.get(targetTable);
     if (!source || !target) continue;
 
-    const sourceColumn = source.columns.find((c) => c.name === sourceColumnName.toLowerCase());
+    const sourceColumn = source.columns.find((c) => c.name === sourceColumnName);
     if (!sourceColumn) continue;
 
     if (!sourceColumn.isPrimaryKey) {
-      sourceColumn.foreignKey = { table: target.name, column: targetColumnName.toLowerCase() };
+      sourceColumn.foreignKey = { table: target.name, column: targetColumnName };
     }
     // PostgREST refines a many-to-one into a one-to-one (`O2O`) when the fk
     // columns are the whole of a primary key / unique key of the source table
@@ -519,7 +557,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
       sourceTable: source.name,
       sourceColumn: sourceColumn.name,
       targetTable: target.name,
-      targetColumn: targetColumnName.toLowerCase(),
+      targetColumn: targetColumnName,
       cardinality: isToOne ? 'one' : 'many',
     };
     source.forward.push(relation);
@@ -536,7 +574,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   // the exposed tables the result can be selected like an entity.
   for (const candidates of functions.values()) {
     for (const candidate of candidates) {
-      const target = tables.get(candidate.returnType.toLowerCase());
+      const target = tables.get(candidate.returnType);
       if (target && candidate.composite) candidate.returnType = target.name;
     }
   }
@@ -657,7 +695,7 @@ interface ForeignKeyRow {
 function foreignKeyColumns(name: string, foreignKeys: readonly ForeignKeyRow[], side: 'sourceColumn' | 'targetColumn'): string[] {
   return foreignKeys
     .filter((fk) => fk.name === name)
-    .map((fk) => String(fk[side] ?? '').toLowerCase())
+    .map((fk) => String(fk[side] ?? ''))
     .filter((column) => column !== '');
 }
 
@@ -672,12 +710,12 @@ function foreignKeyPairs(
     .filter(
       (fk) =>
         fk.name === name &&
-        fk.sourceTable.toLowerCase() === sourceTable &&
-        fk.targetTable.toLowerCase() === targetTable,
+        fk.sourceTable === sourceTable &&
+        fk.targetTable === targetTable,
     )
     .map((fk) => ({
-      column: fk.targetColumn.toLowerCase(),
-      foreignColumn: fk.sourceColumn.toLowerCase(),
+      column: fk.targetColumn,
+      foreignColumn: fk.sourceColumn,
     }))
     .filter((pair) => pair.column !== '' && pair.foreignColumn !== '');
 }
@@ -687,7 +725,7 @@ function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
   const key = [...new Set(columns)].sort();
   if (key.length === 0) return false;
   const same = (candidate: readonly string[]): boolean => {
-    const unique = [...new Set(candidate.map((column) => column.toLowerCase()))].sort();
+    const unique = [...new Set(candidate)].sort();
     return unique.length === key.length && unique.every((column, index) => column === key[index]);
   };
   if (table.primaryKey.length > 0 && same(table.primaryKey)) return true;
@@ -712,7 +750,7 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, foreignKeys: rea
     if (junction.primaryKey.length === 0) continue;
     if (junction.forward.length === 0 || junction.forward.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
 
-    const primaryKey = [...new Set(junction.primaryKey.map((column) => column.toLowerCase()))].sort();
+    const primaryKey = [...new Set(junction.primaryKey)].sort();
     const keyFks = junction.forward.filter((fk) => {
       const columns = foreignKeyColumns(fk.name, foreignKeys, 'sourceColumn');
       return columns.length > 0 && columns.every((column) => primaryKey.includes(column));
@@ -767,17 +805,42 @@ export interface DataRepresentation {
   castFunction: string;
 }
 interface RawSchema {
+  /** Keyed by the relation name the engine reports. */
   columns: Map<string, ColumnMeta[]>;
   primaryKeys: Map<string, string[]>;
   foreignKeys: ForeignKeyRow[];
-  /** Keyed by lower-case name; absent entries are plain tables. */
+  /** Keyed by relation name; absent entries are plain tables. */
   relations: Map<string, RawRelation>;
   /** The data representations of the schema, keyed by lower-case `<source> <target>`. */
   representations?: Map<string, DataRepresentation>;
   /** Domain (nominal type name) -> its base type name; only domains with a base. */
   baseTypes?: Map<string, string>;
-  /** Computed columns of each relation, keyed by lower-case relation name. */
+  /** Computed columns of each relation, keyed by relation name. */
   computedColumns?: Map<string, ComputedColumnMeta[]>;
+}
+
+/**
+ * Re-keys the raw maps of every engine but PostgreSQL.
+ *
+ * The engines that compare identifiers without regard to case
+ * (`CASE_INSENSITIVE_RELATIONS`) are read with their lower-case REST names, as
+ * they always were, and so are the PostgreSQL-family engines whose introspection
+ * keeps each name as written (CockroachDB and Redshift read PostgreSQL's
+ * catalogs but report a name folded differently). PostgreSQL keeps every name
+ * as `pg_class` spells it (`SchemaCache.hs:101`).
+ */
+function foldRawSchema(raw: RawSchema, dialect: string): RawSchema {
+  if (dialect === 'postgres') return raw;
+  const fold = (name: string): string => name.toLowerCase();
+  const foldMap = <T>(source: Map<string, T>): Map<string, T> =>
+    new Map([...source].map(([name, value]) => [fold(name), value]));
+  return {
+    ...raw,
+    columns: foldMap(raw.columns),
+    primaryKeys: foldMap(raw.primaryKeys),
+    relations: foldMap(raw.relations),
+    ...(raw.computedColumns ? { computedColumns: foldMap(raw.computedColumns) } : {}),
+  };
 }
 
 async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
@@ -812,8 +875,12 @@ interface ColumnInfoRow {
 }
 
 function makeColumn(row: ColumnInfoRow): ColumnMeta {
-  // Oracle reports unquoted identifiers upper-case; the REST API is case-insensitive.
-  return { ...row, name: row.name.toLowerCase(), foreignKey: null };
+  // A column keeps the spelling the engine reports, which a PostgreSQL request
+  // has to use (`Server Today` and `"Just A Server Model"`). Oracle reports
+  // unquoted identifiers upper-case and its REST names are those; the engines
+  // that match without regard to case are read with lower-case names
+  // (`foldRawSchema`).
+  return { ...row, name: row.name, foreignKey: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,7 +1073,7 @@ async function readPostgresSchema(
         updatable: row.updatable,
         deletable: row.deletable,
       });
-      relations.set(String(row.table).toLowerCase(), capabilities);
+      relations.set(String(row.table), capabilities);
     }
   }
   // The representations are keyed by the column's declared (nominal) type, one
@@ -1087,7 +1154,7 @@ async function readComputedColumns(
     [schema],
   );
   for (const row of rows) {
-    const table = String(row.table).toLowerCase();
+    const table = String(row.table);
     const list = computed.get(table) ?? [];
     list.push({
       name: String(row.functionName).toLowerCase(),
@@ -1227,7 +1294,7 @@ async function readSqliteSchema(db: Knex): Promise<RawSchema> {
     // SQLite views accept no DML at all (only INSTEAD OF triggers could, and
     // the catalogue cannot report those), so all three verbs are false.
     const relation = relationCapabilities({ name: table, kind: sqliteKind(tableRow.kind), insertable: 0, updatable: 0, deletable: 0 });
-    if (relation.kind !== 'table') relations.set(table.toLowerCase(), relation);
+    if (relation.kind !== 'table') relations.set(table, relation);
     // `PRAGMA table_info` resolves a view's columns from its SELECT (types are
     // empty for expressions) and reports no primary key, which is what we want.
     const info = await queryRows<Record<string, unknown>>(db, sqliteTableInfoSql(table));
@@ -1430,30 +1497,17 @@ function buildRawSchema(
   const primaryKeys = new Map<string, string[]>();
 
   for (const row of columnRows) {
-    // Oracle reports unquoted identifiers upper-case; keys are the lower-case REST names.
-    const table = row.table.toLowerCase();
-    // Known limitation: the schema cache is keyed by the lower-case REST name, so
-    // two relations that differ only in case share one entry and the last row read
-    // wins, silently. The spec fixtures have exactly two such pairs —
-    // `test."Foo"` / `test.foo` and `test."Surr_Gen_Default_Upsert"` /
-    // `test.surr_gen_default_upsert` — and `/foo` therefore resolves to the wrong
-    // table. It is invisible to the specs today because the only spec exercising a
-    // capitalised name reaches it through its lower-case view
-    // (`/foos?select=*,bars(*)`, `QuerySpec.hs:1094-1095`).
-    //
-    // Exposed table count of the `test` schema, which is how the collision is
-    // measured: 274 non-partition relations − 3 with no column the cache can see
-    // (`ov_json`, `private_table`, `rollen`) − 2 pairs collapsed by case = 269.
-    // Making this map case-sensitive means doing the same to `columns`,
-    // `primaryKeys`, `relations` and `computedColumns`, and to every lookup that
-    // reads them, so it is deliberately left as a separate change.
+    // Relations are keyed by the name the engine reports, so `test."Foo"` and
+    // `test.foo` are two entries (`SchemaCache.hs:101`: `HashMap Schema
+    // (HashMap TableName ...)`). A request has to spell the name it means.
+    const table = row.table;
     const list = columns.get(table) ?? [];
     const column = makeColumn(row);
     list.push(column);
     columns.set(table, list);
     if (row.isPrimaryKey) {
       const pk = primaryKeys.get(table) ?? [];
-      pk.push(row.name.toLowerCase());
+      pk.push(row.name);
       primaryKeys.set(table, pk);
     }
   }

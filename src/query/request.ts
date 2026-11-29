@@ -25,6 +25,58 @@ import {
 import type { FilterSchema, ParseOptions } from './parser.js';
 
 /**
+ * The path of a request exactly as it was sent, still percent-encoded.
+ *
+ * wai splits the path before decoding it (`ApiRequest.hs:113` passes
+ * `pathInfo req` to `getResource`), so a `%2F` stays inside the segment it was
+ * written in. The fetch `Request` keeps the URL it was built with in `url`, and
+ * Hono's `getPath` (`hono/dist/utils/url.js`) slices the path out of that string
+ * without decoding it — only `new URL().pathname` would normalise escapes away —
+ * so this is the raw path, and a request that was handed over already decoded
+ * (`/a b`) keeps its spaces.
+ */
+export function rawRequestPath(request: Request): string {
+  const url = request.url;
+  const start = url.charCodeAt(0) === 47 ? 0 : url.indexOf('/', url.indexOf(':') + 4);
+  const end = url.slice(start).search(/[?#]/);
+  return end === -1 ? url.slice(start) : url.slice(start, start + end);
+}
+
+/**
+ * The query string of a request, every name and value percent-decoded once.
+ *
+ * `URLSearchParams` drops the pairs of a malformed query entirely, whereas
+ * PostgREST decodes each pair on its own and keeps it whatever happens
+ * (`QueryParams.hs:179`, `T.decodeUtf8` on every element of the parsed query).
+ * `+` is a space, as in `HTTP.parseQueryReplacePlus`.
+ */
+export function searchParamsOf(rawQuery: string): URLSearchParams {
+  const params = new URLSearchParams();
+  const query = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+  // A raw `#` ends the URL, so it can never be part of the query string.
+  const end = query.indexOf('#');
+  for (const pair of (end === -1 ? query : query.slice(0, end)).split('&')) {
+    if (pair === '') continue;
+    const equal = pair.indexOf('=');
+    const name = equal === -1 ? pair : pair.slice(0, equal);
+    const value = equal === -1 ? '' : pair.slice(equal + 1);
+    params.append(decodeQueryComponent(name), decodeQueryComponent(value));
+  }
+  return params;
+}
+
+/** One query-string element as text: `%XX` and `+` read back. */
+function decodeQueryComponent(text: string): string {
+  const plus = text.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(plus);
+  } catch {
+    // A stray `%` stays as written, like an element PostgREST cannot decode.
+    return plus;
+  }
+}
+
+/**
  * Reads a PostgREST style request (method + URL search + headers + body) into
  * the AST consumed by the SQL builder.
  */
@@ -741,7 +793,7 @@ export function relationDepthMatcher(
     }
 
     const isColumn =
-      parent !== undefined && parent.columns.some((column) => column.name === name.toLowerCase());
+      parent !== undefined && parent.columns.some((column) => column.name === name);
     if (isColumn || depth === 0) {
       // A column on the parent, or a filter-like name at the top level.
       path.push(name);
