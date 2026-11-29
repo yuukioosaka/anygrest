@@ -11,7 +11,7 @@ import { caseInsensitiveKeys, type DbHandle } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
-import { applyFilters, type ApplyFiltersOptions } from './filters.js';
+import { applyFilters, columnTypes, type ApplyFiltersOptions } from './filters.js';
 import { assertIdentifier, columnType, computedExpression } from './select.js';
 import { validatedType } from './rpc-types.js';
 
@@ -929,15 +929,16 @@ function rpcFilterOptions(
   table:
     | {
         name: string;
-        columns: Array<{ name: string; dataType?: string }>;
+        columns: Array<{ name: string; dataType?: string; baseType?: string }>;
         computedColumns?: ComputedColumnMeta[];
       }
     | undefined,
   schema?: Pick<SchemaCache, 'table'>,
-): Pick<ApplyFiltersOptions, 'columnType' | 'computedColumn' | 'table'> {
+): Pick<ApplyFiltersOptions, 'columns' | 'columnType' | 'computedColumn' | 'table'> {
   if (!table) return {};
   const computed = table.computedColumns ?? computedColumnsOf(table.name, schema);
   return {
+    columns: columnTypes(table.columns.map((column) => ({ ...column, dataType: column.dataType ?? '' }))),
     columnType: columnType(table),
     table: { name: RPC_TABLE },
     computedColumn: (column: string) => {

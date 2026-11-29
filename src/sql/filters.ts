@@ -14,10 +14,11 @@ import { castExpression, computedExpression, columnType as selectColumnType, fin
 export function tableFilterOptions(
   database: { dialect: Dialect; knex: KnexInstance },
   table: TableMeta,
-): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columnType' | 'computedColumn'> {
+): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn'> {
   return {
     dialect: database.dialect,
     knex: database.knex,
+    columns: columnTypes(table.columns),
     columnType: selectColumnType(table),
     computedColumn: (column: string) => {
       if (table.columns.some((stored) => stored.name === column)) return undefined;
