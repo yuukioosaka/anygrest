@@ -119,6 +119,12 @@ describe('role claim extraction (jwt-role-claim-key)', () => {
     assert.equal(evaluateClaimsPath({ roles: ['reader', 'author'] }, "$.roles[?search(@, '^au')]"), 'author');
   });
 
+  it('supports spaced wildcard path segments', () => {
+    const claims = { roles: ['reader', 'admin'] };
+    assert.equal(evaluateClaimsPath(claims, '$.roles[ * ]'), claims.roles);
+    assert.equal(evaluateClaimsPath(claims, '$.roles . *'), claims.roles);
+  });
+
   it('renders non-string roles as JSON text, as PostgREST does', () => {
     assert.equal(resolveRole({ role: 42 }, '$.role', 'anon'), '42');
   });
