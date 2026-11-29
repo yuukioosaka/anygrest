@@ -5,11 +5,22 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import type { Hono } from 'hono';
+import knex from 'knex';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
+import type { TableMeta } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
+import { parseFilters, parseSelect } from '../src/query/parser.ts';
+import { applyFilters } from '../src/sql/filters.ts';
 import { executeRead } from '../src/sql/read.ts';
+import {
+  buildSelectList,
+  columnType,
+  computedExpression,
+  findComputedColumn,
+  isComputedColumn,
+} from '../src/sql/select.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -137,6 +148,100 @@ describe('paged reads (P9, paging half)', () => {
   it('sends Content-Range without count (total `*`)', async () => {
     const { headers } = await request('/posts?select=id');
     assert.equal(headers.get('content-range'), '0-2/*');
+  });
+});
+
+describe('computed columns', () => {
+  // PostgREST selects a function over the row type by its own name
+  // (`QuerySpec.hs:587-600`), rendering `func(row) AS func`
+  // (`QueryBuilder.hs:302-316`). These check the statements anygrest builds;
+  // the schema cache is filled from `pg_proc` on PostgreSQL, which SQLite has
+  // no equivalent of.
+  const posts = {
+    name: 'posts',
+    columns: [
+      { name: 'id', dataType: 'integer', nullable: false, primary: true },
+      { name: 'title', dataType: 'text', nullable: true, primary: false },
+    ],
+    primaryKey: ['id'],
+    forward: [],
+    reverse: [],
+    computedColumns: [
+      { name: 'always_true', functionName: 'always_true', returnType: 'boolean', dataType: 'boolean' },
+      { name: 'is_first', functionName: 'is_first', returnType: 'boolean', dataType: 'boolean' },
+      { name: 'anti_id', functionName: 'anti_id', returnType: 'bigint', dataType: 'bigint' },
+    ],
+  } as unknown as TableMeta;
+
+
+
+  it('names a computed column the way the request does', () => {
+    assert.equal(findComputedColumn(posts, 'always_true')?.functionName, 'always_true');
+    assert.equal(findComputedColumn(posts, 'ALWAYS_TRUE')?.functionName, 'always_true');
+    assert.equal(findComputedColumn(posts, 'nope'), undefined);
+    assert.ok(isComputedColumn(posts, 'anti_id'));
+    // A stored column of the same name wins over the function.
+    assert.equal(isComputedColumn(posts, 'id'), false);
+  });
+
+  it('calls the function on the row, or on the aliased row in an embed', () => {
+    const db = knex({ client: 'postgres', useNullAsDefault: true });
+    assert.equal(computedExpression(db, undefined, posts, posts.computedColumns![2]), '"anti_id"(posts)');
+    assert.equal(computedExpression(db, 'posts_1', posts, posts.computedColumns![2]), '"anti_id"("posts_1"."posts")');
+    void db.destroy();
+  });
+
+  it('takes the return type as the column type, for casts and quantifiers', () => {
+    const types = columnType(posts);
+    assert.equal(types('id'), 'integer');
+    assert.equal(types('anti_id'), 'bigint');
+    assert.equal(types('always_true'), 'boolean');
+    assert.equal(types('nope'), undefined);
+  });
+
+  it('filters on a computed column with every operator family', () => {
+    const db = knex({ client: 'postgres', useNullAsDefault: true });
+    // A computed column has no stored column to fall back on, so even a plain
+    // `eq` compares the function's value (`QuerySpec.hs:587-600`).
+    for (const query of ['anti_id=lt.0', 'is_first=eq.true', 'is_first=is.null', 'anti_id=not.in.(1,2)']) {
+      const qb = db('posts').select('*');
+      applyFilters(qb, parseFilters(new URLSearchParams(query)), {
+        dialect: 'postgres',
+        knex: db,
+        table: posts,
+        columnType: columnType(posts),
+        computedColumn: (name) => findComputedColumn(posts, name),
+      });
+      const sql = qb.toSQL().toNative().sql;
+      assert.match(sql, /(?:posts|"posts")\)/, query);
+      assert.doesNotMatch(sql, /"?(?:anti_id|is_first)"?\s*(?:=|<>|<|>|is\b)/, query);
+    }
+    void db.destroy();
+  });
+
+  it('projects a computed column and an alias of it', () => {
+    const db = knex({ client: 'sqlite3', useNullAsDefault: true });
+    const sql = db('posts')
+      .select(buildSelectList(posts, parseSelect('id,anti_id,always:always_true'), db))
+      .toSQL()
+      .toNative().sql;
+    assert.match(sql, new RegExp('anti_id[`"]?\\([`"]?posts[`"]?\\)', 'i'));
+    assert.match(sql, new RegExp('always_true[`"]?\\([`"]?posts[`"]?\\)[\\s\\S]*as [`"]?always[`"]', 'i'));
+    void db.destroy();
+  });
+
+  it('renders the function call for a computed filter', () => {
+    const db = knex({ client: 'postgres', useNullAsDefault: true });
+    const qb = db('posts').select('*');
+    applyFilters(qb, parseFilters(new URLSearchParams('is_first=is.true')), {
+      dialect: 'postgres',
+      knex: db,
+      columnType: columnType(posts),
+      table: posts,
+      computedColumn: (name) => findComputedColumn(posts, name),
+    });
+    assert.match(qb.toSQL().toNative().sql, /"is_first"\(posts\)/i);
+    void db.destroy();
   });
 });
 

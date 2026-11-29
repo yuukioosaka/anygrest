@@ -102,6 +102,81 @@ const SQLITE_CAST_TYPES = new Map<string, string>([
   ['dec', 'numeric'],
 ]);
 
+/**
+ * The SQL expression of a computed column: the function called on the row
+ * (`"always_true"("items")`, or `"always_true"("p"."items")` in an embed).
+ *
+ * The row argument is the relation's row variable, exactly as PostgREST writes
+ * it (`QueryBuilder.hs:302-316`: `fromQi relFunction <> "(" <> pgFmtIdent table <> "::" <> …`),
+ * so an overloaded function resolves against the right table.
+ */
+export function computedExpression(
+  knex: KnexInstance,
+  prefix: string | undefined,
+  table: { name: string },
+  computed: { functionName: string },
+): string {
+  const quote = (name: string): string => wrapIdentifier(knex, name);
+  // The row is the relation's own variable, which PostgREST leaves unquoted
+  // and PostgreSQL folds to lower case (`pgFmtIdent` is applied to the function
+  // name only, `QueryBuilder.hs:315`). A qualifier is an alias and stays quoted;
+  // a `row` that is not a bare identifier is a cast (`anygrest_rpc::items`) and
+  // is SQL as written.
+  const row = prefix ? `${quote(prefix)}.${quote(table.name)}` : table.name;
+  return `${quote(computed.functionName)}(${row})`;
+}
+
+/** A quoted identifier through the dialect's own wrapper. */
+function wrapIdentifier(knex: KnexInstance, name: string): string {
+  const client = knex.client as unknown as {
+    wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
+    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+  };
+  const orig = (value: string): string => {
+    const compiler = client.queryCompiler?.({} as never);
+    if (compiler && typeof compiler.wrapString === 'function') return compiler.wrapString(value);
+    return `"${value.replace(/"/g, '""')}"`;
+  };
+  return client.wrapIdentifier(name, orig);
+}
+
+/** A column name as a request writes it: lower-case, without a table qualifier. */
+function requestName(name: string): string {
+  const bare = name.replace(/^.*\./, '');
+  return /^[a-z_][a-z0-9_$]*$/i.test(bare) ? bare.toLowerCase() : bare;
+}
+
+/**
+ * The catalogue type of a column, for the array an `(any)` / `(all)` quantifier
+ * builds. A computed column has no stored type, so the function's return type
+ * is its type for every purpose (`anti_id` is a `bigint`, so
+ * `lt(any).{3}` compares bigints).
+ */
+export function columnType(table: {
+  columns: ReadonlyArray<{ name: string; dataType?: string }>;
+  computedColumns?: ReadonlyArray<{ name: string; returnType: string }>;
+}): (name: string) => string | undefined {
+  const types = new Map<string, string>();
+  for (const column of table.columns) types.set(column.name.toLowerCase(), column.dataType ?? '');
+  for (const computed of table.computedColumns ?? []) types.set(computed.name.toLowerCase(), computed.returnType);
+  return (name: string): string | undefined => types.get(requestName(name));
+}
+
+/**
+ * The computed column named `name`, if the table has one. PostgREST resolves a
+ * selected name to a stored column first and to a computed one otherwise, so
+ * a function sharing an ordinary column's name never shadows it.
+ */
+export function findComputedColumn(table: Pick<TableMeta, 'computedColumns'>, name: string) {
+  const wanted = requestName(name);
+  return (table.computedColumns ?? []).find((candidate) => candidate.name === wanted);
+}
+
+/** Whether a select item names a computed column rather than a stored one. */
+export function isComputedColumn(table: Pick<TableMeta, 'columns' | 'computedColumns'>, name: string): boolean {
+  return !table.columns.some((column) => column.name === requestName(name)) && findComputedColumn(table, name) !== undefined;
+}
+
 export function findColumn(table: TableMeta, name: string): ColumnMeta {
   const column = table.columns.find((candidate) => candidate.name === name);
   if (!column) {
@@ -226,6 +301,17 @@ export function buildSelectList(
         list.push(knex.raw('0 as ??', [alias]));
         continue;
       }
+      const computed = isComputedColumn(table, node.column) ? findComputedColumn(table, node.column) : undefined;
+      if (computed) {
+        // A computed column is the function applied to the row
+        // (`QueryBuilder.hs:302-316`). Its output name is its alias, which the
+        // parser fills with the column name when no alias is written.
+        const name = node.alias || computed.name;
+        const expression = computedExpression(knex, prefix, table, computed);
+        const target = list.some((item) => projectedAlias(item) === name) ? uniqueAlias(name, list) : name;
+        list.push(knex.raw(`?? as ??`, [knex.raw(expression), target]));
+        continue;
+      }
       const column = findColumn(table, node.column);
       const aliased = node.alias && node.alias !== column.name ? { alias: node.alias } : null;
       const target = aliased?.alias ?? column.name;
@@ -326,11 +412,34 @@ export function shapeSelectOrder(
     const privateKey = `__anygrest_${node.alias || node.column}`;
     const source = node.jsonPath || !(privateKey in row) ? name : privateKey;
     if (!(source in row)) continue;
+    // A name already used (`note`, `note_1`, …) is qualified from the second
+    // occurrence on, which is what a colliding computed column and stored
+    // column need (JSON object keys are unique).
     let key = name;
     for (let index = 2; key in ordered; index += 1) key = `${name}_${index}`;
     ordered[key] = row[source];
   }
   return ordered;
+}
+
+/**
+ * The request output names a select renders (aliases, JSON keys, plain
+ * columns), ignoring a computed column's name so a stored column of the same
+ * name stays distinguishable from it: such a stored column must still be
+ * fetched for its `*`/plain item, even when the computed one shares its name
+ * (`select=*` alongside `select=id,always_true`).
+ */
+export function isProjectedColumn(
+  select: SelectNode[],
+  name: string,
+  isComputed: (column: string) => boolean,
+): boolean {
+  return select.some(
+    (node) =>
+      node.kind === 'column' &&
+      ((node.column === '*' && !node.alias) ||
+        ((node.alias ?? node.column) === name && !(node.alias === undefined && isComputed(node.column)))),
+  );
 }
 
 /** Columns referenced by a select clause, used for validation and column hints. */

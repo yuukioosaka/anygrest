@@ -2,7 +2,7 @@ import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
-import { applyFilters, filterForEntity } from './filters.js';
+import { applyFilters, filterForEntity, tableFilterOptions } from './filters.js';
 import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
@@ -669,7 +669,7 @@ export async function updateRows(
   const filters = filterForEntity(query.filters, filterColumns);
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
-  const selectionOptions = { dialect: database.dialect, knex: database.knex };
+  const selectionOptions = tableFilterOptions(database, table);
 
   try {
     const selection = needsRowSelection(database, table, query)
@@ -806,7 +806,7 @@ export async function deleteRows(
   const filters = filterForEntity(query.filters, new Set(columns));
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
-  const selectionOptions = { dialect: database.dialect, knex: database.knex };
+  const selectionOptions = tableFilterOptions(database, table);
 
   try {
     const bounded = needsRowSelection(database, table, query);
