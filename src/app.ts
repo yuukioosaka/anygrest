@@ -58,7 +58,7 @@ import {
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parsePrefer } from './query/parser.js';
-import { parseReadQuery, parseRequest } from './query/request.js';
+import { parseReadQuery, parseRequest, searchParamsOf } from './query/request.js';
 import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
@@ -193,7 +193,13 @@ export async function createAnygrest(
   });
 
   app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
-    const table = c.req.param('table');
+    // The table is the first segment of the *raw* path, decoded on its own
+    // (`ApiRequest.hs:113,177-185`: wai's `pathInfo` splits on `/` and then
+    // decodes each segment), so `/Escap3e%3B%20Workaround2` names one table and
+    // a decoded `%2F` is never a second segment.
+    const request = requestWithDecodedPath(c.req.raw);
+    const table = request.segments[0] ?? '';
+    c.req.raw = request.request;
     if (!session) return handleRequest(c, database, schema, table, options, protocolFor(c, schema, options));
 
     // PostgREST runs every request in a transaction and applies the request
@@ -211,13 +217,15 @@ export async function createAnygrest(
   // Every method is routed: an unsupported one must reach `callFunction` to
   // answer `405 PGRST101` (`ApiRequest.hs:183-196`), not Hono's 404.
   app.all('/rpc/:name', async (c) => {
-    const name = c.req.param('name');
-    if (!session) return handleRpc(c, database, schema, protocolFor(c, schema, options));
+    const request = requestWithDecodedPath(c.req.raw);
+    const name = request.segments[1] ?? '';
+    c.req.raw = request.request;
+    if (!session) return handleRpc(c, database, schema, name, protocolFor(c, schema, options));
 
     const context = buildRequestContext(c, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
       withPreRequest(trx, database.dialect, options.preRequest, () =>
-        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, protocolFor(c, schema, options)),
+        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, name, protocolFor(c, schema, options)),
       ),
     );
   });
@@ -262,6 +270,43 @@ export async function createAnygrest(
       await database.knex.destroy();
     },
   };
+}
+
+/**
+ * The request with its path decoded segment by segment, and those segments.
+ *
+ * wai splits the path *before* decoding it (`ApiRequest.hs:113` passes
+ * `pathInfo req` to `getResource`), so `/Escap3e%3B%20Workaround2` names one
+ * segment — the table `Escap3e; Workaround2` — and a `%2F` stays inside the
+ * name it was written in, where the `URL` class would turn it into a separator.
+ * The routes and the parsed query string read the URL, so they get the decoded
+ * path: `select="Just A Server Model"` then reaches the select parser as one
+ * quoted name. The query string is kept byte for byte, because the parser
+ * decodes every name and value on its own (`QueryParams.hs:179`).
+ */
+function requestWithDecodedPath(request: Request): { request: Request; segments: string[] } {
+  const url = new URL(request.url);
+  const raw = (request as { rawPath?: unknown }).rawPath;
+  const rawPath = typeof raw === 'string' ? raw : url.pathname;
+  const segments = decodePathSegments(rawPath);
+  const trailing = /\/$/.test(rawPath) && segments.length > 0 ? '/' : '';
+  const path = segments.map((segment) => encodeURIComponent(segment)).join('/');
+  return { request: new Request(`${url.origin}/${path}${trailing}${url.search}`, request), segments };
+}
+
+/** `/a%20b/c` -> `['a b', 'c']`: split first, decoded after. */
+function decodePathSegments(rawPath: string): string[] {
+  const trimmed = rawPath.replace(/^\/+/, '').replace(/\/+$/, '');
+  return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
+}
+
+/** One path segment: `%XX` read back alone, so a stray `%` cannot break the path. */
+function decodePathSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
 /** The media type an `Accept` header asks for on a table route. */
@@ -394,7 +439,10 @@ async function handleRequest(
     throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
   }
 
-  const search = new URL(c.req.url).searchParams;
+  // PostgREST parses the *raw* query string and decodes every name and value
+  // on its own (`QueryParams.hs:179`), so a pair with a stray `%` or a repeated
+  // `select` still reaches the parser as it was written.
+  const search = searchParamsOf(new URL(c.req.url).search);
 
   try {
     if (method === 'GET' || method === 'HEAD') {
@@ -545,13 +593,19 @@ async function rpcBody(contentType: string | null, text: string | null): Promise
 /**
  * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
  */
-async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, protocol: ProtocolOptions): Promise<Response> {
-  const name = c.req.param('name') ?? '';
+async function handleRpc(
+  c: Context,
+  database: DbHandle,
+  schema: SchemaCache,
+  name: string,
+  protocol: ProtocolOptions,
+): Promise<Response> {
   const method = c.req.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine.
   if (method === 'OPTIONS') return infoResponse(c.req.raw, rpcAllow(schema, name), protocol);
 
   const url = new URL(c.req.url);
+  const search = searchParamsOf(url.search);
   // A routine call takes a JSON, form-urlencoded or bare text body
   // (`callFunction` parses all three), so the raw text is passed through.
   const contentType = c.req.raw.headers.get('content-type');
@@ -562,7 +616,7 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const text = method === 'POST' ? await c.req.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
-  const result = await callFunction(database, schema, name, url.searchParams, body, method, {
+  const result = await callFunction(database, schema, name, search, body, method, {
     ...(contentType !== null ? { contentType } : {}),
     ...(text !== null ? { text } : {}),
     ...(preferHeader ? { count: preferHeader.count } : {}),
@@ -574,10 +628,10 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   // reports when `count=` was asked for.
   // A table function's result is a page of a larger set, so it is a `206`; a
   // scalar routine answers the whole result (`Response.hs` `CallReadPlan`).
-  const setReturning = !result.scalar && (result.total !== null || url.searchParams.has('limit')
-    || url.searchParams.has('offset'));
+  const setReturning = !result.scalar && (result.total !== null || search.has('limit')
+    || search.has('offset'));
   const status = setReturning ? 206 : 200;
-  const start = Number(url.searchParams.get('offset') ?? 0);
+  const start = Number(search.get('offset') ?? 0);
   const contentRange = contentRangeH(start, start + result.rows.length - 1, result.total ?? result.rows.length);
   const headers = new Headers({
     'content-type': contentTypeOf(mediaType),

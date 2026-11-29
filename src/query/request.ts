@@ -25,6 +25,40 @@ import {
 import type { FilterSchema, ParseOptions } from './parser.js';
 
 /**
+ * The query string of a request, every name and value percent-decoded once.
+ *
+ * `URLSearchParams` drops the pairs of a malformed query entirely, whereas
+ * PostgREST decodes each pair on its own and keeps it whatever happens
+ * (`QueryParams.hs:179`, `T.decodeUtf8` on every element of the parsed query).
+ * `+` is a space, as in `HTTP.parseQueryReplacePlus`.
+ */
+export function searchParamsOf(rawQuery: string): URLSearchParams {
+  const params = new URLSearchParams();
+  const query = rawQuery.startsWith('?') ? rawQuery.slice(1) : rawQuery;
+  // A raw `#` ends the URL, so it can never be part of the query string.
+  const end = query.indexOf('#');
+  for (const pair of (end === -1 ? query : query.slice(0, end)).split('&')) {
+    if (pair === '') continue;
+    const equal = pair.indexOf('=');
+    const name = equal === -1 ? pair : pair.slice(0, equal);
+    const value = equal === -1 ? '' : pair.slice(equal + 1);
+    params.append(decodeQueryComponent(name), decodeQueryComponent(value));
+  }
+  return params;
+}
+
+/** One query-string element as text: `%XX` and `+` read back. */
+function decodeQueryComponent(text: string): string {
+  const plus = text.replace(/\+/g, ' ');
+  try {
+    return decodeURIComponent(plus);
+  } catch {
+    // A stray `%` stays as written, like an element PostgREST cannot decode.
+    return plus;
+  }
+}
+
+/**
  * Reads a PostgREST style request (method + URL search + headers + body) into
  * the AST consumed by the SQL builder.
  */
