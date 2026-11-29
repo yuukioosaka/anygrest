@@ -127,6 +127,44 @@ describe('composite foreign keys', () => {
       { name: 'Springfield Cars', sales: [{ id: 1, quantity: 3 }] },
     ]);
   });
+
+  it('does not match a first column that the second one rules out', async () => {
+    // `models`/`sales` above cannot show whether the join reads both columns:
+    // `model_name` is unique there, so a join on it alone finds the same row.
+    // Here the first key column repeats across the target, so a single-column
+    // join would return both `engines` rows for every `fittings` row.
+    const knex = database.knex;
+    await knex.raw('CREATE TABLE engines (maker TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (maker, size))');
+    await knex.raw(
+      'CREATE TABLE fittings (' +
+        'id INTEGER PRIMARY KEY, ' +
+        'engine_maker TEXT NOT NULL, engine_size INTEGER NOT NULL, ' +
+        'FOREIGN KEY (engine_maker, engine_size) REFERENCES engines(maker, size))',
+    );
+    await knex('engines').insert([
+      { maker: 'Ford', size: 1600 },
+      { maker: 'Ford', size: 2000 },
+    ]);
+    await knex('fittings').insert([
+      { id: 1, engine_maker: 'Ford', engine_size: 1600 },
+      { id: 2, engine_maker: 'Ford', engine_size: 2000 },
+    ]);
+    try {
+      const reloaded = await createAnygrest(database, { maxRows: 100 });
+      const response = await reloaded.app.request('http://localhost/fittings?select=id,engines(maker,size)&order=id.asc');
+      const body = JSON.parse(await response.text());
+      assert.equal(response.status, 200);
+      // `id` 1 must pair with `size` 1600 only: `maker` alone is `Ford` for
+      // both target rows, so the second column is what identifies the row.
+      assert.deepEqual(body, [
+        { id: 1, engines: { maker: 'Ford', size: 1600 } },
+        { id: 2, engines: { maker: 'Ford', size: 2000 } },
+      ]);
+    } finally {
+      await knex.raw('DROP TABLE fittings');
+      await knex.raw('DROP TABLE engines');
+    }
+  });
 });
 
 describe('junction tables keyed by more than their foreign keys', () => {
