@@ -225,18 +225,19 @@ describe('parseQuery', () => {
     assert.deepEqual(parse({ arr_data: 'cs.{2, 3}' }), ['cs', '{2, 3}']);
   });
 
-  it('reads quoted values of an in list, in a filter or a logic tree (I-3)', () => {
-    const inValue = (value: string) => {
+  it('reads quoted values of an in list, in a filter or a logic tree (I-3)', () => {    const inValue = (value: string) => {
       const filters = parseQuery(new URLSearchParams({ name: value })).filters as { value: unknown };
       return filters.value;
     };
     assert.deepEqual(inValue('in.("Hebdon, John","Williams, Mary")'), ['Hebdon, John', 'Williams, Mary']);
     assert.deepEqual(inValue('in.("a b","c d")'), ['a b', 'c d']);
-    // `pQuotedValue` (QueryParams.hs:733-737) reads `\"` and `\\` back to one
-    // character and leaves any other backslash alone.
+    // `pQuotedValue` (QueryParams.hs:733-737) reads any backslash escape back
+    // to the character it protects (`pCharsOrSlashed`: `char '\\' *> anyChar`),
+    // and an unquoted element keeps its backslashes.
     assert.deepEqual(inValue('in.("Double\\"Quote\\"McGraw\\"")'), ['Double"Quote"McGraw"']);
     assert.deepEqual(inValue('in.("\\\\")'), ['\\']);
-    assert.deepEqual(inValue('in.("D\\a\\vid W\\h\\ite")'), ['D\\a\\vid W\\h\\ite']);
+    assert.deepEqual(inValue('in.("D\\a\\vid W\\h\\ite")'), ['David White']);
+    assert.deepEqual(inValue('in.(D\\a\\vid W\\h\\ite)'), ['D\\a\\vid W\\h\\ite']);
     assert.deepEqual(inValue('not.in.("Hebdon, John")'), ['Hebdon, John']);
 
     // The quoted value wins over a logic group of the same text

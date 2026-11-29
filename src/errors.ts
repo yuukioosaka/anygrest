@@ -214,8 +214,10 @@ function sqlStateBody(
       return { message: 'value violates a check constraint', details: null, hint: null };
     case '23502':
       return { message: 'null value violates not-null constraint', details: null, hint: null };
-    case '22P02':
-      return { message: 'invalid input syntax', details: null, hint: null };
+    // `22P02` is *not* special-cased: `Error.hs:504-511` forwards every server
+    // error's own text, and the specs pin it (`QuerySpec.hs:1600`
+    // `invalid input syntax for type integer: ""`, `JsonOperatorSpec.hs:31`
+    // `…: "baz"`).
     case '22001':
       return { message: 'value too long for type', details: null, hint: null };
     case '22003':
