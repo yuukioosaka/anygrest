@@ -5,9 +5,9 @@ import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
  * Lossless row serialization for the response body.
  *
  * PostgREST lets PostgreSQL render every column of a row to JSON and only
- * parses the result: numbers are JSON numbers, temporal values keep the text
- * PostgreSQL produced (`+00:00`, not a `Date`'s `Z`), `bytea` is its `\x…` hex
- * text, and `json`/`jsonb` stay nested. The `pg` driver parses all of those into
+ * parses the result: numbers are JSON numbers, temporal values are `to_json`'s
+ * form (`2023-10-18T05:37:59.611-07:00`, not a `Date`'s `Z`), `bytea` is its
+ * `\x…` hex text, and `json`/`jsonb` stay nested. The `pg` driver parses all of those into
  * JavaScript values instead (int8 becomes a string, `timestamptz` a `Date`,
  * `bytea` a `Buffer`), which anygrest then re-serialized with whatever
  * `JSON.stringify` made of them.
@@ -32,8 +32,9 @@ import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
 const PG_INTEGRAL = /^(smallint|integer|bigint|oid)$/;
 /** Types whose text is a JSON number (`numeric` and the floats included). */
 const PG_NUMBER_TEXT = /^(numeric|decimal|real|double precision|float4|float8)$/;
-/** Temporal types (and `interval`), which keep the text PostgreSQL produced. */
-const PG_TEMPORAL = /^(timestamp|time)(\s+(with|without)\s+time\s+zone)?$|^date$|^interval$/;
+/** Temporal types (and `interval`), which are rendered in `to_json`'s form. */
+const PG_TEMPORAL =
+  /^(timestamp(\s+(with|without)\s+time\s+zone)?|time(\s+(with|without)\s+time\s+zone)?|date|interval)$/;
 const PG_BYTEA = /^bytea$/;
 /**
  * `tsvector` / `tsquery` columns (including a computed column returning one,
@@ -157,8 +158,12 @@ function convert(kind: Kind, value: unknown): unknown {
       return number === null ? value : number;
     }
     case 'temporal':
+      // `to_json`'s form, what PostgREST sends: ISO `T` and `+00`/`-07:00`,
+      // not the display text (`2025-01-01 10:00:00+00`) the driver reads.
+      return typeof value === 'string' ? pgJsonTemporal(value) : value;
     case 'array':
-      // PostgreSQL's text form: `2025-01-01 10:00:00+00`, `06:00:00+00`, `{}`.
+      // An array of temporal values keeps the elements' own text form as the
+      // engine writes it (`{"2025-01-01 10:00:00+00"}`).
       return value;
     case 'text':
       // `tsvector` / `tsquery` text; `null` stays `null`.
@@ -166,6 +171,21 @@ function convert(kind: Kind, value: unknown): unknown {
     case 'bytea':
       return byteaHex(value);
   }
+}
+
+/**
+ * The text of a temporal value as `to_json` writes it: a `date` is unchanged,
+ * and a `timestamp` / `time` separator (` `) becomes `T` — outside and inside
+ * the double quotes of an `interval` — while the zone offset keeps its colon
+ * (`+00` becomes `+00:00`, `-07` becomes `-07:00`).
+ */
+export function pgJsonTemporal(text: string): string {
+  const iso = text.replace(/^(\d{4,}-\d{2}-\d{2}) /, '$1T').replace(/"(\d{4,}-\d{2}-\d{2}) /g, '"$1T');
+  // Only a timestamp or a `time` carries a zone that may be written as hours
+  // only; a negative interval (`-07:00`) has no time component and is left
+  // alone.
+  const withZone = /^\d{2}:\d{2}:\d{2}|^\d{4,}-\d{2}-\d{2}T/.test(iso) ? iso.replace(/([+-]\d{2})$/, '$1:00') : iso;
+  return withZone;
 }
 
 /**

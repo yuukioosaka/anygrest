@@ -13,7 +13,7 @@ import type { Knex } from 'knex';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import { connectDatabase } from '../src/db/knex.ts';
 import type { TableMeta } from '../src/db/schema.ts';
-import { rowSerializer, serializeValue } from '../src/sql/serialize.ts';
+import { pgJsonTemporal, rowSerializer, serializeValue } from '../src/sql/serialize.ts';
 
 function tableOf(dataTypes: Record<string, string>): TableMeta {
   return {
@@ -62,7 +62,7 @@ describe('scalar serialization (unit)', () => {
     assert.equal(serializeValue({ dataType: 'bigint' }, '9007199254740991'), 9007199254740991);
   });
 
-  it('keeps the PostgreSQL text of temporal values', () => {
+  it('renders temporal values in the form to_json writes', () => {
     const row = serialize(
       { created_at: 'timestamp with time zone', local: 'timestamp without time zone', day: 'date', at: 'time with time zone' },
       {
@@ -73,11 +73,16 @@ describe('scalar serialization (unit)', () => {
       },
     );
     assert.deepEqual(row, {
-      created_at: '2023-10-18 12:37:59.611+00',
-      local: '2025-01-01 10:00:00',
+      created_at: '2023-10-18T12:37:59.611+00:00',
+      local: '2025-01-01T10:00:00',
       day: '2025-01-01',
-      at: '06:00:00+00',
+      at: '06:00:00+00:00',
     });
+    // A zone offset keeps its own minutes (`+05:30`), and an `interval`'s
+    // quoted timestamp gets the `T` too.
+    assert.equal(pgJsonTemporal('2023-10-18 12:37:59.611+05:30'), '2023-10-18T12:37:59.611+05:30');
+    assert.equal(pgJsonTemporal('-07:00'), '-07:00');
+    assert.equal(pgJsonTemporal('"1 day 02:03:04"'), '"1 day 02:03:04"');
   });
 
   it('renders bytea as \\x hex text and leaves json/jsonb objects alone', () => {
