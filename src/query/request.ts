@@ -2,11 +2,13 @@ import { QueryParseError } from './ast.js';
 import type {
   ColumnNode,
   FilterNode,
+  LogicGroup,
   QueryAST,
+  RelationNode,
   SelectNode,
 } from './ast.js';
 import type { SchemaCache, TableMeta } from '../db/schema.js';
-import { filtersFromParams } from '../sql/filters.js';
+import { filterForEntity, filtersFromParams } from '../sql/filters.js';
 import {
   embeddedParams,
   parseFilters,
@@ -30,7 +32,7 @@ export function parseRequest(
   body: unknown,
   schema?: SchemaCache,
 ): { query: QueryAST | null; mutation: MutationRequest | null; prefer: ReturnType<typeof parsePrefer>; insertedColumns?: string[] } {
-  const prefer = parsePrefer(headers.get('prefer'));
+  const prefer = parsePrefer(preferHeaderValue(headers));
   const upper = method.toUpperCase();
 
   if (upper === 'GET' || upper === 'HEAD') {
@@ -50,7 +52,7 @@ export function parseRequest(
     const source = normalizeInsertBody(body);
     // `Prefer: ignore-missing`: a row is reduced to the columns the whole batch
     // carries, so a column only some rows name is left to its default.
-    const rows = prefer.missing === 'ignore' ? alignInsertColumns(source) : source;
+    const rows = prefer.missingIgnore || prefer.missing === 'ignore' ? alignInsertColumns(source) : source;
     return {
       query: null,
       // Columns written by the insert become the ones read back by the
@@ -84,10 +86,33 @@ export function parseReadQuery(
   const query = parseQuery(search, options);
   const embeddings = parseEmbeddings(search);
   applyControls(query.select, embeddings);
-  const prefer = parsePrefer(headers?.get('prefer') ?? null);
+  // After the selects are parsed, so a term is matched against real columns.
+  applyLogicGroups(query.select, embeddings, schema);
+  const prefer = parsePrefer(preferHeaderValue(headers));
   const withCount = prefer.count ? { ...query, count: prefer.count } : query;
-  const ambient = parseAmbientFilters(search, table, schema);
-  return { ...withCount, table, embeddings, ...(ambient.size > 0 ? { ambientFilters: ambient } : {}) };
+  const { filters: ambient, logic: ambientLogic } = parseAmbientFiltersWithLogic(search, table, schema);
+  return {
+    ...withCount,
+    ...(prefer.handling ? { handling: prefer.handling } : {}),
+    ...(prefer.invalidPreferences ? { invalidPreferences: prefer.invalidPreferences } : {}),
+    table,
+    embeddings,
+    ...(ambient.size > 0 ? { ambientFilters: ambient } : {}),
+    ...(ambientLogic.size > 0 ? { ambientLogic } : {}),
+  };
+}
+
+/**
+ * Every `Prefer` header of the request, in order: Node collapses repeated
+ * headers into one comma-joined value (`a, b`), which is what PostgREST's own
+ * parser concatenates before applying first-wins (`Preferences.hs:153-154`).
+ */
+function preferHeaderValue(headers: Headers | undefined): string | null {
+  if (!headers) return null;
+  const raw = headers as Headers & { getSetCookie?: unknown; raw?: () => Record<string, string[]> };
+  const all = typeof raw.raw === 'function' ? (raw.raw()['prefer'] ?? []) : [];
+  if (all.length > 0) return all.join(',');
+  return headers.get('prefer');
 }
 
 /**
@@ -139,10 +164,24 @@ export function parseAmbientFilters(
   table: string,
   schema?: Pick<SchemaCache, 'table'>,
 ): Map<string, FilterNode> {
+  return parseAmbientFiltersWithLogic(search, table, schema).filters;
+}
+
+/**
+ * Same split as `parseAmbientFilters`, keeping the logic groups
+ * (`comments.or=(...)`) apart, one `FilterNode` per repeated parameter, so
+ * none of them is overwritten.
+ */
+export function parseAmbientFiltersWithLogic(
+  search: URLSearchParams,
+  table: string,
+  schema?: Pick<SchemaCache, 'table'>,
+): { filters: Map<string, FilterNode>; logic: Map<string, FilterNode[]> } {
   const ambient = new Map<string, FilterNode>();
-  if (!schema) return ambient;
+  const ambientLogic = new Map<string, FilterNode[]>();
+  if (!schema) return { filters: ambient, logic: ambientLogic };
   const root = schema.table(table);
-  if (!root) return ambient;
+  if (!root) return { filters: ambient, logic: ambientLogic };
 
   const reachable = reachableTables(root, schema);
   const params = new Map<string, Record<string, string>>();
@@ -153,14 +192,23 @@ export function parseAmbientFilters(
     const rest = key.slice(dot + 1);
     // `not` starts a top-level negation; controls never use a nested name.
     if (name === 'not') continue;
-    // `comments.select` and friends are controls, not filters.
-    if (CONTROL_PARAMS.has(rest) || LOGIC_PARAMS.has(rest)) continue;
     const meta = schema.table(name);
     if (!meta || meta.name === root.name || !reachable.has(meta.name)) continue;
     // A table that is never embedded in this request is `PGRST108`, raised when
     // the controls are applied (`buildEmbeddedFilterMap`).
+    if (rest === 'or' || rest === 'and' || rest === 'not.or' || rest === 'not.and') {
+      // The groups are applied to the embed by `applyLogicGroups`; parsing them
+      // here would turn a term of another embed (`comments.id.eq.2`) into a
+      // column filter of this one.
+      continue;
+    }
+    // `comments.select` and friends are controls, not filters.
+    if (CONTROL_PARAMS.has(rest)) continue;
+    // A two-segment key (`posts.comments.id`) names an embed of this embed.
+    if (rest.includes('.')) continue;
     const controls = params.get(name) ?? {};
-    controls[rest] = value;
+    // A repeated key is reported by `buildEmbeddedFilterMap`.
+    if (!(rest in controls)) controls[rest] = value;
     params.set(name, controls);
   }
 
@@ -175,7 +223,8 @@ export function parseAmbientFilters(
         if (!meta || meta.name === root.name || !reachable.has(meta.name)) continue;
         const controls = params.get(term.table) ?? {};
         const negated = negateKey !== term.negated;
-        controls[term.key] = `${negated ? 'not.' : ''}${term.value}`;
+        // A repeated key keeps its first value; `parseEmbeddings` reports it.
+        if (!(term.key in controls)) controls[term.key] = `${negated ? 'not.' : ''}${term.value}`;
         params.set(term.table, controls);
       }
     }
@@ -188,7 +237,7 @@ export function parseAmbientFilters(
     const filters = filtersFromParams(controls, columns);
     if (filters) ambient.set(name, filters);
   }
-  return ambient;
+  return { filters: ambient, logic: ambientLogic };
 }
 
 const CONTROL_PARAMS = new Set(['select', 'order', 'limit', 'offset']);
@@ -221,8 +270,15 @@ export interface EmbeddedControl {
   order?: string;
   limit?: string;
   offset?: string;
+  /** Every `or=` / `and=` group, in URL order (a repeated group is not lost). */
+  logic: LogicGroup[];
+  /**
+   * Filter keys as written. A repeated key keeps its first value here;
+   * `buildEmbeddedFilterMap` reports the repetition (`400 PGRST100`).
+   */
   filters: Record<string, string>;
-  logic: Record<string, string>;
+  /** Filter keys written more than once (`id=eq.1&id=eq.2`). */
+  duplicateKeys?: string[];
 }
 
 export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
@@ -235,15 +291,32 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
     const rest = key.slice(dot + 1);
     if (table === 'not') continue;
 
-    const control = controls.get(table) ?? { table, filters: {}, logic: {} };
+    const control = controls.get(table) ?? { table, filters: {}, logic: [] };
     if (rest === 'select') control.select = value;
     else if (rest === 'order') control.order = value;
     else if (rest === 'limit') control.limit = value;
     else if (rest === 'offset') control.offset = value;
-    else if (rest === 'or' || rest === 'and' || rest === 'not.or' || rest === 'not.and') {
-      control.logic[rest] = value;
+    else if (LOGIC_PARAMS.has(rest)) {
+      control.logic.push({ key: rest as EmbeddedControl['logic'][number]['key'], value });
+    } else if (rest in control.filters) {
+      control.duplicateKeys = [...(control.duplicateKeys ?? []), rest];
     } else control.filters[rest] = value;
     controls.set(table, control);
+  }
+
+  // The ambient pass only keeps the first value of a repeated key, so detect
+  // the repetitions it hid on the whole query string.
+  for (const control of controls.values()) {
+    const counts = new Map<string, number>();
+    for (const [key] of search.entries()) {
+      if (!key.startsWith(`${control.table}.`)) continue;
+      const rest = key.slice(control.table.length + 1);
+      if (CONTROL_PARAMS.has(rest) || LOGIC_PARAMS.has(rest) || rest.includes('.')) continue;
+      counts.set(rest, (counts.get(rest) ?? 0) + 1);
+    }
+    const repeated = [...counts].filter(([, count]) => count > 1).map(([rest]) => rest);
+    if (repeated.length === 0) continue;
+    control.duplicateKeys = [...new Set([...(control.duplicateKeys ?? []), ...repeated])];
   }
 
   return [...controls.values()];
@@ -384,6 +457,7 @@ function parseMutationBase(
   const { options, applyControls } = selectOptions(table, schema);
   const select = parseSelect(search.get('select') ?? '*', options);
   applyControls(select, embeddings);
+  applyLogicGroups(select, embeddings, schema);
   // An update returns the written rows; a joined embed cannot be read back with
   // `RETURNING`, so the select is restricted to plain columns (PostgREST reads
   // the row back through a CTE and can join them).
@@ -459,4 +533,122 @@ function insertColumns(rows: Record<string, unknown>[]): string[] {
   return columns;
 }
 
-export type { ColumnNode, SelectNode };
+/**
+ * Resolves the logic groups of the query string onto the embed they name: one
+ * `RelationNode.filters` per embed, every group AND-ed, so a repeated
+ * `comments.or=(…)&comments.or=(…)` is two trees in PostgREST, not a last-wins
+ * replacement.
+ *
+ * A term naming another embed (`tasks.or=(projects.id.eq.1)`) is not a filter
+ * on `tasks`: that term moves to the embed it names, which is what the logic
+ * tree of the embedded resource means.
+ */
+export function applyLogicGroups(
+  nodes: SelectNode[],
+  controls: EmbeddedControl[],
+  schema?: Pick<SchemaCache, 'table'>,
+): void {
+  // A term naming another embed arrives as `filterKey.operator` — `term` is
+  // `key`, not a column — from the ambient pass (`posts.or=(comments.id.eq.2)`
+  // -> `comments => id.eq.2`). Only a key that is not a column of the control's
+  // submit and whose value is an operator can be such a term.
+  const moved = new Map<string, string[]>();
+  for (const control of controls) {
+    const node = findRelation(nodes, control.table);
+    const columns = node ? embedColumns(schema, node.table) : undefined;
+    for (const [key, value] of Object.entries(control.filters)) {
+      if (!value.includes('.')) continue;
+      const operator = value.slice(0, value.indexOf('.'));
+      if (columns?.has(key) || !SEPARATOR_OPERATORS.has(operator)) continue;
+      delete control.filters[key];
+      moved.set(key, [...(moved.get(key) ?? []), `${control.table}.${key}.${value}`]);
+    }
+  }
+
+  for (const control of controls) {
+    let groups = control.logic ?? [];
+    const foreign = moved.get(control.table);
+    if (foreign && foreign.length > 0) {
+      // The terms belong to the embeds they name, not to this embed's logic.
+      groups = groups.filter((group) => !foreignTerms(group.value).some((table) => table === control.table));
+      for (const term of foreign) {
+        const embed = term.slice(0, term.indexOf('.'));
+        if (embed === control.table) continue;
+        let target = controls.find((other) => other.table === embed);
+        if (!target) {
+          target = { table: embed, filters: {}, logic: [] };
+          controls.push(target);
+        }
+        target.logic.push({ key: 'or', value: `(${term.slice(embed.length + 1)})` });
+      }
+    }
+    if (groups.length === 0) continue;
+    const relation = findRelation(nodes, control.table);
+    // A control naming no embed of a select is not this function's error
+    // (`PGRST108` comes from `buildEmbeddedFilterMap` for reads).
+    if (!relation) continue;
+    const columns = embedColumns(schema, relation.table);
+    for (const group of groups) {
+      // A term naming another embed (`posts.or=(comments.id.eq.2)`) cannot be
+      // parsed as a filter of this one; without a schema to tell them apart it
+      // is left to the embed it names.
+      if (!columns && foreignTerms(group.value).some((table) => table !== control.table)) continue;
+      const filter = localFilter(group, columns, relation.table, schema);
+      if (!filter) continue;
+      relation.filters = relation.filters
+        ? { kind: 'logic', operator: 'and', negated: false, children: [relation.filters, filter] }
+        : filter;
+    }
+  }
+}
+
+/** Operators that make `key=term.op.value` a re-targeted embed term. */
+const SEPARATOR_OPERATORS = new Set([
+  'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'match', 'imatch',
+  'in', 'is', 'isdistinct', 'fts', 'plfts', 'phfts', 'wfts', 'cs', 'cd', 'ov',
+  'sl', 'sr', 'nxr', 'nxl', 'adj', 'not',
+]);
+
+/** Embeds a logic value names (`(comments.id.eq.2,id.eq.3)` -> `comments`). */
+function foreignTerms(value: string): string[] {
+  return embeddedParams(value).map((term) => term.table);
+}
+
+/**
+ * A group with the terms that belong to the embed the node stands for, the
+ * others left out. `null` when nothing is left, or when there is no schema to
+ * tell (`undefined` columns keeps every term).
+ */
+function localFilter(
+  group: LogicGroup,
+  columns: Set<string> | undefined,
+  table: string,
+  schema?: Pick<SchemaCache, 'table'>,
+): FilterNode | null {
+  // `isRelation` makes the parser drop a term naming a nested embed
+  // (`or=(comments.id.eq.2,id.eq.1)`) from this embed's tree.
+  const filter = parseFilters(new URLSearchParams([[group.key, group.value]]), {
+    isRelation: (name) => name !== table && schema?.table(name) !== undefined,
+  });
+  if (!filter || !columns) return filter;
+  return filterForEntity(filter, columns);
+}
+
+/** Columns an embed can be filtered on, from the schema (`undefined` without one). */
+function embedColumns(schema: Pick<SchemaCache, 'table'> | undefined, table: string): Set<string> | undefined {
+  const meta = schema?.table(table);
+  return meta ? new Set(meta.columns.map((column) => column.name)) : undefined;
+}
+
+/** The embed a table name / alias resolves to, depth first. */
+export function findRelation(nodes: SelectNode[], name: string): RelationNode | undefined {
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    if (node.alias === name || node.table === name) return node;
+    const nested = findRelation(node.children, name);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+export type { ColumnNode, SelectNode }

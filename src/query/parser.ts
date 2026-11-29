@@ -6,6 +6,7 @@ import {
   type FilterNode,
   type FilterOperator,
   type JsonPath,
+  type LogicGroup,
   type LogicNode,
   type OrderNode,
   type PreferOptions,
@@ -663,13 +664,15 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
     const rest = key.slice(dot + 1);
     if (table === 'not') continue;
 
-    const control = controls.get(table) ?? { table, filters: {}, logic: {} };
+    const control: EmbeddedControl = controls.get(table) ?? { table, filters: {}, logic: [] };
     if (rest === 'select') control.select = value;
     else if (rest === 'order') control.order = value;
     else if (rest === 'limit') control.limit = value;
     else if (rest === 'offset') control.offset = value;
-    else if (LOGIC_PARAMS.has(rest)) control.logic[rest] = value;
-    else control.filters[rest] = value;
+    // A repeated `or=` group is kept, not overwritten (`H4`).
+    else if (LOGIC_PARAMS.has(rest)) {
+      control.logic = [...(control.logic ?? []), { key: rest as LogicGroup['key'], value }];
+    } else control.filters[rest] = value;
     controls.set(table, control);
   }
 
@@ -696,7 +699,7 @@ export function applyEmbeddings(nodes: SelectNode[], controls: EmbeddedControl[]
 export function parseEmbeddedFilters(control: EmbeddedControl): FilterNode | null {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(control.filters)) params.append(key, value);
-  for (const [key, value] of Object.entries(control.logic)) params.append(key, value);
+  for (const { key, value } of control.logic ?? []) params.append(key, value);
   params.delete('select');
   params.delete('order');
   params.delete('limit');
@@ -778,32 +781,124 @@ function dottedPrefixes(value: string): Set<string> {
 // Prefer header
 // ---------------------------------------------------------------------------
 
+/** Every `Prefer` token PostgREST recognizes, by the field it sets. */
+const PREFER_VALUES = {
+  return: ['representation', 'minimal', 'headers-only'],
+  count: ['exact', 'planned', 'estimated'],
+  // PostgREST v12 accepts only `default` and `null` (`Preferences.hs:145-151`);
+  // `ignore` is not applied here but kept working for existing clients and
+  // reported as invalid (P5).
+  missing: ['default', 'null'],
+  resolution: ['merge-duplicates', 'ignore-duplicates'],
+  handling: ['strict', 'lenient'],
+  tx: ['commit', 'rollback'],
+} as const;
+
+type PreferField = keyof typeof PREFER_VALUES;
+
+/**
+ * PostgREST's `timezone=` and `max-affected=` are accepted whenever they carry
+ * these prefixes, whatever their value (`Preferences.hs:162-166`), so they are
+ * never reported as invalid.
+ */
+const PREFER_PREFIXES = ['timezone=', 'max-affected='];
+
+/**
+ * Parses the `Prefer` header with PostgREST's rules
+ * (`C:\repo\postgrest\src\library\PostgREST\ApiRequest\Preferences.hs`):
+ *
+ * - a token is `key=value`; only the values in `PREFER_VALUES` are applied,
+ *   the others (and unknown keys) are collected in `invalidPreferences`
+ *   (`Preferences.hs:162-166`);
+ * - the **first** occurrence of a preference wins, so
+ *   `count=exact,count=planned` counts exact (`Preferences.hs:167-169`);
+ * - `handling=` is only a preference: the *caller* decides to enforce it.
+ *   PostgREST rejects invalid preferences unless `handling=lenient` was sent
+ *   (`ApiRequest.hs:122`, strict by default), so an unsent `handling` means
+ *   strict.
+ */
 export function parsePrefer(header: string | null | undefined): PreferOptions {
   const prefer: PreferOptions = {
     returnRepresentation: false,
     returnMinimal: false,
+    returnHeadersOnly: false,
     count: null,
     missing: 'default',
     resolution: null,
+    handling: 'lenient',
   };
 
   if (!header) return prefer;
 
+  const seen = new Set<PreferField>();
+  const invalid: string[] = [];
+  let maxAffectedSeen = false;
+
   for (const rawPart of header.split(',')) {
     const part = rawPart.trim().toLowerCase();
-    if (part === 'return=representation') prefer.returnRepresentation = true;
-    else if (part === 'return=minimal') prefer.returnMinimal = true;
-    else if (part === 'count=exact') prefer.count = 'exact';
-    else if (part === 'count=planned') prefer.count = 'planned';
-    else if (part === 'count=estimated') prefer.count = 'estimated';
-    else if (part === 'missing=default') prefer.missing = 'default';
-    else if (part === 'missing=null') prefer.missing = 'null';
-    else if (part === 'missing=ignore') prefer.missing = 'ignore';
-    else if (part === 'resolution=merge-duplicates') prefer.resolution = 'merge-duplicates';
-    else if (part === 'resolution=ignore-duplicates') prefer.resolution = 'ignore-duplicates';
+    // PostgREST keeps the token verbatim (only surrounding space is stripped),
+    // so an unknown token is reported as sent (`invalidPrefs = filter isUnacceptable prefs`).
+    if (part === '') continue;
+    if (PREFER_PREFIXES.some((prefix) => part.startsWith(prefix))) {
+      if (part.startsWith('max-affected=') && !maxAffectedSeen) {
+        maxAffectedSeen = true;
+        const value = Number(part.slice('max-affected='.length));
+        if (Number.isInteger(value) && value >= 0) prefer.maxAffected = value;
+      }
+      continue;
+    }
+    const equals = part.indexOf('=');
+    const key = equals === -1 ? '' : part.slice(0, equals);
+    const value = equals === -1 ? '' : part.slice(equals + 1);
+    const accepted = Object.hasOwn(PREFER_VALUES, key)
+      ? (PREFER_VALUES[key as PreferField] as readonly string[])
+      : null;
+    if (accepted === null || !accepted.includes(value)) {
+      invalid.push(part);
+      // `missing=ignore` is not PostgREST's accepted set (`Preferences.hs:145`),
+      // but an existing anygrest client uses it to align a batch; it is applied
+      // anyway (and still reported, so strict mode can refuse it).
+      if (key === 'missing' && value === 'ignore') applyPrefer(prefer, 'missing', value);
+      continue;
+    }
+    // A second occurrence of a preference is dropped, not an error.
+    if (seen.has(key as PreferField)) continue;
+    seen.add(key as PreferField);
+    applyPrefer(prefer, key as PreferField, value);
   }
 
+  if (invalid.length > 0) prefer.invalidPreferences = invalid;
   return prefer;
+}
+
+function applyPrefer(prefer: PreferOptions, key: PreferField, value: string): void {
+  switch (key) {
+    case 'return':
+      prefer.returnRepresentation = value === 'representation';
+      prefer.returnMinimal = value === 'minimal';
+      prefer.returnHeadersOnly = value === 'headers-only';
+      prefer.returnPreference = value as PreferOptions['returnPreference'];
+      return;
+    case 'count':
+      prefer.count = value as PreferOptions['count'];
+      return;
+    case 'missing':
+      prefer.missingPreference = value as 'default' | 'null' | 'ignore';
+      // `missing=ignore` is not PostgREST's (it is reported invalid): it keeps
+      // the pre-existing batch alignment instead of a write mode.
+      if (value === 'ignore') prefer.missingIgnore = true;
+      else prefer.missing = value as PreferOptions['missing'];
+      return;
+    case 'resolution':
+      prefer.resolution = value as PreferOptions['resolution'];
+      return;
+    case 'handling':
+      prefer.handling = value as 'strict' | 'lenient';
+      return;
+    default:
+      // `tx=` is accepted by PostgREST but has no counterpart here.
+      return;
+  }
 }
 
 // ---------------------------------------------------------------------------

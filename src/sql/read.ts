@@ -11,7 +11,7 @@ import type {
   RelationNode,
   SelectNode,
 } from '../query/ast.js';
-import { resolvePlaceholder } from '../query/parser.js';
+import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { applyFilters, filterForEntity, filtersFromParams } from './filters.js';
 import { assertIdentifier, buildSelectList, shapeSelectOrder, splitAggregates } from './select.js';
 
@@ -51,6 +51,15 @@ export interface ReadOptions {
 export interface ReadResult {
   rows: Record<string, unknown>[];
   count: number | null;
+  /**
+   * Effective `limit` (after `db-max-rows`), `null` when the read was not
+   * paged; the number of rows actually served is `rows.length`. Together with
+   * `offset` this is PostgREST's requested range for `206`/`416`
+   * (`Response.hs`, `RangeQuery.hs`).
+   */
+  limit?: number | null;
+  /** Effective `offset` (defaults to 0). */
+  offset?: number;
 }
 
 interface Constraints {
@@ -90,7 +99,7 @@ export async function executeRead(
   const constraints: Constraints = {
     embeddedFilters:
       options.embeddedFilters ??
-      buildEmbeddedFilterMap(schema, query.select, query.embeddings, options.ambientFilters),
+      buildEmbeddedFilterMap(schema, query.select, query.embeddings, options.ambientFilters, query.ambientLogic),
     maxRows: options.maxRows,
   };
 
@@ -123,6 +132,7 @@ function buildEmbeddedFilterMap(
   select: SelectNode[],
   controls: EmbeddedControl[] | undefined,
   ambient: Map<string, FilterNode> | undefined,
+  ambientLogic?: Map<string, FilterNode[]>,
 ): Map<string, FilterNode> {
   const map = new Map<string, FilterNode>();
 
@@ -133,7 +143,13 @@ function buildEmbeddedFilterMap(
     const target = schema.table(relation.table);
     if (!target) continue;
     const columns = new Set(target.columns.map((column) => column.name));
-    const filters = filtersFromParams({ ...control.filters, ...(control.logic ?? {}) }, columns);
+    if (control.duplicateKeys && control.duplicateKeys.length > 0) {
+      throw duplicateEmbeddedKey(control.table, control.duplicateKeys[0]!);
+    }
+    // The map carries only the column filters (`?comments.body=eq.x`). The
+    // `?comments.or=` groups, repeated or not, are resolved onto the select
+    // node by `applyLogicGroups` (`RelationNode.filters`).
+    const filters = filtersFromParams(control.filters, columns);
     if (filters) map.set(relation.alias, filters);
   }
 
@@ -144,7 +160,55 @@ function buildEmbeddedFilterMap(
     if (filters) map.set(relation.alias, filters);
   }
 
+  // Ambient logic groups (`comments.or=(...)`, one entry per repeated
+  // parameter, `Map<embed, FilterNode[]>`) come from `applyLogicGroups`; a
+  // `QueryAST` built by hand can still pass them here, combined with what each
+  // embed already has (every group AND-ed).
+  for (const relation of relationNodes(select)) {
+    const controlled = (controls ?? []).some((control) => control.table === relation.alias);
+    if (controlled || relation.alias !== relation.table) continue;
+    const groups = ambientLogic?.get(relation.alias);
+    if (!groups || groups.length === 0) continue;
+    map.set(relation.alias, andAll([map.get(relation.alias) ?? null, ...groups]));
+  }
+
+  // The `?<embed>.or=` groups of every embed (repeated ones kept) are AND-ed
+  // with its column filters.
+  for (const relation of relationNodes(select)) {
+    const groups = relation.filters ?? null;
+    if (!groups) continue;
+    const target = schema.table(relation.table);
+    const columns = new Set(target?.columns.map((column) => column.name));
+    const resolved = filterForEntity(resolve(groups), columns);
+    if (resolved) map.set(relation.alias, andAll([map.get(relation.alias) ?? null, resolved]));
+  }
+
   return map;
+}
+
+/** `a AND b AND …`: one node is returned as is. */
+function andAll(nodes: Array<FilterNode | null | undefined>): FilterNode {
+  const present = nodes.filter((node): node is FilterNode => node !== null && node !== undefined);
+  return present.length === 1
+    ? present[0]!
+    : { kind: 'logic', operator: 'and', negated: false, children: present };
+}
+
+/**
+ * A repeated `?<embed>.<col>=` key is rejected like a malformed query string:
+ * the URL carries two conditions under one name, which PostgREST's grammar
+ * cannot represent (a filter key is parsed once, `QueryParams.hs` reads every
+ * `(key, value)` pair into the embed's filter tree), so `?comments.id=eq.1&
+ * comments.id=eq.2` answers `400 PGRST100` instead of silently returning the
+ * first or the last condition.
+ */
+function duplicateEmbeddedKey(embed: string, key: string): AnygrestError {
+  return new AnygrestError(
+    400,
+    'PGRST100',
+    `duplicate key '${embed}.${key}' in the query string`,
+    `The parameter '${embed}.${key}' is repeated; use '${embed}.or=(${embed}.${key}.eq.a,${embed}.${key}.eq.b)' to combine values.`,
+  );
 }
 
 /** Every relation of the select tree, depth first. */
@@ -194,6 +258,10 @@ async function readEntity(
   const filters = filterForEntity(resolve(options.filters), columns);
 
   let count: number | null = null;
+  // `count=exact|planned|estimated` all report a total: PostgREST's planner
+  // estimate is a lower bound anygrest cannot get portably, so the exact count
+  // is answered (PostgREST's `count=estimated` is exact below `max-rows` too,
+  // `Preferences.hs:240-250`; only the value differs, never its absence).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
     applyFilters(countQuery, filters, { dialect: database.dialect, knex });
@@ -249,7 +317,15 @@ async function readEntity(
     if (count === null && result.length === 0) count = 0;
   }
 
-  return { rows: result, count };
+  return {
+    rows: result,
+    count,
+    // The page actually served: PostgREST's 206 / 416 decision needs the
+    // effective range, which only this function knows (`db-max-rows` may cap
+    // the request's own `limit`).
+    limit: limit ?? null,
+    offset: options.offset ?? 0,
+  };
 }
 
 /** True when the select tree asks for `count` (so the embed drops empty parents). */
