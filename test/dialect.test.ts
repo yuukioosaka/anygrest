@@ -161,7 +161,7 @@ describe('dialect compilation', () => {
       adj: '"tags" -|-',
     };
     for (const [operator, prefix] of Object.entries(expected)) {
-      assert.match(build('postgres', `tags=${operator}.{1,2}`), new RegExp(`${prefix.replace(/[|]/g, '\\|')} \\$1`));
+      assert.ok(build('postgres', `tags=${operator}.{1,2}`).includes(`${prefix} $1`));
     }
   });
 });
