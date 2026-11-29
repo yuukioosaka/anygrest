@@ -53,7 +53,7 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 | | |
 | --- | --- |
-| `GET /:table` | Rows as a JSON array, with `Content-Range` on every response. `Accept: application/vnd.pgrst.object+json` returns a single object (406 on 0 or many). `Range: 0-9` pages like `limit`/`offset`; a page shorter than the table total is `206 Partial Content`. |
+| `GET /:table` | Rows as a JSON array, with `Content-Range` on every response. The total is `*` (unknown) unless the request asks for it with `Prefer: count=exact`. `Range: 0-9` pages like `limit`/`offset`; with a known total, a page shorter than it is `206 Partial Content` and a range past it is `416`. `Accept: application/vnd.pgrst.object+json` returns a single object. |
 | `POST /:table` | Insert one row or an array. Returns `201` + rows with `Prefer: return=representation`, otherwise `204`. |
 | `PATCH /:table?…` | Update rows matching the filters. |
 | `DELETE /:table?…` | Delete rows matching the filters (`return=representation` returns them). |
@@ -65,22 +65,31 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 ```
 ?select=id,name,posts(title,comments(*))          # columns, aliases (alias:col), embedded relations
 ?select=*,author:users(name)
+?select=id,tasks(count)                           # aggregate count per embed
 ?id=eq.1&name=ilike.*ada*                         # eq neq gt gte lt lte like ilike in is
 ?id=in.(1,2,3)&name=in.("Ada, Lovelace",Grace)     # quoted list values keep commas
-?tags=cs.{a,b}                                     # cs cd ov sl sr nxr nxl adj, each with not.
-?id=eq(any).{1,2,3}
+?id=eq(any).{1,2,3}                               # (any) / (all) quantifiers
 ?id=in.(1,2,3)&deleted_at=is.null
+?id=not.eq.1&name=not.ilike.*x*                   # any operator takes the `not.` prefix
+?id=isdistinct.1&name=match.^Ada                  # isdistinct, match / imatch
 ?or=(status.eq.active,views.gt.100)&and=(id.gt.10,id.lt.20)
 ?order=created_at.desc.nullslast,name.asc          # asc desc nullsfirst nullslast
 ?order=created_at.desc&limit=10&offset=20
 ?comments.body=ilike.*sql*&comments.order=created_at.asc     # filter / order inside an embed
+?select=id,data->>name&data->>name=eq.x            # JSON path (one segment)
 ```
+
+Full-text search (`fts`, `plfts`, `phfts`, `wfts`) and type casts (`col::text`) are also
+supported on the engines that can express them; see [Limits and PostgREST
+differences](#limits-and-postgrest-differences) for the per-engine gaps.
 
 `Prefer` headers: `return=representation|minimal`, `count=exact` (sets `Content-Range`, works on reads too), and `resolution=merge-duplicates|ignore-duplicates` (upsert, with `?on_conflict=`).
 
 Writes with `Prefer: return=representation` honour `?select=` (columns and aliases; a `PATCH` cannot return embedded relations). `Accept-Profile` / `Content-Profile` naming any schema but the one served (`public` unless configured) are rejected with `406 PGRST106`.
 
-Errors follow PostgREST: `PGRST101`/`PGRST117` (method not allowed, with `Allow`), `PGRST103` (range/offset out of bounds), `PGRST106`, `PGRST116`, `PGRST200`, `PGRST204`, `PGRST205`, and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input). `details` carries the driver's constraint text.
+Stored procedures are served at `GET|POST /rpc/:name`, with `POST` required for a `VOLATILE` function.
+
+Errors follow PostgREST: `PGRST101`/`PGRST117` (method not allowed, with `Allow`), `PGRST103` (range/offset out of bounds), `PGRST106`, `PGRST200`/`PGRST201` (embed not found / ambiguous), `PGRST202`/`PGRST203` (RPC not found / overloaded), `PGRST204`, `PGRST205`, `PGRST302` (anonymous access disabled), `PGRST303` (JWT claims), and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input). `details` carries the driver's constraint text.
 
 Every response — success, error or 404 — carries `Vary: Accept, Prefer, Range` and, when the request has an `Origin`, the CORS policy.
 
@@ -91,16 +100,23 @@ The official Supabase client works through a `/rest/v1` prefix (`test/supabase-j
 ```ts
 const anygrest = await createAnygrest(database, {
   maxRows: 1000,                       // hard cap on `limit` (PostgREST db-max-rows)
-  tables: ['users', 'posts'],          // expose only these (default: all)
+  tables: ['users', 'posts'],          // expose only these (default: all); a `(table) => boolean` also works
   authenticate: (req) =>               // return false for a 401 PGRST302 (WWW-Authenticate: Bearer)
     req.headers.get('authorization') === `Bearer ${process.env.API_KEY}`,
   openapi: true,                       // serve OpenAPI at `/`
   debug: true,                         // log unexpected errors
+  preRequest: 'auth.check',            // SQL function run before each request (db-pre-request)
+  urlUseLegacyTargetNames: true,       // allow `tasks.order` on `the_tasks:tasks` (Warning: 299)
   cors: { allowedOrigins: ['https://app.example.com'] }, // default: any origin (`*`)
+  jwt: { secret: process.env.JWT_SECRET, anonymousRole: 'anon' }, // see below
+  context: { /* per-engine names for the request context */ },
 });
 
-anygrest.schema;   // introspected tables, columns, keys, relations
+anygrest.schema;     // introspected tables, columns, keys, relations
+anygrest.schemaName; // the schema this instance serves
+anygrest.openapi;    // the OpenAPI document, or null when `openapi: false`
 await anygrest.reload(); // re-introspect after DDL changes
+await anygrest.close();  // destroy the pool
 ```
 
 ## Databases
@@ -271,6 +287,11 @@ app.get('/api', (c) => c.json(anygrest.openapi));
 
 - The app holds an open DB connection **and** the schema cache in memory, so create it once per process (module-level singleton) — not per request. On serverless, cache it across warm invocations.
 - **Node runtime only** for databases that need sockets or native bindings (`sqlite3`, `pg`, `mysql2`). Edge runtimes only work with a HTTP-based driver (e.g. Neon, PlanetScale, Turso).
+- The example folders resolve the library through `node_modules/anygrest`, which is a junction/symlink to the repository root. Recreate it after cloning if you run the examples or `test/frameworks.test.ts` from source:
+  ```powershell
+  New-Item -ItemType Junction -Path examples\nextjs\node_modules\anygrest  -Target <repo>
+  New-Item -ItemType Junction -Path examples\express\node_modules\anygrest -Target <repo>
+  ```
 - Bundlers must not try to inline Knex's optional drivers → mark `knex` (+ your driver) as an external/server-external package.
 - The handler expects a `Request` whose URL starts at the root path (`/posts?...`); strip your mount prefix as shown above.
 - **Next.js 16** cannot resolve a symlinked `file:` package under Turbopack. The example therefore builds with webpack (`next build --webpack`) and marks `knex`/drivers as `serverExternalPackages`. Published installs from npm work with either bundler.
@@ -331,11 +352,76 @@ npm run test:all       # both of the above
 
 `npm run dev` also honours `DATABASE_URL` with `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…` or `mariadb://…`. For MSSQL and Oracle, call `connectDatabase({ client: 'mssql' | 'oracle', connection: {…} })` from your own entry point — their connection objects are richer than a URL.
 
-## Not implemented (yet)
+## Limits and PostgREST differences
 
-`!inner` / `!left` hints in the WHERE clause, `count` aggregates in `select`, `rpc` and upsert via `on_conflict`.
+anygrest targets PostgREST's behaviour and is checked against upstream's
+`Feature.Query.QuerySpec` suite. Everything below is a known difference, not an
+intended feature. Engine-specific gaps are marked **ENGINE**: PostgREST itself
+would work there because it only runs on PostgreSQL.
 
-Role/JWT authorization is supported (see [JWT claims and request context](#jwt-claims-and-request-context)); only PostgREST's `SET ROLE` restrictions for `authenticator`/`anon`/`authenticated` are left to the database's own grants and policies.
+### API surface
+
+- **`Accept: application/vnd.pgrst.object+json` on a read is only checked for an
+  empty result.** 0 rows answers `406 PGRST116`, and 1 row answers the object, but
+  many rows answer `200` with the first row instead of
+  `406 PGRST116 "Cannot coerce the result to a single JSON object"`. Writes and
+  `/rpc` reject multiple rows correctly.
+- **`OPTIONS` answers from a static allow-list** rather than the per-request
+  method set, so a `HEAD`-only table and a writable one look the same.
+- **`db-schemas` (several served schemas) is not replicated.** One schema per
+  instance, chosen at construction; `options.tables` filters what is exposed.
+
+### Query language
+
+- **`like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` do not
+  parse.** They answer `400 PGRST100` instead of matching any of the patterns.
+  The unquantified spelling is also affected: `like.anyof.{…}` matches nothing
+  at all rather than erroring. `match` / `imatch` / `isdistinct` and the `not.`
+  prefix on any operator do work.
+- **Array and range operators (`cs`, `cd`, `ov`, `sl`, `sr`, `nxr`, `nxl`,
+  `adj`) are not implemented.** A list operand such as `tags=cs.{1,2}` reaches
+  the driver as separate scalars, which PostgreSQL rejects (`22P02`).
+  **ENGINE**: these need PostgreSQL's array/range types, so on MySQL, MSSQL,
+  Oracle or SQLite there is no faithful equivalent — the closest is a
+  `JSON_CONTAINS`-style check whose semantics differ (ordering, duplicates,
+  empty-array handling).
+- **Full-text search (`fts` / `plfts` / `phfts` / `wfts`) is PostgreSQL and
+  CockroachDB only.** Other engines answer `400 PGRST100`. **ENGINE**: MySQL's
+  `MATCH … AGAINST` and MSSQL's `CONTAINS` use different indexing, tokenisation
+  and relevance; a query cannot be translated without changing its results.
+  CockroachDB also lacks `phfts` / `wfts` and the `(config)` form.
+- **`match` / `imatch` are PostgreSQL (`~` / `~*`) and MySQL/MariaDB
+  (`REGEXP`).** **ENGINE**: SQLite, MSSQL and Oracle have no equivalent operator
+  in the spelling PostgREST emits, so they answer `400`.
+- **Text ordering follows the database's collation.** A `text/csv` export therefore
+  sorts differently from the spec fixture's `en_US.utf8` on a server configured
+  otherwise. This is the database's property, not a translation.
+
+### Schema and metadata
+
+- **A view's foreign keys are not inferred.** Relations are read from the
+  engine's catalog, so embedding through a view works only where that catalog
+  reports the key (PostgreSQL over a single table with matching column names).
+  This is the largest remaining `Feature.Query.QuerySpec` cluster — 18 of the
+  54 failures.
+- **OpenAPI lacks column-level detail** — descriptions (column comments),
+  `format` and `enum` are not emitted.
+- **RPC metadata is not in OpenAPI.** Functions themselves are served and
+  `PGRST202` / `PGRST203` (overload resolution by parameter name) work.
+
+### Authentication
+
+- **Only a static `secret` or `publicKey`.** `jwt-secret-is-base64` and JWKS key
+  rotation are not implemented, so keys cannot be rotated without a restart.
+- **Only PostgreSQL holds the claims transaction-locally.** MySQL, MSSQL and
+  Oracle keep them on the connection/session and anygrest clears them before the
+  transaction commits; a `SET`-less driver that leaks a pooled connection would
+  leak claims. **ENGINE**: no other engine has PostgreSQL's
+  `set_config(…, is_local := true)` equivalent.
+- **SQLite has no session variables**, so `jwt` there authenticates but exposes
+  nothing to SQL (**ENGINE**).
+- **Redshift `SET SESSION AUTHORIZATION` needs a superuser**; PostgreSQL's
+  transaction-local role switch does not.
 
 ## License
 

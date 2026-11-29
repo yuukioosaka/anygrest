@@ -1,15 +1,34 @@
 # PostgREST との差分 (未実装 / 部分実装) — TODO
 
-最終更新: 2026-11-28
+最終更新: 2026-11-30
 対象: PostgREST v12 系の機能セットとの比較
 凡例: ✅ 実装済み（参考） / ⚠️ 部分実装・挙動が異なる / ❌ 未実装
 
+利用者向けの非互換一覧は `README.md` の
+「Limits and PostgREST differences」に集約している。この文書は作業メモ。
+
 現状の検証状況: 6 エンジン（PostgreSQL, CockroachDB, MySQL, MariaDB, MSSQL, Oracle）の
-live 統合テストは green。仕様面での残りは以下。
+live 統合テストは green。PostgREST 上流の `Feature.Query.QuerySpec` は 430 例中
+**54 例が失敗**（pipeline on/off 各 27）。内訳は view embedding 18、不可避なもの
+（`Content-Length: 141`）、照合順序・PG バージョン差など。
 
 ---
 
 ## P0 — 実装前に「壊れている/誤った結果」になるもの
+
+- [ ] **❌ `like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` が必ず 400**
+  `?name=like(anyof).{Win*,IOS}` は `PGRST100`
+  ("failed to parse filter … expected (...) or {...}") になり、
+  `?name=like.anyof.{...}` は**何にも一致しない空配列**を返す（黙って壊れる）。
+  `src/query/parser.ts` の `LIKE_QUANTIFIED` に演算子名だけ登録され、
+  リストの解析が実装されていない。テストも無い。
+  修正方針: `like(anyof).{a,b}` を `(col LIKE a OR col LIKE b)` に落とす。
+
+- [ ] **❌ `Accept: application/vnd.pgrst.object+json` が複数行を拒否しない**
+  0 行は `406 PGRST116`、1 行は object を返すが、**複数行は 200 で先頭行を返す**。
+  PostgREST は `406 PGRST116 "Cannot coerce the result to a single JSON object"`
+  （`details: "The result contains N rows"`）。書き込みと `/rpc` は正しく拒否する。
+  参照: `test/spec/Feature/Query/NullsStripSpec.hs:71-78`。
 
 - [x] **⚠️ 埋め込みの `!inner` が無視される** — 対応済み（2026-11-28）
   親行を子の有無で絞り込む (`matchesInner()` in `src/sql/read.ts`)、
@@ -65,46 +84,44 @@ live 統合テストは green。仕様面での残りは以下。
 
 ## P1 — 公開 API 互換（クライアントが直接使う機能）
 
-- [ ] **❌ `POST /rpc/:function`**
-  Supabase の `supabase.rpc()` はここに来る。現状 `/:table` ルートのみで関数は
-  404 (`PGRST205`)。必要なもの:
-  - `proargnames` 等からの関数キャッシュ（`introspectFunctions()`）
-  - `GET`/`POST` 両対応、スカラー / setof / 複数結果集合
-  - `Prefer: count=exact` と `return=representation|minimal`
-  - 引数の型変換（`?arg=value` と JSON body）
-  - PostgREST の `PGRST202` (関数が無い) / `PGRST203` (曖昧)
+- [x] **✅ `POST|GET /rpc/:function`** — 対応済み（`src/sql/rpc.ts`）
+  関数キャッシュ、`GET`/`POST`、スカラー / setof / 複数結果集合、
+  `Prefer: count=exact` / `return=representation|minimal`、引数の型変換、
+  `PGRST202`（関数が無い）/ `PGRST203`（曖昧）に対応。
+  `VOLATILE` 関数への GET は `PGRST101`（"Use POST to call a VOLATILE function"）。
 
 - [ ] **⚠️ 複数スキーマ (`Accept-Profile` / `Content-Profile`)**
   `context.schema` は単一スキーマ固定。リクエストごとの切り替えは不可。
   → スキーマごとのキャッシュ + ヘッダでの選択、`db-schemas` 相当。
+  （`Accept-Profile` が他スキーマを指すと `406 PGRST106` は実装済み）
 
-- [ ] **⚠️ `Range` / `Range-Unit` ヘッダ**
-  `offset` / `limit` クエリのみ対応。PostgREST の
-  `Range: 0-15`, `Range-Unit: items`, `Accept-Ranges`, `416` 応答が未実装。
+- [x] **✅ `Range` / `Range-Unit` ヘッダ** — 対応済み
+  `Range: 0-15` を `limit`/`offset` として扱い、`count=exact` と併用時は
+  `206 Partial Content` / `416 Range Not Satisfiable`（`Content-Range: */N`）を返す
+  （`RangeQuery.hs:106-111`）。総数未知（`count` 未指定）は `200` + `/ *`。
 
 - [ ] **⚠️ `Prefer: count=planned|estimated`**
-  `exact` 以外はパースされるが常に `exact` 相当のカウントクエリを発行している
+  `exact` 以外もパースされるが、常に `exact` 相当のカウントクエリを発行している
   (`read.ts` の `if (options.count)`)。`planned` は `EXPLAIN` ベース、
   `estimated` は `pg_class.reltuples` ベースの近似にすべき。
 
-- [ ] **⚠️ `Prefer: return=headers-only`**
-  `Location` ヘッダ（単一行 INSERT 時の PK 付き URL）が未実装。
-  `return=minimal` はあるが `headers-only` はパースされない。
+- [ ] **⚠️ `Prefer: return=headers-only` の `Location`**
+  `headers-only` は 204 を返すが、PostgREST が返す
+  `Location: /projects?id=eq.<pk>`（単一行 INSERT）が無い。
 
 - [ ] **⚠️ `Prefer: handling=strict`**
-  `handling=lenient|strict` が未対応。不正な `Prefer` / 不正なクエリのとき
+  `handling=lenient|strict` が未対応。不正な `Prefer` のとき
   `strict` で `PGRST121/122` を返す挙動がない。
 
-- [ ] **❌ `Content-Profile` に対する `Accept-Profile` の検証**
-  CORS のヘッダ一覧には載っているが、値を読んでいない。
+- [x] **✅ `Content-Profile` に対する `Accept-Profile` の検証** — 対応済み
+  提供スキーマ以外は `406 PGRST106`。
 
-- [ ] **⚠️ `HEAD` の `Content-Range` / 個数**
-  `HEAD` は GET と同経路で動くが、PostgREST は `HEAD` でも
-  `count` を返す仕様。現状は `count` 無しだと `Content-Range` が付かない。
+- [x] **✅ `HEAD` の `Content-Range` / 個数** — 対応済み
+  GET と同経路で `Content-Range` を返す（総数未知は `/*`）。
 
 - [ ] **⚠️ `OPTIONS` がテーブル非依存の固定応答**
-  `allowHeaders()` の静的ヘッダのみ。PostgREST の
-  `Allow` / 実装依存のメソッド一覧が無い。
+  `allowHeaders()` の静的ヘッダのみ（`Allow: OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE`）。
+  PostgREST はテーブル / リクエストごとのメソッド一覧を返す。
 
 ---
 
@@ -133,7 +150,10 @@ live 統合テストは green。仕様面での残りは以下。
 - [ ] **❌ 配列・範囲フィルタ `cs` / `cd` / `ov` / `sl` / `sr` / `nxr` / `nxl` / `adj`**
   `cs.{1,2}` (contains) / `cd.{1,2}` (contained by) / `ov.{1,2}` (overlaps)、
   `sl` / `sr` / `nxr` / `nxl` / `adj` (range operators)。
-  PostgreSQL の配列・範囲型が前提（他エンジンでは 400）。
+  現状 `tags=cs.{1,2}` はリストではなくスカラーとしてバインドされるため、
+  PostgreSQL で `22P02` (malformed array literal) になる — 未実装と明記する。
+  PostgreSQL の配列・範囲型が前提。**他エンジンでは忠実な等価物が無い**:
+  MySQL/SQLite の `JSON_CONTAINS` 系は順序・重複・空配列の扱いが異なる。
 
 - [x] **⚠️ `not` の扱いが De Morgan 近似** — 対応済み（2026-11-28）
   `negateConnector()` を廃止し、`not=(...)` / `not.and` / `not.or` は
@@ -192,17 +212,19 @@ live 統合テストは green。仕様面での残りは以下。
 
 ## P3 — スキーマ・メタデータ
 
-- [ ] **❌ ビュー / マテリアライズドビューの公開**
-  PostgreSQL 側は `pg_catalog` を読むが、MySQL / MSSQL / Oracle / SQLite の
-  イントロスペクションは `BASE TABLE` 相当に限定 (`src/db/schema.ts`)。
-  PostgREST はビューも公開し、更新可能ビューへの書き込みも通す。
+- [ ] **⚠️ ビュー経由のリレーション推定**
+  ビュー自体は全エンジンで公開している（`viewCatalog()` in
+  `src/db/introspect/views.ts`、SQLite は `sqlite_master`）。残る問題は
+  **ビューに対する外部キーの推定**で、エンジンのカタログが返す範囲にとどまる。
+  上流 QuerySpec の失敗 54 例のうち 18 例がこのクラスタ。
 
-- [ ] **❌ 関数（RPC）・ドメイン・enum・composite 型のメタデータ**
-  OpenAPI 出力に型情報 (`format`, enum, 複合型) が無い。
+- [ ] **⚠️ 関数（RPC）・ドメイン・enum・composite 型のメタデータ**
+  RPC 自体は動作するが、OpenAPI 出力に型情報 (`format`, enum, 複合型) と
+  `/rpc` パスが無い。
 
-- [ ] **❌ 複合主キー / 複合外部キーの埋め込み**
-  `RelationMeta` は単一列前提 (`sourceColumn` / `targetColumn` が文字列)。
-  複合 FK (a,b) → (a,b) の埋め込みは `PGRST200` になる。
+- [x] **✅ 複合主キー / 複合外部キーの埋め込み** — 動作確認済み（2026-11-30）
+  `comments.user_id,task_id → users_tasks.user_id,task_id` の埋め込みが
+  正しく組で一致することを確認。`RelationMeta` の単一列前提は解消済み。
 
 - [ ] **⚠️ スキーマごとの公開制御**
   `options.tables` でホワイトリストは可。PostgREST の
