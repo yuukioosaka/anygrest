@@ -501,6 +501,48 @@ describe('GET /:table', () => {
     assert.equal((missing.body as { code: string }).code, 'PGRST116');
   });
 
+  it('rejects a singular read that returns more than one row (PGRST116)', async () => {
+    // Upstream `Error.hs:190,211`: message "Cannot coerce the result to a
+    // single JSON object", details "The result contains N rows".
+    const many = await request('/users?select=id', {
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(many.status, 406);
+    assert.deepEqual(many.body, {
+      details: 'The result contains 3 rows',
+      message: 'Cannot coerce the result to a single JSON object',
+      code: 'PGRST116',
+      hint: null,
+    });
+
+    // The count is the rows actually fetched, so `limit=1` is still a 1-row
+    // result and answers `200`.
+    const limited = await request('/users?select=id&limit=1', {
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(limited.status, 200);
+    assert.deepEqual(limited.body, { id: 1 });
+
+    // `nulls=stripped` behaves the same way.
+    const stripped = await request('/users?select=id', {
+      headers: { accept: 'application/vnd.pgrst.object+json;nulls=stripped' },
+    });
+    assert.equal(stripped.status, 406);
+    assert.deepEqual(stripped.body, {
+      details: 'The result contains 3 rows',
+      message: 'Cannot coerce the result to a single JSON object',
+      code: 'PGRST116',
+      hint: null,
+    });
+
+    // `HEAD` negotiates the same type and still reports the `406`.
+    const head = await app.request('http://localhost/users?select=id', {
+      method: 'HEAD',
+      headers: { accept: 'application/vnd.pgrst.object+json' },
+    });
+    assert.equal(head.status, 406);
+  });
+
   it('serves only the schema named by the profile headers', async () => {
     const profile = await request('/posts?select=id&limit=1', { headers: { 'accept-profile': 'public' } });
     // No count was asked for, so the table total is unknown and the status is
