@@ -316,6 +316,7 @@ async function handleRequest(
       missing: mutation.base.prefer.missing,
       ...(mutation.base.prefer.count ? { count: mutation.base.prefer.count } : {}),
       ...(mutation.base.limit !== undefined ? { limit: mutation.base.limit } : {}),
+      ...(mutation.base.offset !== undefined ? { offset: mutation.base.offset } : {}),
       ...(mutation.base.embeddings.length > 0 ? { embeddings: mutation.base.embeddings } : {}),
       ...(mutation.base.onConflict ? { onConflict: mutation.base.onConflict } : {}),
       ...(mutation.base.columns && mutation.base.columns.length > 0
@@ -343,6 +344,8 @@ async function handleRequest(
         mutation.patch ?? {},
         query,
         mutation.base.prefer,
+        // `Prefer: handling`/`max-affected` until g6 parses them.
+        c.req.raw.headers.get('prefer'),
       );
       return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
     }
@@ -352,6 +355,8 @@ async function handleRequest(
       table,
       query,
       mutation.base.prefer,
+      // `Prefer: handling`/`max-affected` until g6 parses them.
+      c.req.raw.headers.get('prefer'),
     );
     return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
   } catch (error) {
