@@ -38,27 +38,54 @@ describe('JWT authentication over SQLite', () => {
     await anygrest.close();
   });
 
-  it('rejects requests without a token (PGRST301)', async () => {
+  it('treats a request without a token as anonymous when an anonymousRole exists (A2)', async () => {
+    // PostgREST runs a tokenless request as `db-anon-role` — it never asks for
+    // a token then (`Auth/Jwt.hs:119-121`); this is what apikey-only
+    // `@supabase/supabase-js` calls rely on.
     const response = await anygrest.app.fetch(new Request('http://localhost/posts'));
-    assert.equal(response.status, 401);
-    assert.equal(((await response.json()) as { code: string }).code, 'PGRST301');
+    assert.equal(response.status, 200);
   });
 
-  it('rejects a token signed with another secret (PGRST303)', async () => {
+  it('sends WWW-Authenticate for an invalid token (A4, A4b)', async () => {
+    const response = await anygrest.app.fetch(new Request('http://localhost/posts', auth('not-a-token')));
+    assert.equal(response.status, 401);
+    const body = (await response.json()) as { code: string; message: string };
+    assert.equal(body.code, 'PGRST301');
+    assert.equal(body.message, 'Expected 3 parts in JWT; got 1');
+    // PostgREST Error.hs:642,692-694
+    assert.equal(
+      response.headers.get('www-authenticate'),
+      'Bearer error="invalid_token", error_description="Expected 3 parts in JWT; got 1"',
+    );
+  });
+
+  it('rejects a token signed with another secret (PGRST301, Error.hs:657)', async () => {
     const response = await anygrest.app.fetch(
       new Request('http://localhost/posts', auth(token({ role: 'web_user' }, 'wrong'))),
     );
     assert.equal(response.status, 401);
-    assert.equal(((await response.json()) as { code: string }).code, 'PGRST303');
+    const body = (await response.json()) as { code: string; message: string; details: string };
+    assert.equal(body.code, 'PGRST301');
+    // jose's `Jwt.decode` swallows a bad signature into one KeyError
+    // (`Jose/Jwt.hs`, ErrorSpec.hs:86-98).
+    assert.equal(body.message, 'No suitable key or wrong key type');
+    assert.equal(body.details, 'None of the keys was able to decode the JWT');
   });
 
   it('rejects an expired token (PGRST303)', async () => {
+    // Outside PostgREST's 30 s skew (Auth/Jwt.hs:69).
     const expired = Math.floor(Date.now() / 1000) - 60;
     const response = await anygrest.app.fetch(
       new Request('http://localhost/posts', auth(token({ role: 'web_user', exp: expired }))),
     );
     assert.equal(response.status, 401);
-    assert.equal(((await response.json()) as { code: string }).code, 'PGRST303');
+    const body = (await response.json()) as { code: string; message: string };
+    assert.equal(body.code, 'PGRST303');
+    assert.equal(body.message, 'JWT expired');
+    assert.equal(
+      response.headers.get('www-authenticate'),
+      'Bearer error="invalid_token", error_description="JWT expired"',
+    );
   });
 
   it('accepts a valid token and keeps the PostgREST API working', async () => {
@@ -81,13 +108,16 @@ describe('JWT authentication over SQLite', () => {
   });
 
   it('authenticates through a custom verifier', async () => {
+    // The token is decoded like PostgREST does (3 parts, JWS, claims); the
+    // custom verifier decides whether the signature is acceptable.
+    const accepted = token({ sub: 'shared' }, 'anything');
     const custom = await createAnygrest(
       { knex: db, dialect: 'sqlite' },
-      { jwt: { verifier: { verify: (value) => (value === 'shared' ? { role: 'web_user' } : null) } } },
+      { jwt: { verifier: { verify: (value) => (value === accepted ? { role: 'web_user' } : null) }, anonymousRole: 'anon' } },
     );
-    const ok = await custom.app.fetch(new Request('http://localhost/posts?select=id', auth('shared')));
+    const ok = await custom.app.fetch(new Request('http://localhost/posts?select=id', auth(accepted)));
     assert.equal(ok.status, 200);
-    const rejected = await custom.app.fetch(new Request('http://localhost/posts?select=id', auth('other')));
+    const rejected = await custom.app.fetch(new Request('http://localhost/posts?select=id', auth(token({ sub: 'other' }, 'anything'))));
     assert.equal(rejected.status, 401);
   });
 

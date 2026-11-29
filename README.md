@@ -86,7 +86,7 @@ The official Supabase client works through a `/rest/v1` prefix (`test/supabase-j
 const anygrest = await createAnygrest(database, {
   maxRows: 1000,                       // hard cap on `limit` (PostgREST db-max-rows)
   tables: ['users', 'posts'],          // expose only these (default: all)
-  authenticate: (req) =>               // return false for a 401 PGRST301
+  authenticate: (req) =>               // return false for a 401 PGRST302 (WWW-Authenticate: Bearer)
     req.headers.get('authorization') === `Bearer ${process.env.API_KEY}`,
   openapi: true,                       // serve OpenAPI at `/`
   debug: true,                         // log unexpected errors
@@ -121,7 +121,13 @@ const { knex, dialect } = connectDatabase({
 
 ## JWT claims and request context
 
-With `jwt`, anygrest verifies the `Authorization: Bearer` token (HS256/384/512, RS/ES with a public key), validates `aud` / `exp` / `nbf` / `iat` like PostgREST (`PGRST301` when missing, `PGRST303` when invalid), resolves the role from `jwt-role-claim-key` (default `$.role`, falling back to `anonymousRole`), and exposes the PostgREST variables to the database **inside a transaction**:
+With `jwt`, anygrest authenticates exactly like PostgREST v14:
+
+- **Token verification.** The `Authorization: Bearer` token must be a JWS whose `alg` is in the configured allow-list (`HS256/384/512` with `secret`, `RS*`/`ES*` with `publicKey`; override with `algorithms`). `alg: none` and unsigned tokens are always rejected — the algorithm is never taken from the token header alone. A `jwt` without `secret`, `publicKey` or `verifier` verifies nothing: a request that *sends* a token gets `500 PGRST300 "Server lacks JWT secret"`.
+- **Anonymous access.** A request **without** a token, or with a token that has no `role` claim (`jwt-role-claim-key`, default `$.role`), runs as `anonymousRole` (`db-anon-role`). Without an `anonymousRole` it gets `401 PGRST302 "Anonymous access is disabled"` (`WWW-Authenticate: Bearer`) — it never falls back to the connecting role. `jwt.required: false` is the legacy switch that keeps the connecting role instead.
+- **Claims.** `exp`/`nbf`/`iat` are numbers with PostgREST's 30 s clock skew; `aud` is only enforced when `audience` (`jwt-aud`) is set and accepts a string or an array. Failures are `PGRST303` with PostgREST's messages ("JWT expired", "JWT not yet valid", "JWT issued at future", "JWT not in audience", "The JWT 'exp' claim must be a number", …); token decoding failures (`Empty JWT is sent in Authorization header`, `Expected 3 parts in JWT; got N`, `No suitable key or wrong key type`, `Wrong or unsupported encoding algorithm`) are `PGRST301`. Both carry `WWW-Authenticate: Bearer error="invalid_token", error_description="…"`.
+
+The role then becomes the `role` the request runs as, and the PostgREST variables are exposed to the database **inside a transaction**:
 
 ```ts
 const anygrest = await createAnygrest(database, {

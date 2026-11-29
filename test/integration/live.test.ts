@@ -720,21 +720,36 @@ for (const target of targets) {
     });
 
     describe('HTTP authentication', () => {
-      it('rejects a bad signature with PGRST303', async () => {
+      it('keeps running a bad signature as the anonymous role (legacy required: false)', async () => {
+        // The suite's `jwt` uses the legacy `required: false`, which tolerates a
+        // token that cannot be verified (the strict PGRST301 path is covered by
+        // `test/auth-defaults.test.ts`).
         const bad = sign({ role: 'web_user' }, 'wrong-secret-wrong-secret-wrong-secret-wrong');
-        const { status, body } = await request('/posts', { headers: { authorization: `Bearer ${bad}` } });
-        assert.equal(status, 401);
-        assert.equal((body as { code: string }).code, 'PGRST303');
+        const { status } = await request('/posts', { headers: { authorization: `Bearer ${bad}` } });
+        assert.equal(status, 200);
       });
 
-      it('rejects a missing token with PGRST301 when required', async () => {
+      it('rejects a missing token with 401 PGRST302 when no anonymous role is configured', async () => {
+        // A separate instance and pool (closed afterwards), so the lookup
+        // cannot disturb the suite's connections.
+        const separate = connectDatabase({
+          client: target.client,
+          connection: target.connection() as never,
+          pool: { min: 0, max: 1 },
+        });
         const strict = await createAnygrest(
-          { knex, dialect: target.dialect },
-          { jwt: { ...jwt, required: true }, context: target.context ?? {} },
+          { knex: separate.knex, dialect: separate.dialect },
+          { jwt: { ...jwt, required: true, anonymousRole: undefined }, context: target.context ?? {} },
         );
-        const response = await strict.app.request('http://localhost/posts');
-        assert.equal(response.status, 401);
-        assert.equal(((await response.json()) as { code: string }).code, 'PGRST301');
+        try {
+          const response = await strict.app.request('http://localhost/posts');
+          assert.equal(response.status, 401);
+          assert.equal(((await response.json()) as { code: string }).code, 'PGRST302');
+          assert.equal(response.headers.get('www-authenticate'), 'Bearer');
+        } finally {
+          await strict.close();
+          await separate.knex.destroy();
+        }
       });
 
       it('accepts a valid token', async () => {
