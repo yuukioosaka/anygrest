@@ -603,6 +603,15 @@ function makeColumn(row: ColumnInfoRow): ColumnMeta {
  * filter, so keys, unique columns and foreign keys are read from `pg_catalog`.
  *
  * `?` is the schema to read; an empty string means `current_schema()`.
+ *
+ * A partition *child* is not a table of its own in the schema cache. PostgREST's
+ * `tablesSqlQuery` ends with the same condition (`SchemaCache.hs:702`,
+ * `AND not c.relispartition`), and its partition specs depend on it:
+ * `car_models_default?select=…` and `car_model_sales_202101?select=…` are
+ * answered `PGRST205`, never with rows, and a partition can be embedded neither
+ * as a parent nor as a child (`QuerySpec.hs:951-1007`, "cannot request a
+ * partition as parent"). The parent (`relkind = 'p'`) stays in the cache, and it
+ * already covers its children's rows, so no rows are lost.
  */
 
 const PG_COLUMNS_SQL = `
@@ -1195,6 +1204,15 @@ function buildRawSchema(
   for (const row of columnRows) {
     // Oracle reports unquoted identifiers upper-case; keys are the lower-case REST names.
     const table = row.table.toLowerCase();
+    // The schema cache is keyed by the lower-case REST name, so two relations that
+    // differ only in case (`test."Foo"` and `test.foo` both exist in the spec
+    // fixtures) share one entry and the last one read wins. That is the shape the
+    // rest of the cache assumes — `columns`, `primaryKeys`, `relations` and
+    // `computedColumns` are all keyed the same way — and the specs reach the
+    // capitalised one through its lower-case view (`/foos?select=*,bars(*)`,
+    // `QuerySpec.hs:1094-1095`), so the collision is invisible there. Making the
+    // cache case-sensitive is a separate change: it would have to touch every one
+    // of those maps and every lookup at once.
     const list = columns.get(table) ?? [];
     const column = makeColumn(row);
     list.push(column);

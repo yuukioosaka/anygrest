@@ -1,0 +1,14 @@
+fix: answer an embedded unknown relation with PGRST200, not PGRST205
+
+PostgREST looks the root table up with `findTable`, the only producer of
+`PGRST205` (`Plan.hs:216-222`, `Plan.hs:894-898`), and resolves an
+embedded name with `findRel`, which answers an unknown one with
+`PGRST200` (`Plan.hs:643-650`). `embedRelation` checked the child's
+existence first, so an embed of a name the cache does not hold was a 404
+where upstream gives a 400 "Could not find a relationship".
+
+Document why the catalog keeps `AND NOT c.relispartition` and that the
+schema cache is deliberately keyed by lower-case name, so the last of two
+relations differing only in case wins (`test."Foo"` / `test.foo`).
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>

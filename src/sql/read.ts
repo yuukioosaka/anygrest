@@ -382,8 +382,17 @@ async function embedRelation(
   constraints: Constraints,
 ): Promise<void> {
   const childTable = schema.table(relation.table);
-  if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
 
+  // The relationship is resolved *before* the child's own existence is checked.
+  // PostgREST's `wrappedReadPlan` (`Plan.hs:216-222`) looks the root table up
+  // with `findTable`, which is the only producer of `PGRST205`, and then builds
+  // the whole plan from the schema cache: an embedded name is resolved by
+  // `findRel` (`Plan.hs:643-650`), which answers an unknown one with
+  // `PGRST200` "Could not find a relationship between …". That is what makes a
+  // partition child — absent from the cache, like any other unknown relation —
+  // a 400 with a "Perhaps you meant" hint rather than a 404
+  // (`QuerySpec.hs:971-1006`, "cannot request partitions as children from a
+  // partitioned table").
   const relationMeta = schema.reference(
     parentTable.name,
     relation.table,
@@ -400,6 +409,7 @@ async function embedRelation(
       `Supported relations: ${schema.supportedRelations(parentTable.name)}`,
     );
   }
+  if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
 
   // Forward relation (many-to-one): parent.fk -> child.pk
   // Reverse relation (one-to-many): parent.pk <- child.fk
