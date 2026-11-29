@@ -183,9 +183,11 @@ describe('GET /:table', () => {
   it('400s for a filter on an unknown column', async () => {
     const { status, body } = await request('/users?select=id&nope=eq.1');
     assert.equal(status, 400);
-    // The engine's own error, like PostgREST: SQLite reports a missing column
-    // as an unparseable statement, the other engines as `42703`.
-    assert.ok(['42703', 'PGRST102'].includes((body as { code: string }).code));
+    // PostgREST answers a column the schema cache does not know with
+    // `PGRST204`; SQLite reports a missing column as an unparseable statement,
+    // the other engines as `42703` — both are translated (E4).
+    assert.equal((body as { code: string }).code, 'PGRST204');
+    assert.match((body as { message: string }).message, /'nope' column of 'users'/);
   });
 
   it('negates a single operator with not.', async () => {

@@ -1,4 +1,6 @@
 import type { Dialect } from './db/knex.js';
+import { mssqlSqlState } from './errors/mssql.js';
+import { matchOracleColumn, oracleSqlState } from './errors/oracle.js';
 
 export interface ErrorBody {
   code: string;
@@ -13,6 +15,8 @@ export class AnygrestError extends Error {
   readonly code: string;
   readonly details: string | null;
   readonly hint: string | null;
+  /** Response headers PostgREST adds to the error (`Allow` on 405, `Content-Range` on 416). */
+  readonly headers: Record<string, string>;
 
   constructor(
     status: number,
@@ -20,6 +24,7 @@ export class AnygrestError extends Error {
     message: string,
     details: string | null = null,
     hint: string | null = null,
+    headers: Record<string, string> = {},
   ) {
     super(message);
     this.name = 'AnygrestError';
@@ -27,6 +32,7 @@ export class AnygrestError extends Error {
     this.code = code;
     this.details = details;
     this.hint = hint;
+    this.headers = headers;
   }
 
   toJSON(): ErrorBody {
@@ -64,6 +70,140 @@ export class AnygrestError extends Error {
   static conflict(message: string, details: string | null = null): AnygrestError {
     return new AnygrestError(409, '23505', message, details);
   }
+
+  /** A column the schema cache does not know (PostgREST `PGRST204`, 400). */
+  static columnNotFound(relation: string, column: string): AnygrestError {
+    return new AnygrestError(
+      400,
+      'PGRST204',
+      `Could not find the '${column}' column of '${relation}' in the schema cache`,
+    );
+  }
+
+  /**
+   * A `Range` / `offset` the result cannot satisfy (PostgREST `InvalidRange`,
+   * 416 `PGRST103`; `Error.hs:109,149,181,209-215`).
+   */
+  static rangeNotSatisfiable(
+    total: number | undefined,
+    options: { negativeLimit?: boolean; lower?: number } = {},
+  ): AnygrestError {
+    const details = options.negativeLimit
+      ? 'Limit should be greater than or equal to zero.'
+      : `An offset of ${options.lower ?? 0} was requested, but there are only ${total ?? 0} rows.`;
+    return new AnygrestError(416, 'PGRST103', 'Requested range not satisfiable', details, null);
+  }
+
+  /**
+   * An `Accept` header this endpoint cannot produce (PostgREST
+   * `MediaTypeError`, 406 `PGRST107`; `Error.hs:104,153,184`).
+   */
+  static unsupportedMediaType(available: string[]): AnygrestError {
+    return new AnygrestError(
+      406,
+      'PGRST107',
+      `None of these media types are available: ${available.join(', ')}`,
+    );
+  }
+}
+
+/** PostgreSQL SQLSTATE → HTTP status, mirroring PostgREST's `mapSQLtoHTTP`. */
+function sqlStateStatus(state: string): number {
+  switch (state) {
+    case '42703':
+      return 400;
+    case '23503':
+    case '23505':
+    case '23P01':
+      return 409;
+    case '25006':
+      return 405;
+    case '42883':
+    case '42P01':
+      return 404;
+    case '42501':
+      return 403;
+    case '57P01':
+      return 503;
+    case 'P0001':
+      return 400;
+    // `Error.hs:542-580`: a server-side cardinality violation ("more than one
+    // row returned by a subquery") is 500, not a client error.
+    case '21000':
+      return 500;
+    // `42703`/`22023`: a column the schema cache should have known is a client
+    // error; the role in the token not existing is `401` (`Error.hs:552-557`).
+    case '22023':
+      return 400;
+    default:
+      break;
+  }
+  switch (state.slice(0, 2)) {
+    case '08':
+    case '53':
+      return 503;
+    case '0L':
+    case '0P':
+    case '28':
+      return 403;
+    case '09':
+    case '25':
+    case '2D':
+    case '38':
+    case '39':
+    case '3B':
+    case '40':
+    case '54':
+    case '55':
+    case '57':
+    case '58':
+    case 'F0':
+    case 'HV':
+    case 'P0':
+    case 'XX':
+      return 500;
+    default:
+      return 400;
+  }
+}
+
+/**
+ * The `message`/`details` for a recognised SQLSTATE. It is a fixed text (never
+ * the driver's), because drivers prefix their message with the rendered
+ * statement, which PostgREST never exposes.
+ */
+function sqlStateBody(state: string): { message: string; details: string | null } {
+  switch (state) {
+    case '23505':
+      return { message: 'duplicate key value violates unique constraint', details: null };
+    case '23503':
+      return { message: 'insert or update violates foreign key constraint', details: null };
+    case '23P01':
+      return { message: 'conflicting key value violates exclusion constraint', details: null };
+    case '23514':
+      return { message: 'value violates a check constraint', details: null };
+    case '23502':
+      return { message: 'null value violates not-null constraint', details: null };
+    case '22P02':
+      return { message: 'invalid input syntax', details: null };
+    case '22001':
+      return { message: 'value too long for type', details: null };
+    case '22003':
+      return { message: 'numeric value out of range', details: null };
+    case '21000':
+      return { message: 'cardinality violation', details: null };
+    case '42501':
+      return { message: 'permission denied for table', details: null };
+    case '21000':
+      return { message: 'violates cardinality constraint', details: null };
+    default:
+      return { message: 'database error', details: null };
+  }
+}
+
+function constraint(state: string): AnygrestError {
+  const body = sqlStateBody(state);
+  return new AnygrestError(sqlStateStatus(state), state, body.message, body.details, null);
 }
 
 /** The first value that is a non-empty string; `null` otherwise. */
@@ -74,126 +214,237 @@ function firstText(...values: unknown[]): string | null {
   return null;
 }
 
-/** Translates driver-level failures into PostgREST-compatible errors. */
-export function translateDbError(error: unknown, dialect: Dialect): AnygrestError {
-  const err = error as {
-    message?: string;
-    code?: string;
-    errno?: number;
-    sqlMessage?: string;
-    detail?: string;
-    details?: unknown;
-    constraint?: string;
+type DriverError = {
+  message?: string;
+  code?: string;
+  errno?: number;
+  number?: number;
+  errorNum?: number;
+  sqlMessage?: string;
+  detail?: string;
+  details?: unknown;
+  hint?: unknown;
+  status?: number;
+  constraint?: string;
+  errors?: Array<{ code?: unknown }>;
+  originalError?: { errors?: Array<{ code?: unknown }> };
+};
+
+/** Driver codes used when the server cannot be reached at all. */
+const CONNECTIVITY_CODES = new Set([
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ELOGIN',
+  'ESOCKET',
+  'PROTOCOL_CONNECTION_LOST',
+  'CONNECTION_BROKEN',
+  'DPY-6005',
+  'DPY-1001',
+]);
+
+/** Oracle connection failures (`errorNum`): listener/agent unreachable. */
+const CONNECTIVITY_ORA = new Set([1034, 1035, 1089, 3113, 3114, 12170, 12514, 12541]);
+
+const CONNECTIVITY_TEXT =
+  /connection refused|connection (?:terminated|closed|reset)|could not connect|connect ECONN|failed to connect|connection timeout|timeout exceeded when trying to connect|timed out acquiring|(?:acquiring|acquire) an? connection|connection pool|no connection available|socket hang up|server closed the connection|database is closed/i;
+
+/** True for a database that is unreachable, i.e. not a client error. */
+export function isConnectionError(error: unknown): boolean {
+  const err = (error ?? {}) as DriverError;
+  if (!err || typeof err !== 'object') return false;
+  const code = String(err.code ?? '');
+  if (CONNECTIVITY_CODES.has(code) || /^08/.test(code)) return true;
+  const nested = [
+    ...(Array.isArray(err.errors) ? err.errors : []),
+    ...(Array.isArray(err.originalError?.errors) ? err.originalError.errors : []),
+  ];
+  if (nested.some((inner) => CONNECTIVITY_CODES.has(String(inner?.code ?? '')))) return true;
+  if (CONNECTIVITY_ORA.has(Number(err.errorNum ?? 0))) return true;
+  return CONNECTIVITY_TEXT.test(firstText(err.message) ?? '');
+}
+
+/**
+ * Translates driver-level failures into PostgREST-compatible errors: a
+ * recognised database error keeps its SQLSTATE (`23505`, …) and status, and
+ * every other failure becomes `500 PGRST500 "Internal server error"`, as
+ * PostgREST does (`C:\repo\postgrest\src\library\PostgREST\Error.hs:490-590`).
+ */
+export function translateDbError(
+  error: unknown,
+  dialect: Dialect,
+  /** The exposed table the failed statement ran against, for `PGRST204`. */
+  referenceTable?: string,
+): AnygrestError {
+  if (error instanceof AnygrestError) return error;
+  const err = (error ?? {}) as DriverError;
+  const rawMessage = error instanceof Error ? error.message : undefined;
+  // Some drivers (Oracle) only carry the engine text in `code`.
+  const code = firstText(err.code, rawMessage) ?? '';
+  const message = firstText(err.message, rawMessage, code) ?? '';
+  const errno = Number(err.errno ?? 0);
+
+  // A database that is down must not look like a bad request (`PGRST000`,
+  // 503; `pgErrorStatus` in `Error.hs:523-531`).
+  if (isConnectionError(error)) {
+    return new AnygrestError(503, 'PGRST000', 'Database connection error.');
+  }
+
+  // The engine's own SQLSTATE wins when it is reported: PostgreSQL's `code`,
+  // and `mssql`'s `number` / `oracledb`'s `errorNum` (E5/E6).
+  const state =
+    dialect === 'mssql'
+      ? mssqlSqlState(err)
+      : dialect === 'oracle'
+        ? oracleSqlState(err)
+        : /^[0-9A-Z]{5}$/.test(code)
+          ? code
+          : null;
+  if (state) {
+    // A column the schema cache does not know is PostgREST's `PGRST204`, not
+    // the bare `42703` (`Error.hs:234,244,257`).
+    if (state === '42703') {
+      const unknownColumn =
+        matchUnknownColumn(message, referenceTable) ??
+        matchUnknownColumn(code, referenceTable) ??
+        (dialect === 'oracle' ? matchOracleColumn(code) : null);
+      if (unknownColumn) {
+        return AnygrestError.columnNotFound(
+          unknownColumn.table ?? referenceTable ?? 'unknown',
+          unknownColumn.column,
+        );
+      }
+    }
+    // pg-safeupdate's refusal is the one cardinality violation PostgREST treats
+    // as a client error (`Error.hs:549-553`).
+    if (state === '21000' && /requires a WHERE clause/i.test(message)) {
+      return new AnygrestError(400, state, 'violates cardinality constraint');
+    }
+    return constraint(state);
+  }
+
+  // MySQL/MariaDB legacy `errno` values with a unique PostgREST equivalent.
+  switch (errno) {
+    case 1062:
+    case 1586:
+    case 1557:
+    case 1169:
+      return constraint('23505');
+    case 1451:
+    case 1452:
+    case 1216:
+    case 1217:
+      return constraint('23503');
+    case 1048:
+      return constraint('23502');
+    case 1406:
+      return constraint('22001');
+    case 1264:
+    case 1690:
+      return constraint('22003');
+    case 1265:
+    case 1366:
+    case 1411:
+      return constraint('22P02');
+    case 3819:
+      return constraint('23514');
+    case 1044:
+    case 1142:
+    case 1143:
+      return constraint('42501');
+    default:
+      break;
+  }
+
+  // A column the schema cache does not know: PostgREST answers `PGRST204`
+  // before the statement runs (`Error.hs:234,244,257`). SQLite names only the
+  // column, so the failed statement's table fills the gap. A driver that
+  // reports the `code` of an unknown-column *table* (`ER_BAD_FIELD_ERROR`,
+  // `42S22`) without naming the column keeps the generic translation.
+  const unknownColumn =
+    matchUnknownColumn(message, referenceTable) ??
+    matchUnknownColumn(code, referenceTable);
+  if (unknownColumn) {
+    return AnygrestError.columnNotFound(unknownColumn.table ?? referenceTable ?? 'unknown', unknownColumn.column);
+  }
+
+  // Drivers that only carry the engine text (SQLite, MySQL, `mssql` without
+  // `number`, Oracle without `errorNum`).
+  const recognized = recognizeSqlState(message);
+  if (recognized) return constraint(recognized);
+
+  // Unrecognised engine failure: PostgREST answers `PGRST500` and never echoes
+  // the engine text (it can carry the statement).
+  return new AnygrestError(500, 'PGRST500', 'Internal server error');
+}
+
+/** The SQLSTATE a driver message implies, or `null` for an unknown failure. */
+function recognizeSqlState(text: string): string | null {
+  const patterns: Array<[RegExp, string]> = [
+    [/SQLITE_CONSTRAINT_(?:UNIQUE|PRIMARYKEY)|UNIQUE constraint failed|duplicate key value violates unique constraint|violation of (?:UNIQUE|PRIMARY) KEY|duplicate key row|duplicate (?:entry|key)/i, '23505'],
+    [/SQLITE_CONSTRAINT_FOREIGNKEY|FOREIGN KEY constraint failed|foreign key constraint|integrity constraint .* violated - (?:parent key not found|child record found)|ORA-0229[12]/i, '23503'],
+    [/SQLITE_CONSTRAINT_NOTNULL|NOT NULL constraint failed|not-null constraint|null value in column|cannot insert NULL|ORA-0140[07]/i, '23502'],
+    [/SQLITE_CONSTRAINT_CHECK|CHECK constraint failed|check constraint .* violated|ORA-02290/i, '23514'],
+    [/SQLITE_CONSTRAINT_EXCLUSION|exclusion constraint/i, '23P01'],
+    [/SQLITE_(?:CONSTRAINT|MISUSE).*datatype mismatch|invalid input syntax for type|invalid number|ORA-01722|conversion failed when converting/i, '22P02'],
+    [/value too long for type|string or binary data would be truncated|data too long for column|value too large for column|ORA-12899/i, '22001'],
+    [/numeric value out of range|out of range value for column|arithmetic overflow|ORA-01438/i, '22003'],
+    [/permission denied|insufficient privilege|permission was denied|command denied to user|insufficient privileges|ORA-01031/i, '42501'],
+    [/\b21000\b|more than one row returned by a subquery/i, '21000'],
+  ];
+  for (const [pattern, state] of patterns) {
+    if (pattern.test(text)) return state;
+  }
+  return null;
+}
+
+/**
+ * `table.column` for a driver "unknown column" message, or `null`. Only some
+ * engines name the table (PostgreSQL always; SQLite and MySQL when the column
+ * is qualified); the caller supplies the route's table when they do not.
+ *
+ * A driver message may carry the failed statement before the reason, usually
+ * prefixed with the table it selected from (`sqlite3`:
+ * ``select `nope` from `users` - SQLITE_ERROR: no such column: nope``). That
+ * table is the relation PostgREST's schema cache would have named.
+ */
+export function matchUnknownColumn(
+  text: string,
+  referenceTable?: string,
+): { table: string | null; column: string } | null {
+  const fallback = referenceTable ?? statementTable(text);
+  // SQLite reports a function call the parser could not resolve as a missing
+  // column (`no such column: count(`); it is not a schema-cache miss.
+  if (/(?:no such column|unknown column|invalid column name)[: ]+['"]?[^'"\s]*\(/i.test(text)) return null;
+  const unquote = (name: string): string => name.replace(/^([`"])(.*)\1$/, '$2');
+  const fromQualified = (qualified: string): { table: string | null; column: string } => {
+    const dot = qualified.lastIndexOf('.');
+    return dot > 0
+      ? { table: unquote(qualified.slice(0, dot)), column: unquote(qualified.slice(dot + 1)) }
+      : { table: fallback, column: unquote(qualified) };
   };
-  const message = err?.message ?? String(error);
-  // PostgREST sends the constraint detail as text: MySQL's `sqlMessage`,
-  // PostgreSQL's `detail`, else whatever the driver calls `details`. SQLite's
-  // `sqlite3` reports it in `message` only (`UNIQUE constraint failed: ...`).
-  const details =
-    firstText(err?.sqlMessage, err?.detail, err?.details) ?? (firstText(err?.message) ? message : null);
-  const code = String(err?.code ?? '');
-  const errno = Number(err?.errno ?? 0);
-  const text = `${message} ${details ?? ''}`;
+  const sqlite = /no such column: (\S+)/i.exec(text);
+  if (sqlite) return fromQualified(String(sqlite[1]));
+  const mysql = /Unknown column '([^']+)'/i.exec(text);
+  if (mysql) return fromQualified(String(mysql[1]));
+  // PostgreSQL always qualifies: `column "users.nope" does not exist`.
+  const postgres = /column ("[^"]+"|[^\s.]+)\.("[^"]+"|[^\s.]+) does not exist/i.exec(text);
+  if (postgres) return { table: unquote(String(postgres[1])), column: unquote(String(postgres[2])) };
+  const oracle = /ORA-00904: "?([^":\s]+)"?: invalid identifier/i.exec(text);
+  if (oracle) return fromQualified(String(oracle[1]));
+  const mssql = /Invalid column name '([^']+)'/i.exec(text);
+  if (mssql) return fromQualified(String(mssql[1]));
+  return null;
+}
 
-  const isUnique =
-    code === 'SQLITE_CONSTRAINT_UNIQUE' ||
-    code === 'SQLITE_CONSTRAINT_PRIMARYKEY' ||
-    code === '23505' ||
-    /unique constraint/i.test(text) ||
-    /duplicate (entry|key)/i.test(text) ||
-    errno === 1062 ||
-    errno === 1555 ||
-    errno === 2601 ||
-    errno === 2627;
-
-  if (isUnique) {
-    return new AnygrestError(409, '23505', 'duplicate key value violates unique constraint', details, null);
-  }
-
-  const isForeignKey =
-    code === 'SQLITE_CONSTRAINT_FOREIGNKEY' ||
-    code === '23503' ||
-    /foreign key constraint/i.test(text) ||
-    errno === 1451 ||
-    errno === 1452 ||
-    errno === 547;
-
-  if (isForeignKey) {
-    return new AnygrestError(409, '23503', 'insert or update violates foreign key constraint', details, null);
-  }
-
-  const isExclusion =
-    code === '23P01' ||
-    /exclusion constraint/i.test(text);
-
-  if (isExclusion) {
-    return new AnygrestError(409, '23P01', 'conflicting key value violates exclusion constraint', details, null);
-  }
-
-  const isCheck =
-    code === 'SQLITE_CONSTRAINT_CHECK' ||
-    code === '23514' ||
-    /check constraint/i.test(text) ||
-    errno === 3819;
-
-  if (isCheck) {
-    return new AnygrestError(400, '23514', 'value violates a check constraint', details, null);
-  }
-
-  const isNotNull =
-    code === 'SQLITE_CONSTRAINT_NOTNULL' ||
-    code === '23502' ||
-    /not null constraint/i.test(text) ||
-    errno === 1048 ||
-    errno === 515;
-
-  if (isNotNull) {
-    return new AnygrestError(400, '23502', 'null value violates not-null constraint', details, null);
-  }
-
-  // A `WHERE`-less write that the engine protects against (`UPDATE`/`DELETE`
-  // without a filter, `RETURNING` a virtual table on SQLite, ...).
-  const isCardinality = code === '21000' || /21000\b/.test(message) || /subquery returns more than one row/i.test(text);
-
-  if (isCardinality) {
-    return new AnygrestError(400, '21000', 'cardinality violation', details, null);
-  }
-
-  const isInvalidText =
-    (code === 'SQLITE_CONSTRAINT' && /datatype mismatch/i.test(message)) ||
-    code === '22P02' ||
-    /22P02/.test(message);
-
-  if (isInvalidText) {
-    return new AnygrestError(400, '22P02', 'invalid input syntax', details, null);
-  }
-
-  const isTooLong = code === '22001' || /22001/.test(message) || /value too long for type/i.test(text);
-
-  if (isTooLong) {
-    return new AnygrestError(400, '22001', 'value too long for type', details, null);
-  }
-
-  const isNumericRange = code === '22003' || /22003/.test(message) || errno === 1264 || errno === 1690;
-
-  if (isNumericRange) {
-    return new AnygrestError(400, '22003', 'numeric value out of range', details, null);
-  }
-
-  // RLS and grants both surface as `42501`; the row is forbidden to the role.
-  const isForbidden =
-    code === '42501' ||
-    /42501/.test(message) ||
-    /permission denied/i.test(text) ||
-    /insufficient privilege/i.test(text) ||
-    /denied to user/i.test(text) ||
-    errno === 1142 ||
-    errno === 1044;
-
-  if (isForbidden) {
-    return new AnygrestError(403, '42501', 'permission denied for table', details, null);
-  }
-
-  void dialect;
-  return new AnygrestError(400, 'PGRST102', message, details, null);
+/** The relation of the failed statement quoted in a driver message, if any. */
+function statementTable(text: string): string | null {
+  const match = /\bfrom\s+[`"]?([A-Za-z_][\w$]*)[`"]?/i.exec(text);
+  return match ? String(match[1]) : null;
 }

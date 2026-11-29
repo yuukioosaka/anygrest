@@ -259,11 +259,10 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     assert.equal(duplicate.status, 409);
     assert.equal(duplicate.error.code, '23505');
     assert.equal(duplicate.error.message, 'duplicate key value violates unique constraint');
-    // `details` carries the engine's own constraint text, as PostgREST does for
-    // PostgreSQL (`Key (email)=(...) already exists.`); SQLite's is checked
-    // against its shape rather than dressed up as the PostgreSQL string.
-    assert.equal(typeof duplicate.error.details, 'string');
-    assert.match(duplicate.error.details ?? '', /UNIQUE constraint failed: users\.email/);
+    // The driver's text (which knex prefixes with the rendered statement) is
+    // never echoed: a recognised SQLSTATE answers with a fixed message and no
+    // details, exactly like PostgREST (E3).
+    assert.equal(duplicate.error.details, null);
     assert.equal(duplicate.error.hint, null);
 
     // `email` is NOT NULL; the generated-types cast keeps the value typed.
@@ -274,8 +273,7 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     assert.equal(notNull.status, 400);
     assert.equal(notNull.error.code, '23502');
     assert.equal(notNull.error.message, 'null value violates not-null constraint');
-    assert.equal(typeof notNull.error.details, 'string');
-    assert.match(notNull.error.details ?? '', /NOT NULL constraint failed: users\.email/);
+    assert.equal(notNull.error.details, null);
 
     const unknownTable = await client.from('missing_table').select('*');
     assert.equal(unknownTable.data, null);
