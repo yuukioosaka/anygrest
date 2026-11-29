@@ -4,6 +4,14 @@
   "description": "PostgREST-compatible REST API auto-generated from any SQL database (PostgreSQL, CockroachDB, Redshift, MySQL/MariaDB, MSSQL, Oracle, SQLite)",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuukioosaka/anygrest.git"
+  },
+  "homepage": "https://github.com/yuukioosaka/anygrest#readme",
+  "bugs": {
+    "url": "https://github.com/yuukioosaka/anygrest/issues"
+  },
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
   "exports": {
