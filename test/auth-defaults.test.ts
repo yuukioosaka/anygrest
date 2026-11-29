@@ -44,7 +44,7 @@ describe('PostgREST auth defaults', () => {
       { jwt: anonymousRole === undefined ? jwt : { ...jwt, anonymousRole } },
     );
     opened.push(instance);
-    return { api: instance, fetch: (url = 'http://localhost/posts?select=id', init) => instance.app.fetch(new Request(url, init)) };
+    return { api: instance, fetch: async (url = 'http://localhost/posts?select=id', init) => instance.app.fetch(new Request(url, init)) };
   }
 
   async function body(response: Response): Promise<{ code: string; details: string | null; hint: string | null; message: string }> {

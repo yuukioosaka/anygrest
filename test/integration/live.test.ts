@@ -325,7 +325,8 @@ for (const target of targets) {
     // Every request carries the default token; the role it asks for is the
     // database role, resolved like `buildRequestContext` does (claim mapping
     // included).
-    const headers: Record<string, string> = { authorization: authorization(claims) };
+    const token = authorization(claims);
+    const headers: Record<string, string> = { authorization: token };
 
     async function request(path: string, init: RequestInit = {}) {
       const response = await app.request(`http://localhost${path}`, {
@@ -610,7 +611,7 @@ for (const target of targets) {
 
         const merged = await request('/posts', {
           method: 'POST',
-          headers: { ...json, authorization: headers.authorization, prefer: 'resolution=merge-duplicates,return=representation' },
+          headers: { ...json, authorization: token, prefer: 'resolution=merge-duplicates,return=representation' },
           body: JSON.stringify({ id: row!.id, owner, title: 'Upsert v2' }),
         });
         assert.equal(merged.status, 200);
@@ -645,7 +646,7 @@ for (const target of targets) {
         role: expectedRole,
         method: 'GET',
         path: '/posts?select=id',
-        headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: headers.authorization },
+        headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: token },
         cookies: { sessionId: 'abc' },
         ...(target.dialect === 'postgres' || target.dialect === 'cockroachdb' ? { timezone: 'Europe/Berlin' } : {}),
       };
@@ -670,7 +671,7 @@ for (const target of targets) {
           'user-agent': 'it/1',
           cookie: 'sessionId=abc',
           host: 'localhost',
-          authorization: headers.authorization,
+          authorization: token,
         });
         assert.deepEqual(parseOrNull(values.cookies), { sessionId: 'abc' });
         if ('jsonSub' in values) assert.equal(values.jsonSub, 'user-1');
