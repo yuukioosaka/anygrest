@@ -478,8 +478,9 @@ describe('GET /:table', () => {
 
   it('serves only the schema named by the profile headers', async () => {
     const profile = await request('/posts?select=id&limit=1', { headers: { 'accept-profile': 'public' } });
-    // A `limit` slices the page, so it is a partial response (`RangeQuery.hs:126`).
-    assert.equal(profile.status, 206);
+    // No count was asked for, so the table total is unknown and the status is
+    // 200 (`RangeQuery.hs:107` `rangeStatus _ _ Nothing = status200`).
+    assert.equal(profile.status, 200);
     // The header is echoed only because this request negotiated the schema
     // (`ApiRequest.hs:210-227`); a profile-less request gets none.
     assert.equal(profile.headers.get('content-profile'), 'public');

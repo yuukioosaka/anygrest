@@ -245,16 +245,15 @@ describe('Range header (H6)', () => {
 
   it('intersects Range with limit without a count (H6)', async () => {
     // `rangeIntersection headerRange limitRange` (ApiRequest.hs:240): the tighter
-    // of the two wins; without a total the page is servable, so it is `206`
-    // (`rangeStatus _ _ Nothing = status200` is only reached when the page was
-    // not sliced, RangeQuery.hs:126-128).
+    // of the two wins. Without a count there is no table total, and
+    // `rangeStatus _ _ Nothing = status200` (RangeQuery.hs:107).
     const byLimit = await request('/posts?select=id&order=id&limit=2', { headers: { range: '0-9' } });
-    assert.equal(byLimit.status, 206);
+    assert.equal(byLimit.status, 200);
     assert.equal(byLimit.headers.get('content-range'), '0-1/*');
     assert.deepEqual(await byLimit.json(), [{ id: 1 }, { id: 2 }]);
 
     const byRange = await request('/posts?select=id&order=id&limit=5', { headers: { range: '0-1' } });
-    assert.equal(byRange.status, 206);
+    assert.equal(byRange.status, 200);
     assert.equal(byRange.headers.get('content-range'), '0-1/*');
     assert.deepEqual(await byRange.json(), [{ id: 1 }, { id: 2 }]);
   });
@@ -262,8 +261,9 @@ describe('Range header (H6)', () => {
   it('answers 200 when Range covers the whole table (H6)', async () => {
     const response = await request('/posts?select=id&order=id', { headers: { range: '0-2' } });
     // The server cannot know that the range covers everything without a count,
-    // so the sliced page is a partial response (`RangeQuery.hs:126`).
-    assert.equal(response.status, 206);
+    // but that only leaves the total as `*`; the status is still 200
+    // (`RangeQuery.hs:107`).
+    assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-range'), '0-2/*');
     assert.equal((await response.json() as unknown[]).length, 3);
   });
@@ -311,6 +311,15 @@ describe('rangeStatus unit rules (P9)', () => {
     assert.deepEqual(rangeStatus(0, 0, 3, true), { status: 206, contentRange: '*/3', lower: 0 });
     // `totalNotZero` is false for an empty table, so the range is `*` too.
     assert.deepEqual(rangeStatus(0, 0, 0, true), { status: 200, contentRange: '*/0', lower: 0 });
+  });
+
+  it('answers 200 for any page whose total is unknown, empty or not (P9)', () => {
+    // `rangeStatus _ _ Nothing = status200` (RangeQuery.hs:107) comes first,
+    // before the `lower > total` and 206 rules, so `0 0 Nothing` is 200 too --
+    // the constraint that it had to stay 206 does not match upstream.
+    assert.deepEqual(rangeStatus(0, 0, null, true), { status: 200, contentRange: '*/*', lower: 0 });
+    // `limit=1` over the empty result of `?being=eq.999` once answered 206.
+    assert.deepEqual(rangeStatus(0, 1, null, true), { status: 200, contentRange: '0-0/*', lower: 0 });
   });
 });
 

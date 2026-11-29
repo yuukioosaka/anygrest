@@ -58,8 +58,9 @@ describe('a table name with reserved characters (weird requests)', () => {
     // to the name, they are not a second path segment.
     const { status, body } = await request('/Escap3e%3B%20Workaround2?select=so6meIdColumn&order=so6meIdColumn.asc');
     assert.deepEqual(body, [{ so6meIdColumn: 1 }, { so6meIdColumn: 2 }]);
-    // A 206 is the whole of the two rows (`RangeQuery.hs` rangeStatusHeader).
-    assert.ok(status === 200 || status === 206, `status ${status}`);
+    // No `limit` and no count: the whole table is the page, and an unknown
+    // total still answers 200 (`RangeQuery.hs:107`).
+    assert.equal(status, 200);
     // The decoded name re-split into two segments used to answer 404 for `Escap3e;`.
     const twoSegments = await request('/Escap3e%3B/Workaround2?select=so6meIdColumn');
     assert.equal(twoSegments.status, 404);
@@ -103,8 +104,9 @@ describe('a table name with reserved characters (weird requests)', () => {
     assert.equal(filtered.status, 200);
     assert.deepEqual(filtered.body, [{ cHostname: 'host1' }]);
     const ordered = await request('/Server%20Today?select=cHostname&order=Just%20A%20Server%20Model.desc&limit=1');
-    // A `limit` makes the page partial, so the answer is a 206.
-    assert.equal(ordered.status, 206);
+    // A bare `limit` asks for no count, so the total is unknown and it is 200
+    // (`RangeQuery.hs:107` `rangeStatus _ _ Nothing = status200`).
+    assert.equal(ordered.status, 200);
     assert.deepEqual(ordered.body, [{ cHostname: 'host1' }]);
   });
 

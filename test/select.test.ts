@@ -183,7 +183,9 @@ describe('alias and key collisions keep every column (R9 / R10)', () => {
     // holds. anygrest renames neither item; a request that wants both names the
     // tail explicitly (the next test).
     const { status, body } = await request('/posts?select=id,note,data->>note&order=id.asc&limit=1');
-    assert.equal(status, 206);
+    // A bare `limit` asks for no count, so the total is unknown and it is 200
+    // (`RangeQuery.hs:107`).
+    assert.equal(status, 200);
     assert.deepEqual(body, [{ id: 1, note: 'json note' }]);
   });
 
@@ -202,7 +204,9 @@ describe('select alias names the output (PostgREST "rename simple column")', () 
   it('renames a single column without a duplicate of the source (myId:id)', async () => {
     // QuerySpec.hs "rename simple column": `select=myId:id` is `[{"myId":1}]`.
     const { status, body } = await request('/posts?select=myId:id&order=id.asc&limit=1');
-    assert.equal(status, 206);
+    // A bare `limit` asks for no count, so the total is unknown and it is 200
+    // (`RangeQuery.hs:107`).
+    assert.equal(status, 200);
     assert.deepEqual(body, [{ myId: 1 }]);
   });
 
