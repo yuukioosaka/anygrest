@@ -300,6 +300,14 @@ export class SchemaCache {
    * exists in either direction; with several foreign keys between the tables
    * the request must say which one with a `!hint` (otherwise `PGRST201` with
    * status 300, which `hintedReference` reports as `PGRST200`).
+   *
+   * A foreign key constraint is one column list, whether the cache lists it
+   * once per key column (a composite key used as a foreign key, `students_info
+   * (id, code) → students(id, code)`) or once per direction (`capital →
+   * country` and `country → capital`). Those rows are not competing
+   * relationships, so an unqualified embed resolves to the first one instead of
+   * `PGRST201` (`SchemaCache.hs` `addInverseRels`, `Plan.hs:645-730`
+   * `findRel`: a relation is looked up by the target's name, never per column).
    */
   reference(
     tableName: string,
@@ -316,12 +324,25 @@ export class SchemaCache {
       cardinality ? { ...ref, meta: { ...ref.meta, cardinality } } : ref;
 
     if (hints.length > 0) {
-      const hinted = this.hintedReference(table, alias, hints, embed);
+      // `country?select=name,id(name)`: the name is a key column, not a table,
+      // so the hint selects on the parent and the alias is the parent too.
+      const target = this.tables.has(alias) || !isOwnColumn(table, alias) ? alias : table.name;
+      const hinted = this.hintedReference(table, target, hints, embed);
       return hinted ? override(hinted) : undefined;
     }
 
     const forward = table.forward.filter((rel) => rel.targetTable === alias);
     const reverse = table.reverse.filter((rel) => rel.sourceTable === alias);
+    // An embed named after a *column* of this table rather than the related
+    // table (`country?select=name,id(name)`, where `id` is the key column the
+    // reverse foreign key points at) names the relation that column keys, in
+    // either direction. `alias` is no table at all in that case, so looking for
+    // a relation to it finds nothing and the column is retried on the parent
+    // (`Plan.hs` `findRel` resolves a name as a table, a constraint or a key
+    // column of the relation, `QuerySpec.hs:843-861`).
+    if (forward.length === 0 && reverse.length === 0 && !this.tables.has(alias) && isOwnColumn(table, alias)) {
+      return this.reference(tableName, tableName, [alias], embed, cardinality);
+    }
     // PostgREST keeps only the M2M relation when a junction table joins the two
     // tables (`SchemaCache.hs` `addM2MRels`): the pair is embedded, not the
     // intermediate table nor the plain foreign keys around it.
@@ -329,26 +350,43 @@ export class SchemaCache {
     const m2mReverse = reverse.filter((rel) => rel.junction !== undefined);
     const plainForward = forward.filter((rel) => rel.junction === undefined);
     const plainReverse = reverse.filter((rel) => rel.junction === undefined);
-    const toTable =
+    // A constraint is one column list, not a set of rows: the cache lists it
+    // once per key column (a composite key used as a foreign key,
+    // `students_info(id, code) -> students(id, code)`) and once per direction
+    // (`capital -> country`, `country -> capital`). PostgREST looks a relation
+    // up by the target's name and gets one relationship per constraint
+    // (`SchemaCache.hs` `addInverseRels`, `Plan.hs:645-730` `findRel`), so the
+    // rows are grouped by constraint and an unqualified embed resolves to the
+    // group. Only plain relations are grouped: a many-to-many pair is a single
+    // relation carrying its junction.
+    const byConstraint = new Map<string, RelationReference[]>();
+    for (const rel of [...plainForward, ...plainReverse]) {
+      const ref: RelationReference = { meta: rel, forward: isForwardReference(table, rel, alias) };
+      byConstraint.set(rel.name, [...(byConstraint.get(rel.name) ?? []), ref]);
+    }
+    const candidates =
       m2mForward.length > 0
         ? m2mForward
         : m2mReverse.length > 0
           ? m2mReverse
-          : plainForward.length > 0
-            ? plainForward
-            : plainReverse;
-    if (toTable.length > 1) {
+          : [...byConstraint.values()].map((group) => group[0]!.meta);
+    if (candidates.length > 1) {
       throw new AnygrestError(
         300,
         'PGRST201',
         `Could not embed because more than one relationship was found for '${table.name}' and '${alias}'`,
         null,
-        `Ambiguous embed '${embed ?? alias}': add a hint (\`${alias}!<fk|column>\`) to pick one of ${toTable.length} relationships`,
+        `Ambiguous embed '${embed ?? alias}': add a hint (\`${alias}!<fk|column>\`) to pick one of ${candidates.length} relationships`,
       );
     }
-    const meta = toTable[0];
+    // A one-to-one relationship is listed from both tables; the row that joins
+    // on this table's own columns is the forward one (`addInverseRels` flips
+    // `isParent` for the inverse).
+    const rows = byConstraint.get(candidates[0]?.name ?? '') ?? [];
+    const picked = rows.find((ref) => ref.forward) ?? rows[0];
+    const meta = picked?.meta ?? candidates[0];
     if (!meta) return undefined;
-    return override({ meta, forward: isForwardReference(table, meta, alias) });
+    return override({ meta, forward: picked?.forward ?? isForwardReference(table, meta, alias) });
   }
 
   /**
@@ -636,6 +674,43 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
  * listed once on each of the two tables, with `sourceTable` on the side that
  * owns the foreign key the relation starts from.
  */
+/** The columns a relation joins on, from both of its ends. */
+function relKeyColumns(relation: RelationMeta): Set<string> {
+  const table = relation.sourceTable;
+  const columns = new Set<string>([`${table}.${relation.sourceColumn}`]);
+  const target = relation.targetTable;
+  columns.add(`${target}.${relation.targetColumn}`);
+  return new Set([...columns].map((column) => column.toLowerCase()));
+}
+
+/** Whether `paired` holds another relation of the same constraint and columns. */
+function isPaired(paired: Map<string, RelationMeta[]>, relation: RelationMeta): boolean {
+  const key = [relation.name, ...[...relKeyColumns(relation)].sort()].join('|');
+  return (paired.get(key) ?? []).length > 1;
+}
+
+/**
+ * Whether a reverse relation repeats a foreign key the table already holds:
+ * the same constraint, joined on the same source columns from the other table
+ * (`SchemaCache.hs` `addInverseRels`, which derives the reverse of every
+ * relation from that relation's own columns).
+ */
+function hasInverse(forward: readonly RelationMeta[], reverse: RelationMeta): boolean {
+  return forward.some(
+    (rel) =>
+      rel.sourceTable === reverse.targetTable &&
+      rel.targetTable === reverse.sourceTable &&
+      rel.name === reverse.name &&
+      rel.sourceColumn === reverse.targetColumn &&
+      rel.targetColumn === reverse.sourceColumn,
+  );
+}
+
+/** True when `name` is a column of `table` itself — never a relation name. */
+function isOwnColumn(table: TableMeta, name: string): boolean {
+  return table.columns.some((column) => column.name === name);
+}
+
 function isForwardReference(table: TableMeta, meta: RelationMeta, alias: string): boolean {
   const relation = meta.junction !== undefined ? meta.junction : undefined;
   if (!relation) return table.forward.includes(meta);

@@ -490,11 +490,11 @@ function selectOptions(
           (next) => {
             path = next;
           },
-          (name) => relationNameResolution(schema, schema.table(path[path.length - 1] ?? table), name),
+          (name) => relationNameResolution(schema, schema.table(path[path.length - 1] ?? table), name, true),
         ),
         // A relation name that is not a table (constraint / fk column /
         // junction) embeds the table it relates to, selected by that hint.
-        resolveTable: (name) => relationNameResolution(schema, schema.table(path[path.length - 1] ?? table), name),
+        resolveTable: (name) => relationNameResolution(schema, schema.table(path[path.length - 1] ?? table), name, true),
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
         // even though the name resolves to the `tasks` table.
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
@@ -707,6 +707,8 @@ export function relationNameResolution(
   schema: Pick<SchemaCache, 'table'>,
   parent: TableMeta | undefined,
   item: string,
+  /** `true` for a select item, whose name may also be a key column of the parent. */
+  isEmbed = false,
 ): { table: string; hints?: string[] } | undefined {
   if (!parent) return undefined;
   // An explicit `!hint` already names the relation; nothing to rewrite.
@@ -716,9 +718,19 @@ export function relationNameResolution(
   if (schema.table(name) !== undefined) return undefined;
   const candidates: Array<{ table: string; hint: string }> = [];
   // A foreign key named directly (`?select=projects_client_id_fkey(*)`) selects
-  // the relation it defines, even when the tables share several keys.
+  // the relation it defines, even when the tables share several keys. The
+  // relation can be named by its constraint, by the key column the parent
+  // holds, or by the column the key points at — `country?select=name,id(name)`
+  // names the reverse relation through `capital.country_id → country.id`
+  // (`QuerySpec.hs:843-861`). A column the parent owns is a plain column unless
+  // it is the target of a select item, so `or=(id.eq.99)` stays a column.
+  const ownColumn = !isEmbed && parent.columns.some((column) => column.name === name);
   const byKey = [...parent.forward, ...parent.reverse].filter(
-    (relation) => relation.junction === undefined && (relation.name === name || relation.sourceColumn === name),
+    (relation) =>
+      relation.junction === undefined &&
+      (relation.name === name ||
+        relation.sourceColumn === name ||
+        (!ownColumn && relation.targetColumn === name)),
   );
   const keyTables = new Set(byKey.map((relation) => (relation.sourceTable === parent.name ? relation.targetTable : relation.sourceTable)));
   if (keyTables.size === 1) {

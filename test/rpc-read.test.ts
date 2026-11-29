@@ -5,6 +5,7 @@ import {
   functionCandidates,
   matchQueryString,
   resolveFunction,
+  rpcProjectedTypes,
   rpcProjection,
   rpcQueryParameters,
   scriptName,
@@ -160,6 +161,30 @@ describe('RPC result projection (K4)', () => {
       () => rpcProjection(scalar, [{ kind: 'column', column: 'id', alias: 'id' }]),
       (error: unknown) => error instanceof AnygrestError && error.status === 400,
     );
+  });
+
+  // The call's rows arrive as PostgreSQL text (`db/knex.ts`), so `id` would be
+  // `"1"` and a computed `boolean` would be `"true"` unless the result is
+  // formatted by the column types (`QuerySpec.hs` "computed column on rpc").
+  it('formats a computed column by its return type', () => {
+    const items = rpcProjection(users, [
+      { kind: 'column', column: 'id', alias: 'id' },
+      { kind: 'column', column: 'always_true', alias: 'always_true' },
+    ], schema([], [{
+      ...users,
+      computedColumns: [{
+        name: 'always_true',
+        functionName: 'always_true',
+        returnType: 'boolean',
+        dataType: 'boolean',
+      }],
+    }]));
+    assert.deepEqual(rpcProjectedTypes(items), new Map([['always_true', 'boolean']]));
+  });
+
+  it('has no projected types when only stored columns are selected', () => {
+    const items = rpcProjection(users, [{ kind: 'column', column: 'id', alias: 'id' }]);
+    assert.equal(rpcProjectedTypes(items), null);
   });
 });
 
