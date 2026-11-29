@@ -11,7 +11,7 @@ import { caseInsensitiveKeys, type DbHandle } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
-import { applyFilters } from './filters.js';
+import { applyFilters, columnTypes } from './filters.js';
 import { assertIdentifier } from './select.js';
 import { validatedType } from './rpc-types.js';
 
@@ -868,16 +868,19 @@ export async function readCall(
   database: DbHandle,
   call: BuiltCall,
   options: RpcReadOptions,
-  table?: { name: string; columns: Array<{ name: string }> },
+  table?: { name: string; columns: Array<{ name: string; dataType?: string; baseType?: string }> },
 ): Promise<RpcReadResult> {
   const { knex } = database;
+  // The filter columns carry their types, so a text search on a `jsonb` or
+  // `tsvector` result column is compiled like one on a table column.
+  const columns = columnTypes((table?.columns ?? []).map((column) => ({ ...column, dataType: column.dataType ?? '' })));
   const subquery = (): import('knex').Knex.Raw =>
     knex.raw(`(${call.sql}) as ??`, [...(call.bindings as import('knex').Knex.RawBinding[]), 'anygrest_rpc']);
 
   let count: number | null = null;
   if (options.count) {
     const countQuery = knex.from(subquery()).count<Array<Record<string, unknown>>>({ c: '*' });
-    applyFilters(countQuery, options.filters, { dialect: database.dialect, knex });
+    applyFilters(countQuery, options.filters, { dialect: database.dialect, knex, columns });
     const [raw] = await countQuery;
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
     count = Number(row?.c ?? 0);
@@ -892,7 +895,7 @@ export async function readCall(
   // limit is applied after the filters, like the entity read path does.
   if (options.single && options.limit === undefined) qb.limit(2);
 
-  applyFilters(qb, options.filters, { dialect: database.dialect, knex });
+  applyFilters(qb, options.filters, { dialect: database.dialect, knex, columns });
   applyOrders(qb, options.orders);
   if (options.limit !== undefined) qb.limit(options.limit);
   if (options.offset !== undefined) qb.offset(options.offset);

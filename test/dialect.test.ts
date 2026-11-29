@@ -35,13 +35,14 @@ describe('dialect compilation', () => {
   });
 
   it('compiles full-text search to the matching to_tsquery variant', () => {
-    assert.match(build('postgres', 'title=fts.ada'), /"title" @@ to_tsquery\(\$1::text\)/i);
+    // A text column is wrapped in `to_tsvector` the same way (`SqlFragment.hs:281`).
+    assert.match(build('postgres', 'title=fts.ada'), /to_tsvector\("title"\) @@ to_tsquery\(\$1::text\)/i);
     assert.match(build('postgres', 'title=plfts.ada'), /plainto_tsquery\(\$1::text\)/i);
     assert.match(build('postgres', 'title=phfts.ada'), /phraseto_tsquery\(\$1::text\)/i);
     assert.match(build('postgres', 'title=wfts.ada'), /websearch_to_tsquery\(\$1::text\)/i);
     // The search configuration is a string literal: unquoted, PostgreSQL reads it as a column.
     assert.match(build('postgres', 'title=fts(english).ada'), /to_tsquery\('english', \$1::text\)/i);
-    assert.match(build('postgres', 'title=not.fts.ada'), /not \(\("title" @@ to_tsquery\(\$1::text\)\)\)/i);
+    assert.match(build('postgres', 'title=not.fts.ada'), /not \(\(to_tsvector\("title"\) @@ to_tsquery\(\$1::text\)\)\)/i);
     assert.throws(() => build('mysql', 'title=fts.ada'), /not supported by mysql/);
   });
 
@@ -53,7 +54,7 @@ describe('dialect compilation', () => {
     assert.match(build('postgres', 'title=phfts(german).Art%20Spass'), /phraseto_tsquery\('german', \$1::text\)/i);
     assert.match(
       build('postgres', 'title=not.phfts(german).ada'),
-      /not \(\("title" @@ phraseto_tsquery\('german', \$1::text\)\)\)/i,
+      /not \(\(to_tsvector\('german', "title"\) @@ phraseto_tsquery\('german', \$1::text\)\)\)/i,
     );
     // Without a dictionary the default configuration applies.
     assert.match(build('postgres', 'title=phfts.ada'), /phraseto_tsquery\(\$1::text\)/i);

@@ -57,11 +57,40 @@ export function filterColumns(filters: FilterNode | null): string[] {
   return filters.children.flatMap((child) => filterColumns(child));
 }
 
+/**
+ * The column metadata text search needs. It mirrors the part of
+ * `ColumnMeta` that decides the shape of the predicate, without tying the
+ * filter builder to the schema cache type.
+ */
+export interface FilterColumnType {
+  dataType: string;
+  /** Base type of a domain column (`tsvector` for `tsvector_not_empty`). */
+  baseType?: string;
+}
+
+/** A table's columns as `ApplyFiltersOptions.columns` expects them. */
+export function columnTypes(columns: ReadonlyArray<{ name: string; dataType: string; baseType?: string }>): Map<string, FilterColumnType> {
+  const map = new Map<string, FilterColumnType>();
+  for (const column of columns) {
+    map.set(column.name, column.baseType === undefined
+      ? { dataType: column.dataType }
+      : { dataType: column.dataType, baseType: column.baseType });
+  }
+  return map;
+}
+
 export interface ApplyFiltersOptions {
   dialect: Dialect;
   knex: KnexInstance;
   /** Optional table qualifier, e.g. the primary table alias. */
   prefix?: string;
+  /**
+   * Columns of the entity being filtered, keyed by name. A text search uses the
+   * type of its column: `json`/`jsonb` are searched through their text form,
+   * and a `tsvector` column is never wrapped in `to_tsvector()` (PostgREST
+   * `Plan.hs:394-401` / `Query/SqlFragment.hs:281-284`).
+   */
+  columns?: ReadonlyMap<string, FilterColumnType>;
 }
 
 /**
@@ -416,7 +445,43 @@ function textSearchConfig(operator: string): string | undefined {
 }
 
 /**
- * A text-search condition as one raw predicate, `col @@ to_tsquery('<config>', ?)`.
+ * How a text-search column is turned into a `tsvector`, the `cfToTsVector` of
+ * PostgREST's `CoercibleField`:
+ *
+ * - a `tsvector` column (a domain's base type counts) is already one, so it is
+ *   used as is — `Plan.hs:353-356` clears `cfToTsVector` for it;
+ * - every other column is wrapped in `to_tsvector(<config>, <col>)`
+ *   (`SqlFragment.hs:283`), with `<config>` omitted when the request names no
+ *   dictionary (`pgFmtFtsLang`, `SqlFragment.hs:461-462`);
+ * - a `json`/`jsonb` column has no `@@ tsquery` operator, so it is cast to
+ *   text first. PostgREST reaches the same signature through the `text`
+ *   intermediate representation, which casts the field (`withTextParse` in
+ *   `Plan.hs:389`).
+ */
+function textSearchField(
+  options: ApplyFiltersOptions,
+  condition: ConditionNode,
+  config: string | undefined,
+): string {
+  const column = placeholder(options, qualify(options, condition.column));
+  const type = columnType(options, condition.column);
+  if (type === 'tsvector') return column;
+  const argument = type === 'json' || type === 'jsonb' ? `${column}::text` : column;
+  const dictionary = config ? `'${config.replace(/'/g, "''")}', ` : '';
+  return `to_tsvector(${dictionary}${argument})`;
+}
+
+/** Lower-cased base type of a column, or the declared type without a domain. */
+function columnType(options: ApplyFiltersOptions, column: string): string {
+  const meta = options.columns?.get(column);
+  if (!meta) return '';
+  const type = meta.baseType ?? meta.dataType;
+  return type.trim().toLowerCase();
+}
+
+/**
+ * A text-search condition as one raw predicate,
+ * `<field> @@ to_tsquery('<config>', ?)`.
  *
  * It is built here rather than through the generic compare path because Knex
  * treats a grouped statement holding a quote as an all-literal one: the
@@ -428,11 +493,11 @@ function textSearchPredicate(
 ): { sql: string; bindings: string[] } {
   const { operator } = condition;
   const function_ = textSearchQuery(options.dialect, operator);
-  const column = placeholder(options, qualify(options, condition.column));
+  const field = textSearchField(options, condition, textSearchConfig(operator));
   const value = String(condition.value);
   // Inside a group Knex keeps a quote-carrying statement unchanged only when
   // the whole text is one parenthesised expression, so it is always wrapped.
-  return { sql: `(${column} @@ ${function_})`, bindings: [value] };
+  return { sql: `(${field} @@ ${function_})`, bindings: [value] };
 }
 
 /**

@@ -25,6 +25,13 @@ export interface ColumnMeta {
   isUnique: boolean;
   /** Referenced single-column foreign key, if any. */
   foreignKey: { table: string; column: string } | null;
+  /**
+   * Base type of a column declared with a domain (recursively), e.g. `tsvector`
+   * for `test.tsvector_not_empty`; unset for a column of a plain type. It is
+   * PostgREST's `colType` (`Catalog/Table.hs:50`), resolved by `baseTypesCte`
+   * (`Catalog/Query.hs:18`).
+   */
+  baseType?: string;
 }
 
 export interface RelationMeta {
@@ -284,6 +291,17 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     });
   }
 
+  // The base type of a domain (recursively), so a column whose nominal type is
+  // a domain can behave like the type it is built on — PostgREST reads the
+  // same chain (`Catalog/Query.hs` `baseTypesCte`) into `Column.colType` while
+  // `colNominalType` keeps the domain name (`SchemaCache.hs:587-599`).
+  for (const columns of raw.columns.values()) {
+    for (const column of columns) {
+      const base = raw.baseTypes?.get(column.dataType);
+      if (base) column.baseType = base;
+    }
+  }
+
   for (const fk of raw.foreignKeys) {
     const sourceTable = String(fk.sourceTable ?? '');
     const targetTable = String(fk.targetTable ?? '');
@@ -433,6 +451,8 @@ interface RawSchema {
   foreignKeys: ForeignKeyRow[];
   /** Keyed by lower-case name; absent entries are plain tables. */
   relations: Map<string, RawRelation>;
+  /** Domain (nominal type name) -> its base type name; only domains with a base. */
+  baseTypes?: Map<string, string>;
 }
 
 async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
@@ -537,6 +557,34 @@ const PG_RELATIONS_SQL = `
   ORDER BY c.relname
 `;
 
+/*
+ * The base type of every domain, resolved recursively. PostgREST asks the same
+ * question in `baseTypesCte` (`Catalog/Query.hs:18-58`): on PostgreSQL 17+ with
+ * `pg_basetype()`, below that with a `WITH RECURSIVE` walk of `typbasetype`.
+ * `format_type` is used so the names read like `dataType` does (`text`,
+ * `tsvector`, `character varying(10)`).
+ */
+const PG_BASE_TYPES_SQL = `
+  WITH RECURSIVE domains AS (
+    SELECT t.oid,
+           t.typbasetype,
+           format_type(COALESCE(NULLIF(t.typbasetype, 0), t.oid), NULL) AS base_type
+    FROM pg_type t
+    WHERE t.typtype = 'd'
+    UNION
+    SELECT d.oid,
+           b.typbasetype,
+           format_type(COALESCE(NULLIF(b.typbasetype, 0), b.oid), NULL) AS base_type
+    FROM domains d
+    JOIN pg_type b ON b.oid = d.typbasetype
+    WHERE d.typbasetype <> 0
+  )
+  SELECT format_type(d.oid, NULL) AS "name",
+         d.base_type AS "baseType"
+  FROM domains d
+  WHERE d.typbasetype = 0
+`;
+
 function pgKind(relkind: unknown): RelationKind {
   switch (String(relkind)) {
     case 'v':
@@ -592,10 +640,15 @@ async function readPostgresSchema(
       relations.set(String(row.table).toLowerCase(), capabilities);
     }
   }
+  // The domain -> base type map, consulted for `ColumnMeta.baseType`
+  // (`baseTypesCte` in PostgREST, `Catalog/Query.hs:18`).
+  const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
+  const baseTypes = new Map(baseTypeRows.map((row) => [String(row.name), String(row.baseType)] as const));
   return buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
     relations,
+    baseTypes,
   );
 }
 
@@ -906,6 +959,7 @@ function buildRawSchema(
   columnRows: ColumnInfoRow[],
   foreignKeys: ForeignKeyRow[],
   relations: Map<string, RawRelation> = new Map(),
+  baseTypes: Map<string, string> = new Map(),
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -923,7 +977,7 @@ function buildRawSchema(
     }
   }
 
-  return { columns, primaryKeys, foreignKeys, relations };
+  return { columns, primaryKeys, foreignKeys, relations, baseTypes };
 }
 
 async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {
