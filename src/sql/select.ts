@@ -147,28 +147,43 @@ function isSqlite(knex: KnexInstance): boolean {
 }
 
 /**
- * True when a column's output name (`name`) would collide with another request
- * item: a JSON path whose key is that name (`data->>name` is issued as the key,
- * `Select.hs`), the column's own name being shadowed by `x:name`, or the name
- * already projected (`email:id,id`). The copy then gets a private alias and is
- * restored in request order afterwards, so no value shadows another.
+ * The name a column item is returned under: the alias the request wrote, which
+ * PostgREST renders verbatim as the item's `AS` (`pgFmtSelectItem` -> `pgFmtAs`,
+ * `Query/SqlFragment.hs`). A plain item is parsed with its column's name as the
+ * alias and a JSON path with its key, so this is the column for `id`, the alias
+ * for `myId:id`, and the key for `data->>name`.
  */
-function outputNameTaken(
-  table: TableMeta,
-  select: SelectNode[],
-  node: ColumnNode,
-  list: Array<string | KnexInstance.Raw>,
-): boolean {
-  const name = (node.alias || node.jsonPath?.key || node.column).toLowerCase();
-  // A JSON path (`data->>name`) may be written for a column that does not exist
-  // (`note` need not be a column of `data`'s row), so the parser only marks it
-  // on the node's own alias; one that aliases a real column compares its column.
-  const clash = select.some((other) => {
-    if (other === node || other.kind !== 'column') return false;
-    if (other.jsonPath) return (other.alias || other.jsonPath.key).toLowerCase() === name;
-    return (other.alias || other.column).toLowerCase() === name;
-  });
-  return clash || list.some((item) => projectedAlias(item) === (node.alias || node.column));
+function outputName(node: ColumnNode): string {
+  return node.alias;
+}
+
+/**
+ * The name a column item is projected under. A JSON tail keeps its key unless the
+ * column that owns the key is written first (`note,data->>note` keeps both), and
+ * a plain column written after another item took its name keeps the column's own
+ * name so `shapeSelectOrder` can qualify it (`email:id,id` stays `{email, id}`).
+ */
+function sharedOutputName(name: string, node: ColumnNode, select: SelectNode[]): string {
+  // An alias (`myId:id`, `a:id,b:id`) is a name the request asked for: PostgREST
+  // writes it as the item's `AS`, so nothing shadows it.
+  if (node.alias !== node.column) return name;
+  const writers = select.filter(
+    (other): other is ColumnNode =>
+      other.kind === 'column' &&
+      !other.aggregate &&
+      other.column !== '*' &&
+      outputName(other).toLowerCase() === name.toLowerCase(),
+  );
+  if (node.jsonPath) {
+    // A tail's SQL name must differ from the column that owns its key: two derived
+    // tables cannot share a column name, and which value wins must be decided by
+    // the object, not by the engine. `shapeSelectOrder` moves it back to the key.
+    const owner = writers.some((other) => other !== node && !other.jsonPath);
+    return owner ? `__anygrest_${name}` : name;
+  }
+  // A plain column yields the name to whatever writes it first, so
+  // `email:id,id` keeps `email` and `id` while `id,id` stays one `id`.
+  return writers[0] === node ? name : node.column;
 }
 
 /** The alias `name`, or a numbered variant when the select already uses it. */
@@ -231,21 +246,27 @@ export function buildSelectList(
       const target = aliased?.alias ?? column.name;
       // The same item twice (`id,id`) is one column; two aliases of one column
       // (`a:id,b:id`) are two, and neither replaces the other.
+      // A JSON tail is never a duplicate of another item: it may share its key with
+      // a column (`note,data->>note`) and that collision is resolved below.
       const seenKey = JSON.stringify([column.name, node.cast ?? null, node.jsonPath ?? null, target]);
-      if (seen.has(seenKey)) continue;
+      if (!node.jsonPath && seen.has(seenKey)) continue;
       seen.add(seenKey);
       const source = prefix ? `${prefix}.${column.name}` : column.name;
       // Keep the first occurrence of a name: a plain `id` or a second alias
       // (`a:id`) must not replace a column already projected under that name
       // (PostgREST renders both items; the JSON object keys are unique).
-      const duplicateTarget = list.some((item) => projectedAlias(item) === target);
+      const output = sharedOutputName(node.alias, node, select);
+      // A name already projected keeps its first value: an alias (`email:id,id`) is
+      // then a duplicate to drop, and a JSON tail (`note,data->>note`) takes a
+      // private name.
+      const duplicateTarget = list.some((item) => projectedAlias(item) === output);
       if (node.jsonPath) {
         // PostgREST names the projected value after the key (`data->>name` is
         // `name`) and always aliases it: the expression has no usable name. A
         // name already taken is qualified (`name_1`) instead of being dropped,
         // so `select=note,data->>note` keeps both values.
         const expression = jsonExpression(knex, source, node.jsonPath);
-        const name = duplicateTarget ? uniqueAlias(target, list) : target;
+        const name = duplicateTarget ? uniqueAlias(output, list) : output;
         list.push(knex.raw('?? as ??', [knex.raw(expression), name]));
         continue;
       }
@@ -259,7 +280,7 @@ export function buildSelectList(
         list.push(
           knex.raw(`?? as ??`, [
             knex.raw(expression),
-            aliased ? (duplicateTarget ? renamedProjection(target, list) : target) : column.name,
+            aliased ? (duplicateTarget ? renamedProjection(node.alias, list) : output) : column.name,
           ]),
         );
         continue;
@@ -268,11 +289,11 @@ export function buildSelectList(
         // A second alias (`a:id,b:id`) keeps its own name: the alias is a
         // distinct requested column, unlike a plain key repeated internally.
         list.push(knex.raw('?? as ??', [source, aliased.alias]));
-      } else if (outputNameTaken(table, select, node, list)) {
-        // The name is also written as a JSON tail (`note` vs `data->>note`) or
-        // was projected earlier (`email:id,id`): keep this copy under a private
-        // alias and place it back in request order, so neither value is hidden.
-        const privateKey = renamedProjection(node.alias || column.name, list);
+      } else if (output !== column.name) {
+        // A JSON tail took the name first, so the column keeps its value under a
+        // private alias and `shapeSelectOrder` places it back in request order
+        // (`note,data->>note` is `{note, note_2}`).
+        const privateKey = renamedProjection(column.name, list);
         list.push(knex.raw('?? as ??', [source, privateKey]));
       } else {
         list.push(prefix ? `${prefix}.${column.name}` : column.name);
@@ -319,12 +340,12 @@ export function shapeSelectOrder(
   const ordered: Record<string, unknown> = {};
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate) continue;
-    const name = node.alias || node.jsonPath?.key || node.column;
-    // A column whose name collides is fetched under a private alias only when
-    // that alias is there (see `outputNameTaken`); a JSON path is always
+    const name = sharedOutputName(node.alias || node.jsonPath?.key || node.column, node, select);
+    // A value fetched under a private alias (`sharedOutputName`) is placed back
+    // here; a JSON path normally keeps its key, whatever `node.alias` says.
     // projected under its key, whatever the node's own alias says.
-    const privateKey = `__anygrest_${node.alias || node.column}`;
-    const source = node.jsonPath || !(privateKey in row) ? name : privateKey;
+    const privateKey = `__anygrest_${node.alias || node.jsonPath?.key || node.column}`;
+    const source = privateKey in row ? privateKey : name;
     if (!(source in row)) continue;
     let key = name;
     for (let index = 2; key in ordered; index += 1) key = `${name}_${index}`;
