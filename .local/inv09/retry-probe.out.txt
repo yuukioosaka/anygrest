@@ -1,0 +1,5 @@
+hook runs: 2
+   select set_config(?, ?, true), set_config(?, ?, true), set_config(?, ?, true), set_config(?, ?, true), set_config(?, ?, 
+   set local role "authenticated" []
+   select set_config(?, ?, true), set_config(?, ?, true), set_config(?, ?, true), set_config(?, ?, true), set_config(?, ?, 
+   set local role "authenticated" []

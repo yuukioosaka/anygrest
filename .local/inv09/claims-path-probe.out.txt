@@ -1,0 +1,31 @@
+path "$.role" -> "authenticated"
+path "$" -> {"role":"authenticated","app_metadata":{"provider":"email","roles":["editor","admin"]},"https://example.com/role":"custom_role","nested":{"deep":{"role":"deep_role"},"list":[{"name":"x"},{"name":"y"}]}}
+path "$" -> {"role":"authenticated","app_metadata":{"provider":"email","roles":["editor","admin"]},"https://example.com/role":"custom_role","nested":{"deep":{"role":"deep_role"},"list":[{"name":"x"},{"name":"y"}]}}
+path "$[\"role\"]" -> "authenticated"
+path "$.app_metadata.roles[1]" -> "admin"
+path "$.app_metadata.roles[-1]" -> THROW unsupported JSON path segment in '$.app_metadata.roles[-1]'
+path "$.app_metadata.roles[*]" -> ["editor","admin"]
+path "$['https://example.com/role']" -> "custom_role"
+path "$.roles[?(@ == 'admin')]" -> undefined
+path "$.nested..name" -> "x"
+path "$.nested.deep.role" -> "deep_role"
+path "$.app_metadata.profile->role" -> undefined
+path "role" -> undefined
+path "$.role " -> "authenticated"
+string role -> "authenticated"
+number role -> "123"
+object role -> "{\"a\":1}"
+array role -> "[\"a\",\"b\"]"
+empty string role -> ""
+null role -> "anon"
+no anon, no role -> null
+bad path string -> "anon"
+validateClaims exp 30s x 1 -> null
+validateClaims exp 1s ago (inside 30s skew) -> "JWT expired"
+validateClaims exp 60s ago -> "JWT expired"
+validateClaims nbf 10s future -> "JWT not yet valid"
+validateClaims iat 10s future -> "JWT issued at a future time"
+validateClaims exp float -> null
+validateClaims exp string num -> null
+validateClaims aud missing -> "JWT audience is not authorized"
+validateClaims aud array -> null

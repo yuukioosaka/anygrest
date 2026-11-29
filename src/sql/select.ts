@@ -16,23 +16,91 @@ export function assertIdentifier(name: string): string {
 }
 
 /**
- * Renders `expr::type` for the engine. SQLite has no `::` and only a handful of
- * type names (its columns are dynamically typed anyway), so the cast becomes
- * `CAST(expr AS type)`. Every other engine accepts PostgreSQL's syntax.
+ * Renders `expr::type` for the engine.
+ *
+ * PostgreSQL (and the engines that accept its syntax) get the type verbatim,
+ * like PostgREST (`CAST( <field> AS <cast> )`,
+ * `Query/SqlFragment.hs:329-334`): an unknown type is the engine's own 42704.
+ * SQLite has no `::` nor PostgreSQL's type names, so the common PostgreSQL
+ * types are mapped onto its affinities (`int` → `integer`, `jsonb` →
+ * `text`, …) instead of being rejected with 42704.
  */
 export function castExpression(knex: KnexInstance, expression: string, type: string): string {
-  const dialect = (knex.client as unknown as { dialect?: string }).dialect ?? '';
-  if (dialect.startsWith('sqlite') || dialect.startsWith('better-sqlite')) {
-    if (!SQLITE_TYPES.has(type.toLowerCase())) {
-      throw new AnygrestError(400, '42704', `type "${type}" does not exist`);
-    }
-    return `CAST(${expression} AS ${type.toLowerCase()})`;
+  if (!CAST_TYPE.test(type)) {
+    throw AnygrestError.badRequest(`invalid cast type "${type}"`, 'Use a plain PostgreSQL type name');
   }
-  return `${expression}::${type}`;
+  if (!isSqlite(knex)) return `${expression}::${type}`;
+
+  const name = type.toLowerCase().replace(/\s+/g, ' ').trim();
+  // Arrays stay JSON text: SQLite has no array type, and the value is already
+  // stored as its text form.
+  if (/\[\]$/.test(type.trim())) return `CAST(${expression} AS text)`;
+  const mapped = SQLITE_CAST_TYPES.get(name);
+  if (mapped) return `CAST(${expression} AS ${mapped})`;
+  if (SQLITE_CAST_NAMES.has(name)) return `CAST(${expression} AS ${name})`;
+
+  throw new AnygrestError(
+    400,
+    '42704',
+    `type "${type}" does not exist`,
+    null,
+    'SQLite only supports the text, integer, real, numeric and blob cast targets',
+  );
 }
 
+/** Type grammar of a `::` cast: one or two words plus any number of `[]`. */
+const CAST_TYPE = /^[A-Za-z_][\w ]*[A-Za-z0-9_](?:\s*\[\])?$/;
+
 /** SQLite type names usable with `CAST` (https://sqlite.org/lang_expr.html). */
-const SQLITE_TYPES = new Set(['text', 'integer', 'real', 'numeric', 'blob']);
+const SQLITE_CAST_NAMES = new Set(['text', 'integer', 'real', 'numeric', 'blob']);
+
+/** PostgreSQL type names with an equivalent SQLite affinity (R7). */
+const SQLITE_CAST_TYPES = new Map<string, string>([
+  ['int', 'integer'],
+  ['int4', 'integer'],
+  ['int8', 'integer'],
+  ['integer', 'integer'],
+  ['bigint', 'integer'],
+  ['smallint', 'integer'],
+  ['int2', 'integer'],
+  ['tinyint', 'integer'],
+  ['boolean', 'integer'],
+  ['bool', 'integer'],
+  ['bit', 'integer'],
+  ['json', 'text'],
+  ['jsonb', 'text'],
+  ['timestamp', 'text'],
+  ['timestamp without time zone', 'text'],
+  ['timestamp with time zone', 'text'],
+  ['timestamptz', 'text'],
+  ['date', 'text'],
+  ['time', 'text'],
+  ['timetz', 'text'],
+  ['time without time zone', 'text'],
+  ['time with time zone', 'text'],
+  ['interval', 'text'],
+  ['uuid', 'text'],
+  ['name', 'text'],
+  ['varchar', 'text'],
+  ['char', 'text'],
+  ['character', 'text'],
+  ['character varying', 'text'],
+  ['bpchar', 'text'],
+  ['citext', 'text'],
+  ['inet', 'text'],
+  ['money', 'text'],
+  ['bytea', 'text'],
+  ['oid', 'integer'],
+  ['float4', 'real'],
+  ['float8', 'real'],
+  ['float', 'real'],
+  ['double precision', 'real'],
+  ['double', 'real'],
+  ['real', 'real'],
+  ['numeric', 'numeric'],
+  ['decimal', 'numeric'],
+  ['dec', 'numeric'],
+]);
 
 export function findColumn(table: TableMeta, name: string): ColumnMeta {
   const column = table.columns.find((candidate) => candidate.name === name);
@@ -78,6 +146,31 @@ function isSqlite(knex: KnexInstance): boolean {
   return dialect.startsWith('sqlite');
 }
 
+/**
+ * True when a column's output name (`name`) would collide with another request
+ * item: a JSON path whose key is that name (`data->>name` is issued as the key,
+ * `Select.hs`), the column's own name being shadowed by `x:name`, or the name
+ * already projected (`email:id,id`). The copy then gets a private alias and is
+ * restored in request order afterwards, so no value shadows another.
+ */
+function outputNameTaken(
+  table: TableMeta,
+  select: SelectNode[],
+  node: ColumnNode,
+  list: Array<string | KnexInstance.Raw>,
+): boolean {
+  const name = (node.alias || node.jsonPath?.key || node.column).toLowerCase();
+  // A JSON path (`data->>name`) may be written for a column that does not exist
+  // (`note` need not be a column of `data`'s row), so the parser only marks it
+  // on the node's own alias; one that aliases a real column compares its column.
+  const clash = select.some((other) => {
+    if (other === node || other.kind !== 'column') return false;
+    if (other.jsonPath) return (other.alias || other.jsonPath.key).toLowerCase() === name;
+    return (other.alias || other.column).toLowerCase() === name;
+  });
+  return clash || list.some((item) => projectedAlias(item) === (node.alias || node.column));
+}
+
 /** The alias `name`, or a numbered variant when the select already uses it. */
 function uniqueAlias(name: string, list: Array<string | KnexInstance.Raw>): string {
   const taken = list.map((item) => projectedAlias(item));
@@ -119,7 +212,7 @@ export function buildSelectList(
   if (wantsAllColumns) {
     // Expanded explicitly (instead of `*`) so required join keys can be added.
     for (const column of table.columns) {
-      seen.add(column.name);
+        seen.add(JSON.stringify(['*', column.name]));
       list.push(prefix ? `${prefix}.${column.name}` : column.name);
     }
   } else {
@@ -134,17 +227,26 @@ export function buildSelectList(
         continue;
       }
       const column = findColumn(table, node.column);
-      const seenKey = `${column.name}::${node.cast ?? ''}::${node.jsonPath ? `${node.jsonPath.kind}${node.jsonPath.key}` : ''}`;
+      const aliased = node.alias && node.alias !== column.name ? { alias: node.alias } : null;
+      const target = aliased?.alias ?? column.name;
+      // The same item twice (`id,id`) is one column; two aliases of one column
+      // (`a:id,b:id`) are two, and neither replaces the other.
+      const seenKey = JSON.stringify([column.name, node.cast ?? null, node.jsonPath ?? null, target]);
       if (seen.has(seenKey)) continue;
       seen.add(seenKey);
       const source = prefix ? `${prefix}.${column.name}` : column.name;
-      const aliased = node.alias && node.alias !== column.name ? { alias: node.alias } : null;
+      // Keep the first occurrence of a name: a plain `id` or a second alias
+      // (`a:id`) must not replace a column already projected under that name
+      // (PostgREST renders both items; the JSON object keys are unique).
+      const duplicateTarget = list.some((item) => projectedAlias(item) === target);
       if (node.jsonPath) {
         // PostgREST names the projected value after the key (`data->>name` is
-        // `name`) and always aliases it: the expression has no usable name.
+        // `name`) and always aliases it: the expression has no usable name. A
+        // name already taken is qualified (`name_1`) instead of being dropped,
+        // so `select=note,data->>note` keeps both values.
         const expression = jsonExpression(knex, source, node.jsonPath);
-        const name = aliased?.alias ?? node.alias ?? node.jsonPath.key;
-        list.push(knex.raw('?? as ??', [knex.raw(expression), uniqueAlias(name, list)]));
+        const name = duplicateTarget ? uniqueAlias(target, list) : target;
+        list.push(knex.raw('?? as ??', [knex.raw(expression), name]));
         continue;
       }
       if (node.cast) {
@@ -152,41 +254,83 @@ export function buildSelectList(
         // given the column's own name (what PostgREST returns).
         const expression = castExpression(knex, knex.client.wrapIdentifier(source, {}), node.cast);
         // Some drivers (SQL Server) keep the last duplicate of a repeated
-        // column name as an array; a name already projected is only aliased.
-        const duplicate = list.some((item) => projectedAlias(item) === column.name);
+        // column name as an array; a name already projected keeps its first
+        // value and this one gets a private name.
         list.push(
           knex.raw(`?? as ??`, [
             knex.raw(expression),
-            aliased?.alias ?? (duplicate ? renamedProjection(column.name, list) : column.name),
+            aliased ? (duplicateTarget ? renamedProjection(target, list) : target) : column.name,
           ]),
         );
         continue;
       }
-      const projected = prefix ? `${prefix}.${column.name}` : column.name;
-      const repeated = list.some((item) => projectedAlias(item) === (aliased?.alias ?? column.name));
       if (aliased) {
+        // A second alias (`a:id,b:id`) keeps its own name: the alias is a
+        // distinct requested column, unlike a plain key repeated internally.
         list.push(knex.raw('?? as ??', [source, aliased.alias]));
-      } else if (repeated) {
-        // `select=id,title` plus an internal `title` join key: the driver would
-        // fold both into an array under `title` (SQL Server), so the hidden copy
-        // is given a private name and stripped from the row afterwards.
-        list.push(knex.raw('?? as ??', [source, renamedProjection(column.name, list)]));
+      } else if (outputNameTaken(table, select, node, list)) {
+        // The name is also written as a JSON tail (`note` vs `data->>note`) or
+        // was projected earlier (`email:id,id`): keep this copy under a private
+        // alias and place it back in request order, so neither value is hidden.
+        const privateKey = renamedProjection(node.alias || column.name, list);
+        list.push(knex.raw('?? as ??', [source, privateKey]));
       } else {
-        list.push(projected);
+        list.push(prefix ? `${prefix}.${column.name}` : column.name);
       }
     }
   }
 
   for (const required of requiredColumns) {
-    if (seen.has(required)) continue;
-    // A cast can project a column under its own name (`id::text`), which the
-    // stitcher must not overwrite with the raw join key.
-    if (list.some((item) => projectedAlias(item) === required)) continue;
-    seen.add(required);
+    // The value may already be projected: as the column itself (the plain item
+    // is in `list`), under an alias (`id:x`, a cast keeps its own name), or
+    // under a private alias (a name collision). A second copy would only make
+    // the column name ambiguous in SQL.
+    const already =
+      list.includes(required) ||
+      list.some(
+        (item) => projectedAlias(item) === required || projectedAlias(item) === `__anygrest_${required}`,
+      );
+    if (already) continue;
     list.push(prefix ? `${prefix}.${required}` : required);
   }
 
   return list;
+}
+
+/**
+ * Puts a fetched row into the order the select asked for.
+ *
+ * The select list keeps every requested value under a unique alias, so a column
+ * that a JSON path or another alias would have shadowed is fetched under a
+ * private name. This moves each request item back to its output name, in
+ * request order, so `select=email:id,id` is `{email, id}` and `select=note,data->>note`
+ * keeps both the column and the JSON value (the later one qualified as
+ * `note_1`, since JSON object keys are unique).
+ *
+ * `*` selects and aggregate selects return the row as fetched.
+ */
+export function shapeSelectOrder(
+  row: Record<string, unknown>,
+  select: SelectNode[],
+): Record<string, unknown> {
+  if (select.length === 0 || select.some((node) => node.kind === 'relation' || node.column === '*')) {
+    return row;
+  }
+  const ordered: Record<string, unknown> = {};
+  for (const node of select) {
+    if (node.kind !== 'column' || node.aggregate) continue;
+    const name = node.alias || node.jsonPath?.key || node.column;
+    // A column whose name collides is fetched under a private alias only when
+    // that alias is there (see `outputNameTaken`); a JSON path is always
+    // projected under its key, whatever the node's own alias says.
+    const privateKey = `__anygrest_${node.alias || node.column}`;
+    const source = node.jsonPath || !(privateKey in row) ? name : privateKey;
+    if (!(source in row)) continue;
+    let key = name;
+    for (let index = 2; key in ordered; index += 1) key = `${name}_${index}`;
+    ordered[key] = row[source];
+  }
+  return ordered;
 }
 
 /** Columns referenced by a select clause, used for validation and column hints. */

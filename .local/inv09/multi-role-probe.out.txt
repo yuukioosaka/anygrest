@@ -1,0 +1,8 @@
+role=anon GET /secrets -> 200 [{"id":1,"value":"top-secret"}]
+role=authenticated GET /secrets -> 200 [{"id":1,"value":"top-secret"}]
+role=service_role GET /secrets -> 200 [{"id":1,"value":"top-secret"}]
+authenticate callback saw: [
+  'authenticate(/secrets) auth=yes',
+  'authenticate(/secrets) auth=yes',
+  'authenticate(/secrets) auth=yes'
+]

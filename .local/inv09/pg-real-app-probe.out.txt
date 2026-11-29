@@ -1,0 +1,3 @@
+[33mAcquire connection error: Error: connect ECONNREFUSED 127.0.0.1:59999
+    at TCPConnectWrap.afterConnect [as oncomplete] (node:net:2017:16)[39m
+## createAnygrest failed (introspection needs the DB): connect ECONNREFUSED 127.0.0.1:59999

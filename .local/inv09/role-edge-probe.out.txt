@@ -1,0 +1,5 @@
+role="admin,authenticated" -> 200 [{"id":1},{"id":2},{"id":3}]
+role="" -> 200 [{"id":1},{"id":2},{"id":3}]
+role=42 -> 200 [{"id":1},{"id":2},{"id":3}]
+role=["a","b"] -> 200 [{"id":1},{"id":2},{"id":3}]
+role=null -> 200 [{"id":1},{"id":2},{"id":3}]

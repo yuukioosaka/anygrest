@@ -1,0 +1,199 @@
+
+### A1 no token, jwt.required unset (default)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### A1b no token, OPTIONS preflight
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### A1c no token, supabase-js style apikey only
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### A1d GET / (openapi) without token
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### A1e unknown table without token (404 vs 401 order)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### A2 no token, required:false
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### A2b required:false, apikey header only
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### A2c required:false, malformed bearer
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### A2d authorization header without Bearer scheme
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B1 HS256 valid
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B2 HS384 valid
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B3 HS512 valid
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B4 alg=none (empty signature)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### B5 RS256 against an HS secret (alg confusion)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### B6 lowercase alg hs256
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### B7 RS256 with public key (default algs)
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B8 ES256 with EC public key
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B9 HS256 against a public-key verifier (downgrade)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### B10 secret+publicKey, RS256 accepted?
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### B10b secret+publicKey, HS256 accepted?
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### B11 RS256 wrong key
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C1 expired
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C2 exp exactly now
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### C3 nbf future
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C4 iat future
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C5 exp as string
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C6 exp non-numeric "soon"
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### C7 array payload
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C8 claims bear no token in error (wrong secret)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C9 expired token error body (leak check)
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C10 aud array containing expected
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### C11 aud missing when configured
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C12 aud wrong
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### C13 jwt without secret: unsigned HS token trusted?
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### C14 jwt without secret: alg=none token trusted?
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### D1 token without role claim falls back to anonymousRole
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### D2 token without role claim, no anonymousRole
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+(node:8336) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 query listeners added to [Function]. MaxListeners is 10. Use emitter.setMaxListeners() to increase limit
+(Use `node --trace-warnings ...` to show where the warning was created)
+(node:8336) MaxListenersExceededWarning: Possible EventEmitter memory leak detected. 11 query-response listeners added to [Function]. MaxListeners is 10. Use emitter.setMaxListeners() to increase limit
+
+### D3 jwt.roles mapping (observable only via PG)
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### D4 role not at default path, default key -> anon
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### D5 role path hits array index
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### E1 401 headers full
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### E2 401 on bad token with Origin
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### E3 200 with Origin (CORS on success)
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### E4 404 unknown route without token
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### E5 OPTIONS on unknown table
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### F1 apikey + valid bearer
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
+
+### F2 apikey + Authorization: Bearer <same apikey>
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST303","details":null,"hint":null,"message":"JWT not validated"}
+
+### G1 options.authenticate false -> 401 shape
+status: 401 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json"}
+body: {"code":"PGRST301","details":null,"hint":null,"message":"JWT required"}
+
+### G2 options.authenticate true -> runs as db login (no role)
+status: 200 headers: {"www-authenticate":null,"vary":null,"access-control-allow-origin":null,"content-type":"application/json; charset=utf-8"}
+body: [{"id":1},{"id":2},{"id":3}]
