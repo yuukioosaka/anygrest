@@ -44,6 +44,44 @@ export const RPC_POST_ALLOW = 'OPTIONS,POST';
 export const VARY = 'Accept, Prefer, Range';
 
 /**
+ * The `Content-Type` every JSON body carries: PostgREST sends
+ * `application/json; charset=utf-8` (`ApiRequest.hs` `contentTypeH`), and a
+ * singular answer carries the charset on its own media type too.
+ */
+export const JSON_CONTENT_TYPE = 'application/json; charset=utf-8';
+export const SINGULAR_JSON_CONTENT_TYPE = 'application/vnd.pgrst.object+json; charset=utf-8';
+
+/**
+ * A JSON response: `JSON.stringify(value)` with the given status and headers,
+ * carrying an explicit `Content-Length` in **bytes** — PostgREST always knows
+ * the length of the JSON it renders and never answers chunked
+ * (`Response.hs` `jsonResponse`).
+ *
+ * The body is passed as bytes, not as a string: Hono's `Context` replaces the
+ * `Content-Type` of a string body with its own (`text/plain; charset=UTF-8`),
+ * so a string would lose the JSON media type and its charset.
+ */
+export function jsonResponse(value: unknown, init: { status: number; headers?: HeadersInit }): Response {
+  const bytes = new TextEncoder().encode(JSON.stringify(value));
+  const headers = new Headers(init.headers);
+  headers.set('content-length', String(bytes.byteLength));
+  return new Response(bytes, { status: init.status, headers });
+}
+
+/**
+ * The same body, status and headers without the body: a `HEAD` answer repeats
+ * the headers of the `GET` it mirrors, except `Content-Length` and the framing
+ * headers, which describe a payload that is not sent (PostgREST answers a
+ * `HEAD` with no body and no `Transfer-Encoding`, i.e. Node's implicit
+ * `Content-Length: 0`).
+ */
+export function headResponse(response: Response): Response {
+  const headers = new Headers(response.headers);
+  headers.delete('content-length');
+  return new Response(null, { status: response.status, headers });
+}
+
+/**
  * Header values for a CORS policy (Wai `middleware.cors`) attached to a
  * response. Nothing is attached unless the request carries `Origin`
  * (`Cors.hs`: `corsPolicy` returns `Nothing` without it), or the caller forces
@@ -111,7 +149,7 @@ export function finish(
 /** PostgREST's INFO answer for `OPTIONS` on a path it knows (`Response.hs:238`). */
 export function infoResponse(request: Request, allow: string, options: ProtocolOptions): Response {
   const headers = new Headers({
-    'content-type': 'application/json; charset=utf-8',
+    'content-type': JSON_CONTENT_TYPE,
     'content-length': '0',
     allow,
   });

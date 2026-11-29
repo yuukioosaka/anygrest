@@ -484,7 +484,7 @@ export function relationDepthMatcher(
     }
 
     throw new QueryParseError(
-      `Could not find a relationship between the requested and embedded resource '${name}'`,
+      `Could not find a relationship between '${parent?.name ?? path[path.length - 1] ?? table}' and '${name}' in the schema cache`,
       400,
       'PGRST200',
     );

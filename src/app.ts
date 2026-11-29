@@ -28,10 +28,14 @@ import {
 } from './db/session.js';
 import { AnygrestError, translateDbError } from './errors.js';
 import {
+  JSON_CONTENT_TYPE,
+  SINGULAR_JSON_CONTENT_TYPE,
   TABLE_ALLOW,
   contentRangeH,
   finish,
+  headResponse,
   infoResponse,
+  jsonResponse,
   isPreflight,
   methodNotAllowed,
   pageWindow,
@@ -158,7 +162,7 @@ export async function createAnygrest(
     c.set('dialect', database.dialect);
     if (options.authenticate) {
       const allowed = await options.authenticate(c.req.raw);
-      if (!allowed) return c.json(jwtTokenRequired().toJSON(), 401);
+      if (!allowed) return errorResponse(c, jwtTokenRequired(), false);
     }
 
     // Resolve the token before routing so 401s never touch the database.
@@ -207,18 +211,22 @@ export async function createAnygrest(
   });
 
   if (options.openapi !== false) {
-    app.get('/', (c) => c.json(buildOpenApi(schema)));
+    app.get('/', (c) =>
+      jsonResponse(buildOpenApi(schema), { status: 200, headers: { 'content-type': JSON_CONTENT_TYPE } }),
+    );
   }
 
+  // Hono's `c.json` sends a bare `application/json`; every JSON body here is the
+  // PostgREST one, with the charset and an explicit byte length.
   app.notFound((c) =>
-    c.json(
+    jsonResponse(
       {
         code: 'PGRST116',
         details: 'Only the root path and /:table routes are exposed.',
         hint: null,
         message: `Cannot ${c.req.method} ${new URL(c.req.url).pathname}`,
       },
-      404,
+      { status: 404, headers: { 'content-type': JSON_CONTENT_TYPE } },
     ),
   );
 
@@ -351,7 +359,7 @@ async function handleRequest(
 
   if (method === 'OPTIONS') return tableInfo(c, database, schema, tableName, protocol);
 
-  if (!table) throw AnygrestError.notFound(tableName);
+  if (!table) throw AnygrestError.notFound(tableName, schema.schema);
   if (method !== 'GET' && method !== 'HEAD' && !WRITE_METHODS.has(method)) {
     throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
   }
@@ -411,7 +419,7 @@ async function handleRequest(
         mutation.base.prefer,
       );
       const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
-      return mutationResponse(result, mutation.base.prefer, status, schema.schema, isSingular(c.req.raw.headers));
+      return mutationResponse(c, result, mutation.base.prefer, status, schema.schema, isSingular(c.req.raw.headers));
     }
 
     if (mutation.kind === 'update') {
@@ -424,7 +432,7 @@ async function handleRequest(
         // `Prefer: handling`/`max-affected` until g6 parses them.
         c.req.raw.headers.get('prefer'),
       );
-      return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
+      return mutationResponse(c, result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
     }
 
     if (mutation.kind === 'replace') {
@@ -445,7 +453,7 @@ async function handleRequest(
         dialect: database.dialect,
         search,
       });
-      return mutationResponse(result, mutation.base.prefer, written.status, schema.schema, isSingular(c.req.raw.headers), written);
+      return mutationResponse(c, result, mutation.base.prefer, written.status, schema.schema, isSingular(c.req.raw.headers), written);
     }
 
     const result = await deleteRows(
@@ -456,7 +464,7 @@ async function handleRequest(
       // `Prefer: handling`/`max-affected` until g6 parses them.
       c.req.raw.headers.get('prefer'),
     );
-    return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
+    return mutationResponse(c, result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
   } catch (error) {
     // The parser reports PostgREST error codes itself (`PGRST100`, `PGRST123`,
     // `PGRST200`); anything else is a driver failure.
@@ -538,10 +546,13 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   const status = setReturning ? 206 : 200;
   const start = Number(url.searchParams.get('offset') ?? 0);
   const contentRange = contentRangeH(start, start + result.rows.length - 1, result.total ?? result.rows.length);
-  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8', 'content-range': contentRange });
+  const headers = new Headers({
+    'content-type': accept.includes('application/vnd.pgrst.object+json') ? SINGULAR_JSON_CONTENT_TYPE : JSON_CONTENT_TYPE,
+    'content-range': contentRange,
+  });
   const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
-  if (method === 'HEAD') return new Response(null, { status, headers });
-  return new Response(JSON.stringify(payload), { status, headers });
+  const response = jsonResponse(payload, { status, headers });
+  return method === 'HEAD' ? headResponse(response) : response;
 }
 
 /** The `Allow` methods of a table route; any other method is a `PGRST117`. */
@@ -560,7 +571,7 @@ async function tableInfo(
   protocol: ProtocolOptions,
 ): Promise<Response> {
   void database;
-  if (!schema.table(tableName)) throw AnygrestError.notFound(tableName);
+  if (!schema.table(tableName)) throw AnygrestError.notFound(tableName, schema.schema);
   return infoResponse(c.req.raw, tableAllow(schema, tableName), protocol);
 }
 
@@ -705,24 +716,23 @@ function assertProfile(headers: Headers, served: string, name: 'accept-profile' 
 }
 
 function readResponse(c: Context, result: ReadResult, offset: number, partial: boolean, head: boolean): Response {
-  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  const single = isSingular(c.req.raw.headers);
+  const headers = new Headers({ 'content-type': single ? SINGULAR_JSON_CONTENT_TYPE : JSON_CONTENT_TYPE });
   headers.set('content-profile', c.get('schemaName'));
   // Every read carries `Content-Range`; it is only fully known with a count.
   const { status, contentRange } = rangeStatus(offset, result.rows.length, result.count, partial);
   headers.set('content-range', contentRange);
-  const single = isSingular(c.req.raw.headers);
 
-  if (single) {
-    const row = result.rows[0];
-    if (!row) return new Response(JSON.stringify(singularNoRows()), { status: 406, headers });
-    return head ? new Response(null, { status, headers }) : new Response(JSON.stringify(row), { status, headers });
-  }
-
-  if (head) return new Response(null, { status, headers });
-  return new Response(JSON.stringify(result.rows), { status, headers });
+  const response = single
+    ? result.rows[0]
+      ? jsonResponse(result.rows[0], { status, headers })
+      : jsonResponse(singularNoRows(), { status: 406, headers })
+    : jsonResponse(result.rows, { status, headers });
+  return head ? headResponse(response) : response;
 }
 
 function mutationResponse(
+  c: Context,
   result: { rows: Record<string, unknown>[]; count: number | null },
   prefer: {
     returnRepresentation: boolean;
@@ -734,7 +744,8 @@ function mutationResponse(
   singular = false,
   written?: WriteResponse,
 ): Response {
-  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  const head = c.req.method.toUpperCase() === 'HEAD';
+  const headers = new Headers({ 'content-type': singular ? SINGULAR_JSON_CONTENT_TYPE : JSON_CONTENT_TYPE });
   headers.set('content-profile', schemaName);
   // A `PUT` decides its own status, headers and body (`write-read.ts`).
   if (written) {
@@ -744,7 +755,8 @@ function mutationResponse(
     if (written.preferenceApplied) headers.set('preference-applied', written.preferenceApplied);
     if (!written.sendBody) return new Response(null, { status: written.status, headers });
     const payload = singular ? result.rows[0] : result.rows;
-    return new Response(JSON.stringify(payload ?? null), { status: written.status, headers });
+    const response = jsonResponse(payload ?? null, { status: written.status, headers });
+    return head ? headResponse(response) : response;
   }
   if (prefer.count) {
     // PostgREST renders an empty range as `*` (e.g. `*/*` or `*/0`); a
@@ -766,21 +778,16 @@ function mutationResponse(
   // PostgREST reads a singular `Accept` after the write too and answers with
   // the single written row (`PGRST116` when there is none, `PGRST116` when
   // several), even without `Prefer: return=representation`.
-  if (singular) {
-    if (result.rows.length === 0) {
-      return new Response(JSON.stringify(singularNoRows()), { status: 406, headers });
-    }
-    if (result.rows.length > 1) {
-      return new Response(JSON.stringify(singularMultiple(result.rows.length)), { status: 406, headers });
-    }
-    return new Response(JSON.stringify(result.rows[0]), { status, headers });
-  }
-
-  if (!prefer.returnRepresentation) {
-    return new Response(null, { status: 204, headers });
-  }
-
-  return new Response(JSON.stringify(result.rows), { status, headers });
+  const response = singular
+    ? result.rows.length === 0
+      ? jsonResponse(singularNoRows(), { status: 406, headers })
+      : result.rows.length > 1
+        ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
+        : jsonResponse(result.rows[0], { status, headers })
+    : prefer.returnRepresentation
+      ? jsonResponse(result.rows, { status, headers })
+      : new Response(null, { status: 204, headers });
+  return head ? headResponse(response) : response;
 }
 
 function singularNoRows(): Record<string, unknown> {
@@ -811,17 +818,25 @@ function errorResponse(c: Context, error: unknown, debug: boolean): Response {
     // `Allow` on a 405, `Content-Range` on a 416, `WWW-Authenticate` on a 401
     // (PostgREST `Error.hs`); the headers are post-processed so the protocol
     // layer (`Vary`, CORS) still merges into them.
-    const response = c.json(error.toJSON(), error.status as 400);
-    for (const [name, value] of Object.entries(error.headers ?? {})) response.headers.set(name, value);
-    return response;
+    const headers = new Headers({ 'content-type': JSON_CONTENT_TYPE, ...error.headers });
+    const response = jsonResponse(error.toJSON(), { status: error.status, headers });
+    return c.req.method.toUpperCase() === 'HEAD' ? headResponse(response) : response;
   }
   if (debug) console.error(error);
   // A driver failure that escaped a handler is translated like any other, so a
   // known SQLSTATE keeps its code and the statement is never echoed. Anything
   // else is PostgREST's opaque 500 (`Error.hs:490-500`).
   const translated = isDbError(error) ? translateDbError(error, dialectOf(c)) : null;
-  if (translated) return c.json(translated.toJSON(), translated.status as 400);
-  return c.json({ code: 'PGRST500', details: null, hint: null, message: 'Internal server error' }, 500);
+  if (translated) {
+    return jsonResponse(translated.toJSON(), {
+      status: translated.status,
+      headers: { 'content-type': JSON_CONTENT_TYPE, ...translated.headers },
+    });
+  }
+  return jsonResponse(
+    { code: 'PGRST500', details: null, hint: null, message: 'Internal server error' },
+    { status: 500, headers: { 'content-type': JSON_CONTENT_TYPE } },
+  );
 }
 
 /** True for an error that came from a driver/knex, not from anygrest itself. */

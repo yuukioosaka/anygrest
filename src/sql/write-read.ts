@@ -65,7 +65,7 @@ export interface WriteResponse {
   contentRange: string | null;
   /** `true` sends the rows as the body, `false` sends an empty one. */
   sendBody: boolean;
-  /** `true` with `sendBody`: the body is `application/json`. */
+  /** `true` with `sendBody`: the body is `application/json; charset=utf-8`. */
   sendContentType: boolean;
 }
 
