@@ -32,11 +32,16 @@
 --
 --   psql -f /fixtures/data.sql -f /fixtures/_heap_order.sql
 --
--- Scope: the sixteen tables snapshotted below, and nothing else. It is meant to
+-- Scope: the seventeen tables snapshotted below, and nothing else. It is meant to
 -- follow a full `_load.sql` (which is what `load-fixtures.ps1` does), not to
 -- normalise a partially loaded database: a table outside that list — such as
 -- `datarep_todos` — keeps whatever heap it already had, and on a dirty database
 -- that is whatever another run left in it.
+--
+-- Every table a `TRUNCATE ... CASCADE` reaches has to be in the list. `CASCADE`
+-- follows foreign keys *out* of the named tables, so `truncate files` also
+-- empties `touched_files` (`fk_upload`) — which is why `touched_files` is
+-- snapshotted and refilled even though its own heap order is not asserted.
 
 \set ON_ERROR_STOP on
 
@@ -55,6 +60,7 @@ CREATE TEMP TABLE heap_order_child_entities ON COMMIT DROP AS SELECT * FROM chil
 CREATE TEMP TABLE heap_order_grandchild_entities ON COMMIT DROP AS SELECT * FROM grandchild_entities;
 CREATE TEMP TABLE heap_order_project_invoices ON COMMIT DROP AS SELECT * FROM project_invoices;
 CREATE TEMP TABLE heap_order_files ON COMMIT DROP AS SELECT * FROM files;
+CREATE TEMP TABLE heap_order_touched_files ON COMMIT DROP AS SELECT * FROM touched_files;
 CREATE TEMP TABLE heap_order_items ON COMMIT DROP AS SELECT * FROM items;
 CREATE TEMP TABLE heap_order_items2 ON COMMIT DROP AS SELECT * FROM items2;
 CREATE TEMP TABLE heap_order_items3 ON COMMIT DROP AS SELECT * FROM items3;
@@ -77,6 +83,7 @@ INSERT INTO child_entities SELECT * FROM heap_order_child_entities ORDER BY id;
 INSERT INTO grandchild_entities SELECT * FROM heap_order_grandchild_entities ORDER BY id;
 INSERT INTO project_invoices SELECT * FROM heap_order_project_invoices ORDER BY id;
 INSERT INTO files SELECT * FROM heap_order_files ORDER BY project_id, filename;
+INSERT INTO touched_files SELECT * FROM heap_order_touched_files ORDER BY user_id, task_id, project_id, filename;
 INSERT INTO items SELECT * FROM heap_order_items ORDER BY id;
 INSERT INTO items2 SELECT * FROM heap_order_items2 ORDER BY id;
 INSERT INTO items3 SELECT * FROM heap_order_items3 ORDER BY id;

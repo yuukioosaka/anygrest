@@ -33,3 +33,32 @@ wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postg
 
 # The load leaves `projects` at heap `2, 3, 4, 5, 1`; see `fixtures/_heap_order.sql`.
 wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres -f /fixtures/_heap_order.sql
+
+# `_reset.sql` can abort part-way (`cache lookup failed for function`), and
+# `psql -f` still exits 0, so every step after `data.sql` would silently be
+# skipped and the run would measure a half-empty database. Assert the load
+# actually landed instead of trusting the exit code.
+$check = @'
+do $$
+declare missing text;
+begin
+  select string_agg(t, ', ') into missing
+  from (values ('test.touched_files'), ('test.files'), ('test.users_tasks'),
+               ('test.projects'), ('test.authors'), ('test.car_model_sales')
+       ) v(t)
+  where to_regclass(t) is null
+     or (select count(*) from pg_class c
+          join pg_namespace n on n.oid = c.relnamespace
+         where c.oid = to_regclass(t)::oid) = 0;
+  if missing is not null then
+    raise exception 'fixtures incomplete, missing: %', missing;
+  end if;
+  if (select count(*) from test.touched_files) = 0 then
+    raise exception 'data.sql did not insert into test.touched_files';
+  end if;
+end $$;
+'@
+$check | wsl -e docker exec -i -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres
+if ($LASTEXITCODE -ne 0) {
+  throw 'Fixture load verification failed; see the psql output above.'
+}
