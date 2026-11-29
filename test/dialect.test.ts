@@ -3,10 +3,14 @@ import { describe, it } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { applyFilters } from '../src/sql/filters.ts';
 import { parseFilters } from '../src/query/parser.ts';
+import type { Dialect } from '../src/db/knex.ts';
 
-function build(dialect: 'postgres' | 'mysql' | 'sqlite', query: string): string {
+// The `mssql` case asserts the grouping `applyFilters` builds, not the client's
+// own quoting/binding, so it compiles through the `?`-formatting client.
+function build(dialect: Dialect, query: string): string {
+  const client = dialect === 'postgres' ? 'pg' : dialect === 'mysql' ? 'mysql2' : dialect === 'mssql' ? 'mysql2' : 'sqlite3';
   const db: Knex = knex({
-    client: dialect === 'postgres' ? 'pg' : dialect === 'mysql' ? 'mysql2' : 'sqlite3',
+    client,
     useNullAsDefault: true,
   });
   const qb = db('posts').select('*');

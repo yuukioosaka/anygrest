@@ -54,7 +54,7 @@ const table = (name: string, columns: string[]): TableMeta => ({
 describe('RPC query parameters (K4)', () => {
   it('splits arguments from result controls like pRequestFilter does', () => {
     const search = new URLSearchParams('id=5&id=gt.2&select=id&order=id.asc&limit=3&offset=1');
-    const parsed = rpcQueryParameters(search, true);
+    const parsed = rpcQueryParameters(search, true, schema([]), 'f');
     assert.equal(parsed.keys.join(','), 'id');
     assert.equal(parsed.args.get('id'), '5');
     assert.ok(parsed.filters, 'the gt.2 value is a filter');
@@ -64,13 +64,13 @@ describe('RPC query parameters (K4)', () => {
   });
 
   it('keeps filter-looking values as arguments on POST', () => {
-    const parsed = rpcQueryParameters(new URLSearchParams('id=gt.2'), false);
+    const parsed = rpcQueryParameters(new URLSearchParams('id=gt.2'), false, schema([]), 'f');
     assert.equal(parsed.args.get('id'), 'gt.2');
     assert.equal(parsed.filters, null);
   });
 
   it('keeps the last value of a repeated argument', () => {
-    const parsed = rpcQueryParameters(new URLSearchParams('name=ignored&name=world'), true);
+    const parsed = rpcQueryParameters(new URLSearchParams('name=ignored&name=world'), true, schema([]), 'f');
     assert.equal(parsed.args.get('name'), 'world');
   });
 });
@@ -79,7 +79,7 @@ describe('RPC overload resolution (K3/K4)', () => {
   it('resolves named arguments to the overload whose parameters exist', () => {
     const one = fn({ name: 'add', arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'integer' }] });
     const other = fn({ name: 'add', arguments: [{ name: 'a', type: 'text' }, { name: 'b', type: 'text' }, { name: 'c', type: 'text' }] });
-    const resolved = resolveFunction(schema([one, other]), 'add', matchQueryString(new URLSearchParams('a=1&b=2&c=3')), 'GET');
+    const resolved = resolveFunction(schema([one, other]), 'add', matchQueryString(new URLSearchParams('a=1&b=2&c=3'), schema([one, other]), 'add'), 'GET');
     assert.equal(resolved.fn.name, 'add');
     assert.equal(resolved.fn.arguments.length, 3); // the (a, b, c) text overload
   });
@@ -88,7 +88,7 @@ describe('RPC overload resolution (K3/K4)', () => {
     const int = fn({ name: 'same', arguments: [{ name: 'arg', type: 'integer' }, { name: 'num', type: 'integer' }] });
     const xml = fn({ name: 'same', arguments: [{ name: 'arg', type: 'xml' }, { name: 'num', type: 'xml' }] });
     assert.throws(
-      () => resolveFunction(schema([int, xml]), 'same', matchQueryString(new URLSearchParams('arg=value&num=value')), 'GET'),
+      () => resolveFunction(schema([int, xml]), 'same', matchQueryString(new URLSearchParams('arg=value&num=value'), schema([int, xml]), 'same'), 'GET'),
       (error: unknown) =>
         error instanceof AnygrestError &&
         error.status === 300 &&
@@ -101,7 +101,7 @@ describe('RPC overload resolution (K3/K4)', () => {
   it('answers 404 PGRST202 with the PostgREST message and details', () => {
     const hello = fn({ name: 'sayhello', arguments: [{ name: 'name', type: 'text' }] });
     assert.throws(
-      () => resolveFunction(schema([hello]), 'sayhello', matchQueryString(new URLSearchParams('nam=Peter')), 'GET'),
+      () => resolveFunction(schema([hello]), 'sayhello', matchQueryString(new URLSearchParams('nam=Peter'), schema([hello]), 'sayhello'), 'GET'),
       (error: unknown) =>
         error instanceof AnygrestError &&
         error.status === 404 &&
@@ -115,7 +115,7 @@ describe('RPC overload resolution (K3/K4)', () => {
   it('suggests no function for an unknown name without a close match', () => {
     const hello = fn({ name: 'sayhello', arguments: [{ name: 'name', type: 'text' }] });
     assert.throws(
-      () => resolveFunction(schema([hello]), 'nope', matchQueryString(new URLSearchParams()), 'GET'),
+      () => resolveFunction(schema([hello]), 'nope', matchQueryString(new URLSearchParams(), schema([hello]), 'nope'), 'GET'),
       (error: unknown) =>
         error instanceof AnygrestError &&
         error.message === 'Could not find the function public.nope without parameters in the schema cache' &&

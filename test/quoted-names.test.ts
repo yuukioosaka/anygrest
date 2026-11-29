@@ -115,9 +115,9 @@ describe('a table name with reserved characters (weird requests)', () => {
     // keys such a cache by exact name, SQLite without regard to case.
     const foldedTable = anygrest.schema.table('server today');
     assert.ok(foldedTable);
-    const cache = new SchemaCache(database.knex, 'postgres', [
+    const cache = new SchemaCache(database.knex, 'postgres', new Map([
       ['Server Today', { ...foldedTable, name: 'Server Today' }],
-    ]);
+    ]));
     assert.equal(cache.table('Server Today')?.name, 'Server Today');
     assert.equal(cache.table('server today'), undefined);
     // An engine that matches names without regard to case finds the same table

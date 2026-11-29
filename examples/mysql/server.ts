@@ -25,7 +25,7 @@ const url =
 // The database is the schema on MySQL (`PGRST_DB_SCHEMAS` equivalent).
 const database = new URL(url).pathname.replace(/^\//, '') || 'app';
 
-const { knex, dialect } = connectDatabase({ client: 'mysql2', connection: url });
+const { knex, dialect } = connectDatabase({ client: 'mysql', connection: url });
 
 const anygrest: Anygrest = await createAnygrest(
   { knex, dialect },

@@ -22,6 +22,34 @@ const MOUNT = '/rest/v1';
 
 const ANON_KEY = 'anygrest-smoke-anon-key';
 
+// `createClient` always builds the Realtime client, which needs a global
+// WebSocket. That exists from Node 22 on; on Node 20 construction throws
+// before any PostgREST call is made. This suite never opens a channel, so a
+// never-connecting stand-in is enough to keep the client constructible.
+class InertWebSocket {
+  readonly CONNECTING = 0;
+  readonly OPEN = 1;
+  readonly CLOSING = 2;
+  readonly CLOSED = 3;
+  readonly readyState = 3;
+  readonly protocol = '';
+  readonly url: string;
+  onopen: (() => void) | null = null;
+  onmessage: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  constructor(address: string | URL) {
+    this.url = String(address);
+    throw new Error('Realtime is not part of this suite');
+  }
+
+  close(): void {}
+  send(): void {}
+  addEventListener(): void {}
+  removeEventListener(): void {}
+}
+
 type Tables = {
   users: {
     Row: { id: number; name: string; email: string; bio: string | null; created_at: string };
@@ -95,6 +123,7 @@ before(async () => {
 
   client = createClient<Schema>(`http://127.0.0.1:${boundPort}`, ANON_KEY, {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+    realtime: { transport: InertWebSocket },
   });
 });
 
@@ -370,6 +399,7 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     const schemaClient = createClient<Schema>(`http://127.0.0.1:${port()}`, ANON_KEY, {
       auth: { persistSession: false, autoRefreshToken: false },
       db: { schema: 'public' },
+      realtime: { transport: InertWebSocket },
     });
     const read = expectOk(await schemaClient.from('users').select('id').eq('id', 1).single());
     assert.deepEqual(read, { id: 1 });

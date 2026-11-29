@@ -269,7 +269,7 @@ if (!SERVER_URL) {
         body: JSON.stringify({ id: 3, big: '9007199254740993', created_at: '2026-01-02T03:04:05+00:00', img: '\\x0123ab' }),
       });
       assert.equal(created.status, 201);
-      const [row] = created.body as Array<Record<string, unknown>>;
+      const [row] = created.body as [Record<string, unknown>];
       assert.deepEqual(
         { id: row.id, big: row.big, created_at: row.created_at, img: row.img },
         { id: 3, big: '9007199254740993', created_at: '2026-01-02 03:04:05+00', img: '\\x0123ab' },
@@ -281,7 +281,7 @@ if (!SERVER_URL) {
         body: JSON.stringify({ amount: 12.5, local_at: '2025-05-06T07:08:09' }),
       });
       assert.equal(patched.status, 200);
-      const [updated] = patched.body as Array<Record<string, unknown>>;
+      const [updated] = patched.body as [Record<string, unknown>];
       assert.deepEqual({ amount: updated.amount, local_at: updated.local_at }, { amount: 12.5, local_at: '2025-05-06 07:08:09' });
 
       // A scalar result is unbounded: the value beyond `MAX_SAFE_INTEGER` keeps

@@ -133,7 +133,7 @@ describe('views (K9: read-only flag)', () => {
     const updatable = relationCapabilities({ name: 'v', kind: 'view', insertable: true, updatable: true, deletable: false });
     assert.deepEqual(updatable.capabilities, { insertable: true, updatable: true, deletable: false });
     // Any single writable verb is enough to not be "read-only".
-    assert.equal(updatable.capabilities.readOnly, undefined);
+    assert.equal((updatable.capabilities as { readOnly?: boolean }).readOnly, undefined);
     const readOnly = relationCapabilities({ name: 'v', kind: 'view', insertable: 0, updatable: 0, deletable: 'N' });
     assert.deepEqual(readOnly.capabilities, { insertable: false, updatable: false, deletable: false, readOnly: true });
   });
@@ -157,7 +157,7 @@ describe('views (K8b: no bogus embeds)', () => {
     // The view's `id`/`title` columns do not shadow the embed: the FK to
     // `users` is still resolved from `posts` itself.
     assert.equal((body as Array<Record<string, unknown>>)[0]?.title, 'Intro to PostgREST');
-    assert.equal(((body as Array<{ users: { name: string } }>)[0]?.users).name, 'Ada Lovelace');
+    assert.equal((body as Array<{ users: { name: string } }>)[0]?.users.name, 'Ada Lovelace');
   });
 
   it('does not resolve an embed of the view by name (K8b)', async () => {

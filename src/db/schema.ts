@@ -165,6 +165,15 @@ export interface FunctionMeta {
  */
 const CASE_INSENSITIVE_RELATIONS: ReadonlySet<Dialect> = new Set<Dialect>(['oracle', 'mssql', 'mysql', 'mariadb', 'sqlite']);
 
+/**
+ * Whether the engine compares identifiers without regard to case. A column is
+ * looked up the same way a relation is: Oracle reports an unquoted name in
+ * upper case, so a request that spells `id` must still find `ID`.
+ */
+export function isCaseInsensitive(dialect: string): boolean {
+  return CASE_INSENSITIVE_RELATIONS.has(dialect as Dialect);
+}
+
 export class SchemaCache {
   /** The schema this instance serves (`db-schemas`), e.g. `public`. */
   readonly schema: string;
@@ -204,7 +213,7 @@ export class SchemaCache {
    * and SQLite's `LIKE` — keep the lower-case key they always had.
    */
   key(name: string): string {
-    return CASE_INSENSITIVE_RELATIONS.has(this.dialect) ? name.toLowerCase() : name;
+    return isCaseInsensitive(this.dialect) ? name.toLowerCase() : name;
   }
 
   /** The relation the request names (see `key()`). */
@@ -1137,7 +1146,9 @@ const PG_COLUMNS_SQL = `
   ) uq ON uq.indrelid = c.oid AND uq.attname = a.attname
   WHERE n.nspname = ${PG_SCOPE}
     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    AND NOT c.relispartition
+    -- CockroachDB reports relispartition as NULL, and NOT NULL is never
+    -- true, so it would hide every relation there.
+    AND NOT COALESCE(c.relispartition, false)
   ORDER BY c.relname, a.attnum
 `;
 
@@ -1160,7 +1171,9 @@ const PG_RELATIONS_SQL = `
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = ${PG_SCOPE}
     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    AND NOT c.relispartition
+    -- NOT NULL is never true, so CockroachDB's NULL relispartition would
+    -- hide every relation here too.
+    AND NOT COALESCE(c.relispartition, false)
   ORDER BY c.relname
 `;
 

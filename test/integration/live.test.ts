@@ -214,6 +214,9 @@ if (url('ANYGREST_IT_MSSQL')) {
       };
     },
     claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
+    // A token that cannot be verified falls back to this role (the legacy
+    // `jwt.required: false` behaviour the suite signs with).
+    anonymousRole: 'web_user',
     roleSwitch: true,
     writes: true,
     read: mssqlReaders(),
@@ -237,6 +240,9 @@ if (url('ANYGREST_IT_ORACLE')) {
       };
     },
     claims: { sub: 'user-1', email: 'ada@example.com', role: 'anon' },
+    // A token that cannot be verified falls back to this role (the legacy
+    // `jwt.required: false` behaviour the suite signs with).
+    anonymousRole: 'anon',
     // The login (`web_user`) does not own the exposed schema, so introspection
     // and queries resolve against `app` explicitly (the PostgREST `search_path`
     // model; Oracle has no `search_path`, so it uses `CURRENT_SCHEMA`).
@@ -325,7 +331,8 @@ for (const target of targets) {
     // Every request carries the default token; the role it asks for is the
     // database role, resolved like `buildRequestContext` does (claim mapping
     // included).
-    const headers: Record<string, string> = { authorization: authorization(claims) };
+    const token = authorization(claims);
+    const headers: Record<string, string> = { authorization: token };
 
     async function request(path: string, init: RequestInit = {}) {
       const response = await app.request(`http://localhost${path}`, {
@@ -343,12 +350,16 @@ for (const target of targets) {
     }
 
     describe('introspection', () => {
+      // Oracle and SQL Server report an unquoted identifier in upper case, and
+      // that spelling is the REST name there, so these compare folded.
+      const fold = (names: string[]): string[] => names.map((name) => name.toLowerCase());
+
       it('finds tables, keys and relations', () => {
         const posts = anygrest.schema.table('posts');
         assert.ok(posts, 'posts discovered');
-        assert.deepEqual(posts.primaryKey, ['id']);
+        assert.deepEqual(fold(posts.primaryKey), ['id']);
         assert.deepEqual(
-          posts.reverse.map((rel) => [rel.sourceTable, rel.sourceColumn]),
+          posts.reverse.map((rel) => [rel.sourceTable, rel.sourceColumn.toLowerCase()]),
           [['comments', 'post_id']],
         );
         assert.deepEqual(
@@ -356,7 +367,7 @@ for (const target of targets) {
           ['posts'],
         );
         assert.deepEqual(
-          posts.columns.map((column) => column.name),
+          fold(posts.columns.map((column) => column.name)),
           ['id', 'owner', 'title', 'body', 'published'],
         );
       });
@@ -610,7 +621,7 @@ for (const target of targets) {
 
         const merged = await request('/posts', {
           method: 'POST',
-          headers: { ...json, authorization: headers.authorization, prefer: 'resolution=merge-duplicates,return=representation' },
+          headers: { ...json, authorization: token, prefer: 'resolution=merge-duplicates,return=representation' },
           body: JSON.stringify({ id: row!.id, owner, title: 'Upsert v2' }),
         });
         assert.equal(merged.status, 200);
@@ -645,7 +656,7 @@ for (const target of targets) {
         role: expectedRole,
         method: 'GET',
         path: '/posts?select=id',
-        headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: headers.authorization },
+        headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: token },
         cookies: { sessionId: 'abc' },
         ...(target.dialect === 'postgres' || target.dialect === 'cockroachdb' ? { timezone: 'Europe/Berlin' } : {}),
       };
@@ -670,7 +681,7 @@ for (const target of targets) {
           'user-agent': 'it/1',
           cookie: 'sessionId=abc',
           host: 'localhost',
-          authorization: headers.authorization,
+          authorization: token,
         });
         assert.deepEqual(parseOrNull(values.cookies), { sessionId: 'abc' });
         if ('jsonSub' in values) assert.equal(values.jsonSub, 'user-1');

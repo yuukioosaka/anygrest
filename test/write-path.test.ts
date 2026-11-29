@@ -47,7 +47,7 @@ async function write(
     query.filters = { kind: 'condition', column: 'id', operator: 'eq', value: id, raw: id };
   }
   const ctx = { database: database as never, schema: api.schema };
-  const rows = [options.body ?? {}];
+  const rows = [(options.body ?? {}) as Record<string, unknown>];
   const outcome = method === 'PUT'
     ? await replaceRows(ctx, table, rows, query, prefer)
     : await insertRows(ctx, table, rows, query, prefer);

@@ -202,8 +202,8 @@ describe('computed columns', () => {
 
   it('calls the function on the row, or on the aliased row in an embed', () => {
     const db = knex({ client: 'postgres', useNullAsDefault: true });
-    assert.equal(computedExpression(db, undefined, posts, posts.computedColumns![2]), '"anti_id"(posts)');
-    assert.equal(computedExpression(db, 'posts_1', posts, posts.computedColumns![2]), '"anti_id"("posts_1"."posts")');
+    assert.equal(computedExpression(db, undefined, posts, posts.computedColumns![2]!), '"anti_id"(posts)');
+    assert.equal(computedExpression(db, 'posts_1', posts, posts.computedColumns![2]!), '"anti_id"("posts_1"."posts")');
     void db.destroy();
   });
 
@@ -226,7 +226,7 @@ describe('computed columns', () => {
         knex: db,
         table: posts,
         columnType: columnType(posts),
-        computedColumn: (name) => findComputedColumn(posts, name),
+        computedColumn: (name) => { const computed = findComputedColumn(posts, name); return computed ? { ...computed, table: posts.name } : undefined; },
       });
       const sql = qb.toSQL().toNative().sql;
       assert.match(sql, /(?:posts|"posts")\)/, query);
@@ -254,7 +254,7 @@ describe('computed columns', () => {
       knex: db,
       columnType: columnType(posts),
       table: posts,
-      computedColumn: (name) => findComputedColumn(posts, name),
+      computedColumn: (name) => { const computed = findComputedColumn(posts, name); return computed ? { ...computed, table: posts.name } : undefined; },
     });
     assert.match(qb.toSQL().toNative().sql, /"is_first"\(posts\)/i);
     void db.destroy();

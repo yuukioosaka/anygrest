@@ -163,6 +163,12 @@ export async function insertRows(
       const result = await insertStatements(database, table, prepared);
       insertedKeys = extractKeys(result, primaryKeys(table));
       writtenCount = insertedKeys.length;
+      // Engines without `RETURNING` (MySQL/MariaDB, SQL Server, Oracle) report
+      // the key as a scalar per row; the representation is read back by it.
+      const keys = primaryKeys(table);
+      if (keys.length === 1) {
+        insertedTuples = insertedKeys.map((key) => [key]);
+      }
     }
   } catch (error) {
     throw translateDbError(error, database.dialect);
@@ -1442,7 +1448,12 @@ async function readReturnedRows(
 function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Record<string, unknown> {
   const output: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
-    const column = table.columns.find((candidate) => candidate.name === key);
+    // The payload names a column as the client writes it, which on an engine
+    // that folds identifiers (`isCaseInsensitive`) may differ in case from the
+    // catalog's spelling: Oracle reports `OWNER` for a request's `owner`.
+    const column =
+      table.columns.find((candidate) => candidate.name === key) ??
+      table.columns.find((candidate) => candidate.name.toLowerCase() === key.toLowerCase());
     if (!column) {
       throw new AnygrestError(
         400,
@@ -1452,10 +1463,10 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
     }
     if (column.isGenerated && value === undefined) continue;
     if (/date|time/i.test(column.dataType) && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
-      output[key] = new Date(value);
+      output[column.name] = new Date(value);
       continue;
     }
-    output[key] = value;
+    output[column.name] = value;
   }
   return output;
 }

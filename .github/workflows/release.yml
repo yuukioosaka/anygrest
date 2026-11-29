@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  id-token: write # npm provenance
+
+jobs:
+  publish:
+    name: publish to npm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          registry-url: https://registry.npmjs.org
+
+      - run: npm ci
+
+      - name: Check the tag matches package.json
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$tag" != "$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match package version $version" >&2
+            exit 1
+          fi
+
+      - run: npm run build
+      - run: npm run typecheck
+
+      # Publishes an artifact that only differs by `dist/`, so the unit suite is
+      # worth re-running before it goes out. The integration and PostgREST spec
+      # suites are deliberately not part of this gate.
+      - name: Link the package into the examples
+        run: |
+          mkdir -p examples/express/node_modules examples/nextjs/node_modules
+          ln -sfn "$PWD" examples/express/node_modules/anygrest
+          ln -sfn "$PWD" examples/nextjs/node_modules/anygrest
+
+      - run: npm test
+
+      # `--provenance` records the commit and workflow that produced the
+      # tarball, which needs `id-token: write` and a public repository.
+      - name: Publish
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
