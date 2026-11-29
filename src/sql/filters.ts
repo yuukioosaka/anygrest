@@ -329,15 +329,19 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         compare('<=');
         return;
       case 'like':
-        qb.whereRaw(`${cast} LIKE ${comparison}(?)`, [value as string]);
-        return;
       case 'ilike':
-        if (nativeIlike(options.dialect)) {
-          qb.whereRaw(`${cast} ILIKE ${comparison}(?)`, [value as string]);
-        } else {
-          qb.whereRaw(`LOWER(${cast}) LIKE LOWER(${comparison}(?))`, [value as string]);
-        }
-        return;
+      case 'like(anyof)':
+      case 'like(allof)':
+      case 'ilike(anyof)':
+      case 'ilike(allof)':
+        // Data representations do not cover a pattern operator, and upstream
+        // says so by leaving the operand untransformed: the engine then sees
+        // the domain on the left and an `unknown` literal on the right, and
+        // refuses the operator (`operator does not exist: public.color ~~*
+        // unknown`, QuerySpec.hs:1900-1913). The plain `LIKE`/`ILIKE` below
+        // emits exactly that; applying the parser here would name the domain
+        // on both sides instead.
+        break;
       case 'in': {
         const list = Array.isArray(value) ? [...value] : [value];
         const nonNull = list.filter((item) => item !== null) as string[];
