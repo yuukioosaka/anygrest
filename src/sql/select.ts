@@ -1,15 +1,27 @@
 import type { Knex as KnexInstance } from 'knex';
-import type { ColumnMeta, TableMeta } from '../db/schema.js';
+import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type { ColumnNode, JsonPath, SelectNode } from '../query/ast.js';
 
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+/**
+ * A column name as it can reach the engine.
+ *
+ * PostgREST quotes every identifier (`Catalog/Identifiers.hs:58-59`
+ * `escapeIdent`: wrap in `"` and double a `"`), so a name is free to hold any
+ * character a PostgreSQL identifier can — a column literally called
+ * `:arr->ow::cast` or `  col  w  space  ` is addressed as `"  col  w  space  "`
+ * (`ApiRequest/QueryParams.hs:385` `pFieldName`). The value never reaches the
+ * SQL text on its own: every use site quotes it (Knex `??`, `wrap`), so the only
+ * thing this refuses is a name that could not be a column at all — control
+ * characters and an embedded NUL (`trimNullChars`).
+ */
+const IDENTIFIER = /^[^\u0000-\u001f]+$/;
 
 export function assertIdentifier(name: string): string {
   if (!IDENTIFIER.test(name)) {
     throw AnygrestError.badRequest(
       `invalid identifier '${name}'`,
-      'Identifiers must match [A-Za-z_$][A-Za-z0-9_$]*',
+      'Identifiers must not be empty nor hold control characters',
     );
   }
   return name;
@@ -189,6 +201,78 @@ function projectedAlias(item: string | KnexInstance.Raw): string | null {
 }
 
 /**
+ * The data representation formatter of a column in `schema`, or `null` when its
+ * type has none (`db/schema.ts` `outputFormatter`). Only a domain can have one:
+ * it is the `<domain> -> json` cast function PostgREST reads from `pg_cast`
+ * (`Catalog/Query.hs` `dataRepresentations`, `Plan.hs` `withOutputFormat`).
+ */
+export function columnFormatter(
+  schema: { outputFormatter(column: Pick<ColumnMeta, 'baseDataType'>): string | null },
+): (column: ColumnMeta) => string | null {
+  return (column) => schema.outputFormatter(column);
+}
+
+/**
+ * A projected column, under `name`.
+ *
+ * Without a data representation it is the bare (optionally qualified) column,
+ * so the driver still reads the native value. With one — a domain column — the
+ * value is the formatter's result: `fmt(col)`, and it must be aliased, because
+ * the expression has no name of its own (`pgFmtCoerceNamed`,
+ * `Query/SqlFragment.hs:298-301`).
+ */
+function projected(
+  knex: KnexInstance,
+  column: ColumnMeta,
+  prefix: string | undefined,
+  name: string,
+  formatter?: (column: ColumnMeta) => string | null,
+): string | KnexInstance.Raw {
+  const source = prefix ? `${prefix}.${column.name}` : column.name;
+  const formatterFunction = formatter?.(column) ?? null;
+  if (formatterFunction) return knex.raw(`${formatterFunction}(??) as ??`, [knex.raw(source), name]);
+  // The column is always one identifier: it is quoted here rather than left as
+  // a bare string, because Knex reads a bare `a.b` as the qualified name `b`
+  // of `a`, and a column really called `a.dotted.column` must stay one name.
+  // It is returned as raw SQL, since a string would be quoted a second time.
+  const quoted = wrapIdentifier(knex, source);
+  return name === column.name ? knex.raw(quoted) : knex.raw(`${quoted} as ??`, [name]);
+}
+
+/** Quotes one identifier, without Knex's dot-splitting (`??` reads `a.b` as two parts). */
+function wrapIdentifier(knex: KnexInstance, name: string): string {
+  // The same call `sql/filters.ts` `wrap` makes: Knex's `wrapIdentifier` runs
+  // its own callback, which quotes one name without splitting it.
+  const client = knex.client as unknown as {
+    wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
+    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+  };
+  const orig = (value: string): string => {
+    const compiler = client.queryCompiler?.({} as never);
+    if (compiler && typeof compiler.wrapString === 'function') return compiler.wrapString(value);
+    return `"${value.replace(/"/g, '""')}"`;
+  };
+  return client.wrapIdentifier(name, orig);
+}
+
+/**
+ * The data representation text parser of a column of `table` in `schema`
+ * (`db/schema.ts` `textParser`), or `null` when the column's type has none.
+ */
+export function columnTextParser(
+  schema: Pick<SchemaCache, 'textParser'>,
+  table: TableMeta,
+): (column: string) => string | null {
+  const byName = new Map(
+    table.columns.map((column) => [column.name.toLowerCase(), column] as const),
+  );
+  return (column) => {
+    const meta = byName.get(column.toLowerCase());
+    return meta ? schema.textParser(meta) : null;
+  };
+}
+
+/**
  * Builds the SQL select list for one table.
  *
  * `requiredColumns` (join keys used for stitching embeds) are always included,
@@ -202,6 +286,11 @@ export function buildSelectList(
   requiredColumns: string[] = [],
   /** Aggregates are compiled separately by the dialect (see `read.ts`). */
   ignoreAggregates = false,
+  /**
+   * The data representation formatter of a column (`<domain> -> json`), applied
+   * to the projected value like `Query/SqlFragment.hs` `pgFmtTableCoerce`.
+   */
+  formatter?: (column: ColumnMeta) => string | null,
 ): Array<string | KnexInstance.Raw> {
   const list: Array<string | KnexInstance.Raw> = [];
   const seen = new Set<string>();
@@ -212,8 +301,8 @@ export function buildSelectList(
   if (wantsAllColumns) {
     // Expanded explicitly (instead of `*`) so required join keys can be added.
     for (const column of table.columns) {
-        seen.add(JSON.stringify(['*', column.name]));
-      list.push(prefix ? `${prefix}.${column.name}` : column.name);
+      seen.add(JSON.stringify(['*', column.name]));
+      list.push(projected(knex, column, prefix, column.name, formatter));
     }
   } else {
     for (const node of select) {
@@ -251,8 +340,19 @@ export function buildSelectList(
       }
       if (node.cast) {
         // A cast expression would be named after the SQL text, so it is always
-        // given the column's own name (what PostgREST returns).
-        const expression = castExpression(knex, knex.client.wrapIdentifier(source, {}), node.cast);
+        // given the column's own name (what PostgREST returns). A domain
+        // column's formatter is applied first, `CAST(fmt(col) AS type)`:
+        // PostgREST casts the *formatted* value (`Query/SqlFragment.hs`
+        // `pgFmtApplyCast` over `pgFmtTableCoerce`), so `label_color::text` is
+        // the formatter's JSON text, `"\"#000000\""`, not the domain's `0`.
+        const formatterFunction = formatter?.(column) ?? null;
+        const expression = castExpression(
+          knex,
+          formatterFunction
+            ? `${formatterFunction}(${knex.client.wrapIdentifier(source, {}) as string})`
+            : (knex.client.wrapIdentifier(source, {}) as string),
+          node.cast,
+        );
         // Some drivers (SQL Server) keep the last duplicate of a repeated
         // column name as an array; a name already projected keeps its first
         // value and this one gets a private name.
@@ -267,15 +367,15 @@ export function buildSelectList(
       if (aliased) {
         // A second alias (`a:id,b:id`) keeps its own name: the alias is a
         // distinct requested column, unlike a plain key repeated internally.
-        list.push(knex.raw('?? as ??', [source, aliased.alias]));
+        list.push(projected(knex, column, prefix, aliased.alias, formatter));
       } else if (outputNameTaken(table, select, node, list)) {
         // The name is also written as a JSON tail (`note` vs `data->>note`) or
         // was projected earlier (`email:id,id`): keep this copy under a private
         // alias and place it back in request order, so neither value is hidden.
         const privateKey = renamedProjection(node.alias || column.name, list);
-        list.push(knex.raw('?? as ??', [source, privateKey]));
+        list.push(projected(knex, column, prefix, privateKey, formatter));
       } else {
-        list.push(prefix ? `${prefix}.${column.name}` : column.name);
+        list.push(projected(knex, column, prefix, column.name, formatter));
       }
     }
   }

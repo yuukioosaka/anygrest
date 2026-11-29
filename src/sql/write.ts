@@ -146,7 +146,7 @@ export async function insertRows(
       // The keys the rows were written with (or the whole row, on a PK-less
       // table) come back from `RETURNING`, which the count uses too.
       const keys = returningColumns(table);
-      const returned = await returningBatch(database, table, written, keys);
+      const returned = await returningBatch(database, table, written, keys, ctx.schema);
       // A composite key needs every column, not only the first.
       insertedTuples = tuplesOf(returned.rows, keys).filter((tuple) => tuple.some((value) => value !== undefined));
       insertedKeys = primaryKeys(table).length > 1 ? [] : extractKeys(returned.rows, keys);
@@ -1025,6 +1025,7 @@ async function returningInsert(
   table: TableMeta,
   rows: Record<string, unknown>[],
   columns: string[],
+  schema: SchemaCache,
 ): Promise<Record<string, unknown>[]> {
   const name = wrap(database, table.name);
   const returning = columns.map((column) => wrap(database, column)).join(', ');
@@ -1052,8 +1053,26 @@ async function returningInsert(
     return unwrapReturning(raw);
   }
 
-  const rowSql = `(${entry.map(() => '?').join(', ')})`;
-  const values = rows.flatMap((row) => entry.map(([key]) => row[key] ?? null));
+  // A domain column whose type has a `json -> <domain>` representation is
+  // written through it (`pgFmtCoerceNamed`, `Query/SqlFragment.hs:299-301`):
+  // `fmt(<json>)`, so a body value is accepted in the JSON form the response
+  // shows (`"#001100"`, an epoch integer) instead of only in the domain's own
+  // input syntax. PostgREST hands the parser the whole row as one JSON
+  // document; a single value is the same thing JSON-encoded, so the bound
+  // parameter is the value's JSON text. Every other column binds unchanged.
+  const placeholders = entry.map(([key]) => {
+    const column = table.columns.find((candidate) => candidate.name === key);
+    const parser = column ? schema.jsonParser(column) : null;
+    return parser ? `${parser}(CAST(? AS json))` : '?';
+  });
+  const isParser = entry.map(([key]) => {
+    const column = table.columns.find((candidate) => candidate.name === key);
+    return column !== undefined && schema.jsonParser(column) !== null;
+  });
+  const rowSql = `(${placeholders.join(', ')})`;
+  const values = rows.flatMap((row) =>
+    entry.map(([key], index) => (isParser[index] ? JSON.stringify(row[key] ?? null) : (row[key] ?? null))),
+  );
   const raw = await rawQuery(
     database,
     `insert into ${name} (${entry.map(([key]) => wrap(database, key)).join(', ')}) values ${rows.map(() => rowSql).join(', ')} returning ${returning}`,
@@ -1073,14 +1092,15 @@ async function returningBatch(
   table: TableMeta,
   rows: Record<string, unknown>[],
   columns: string[],
+  schema: SchemaCache,
 ): Promise<{ rows: Record<string, unknown>[]; written: number }> {
   const written = rows.filter((row) => Object.keys(row).length > 0).length;
   if (database.dialect === 'oracle') {
     const returned: Record<string, unknown>[] = [];
-    for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns)));
+    for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns, schema)));
     return { rows: returned, written };
   }
-  return { rows: await returningInsert(database, table, rows, columns), written };
+  return { rows: await returningInsert(database, table, rows, columns, schema), written };
 }
 
 /** `UPDATE ... RETURNING` for the engines that support it. */

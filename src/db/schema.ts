@@ -16,7 +16,16 @@ import {
 
 export interface ColumnMeta {
   name: string;
+  /** The column's type: the domain's base type for a domain column (see `baseDataType`). */
   dataType: string;
+  /**
+   * PostgreSQL only: the underlying type of a domain column (`color` → `integer`),
+   * with the domain's typmod. PostgREST calls this `nominal_data_type` and uses it
+   * where the domain itself is the point: `CAST(col AS <nominal>)` leaves a domain
+   * as it is (`CAST(x AS public.color)` applies no cast), so a filter or an
+   * implicit `to_json` input cast would bypass the domain's own text/json casts.
+   */
+  baseDataType?: string;
   nullable: boolean;
   defaultValue: unknown;
   /** Generated / auto-increment columns must not be written on insert. */
@@ -99,12 +108,63 @@ export class SchemaCache {
     readonly tables: Map<string, TableMeta>,
     readonly functions: Map<string, FunctionMeta[]> = new Map(),
     schema = DEFAULT_SCHEMA,
+    /** PostgreSQL: the text parsers and JSON formatters of the domains in `columns`. */
+    readonly representations: Map<string, DataRepresentation> = new Map(),
   ) {
     this.schema = schema;
   }
 
   table(name: string): TableMeta | undefined {
     return this.tables.get(name);
+  }
+
+  /**
+   * The function that turns a column into its JSON form, or `null` when the
+   * column's type has no `<type> -> json` representation.
+   *
+   * A plain type has none: `to_json(text)` is the engine's own conversion, not
+   * a user formatter. A domain has one when it declares the cast — which is how
+   * `label_color` is rendered `"#000100"` rather than `256`
+   * (`Plan.hs` `withOutputFormat`, `SqlFragment.hs` `pgFmtTableCoerce`).
+   */
+  outputFormatter(column: Pick<ColumnMeta, 'baseDataType'>): string | null {
+    return this.representation(column, 'json')?.castFunction ?? null;
+  }
+
+  /**
+   * The function that parses a text literal for the column, or `null` when the
+   * column's type has no `text -> <type>` representation (the engine's input
+   * function is then used, as for every plain type).
+   *
+   * `Plan.hs` `withTextParse`: a filter value on a domain column is parsed by
+   * the domain's own function, so `select=id&label_color=eq.000100` and
+   * `label_color=in.(000100,01E240)` work on the domain's text form.
+   */
+  textParser(column: Pick<ColumnMeta, 'baseDataType'>): string | null {
+    return this.representation(column, 'text', true)?.castFunction ?? null;
+  }
+
+  /**
+   * The function that parses a JSON body value for the column, or `null` when
+   * the column's type has no `json -> <type>` representation.
+   *
+   * `Plan.hs` `withJsonParse`: a written value reaches the engine as JSON and
+   * is then parsed into the domain by its own function, so it accepts the form
+   * the response shows.
+   */
+  jsonParser(column: Pick<ColumnMeta, 'baseDataType'>): string | null {
+    return this.representation(column, 'json', true)?.castFunction ?? null;
+  }
+
+  private representation(
+    column: Pick<ColumnMeta, 'baseDataType'>,
+    targetType: 'json' | 'text',
+    reverse = false,
+  ): DataRepresentation | null {
+    const type = column.baseDataType?.toLowerCase();
+    if (!type || this.representations.size === 0) return null;
+    // `"color json"` is `color -> json`; reversed asks for `json -> color`.
+    return this.representations.get(`${reverse ? targetType : type} ${reverse ? type : targetType}`) ?? null;
   }
 
   /** Candidate functions for `/rpc/:name` (overloads share a name). */
@@ -325,7 +385,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     }
   }
 
-  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options));
+  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options), raw.representations);
 }
 
 /**
@@ -427,12 +487,25 @@ interface RawRelation {
   capabilities: TableCapabilities;
 }
 
+/**
+ * One entry of the data representation map (`Catalog/Representations.hs`
+ * `DataRepresentation`): an `IMPLICIT` cast function from `sourceType` to
+ * `targetType`. Both are `format_type` names (`color`, `json`, `"text/csv"`).
+ */
+export interface DataRepresentation {
+  sourceType: string;
+  targetType: string;
+  /** The function, schema-qualified (`public.isodate_to_json`). */
+  castFunction: string;
+}
 interface RawSchema {
   columns: Map<string, ColumnMeta[]>;
   primaryKeys: Map<string, string[]>;
   foreignKeys: ForeignKeyRow[];
   /** Keyed by lower-case name; absent entries are plain tables. */
   relations: Map<string, RawRelation>;
+  /** The data representations of the schema, keyed by lower-case `<source> <target>`. */
+  representations?: Map<string, DataRepresentation>;
 }
 
 async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
@@ -459,6 +532,8 @@ interface ColumnInfoRow {
   table: string;
   name: string;
   dataType: string;
+  /** PostgreSQL: `format_type` of the type itself (a domain by name); other engines never set it. */
+  nominalDataType?: string;
   nullable: boolean;
   defaultValue: unknown;
   isGenerated: boolean;
@@ -487,8 +562,17 @@ function makeColumn(row: ColumnInfoRow): ColumnMeta {
 const PG_COLUMNS_SQL = `
   SELECT c.relname AS "table",
          a.attname AS "name",
-         format_type(a.atttypid, a.atttypmod) AS "dataType",
-         NOT a.attnotnull AS "nullable",
+         format_type(a.atttypid, a.atttypmod) AS "nominalDataType",
+         CASE
+           WHEN t.typtype = 'd' AND b.typnamespace = 'pg_catalog'::regnamespace
+             THEN format_type(b.oid, a.atttypmod)
+           WHEN t.typtype = 'd'
+             THEN format_type(a.atttypid, a.atttypmod)
+           WHEN t.typnamespace = 'pg_catalog'::regnamespace
+             THEN format_type(a.atttypid, NULL::integer)
+           ELSE format_type(a.atttypid, a.atttypmod)
+         END AS "dataType",
+         NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS "nullable",
          pg_get_expr(d.adbin, d.adrelid) AS "defaultValue",
          (a.attidentity <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval%') AS "isGenerated",
          COALESCE(pk.is_primary, false) AS "isPrimaryKey",
@@ -496,6 +580,8 @@ const PG_COLUMNS_SQL = `
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  JOIN pg_type t ON t.oid = a.atttypid
+  LEFT JOIN pg_type b ON b.oid = NULLIF(t.typbasetype, 0)
   LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
   LEFT JOIN (
     SELECT i.indrelid, a2.attname, true AS is_primary
@@ -511,6 +597,7 @@ const PG_COLUMNS_SQL = `
   ) uq ON uq.indrelid = c.oid AND uq.attname = a.attname
   WHERE n.nspname = ${PG_SCOPE}
     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND NOT c.relispartition
   ORDER BY c.relname, a.attnum
 `;
 
@@ -565,6 +652,35 @@ const PG_FK_SQL = `
   WHERE con.contype = 'f' AND n.nspname = ${PG_SCOPE}
 `;
 
+/*
+ * The data representations: an `IMPLICIT` cast function between a domain and
+ * `json` or `text` (`Catalog/Query.hs` `dataRepresentations`). PostgREST reads
+ * them as `castsourcetype -> casttargettype -> castfunc` and consults them for
+ * three things: rendering a selected column (`<domain> -> json`), parsing a
+ * filter value (`text -> <domain>`) and accepting a JSON body value
+ * (`json -> <domain>`, see `Plan.hs` `withOutputFormat` / `withTextParse` /
+ * `withJsonParse`). A plain type's `text` cast is its input function and is
+ * never listed here.
+ *
+ * Only an `IMPLICIT` cast is a representation (`c.castcontext = 'i'`), and the
+ * function must be executable by the login: a domain whose parser the role
+ * cannot call is not usable as a filter.
+ */
+const PG_DATA_REPRESENTATIONS_SQL = `
+  SELECT c.castsource::regtype::text AS "sourceType",
+         c.casttarget::regtype::text AS "targetType",
+         c.castfunc::regproc::text AS "castFunction"
+  FROM pg_catalog.pg_cast c
+  JOIN pg_catalog.pg_type src_t ON c.castsource = src_t.oid
+  JOIN pg_catalog.pg_type dst_t ON c.casttarget = dst_t.oid
+  WHERE c.castcontext = 'i'
+    AND c.castmethod = 'f'
+    AND has_function_privilege(c.castfunc, 'execute')
+    AND (
+      (src_t.typtype = 'd' AND c.casttarget IN ('json'::regtype, 'text'::regtype))
+      OR (dst_t.typtype = 'd' AND c.castsource IN ('json'::regtype, 'text'::regtype))
+    )
+`;
 async function readPostgresSchema(
   db: Knex,
   options: { cockroach?: boolean; schema?: string } = {},
@@ -592,10 +708,22 @@ async function readPostgresSchema(
       relations.set(String(row.table).toLowerCase(), capabilities);
     }
   }
-  return buildRawSchema(
+  // The representations are keyed by the column's declared (nominal) type, one
+  // row per (source, target) pair: a domain with both a `text` parser and a
+  // `json` formatter contributes two.
+  const representations = new Map<string, DataRepresentation>();
+  for (const row of await queryRows<Record<string, unknown>>(db, PG_DATA_REPRESENTATIONS_SQL)) {
+    const representation = {
+      sourceType: String(row.sourceType),
+      targetType: String(row.targetType),
+      castFunction: String(row.castFunction),
+    };
+    representations.set(`${representation.sourceType} ${representation.targetType}`.toLowerCase(), representation);
+  }  return buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
     relations,
+    representations,
   );
 }
 
@@ -658,6 +786,21 @@ async function readMysqlSchema(db: Knex): Promise<RawSchema> {
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mysql', '');
   return buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations);
+}
+
+/**
+ * Quotes a name read from the catalogue — a domain or a routine — as a
+ * schema-qualified identifier, every part verbatim (`Catalog/Identifiers.hs`
+ * `escapeIdent`: wrap in `"` and double a `"`). The domain columns come
+ * schema-qualified (`"public"."color"`), so a domain the search path cannot
+ * see (the login's path has no `public`) still resolves.
+ */
+function quoteDomainName(name: string): string {
+  if (name.startsWith('"')) return name;
+  return name
+    .split('.')
+    .map((part) => `"${part.replace(/"/g, '""')}"`)
+    .join('.');
 }
 
 /** Reads the view catalogue of an engine (none for PostgreSQL family / SQLite). */
@@ -906,6 +1049,7 @@ function buildRawSchema(
   columnRows: ColumnInfoRow[],
   foreignKeys: ForeignKeyRow[],
   relations: Map<string, RawRelation> = new Map(),
+  representations?: Map<string, DataRepresentation>,
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -914,7 +1058,9 @@ function buildRawSchema(
     // Oracle reports unquoted identifiers upper-case; keys are the lower-case REST names.
     const table = row.table.toLowerCase();
     const list = columns.get(table) ?? [];
-    list.push(makeColumn(row));
+    const column = makeColumn(row);
+    if (row.nominalDataType !== undefined) column.baseDataType = row.nominalDataType;
+    list.push(column);
     columns.set(table, list);
     if (row.isPrimaryKey) {
       const pk = primaryKeys.get(table) ?? [];
@@ -923,7 +1069,7 @@ function buildRawSchema(
     }
   }
 
-  return { columns, primaryKeys, foreignKeys, relations };
+  return { columns, primaryKeys, foreignKeys, relations, ...(representations ? { representations } : {}) };
 }
 
 async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {

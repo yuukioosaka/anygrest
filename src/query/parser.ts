@@ -167,6 +167,43 @@ export function splitTopLevel(input: string, separator = ','): string[] {
   return parts.map((part) => part.trim()).filter((part) => part.length > 0);
 }
 
+/**
+ * Splits a list body (`a,b` of `in.(a,b)`) on its top-level commas, keeping a
+ * blank element: `in.( ,3,4)` has three, the first of them `''`.
+ *
+ * Unlike `splitTopLevel`, nothing is dropped — the empty element is a value the
+ * engine is expected to refuse (`22P02`, `QuerySpec.hs`).
+ */
+function splitListElements(input: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quote: string | null = null;
+  let current = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const char = input[i]!;
+    if (quote) {
+      current += char;
+      if (char === quote && input[i - 1] !== '\\') quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    if (char === ',' && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  parts.push(current);
+  return parts.map((part) => part.trim());
+}
+
 // ---------------------------------------------------------------------------
 // select
 // ---------------------------------------------------------------------------
@@ -201,10 +238,15 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
 
 /**
  * Index of the `:` that separates `alias:column`, ignoring the pairs that make
- * up a cast (`id::text` has an alias only when written as `x:id::text`).
+ * up a cast (`id::text` has an alias only when written as `x:id::text`) and the
+ * ones inside a quoted name (`":arr->ow::cast"`).
  */
 function aliasSeparator(input: string): number {
   for (let i = 0; i < input.length; i += 1) {
+    if (input[i] === '"') {
+      i = quotedEnd(input, i);
+      continue;
+    }
     if (input[i] !== ':') continue;
     if (input[i + 1] === ':') {
       i += 1;
@@ -216,18 +258,72 @@ function aliasSeparator(input: string): number {
 }
 
 /**
+ * The index of the `"` that closes the quoted name opened at `start`.
+ *
+ * A quoted name is `"` … `"` with `""` standing for one `"` and `\"` for a
+ * literal `"` (`pQuotedValue`, `ApiRequest/QueryParams.hs:734-737`). The text
+ * is read to the *last* closing quote before the end of `input`, so a name that
+ * is itself quoted is not cut short.
+ */
+function quotedEnd(input: string, start: number): number {
+  for (let i = start + 1; i < input.length; i += 1) {
+    if (input[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (input[i] !== '"') continue;
+    if (input[i + 1] === '"') {
+      i += 1;
+      continue;
+    }
+    return i;
+  }
+  return input.length - 1;
+}
+
+/**
+ * A name as written (`"a.b"` included) to the name the engine knows: a quoted
+ * name loses its quotes and its escapes, an unquoted one is taken as is.
+ *
+ * The value is only ever passed to `assertIdentifier`, which refuses anything
+ * but `[A-Za-z_$][A-Za-z0-9_$]*`, and the identifier is then quoted by the
+ * query builder — so a quote in the name can never reach the SQL text
+ * (`Catalog/Identifiers.hs:58-59` `escapeIdent`, `Query/SqlFragment.hs:184`
+ * `pgFmtIdent`).
+ */
+export function unquoteIdentifier(value: string): string {
+  const text = value.trim();
+  if (!text.startsWith('"')) return text;
+  const end = quotedEnd(text, 0);
+  const inner = text.slice(1, end);
+  return inner.replace(/\\"/g, '"').replace(/""/g, '"');
+}
+
+/**
  * Splits `column::type` into the column and the first cast. PostgreSQL compiles
  * only that one (`id::text::int` is `id::text`) and the type name reaches the
  * engine as written, so an unknown type is the engine's own error (`42704`).
  */
 export function splitCast(input: string): { column: string; cast?: string } {
-  const start = input.indexOf('::');
+  const start = findOutsideQuotes(input, '::');
   if (start === -1) return { column: input };
   const column = input.slice(0, start);
   const rest = input.slice(start + 2);
   const next = rest.indexOf('::');
   const cast = (next === -1 ? rest : rest.slice(0, next)).trim();
   return { column, ...(cast ? { cast } : {}) };
+}
+
+/** The index of `text` in `input` outside any quoted name, or `-1`. */
+function findOutsideQuotes(input: string, text: string): number {
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] === '"') {
+      i = quotedEnd(input, i);
+      continue;
+    }
+    if (input.startsWith(text, i)) return i;
+  }
+  return -1;
 }
 
 /**
@@ -238,7 +334,7 @@ export function splitCast(input: string): { column: string; cast?: string } {
  * written and reaches the engine, so an unknown key is not an error.
  */
 export function splitJsonPath(input: string): { column: string; jsonPath?: JsonPath } {
-  const arrow = input.indexOf('->');
+  const arrow = findOutsideQuotes(input, '->');
   if (arrow === -1) return { column: input };
   const column = input.slice(0, arrow);
   const rest = input.slice(arrow + (input[arrow + 2] === '>' ? 3 : 2));
@@ -262,9 +358,11 @@ function parseColumnItem(entry: string): ColumnNode {
 
   // `count()` is the only aggregate form PostgREST v12 accepts (inside an
   // embed). A dotted name (`col.count()`) is not an aggregate and not a column.
+  const quoted = rest.trimStart().startsWith('"');
   const { column: source, jsonPath } = splitJsonPath(rest);
-  const { column, cast } = splitCast(source);
-  if (column.indexOf('.') !== -1) {
+  const { column: written, cast } = splitCast(source);
+  const column = unquoteIdentifier(written);
+  if (!quoted && column.indexOf('.') !== -1) {
     throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
   }
   const aggregate: 'count' | undefined = rest === 'count' ? 'count' : undefined;
@@ -608,7 +706,12 @@ function lazyLogic(operator: string, value: string, options: ParseOptions): Filt
 }
 
 /** Parses `column=op.value`, where the caller already stripped the `column=` part. */
-export function parseCondition(column: string, rawValue: string, operatorOverride?: FilterOperator): ConditionNode {
+export function parseCondition(writtenColumn: string, rawValue: string, operatorOverride?: FilterOperator): ConditionNode {
+  // A quoted key (a column literally named `:arr->ow::cast`) names one column;
+  // the quotes are not part of the name and cannot end up in the SQL text.
+  const column = writtenColumn.startsWith(JSON_PATH_MARKER)
+    ? writtenColumn
+    : unquoteIdentifier(writtenColumn);
   let rest = rawValue;
   let operator = operatorOverride;
 
@@ -702,8 +805,12 @@ function parseValue(
       const expected = anyof ? '(...) or {...}' : '(...)';
       throw new QueryParseError(`failed to parse in filter, expected ${expected} but got '${rest}'`);
     }
-    const items = splitTopLevel(rest.slice(1, -1)).map((item) => unquote(item));
-    return { value: items, raw: rest };
+    // An entirely blank list is the empty set (`in.()`, `in.(    )`), but a
+    // blank *element* of a non-blank list is a value of its own: `in.( ,3,4)`
+    // asks the engine to compare with `''` (`QuerySpec.hs`).
+    const body = rest.slice(1, -1);
+    if (body.trim() === '') return { value: [], raw: rest };
+    return { value: splitListElements(body).map((item) => unquote(item)), raw: rest };
   }
 
   if (operator === 'is' || operator === 'not.is') {
@@ -888,8 +995,14 @@ function splitFilterKey(
   table: string,
   schema: FilterSchema,
 ): { path: string[]; column: string } {
-  const segments = key.split('.').map((segment) => segment.trim());
-  const column = segments.pop() ?? key;
+  // The known column of this table wins over the path reading, so a quoted name
+  // that holds dots (`"a.dotted.column"`) stays one column.
+  if (columnsOf(table, schema)?.has(key.toLowerCase())) return { path: [], column: key };
+  // A quoted name is one segment whatever it holds: `"a.dotted.column"` is a
+  // column, not `a` → `dotted` → `column` (`pFieldName` reads a quoted value
+  // before any of the unquoted alternatives, `QueryParams.hs:385-398`).
+  const segments = splitOutsideQuotes(key, '.').map((segment) => segment.trim());
+  const column = unquoteIdentifier(segments.pop() ?? key);
   const path: string[] = [];
   let current = table;
   for (const segment of segments) {
@@ -901,6 +1014,24 @@ function splitFilterKey(
     current = segment;
   }
   return { path, column };
+}
+
+/** Splits on `separator`, leaving the text of a quoted name in one piece. */
+function splitOutsideQuotes(input: string, separator: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] === '"') {
+      i = quotedEnd(input, i);
+      continue;
+    }
+    if (input[i] === separator) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
 }
 
 /** SQLite column affinities (https://sqlite.org/datatype3.html#determination_of_column_affinity). */

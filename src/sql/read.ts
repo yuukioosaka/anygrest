@@ -14,7 +14,14 @@ import type {
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { applyFilters, filterForEntity, filtersFromParams } from './filters.js';
 import { rowSerializer } from './serialize.js';
-import { assertIdentifier, buildSelectList, shapeSelectOrder, splitAggregates } from './select.js';
+import {
+  assertIdentifier,
+  buildSelectList,
+  columnFormatter,
+  columnTextParser,
+  shapeSelectOrder,
+  splitAggregates,
+} from './select.js';
 
 const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? resolvePlaceholder(filters) : null);
 
@@ -265,7 +272,11 @@ async function readEntity(
   // `Preferences.hs:240-250`; only the value differs, never its absence).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, { dialect: database.dialect, knex });
+    applyFilters(countQuery, filters, {
+      dialect: database.dialect,
+      knex,
+      textParser: columnTextParser(schema, table),
+    });
     const [raw] = await countQuery;
     // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
@@ -279,8 +290,12 @@ async function readEntity(
     ...(options.extraColumns ?? []).filter((column) => columns.has(column)),
   ];
   const hidden = new Set(required);
-  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required));
-  applyFilters(qb, filters, { dialect: database.dialect, knex });
+  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema)));
+  applyFilters(qb, filters, {
+    dialect: database.dialect,
+    knex,
+    textParser: columnTextParser(schema, table),
+  });
   applyOrders(qb, options.orders);
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
@@ -477,11 +492,12 @@ async function embedRelation(
   const childOrders =
     relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
   const childQuery = knex(childTable.name).select(
-    buildSelectList(childTable, relation.children, knex, undefined, childRequired),
+    buildSelectList(childTable, relation.children, knex, undefined, childRequired, false, columnFormatter(schema)),
   );
   applyFilters(childQuery, childFilters, {
     dialect: database.dialect,
     knex,
+    textParser: columnTextParser(schema, childTable),
   });
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
@@ -591,7 +607,11 @@ async function embedCounts(
     .select(knex.raw('count(*) as ??', ['anygrest_count']))
     .select(key)
     .groupBy(knex.raw('??', [key]));
-  applyFilters(countQuery, filters, { dialect: database.dialect, knex });
+  applyFilters(countQuery, filters, {
+    dialect: database.dialect,
+    knex,
+    textParser: columnTextParser(schema, childTable),
+  });
   const rows = (await countQuery) as Record<string, unknown>[];
   foldKeys(rows);
 
@@ -609,9 +629,13 @@ async function embedCounts(
   if (nested.length > 0) {
     const childRequired = [...requiredJoinKeys(schema, childTable, nested)];
     const nestedQuery = knex(childTable.name).select(
-      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true),
+      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true, columnFormatter(schema)),
     );
-    applyFilters(nestedQuery, filters, { dialect: database.dialect, knex });
+    applyFilters(nestedQuery, filters, {
+      dialect: database.dialect,
+      knex,
+      textParser: columnTextParser(schema, childTable),
+    });
     const nestedRows = (await nestedQuery) as Record<string, unknown>[];
     foldKeys(nestedRows);
     for (const [value, list] of groupBy(nestedRows, childKey)) groupedChildren.set(value, list);

@@ -3,10 +3,9 @@ import type { Dialect } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { ConditionNode, FilterNode } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { castExpression, jsonExpression } from './select.js';
+import { assertIdentifier, castExpression, jsonExpression } from './select.js';
 
 const MAX_FILTER_DEPTH = 10;
-const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
 
 /** Removes conditions that do not belong to `columns` (they target embedded relations). */
 export function filterForEntity(filters: FilterNode | null, columns: Set<string>): FilterNode | null {
@@ -54,6 +53,14 @@ export interface ApplyFiltersOptions {
   knex: KnexInstance;
   /** Optional table qualifier, e.g. the primary table alias. */
   prefix?: string;
+  /**
+   * The data representation text parser of a column (`text -> <domain>`), or
+   * `null` when its type has none. PostgREST parses a filter value through it
+   * (`Plan.hs` `withTextParse`, `SqlFragment.hs` `pgFmtUnknownLiteralForField`),
+   * so a domain column is filtered on its own text form (`label_color=eq.000100`)
+   * rather than on the base type's input syntax.
+   */
+  textParser?: (column: string) => string | null;
 }
 
 /**
@@ -138,9 +145,9 @@ function renderFilter(node: FilterNode, options: ApplyFiltersOptions): { sql: st
 }
 
 function qualify(options: ApplyFiltersOptions, column: string): string {
-  if (!IDENTIFIER.test(column)) {
-    throw AnygrestError.badRequest(`invalid column identifier '${column}'`, 'Column names must match [A-Za-z_$][A-Za-z0-9_$]*');
-  }
+  // The name is quoted at every use site, so any PostgreSQL identifier passes;
+  // `assertIdentifier` only refuses what could not be one (see `sql/select.ts`).
+  assertIdentifier(column);
   return options.prefix ? `${options.prefix}.${column}` : column;
 }
 
@@ -173,16 +180,79 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     : placeholder(options, column);
   const cast = condition.cast ? castExpression(options.knex, expression, condition.cast) : expression;
   const forced = condition.cast !== undefined || condition.jsonPath !== undefined;
+  // The value a comparison is made with: a domain column's text parser, applied
+  // to the literal exactly as written (`pgFmtUnknownLiteralForField`), or the
+  // plain placeholder. It is built here rather than bound, because
+  // `<parser>(<placeholder>)` is the parser's own call, not a bare literal.
+  const comparison = options.textParser?.(condition.column) ?? null;
 
   // `?id::text=eq.1` compares the cast expression, so the plain builders are
   // used only when the filter does not ask for one.
   const compare = (sqlOperator: string): void => {
+    if (comparison) {
+      qb.whereRaw(`${cast} ${sqlOperator} ${comparison}(?)`, [value as string]);
+      return;
+    }
     qb.whereRaw(`${cast} ${sqlOperator} ?`, [value as string]);
   };
   // A raw boolean expression (`col @@ to_tsquery(?)`) is already a predicate.
   const rawPredicate = (sql: string): void => {
     qb.whereRaw(sql, [value as string]);
   };
+
+  // With a text parser the engine would compare a parameter of unknown type
+  // against the domain (which has no such operator), so every operator goes
+  // through the parser's own result.
+  if (comparison && !textSearchVariant(written)) {
+    switch (operator) {
+      case 'eq':
+        compare('=');
+        return;
+      case 'neq':
+        compare('<>');
+        return;
+      case 'gt':
+        compare('>');
+        return;
+      case 'gte':
+        compare('>=');
+        return;
+      case 'lt':
+        compare('<');
+        return;
+      case 'lte':
+        compare('<=');
+        return;
+      case 'like':
+        qb.whereRaw(`${cast} LIKE ${comparison}(?)`, [value as string]);
+        return;
+      case 'ilike':
+        if (nativeIlike(options.dialect)) {
+          qb.whereRaw(`${cast} ILIKE ${comparison}(?)`, [value as string]);
+        } else {
+          qb.whereRaw(`LOWER(${cast}) LIKE LOWER(${comparison}(?))`, [value as string]);
+        }
+        return;
+      case 'in': {
+        const list = Array.isArray(value) ? [...value] : [value];
+        const nonNull = list.filter((item) => item !== null) as string[];
+        const hasNull = list.some((item) => item === null);
+        const terms = nonNull.map(() => `${cast} = ${comparison}(?)`);
+        if (hasNull) terms.push(`${cast} is null`);
+        if (terms.length === 0) {
+          qb.whereRaw('1 = 0');
+          return;
+        }
+        qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
+        return;
+      }
+      case 'isdistinct':
+        qb.whereRaw(`${cast} IS DISTINCT FROM ${comparison}(?)`, [value as string]);
+        return;
+      default:
+        break;
+    }
+  }
 
   switch (operator) {
     case 'eq':
@@ -223,15 +293,20 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       const list = Array.isArray(value) ? [...value] : [value];
       const nonNull = list.filter((item) => item !== null) as string[];
       const hasNull = list.some((item) => item === null);
+      // `in.()` is an empty set. Whitespace-only is the same thing, but an empty
+      // *element* (`in.( ,3,4)`) is a value like any other: it reaches the
+      // engine, whose own cast refuses it (`22P02 ... integer: ""`,
+      // `QuerySpec.hs` "only returns an empty result set if the in value is empty").
+      const isEmpty = nonNull.length === 0 && !hasNull && list.length === 0;
+      if (isEmpty) {
+        qb.whereRaw('1 = 0');
+        return;
+      }
       // `in` is compiled to an OR list (what PostgREST emits) rather than
       // `IN (...)`, because SQL Server rejects an `IN` statement that sits in a
       // group (`where (a in (?) and b in (?))`), which embeds need.
       const terms = nonNull.map(() => `${cast} = ?`);
       if (hasNull) terms.push(`${cast} is null`);
-      if (terms.length === 0) {
-        qb.whereRaw('1 = 0');
-        return;
-      }
       qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
       return;
     }
@@ -293,10 +368,9 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
 }
 
 function placeholder(options: ApplyFiltersOptions, column: string): string {
-  if (column.includes('.')) {
-    const [table, name] = column.split('.');
-    return `${wrap(options, table!)}.${wrap(options, name!)}`;
-  }
+  // The name is one identifier whatever it holds: a dotted column
+  // (`"a.dotted.column"`) keeps its dots, and the only qualifier is the alias
+  // `qualify` already added.
   return wrap(options, column);
 }
 
