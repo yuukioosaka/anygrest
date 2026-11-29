@@ -890,7 +890,14 @@ async function embedRelation(
   // same serializer a top-level read uses: `id` is an int8 and stays the JSON
   // number `3` instead of the driver's `"3"`. It runs before the in-memory
   // filters above, which compare the domain's text form.
-  const shapeSerialize = rowSerializer(database.dialect, childTable, null);
+  // An explicit select decides each output name's type (`id::text` is text); a
+  // `*` there is expanded to the child's columns, which `shapeRow` keeps under
+  // their own names, so `projectedTypes` describes the row it walks.
+  const shapeSerialize = rowSerializer(
+    database.dialect,
+    childTable,
+    projectedTypes(childTable, relation.children),
+  );
   const shaped = new Map<Record<string, unknown>, Record<string, unknown>>();
   for (const child of children) {
     const copy = shapeSelectOrder(shapeRow(child, relation, childKey, hidden), relation.children);

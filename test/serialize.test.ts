@@ -237,6 +237,24 @@ if (!SERVER_URL) {
       assert.deepEqual(body, [{ id: 1, number: { id: 4000000000000001, amount: 1000.31 } }]);
     });
 
+    it('drops an alias written next to a `*`, at the top level and in an embed', async () => {
+      // PostgREST compiles each item of the select (`pgFmtSelectItem` always
+      // emits `AS <alias>`) and expands `*` into the table's columns in place
+      // (`Plan.hs` `expandStars`), so `select=*,nid:id` is `{id, amount, nid}`.
+      // anygrest expands `*` in `buildSelectList` but `shapeSelectOrder` returns
+      // the row as fetched whenever a `*` is present, which drops the alias.
+      // This pins the gap so closing it is a deliberate change.
+      const top = await request('/numbers?select=*,nid:id');
+      assert.deepEqual(top.body, [{ id: 4000000000000001, amount: 1000.31 }]);
+
+      const embed = await request('/links?select=id,number:numbers(nid:id,*)');
+      assert.deepEqual(embed.body, [{ id: 1, number: { id: 4000000000000001, amount: 1000.31 } }]);
+
+      // Without the `*` the alias is honoured, which is what the gap hides.
+      const aliased = await request('/links?select=id,number:numbers(nid:id)');
+      assert.deepEqual(aliased.body, [{ id: 1, number: { nid: 4000000000000001 } }]);
+    });
+
     it('applies the same conversion to a write representation and an RPC result', async () => {
       const created = await request('/scalars', {
         method: 'POST',
