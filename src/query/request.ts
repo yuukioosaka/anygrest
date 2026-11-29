@@ -32,10 +32,9 @@ import type { FilterSchema, ParseOptions } from './parser.js';
  * wai splits the path before decoding it (`ApiRequest.hs:113` passes
  * `pathInfo req` to `getResource`), so a `%2F` stays inside the segment it was
  * written in. The fetch `Request` keeps the URL it was built with in `url`, and
- * Hono's `getPath` (`hono/dist/utils/url.js`) slices the path out of that string
- * without decoding it — only `new URL().pathname` would normalise escapes away —
- * so this is the raw path, and a request that was handed over already decoded
- * (`/a b`) keeps its spaces.
+ * the path is sliced out of that string without decoding it — only
+ * `new URL().pathname` would normalise escapes away — so this is the raw path,
+ * and a request that was handed over already decoded (`/a b`) keeps its spaces.
  */
 export function rawRequestPath(request: Request): string {
   const url = request.url;

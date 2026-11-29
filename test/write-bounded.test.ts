@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, beforeEach, describe, it } from 'node:test';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -19,7 +19,7 @@ async function call(
     init.body = JSON.stringify(body);
     (init.headers as Record<string, string>)['content-type'] = 'application/json';
   }
-  const response = await anygrest.app.request(`http://localhost${path}`, init);
+  const response = await anygrest.app.fetch(new Request(`http://localhost${path}`, init));
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }

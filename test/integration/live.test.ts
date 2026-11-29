@@ -17,10 +17,9 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
 import type { Knex } from 'knex';
 import { claimsWithRole, resolveRole } from '../../src/auth/jwt.ts';
-import { createAnygrest, type Anygrest, type JwtOptions } from '../../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp, type JwtOptions } from '../../src/app.ts';
 import { connectDatabase, type Dialect } from '../../src/db/knex.ts';
 import { sessionFor, withRequestContext, type ContextOptions, type RequestContext } from '../../src/db/session.ts';
 
@@ -292,7 +291,7 @@ for (const target of targets) {
   describe(`${target.name} (live)`, () => {
     let knex: Knex;
     let anygrest: Anygrest;
-    let app: Hono;
+    let app: AnygrestApp;
 
     const jwt: JwtOptions = {
       secret: JWT_SECRET,
@@ -335,10 +334,10 @@ for (const target of targets) {
     const headers: Record<string, string> = { authorization: token };
 
     async function request(path: string, init: RequestInit = {}) {
-      const response = await app.request(`http://localhost${path}`, {
+      const response = await app.fetch(new Request(`http://localhost${path}`, {
         ...init,
         headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
-      });
+      }));
       const text = await response.text();
       let body: unknown = null;
       try {
@@ -767,7 +766,7 @@ for (const target of targets) {
           { jwt: { ...jwt, required: true, anonymousRole: undefined }, context: target.context ?? {} },
         );
         try {
-          const response = await strict.app.request('http://localhost/posts');
+          const response = await strict.app.fetch(new Request('http://localhost/posts'));
           assert.equal(response.status, 401);
           assert.equal(((await response.json()) as { code: string }).code, 'PGRST302');
           assert.equal(response.headers.get('www-authenticate'), 'Bearer');
@@ -799,9 +798,9 @@ for (const target of targets) {
         });
 
         it('runs before the request inside its transaction', async () => {
-          const response = await hooked.app.request('http://localhost/posts?select=id&limit=1', {
+          const response = await hooked.app.fetch(new Request('http://localhost/posts?select=id&limit=1', {
             headers: { authorization: authorization(claims) },
-          });
+          }));
           // A bare `limit` asks for no count, so the total is unknown
           // (`RangeQuery.hs:107` `rangeStatus _ _ Nothing = status200`).
           assert.equal(response.status, 200);
@@ -810,9 +809,9 @@ for (const target of targets) {
         });
 
         it('rejects the request when the hook raises', async () => {
-          const response = await hooked.app.request('http://localhost/posts', {
+          const response = await hooked.app.fetch(new Request('http://localhost/posts', {
             headers: { authorization: authorization(claims), 'x-anygrest-reject': '1' },
-          });
+          }));
           assert.equal(response.status, 403);
         });
       });

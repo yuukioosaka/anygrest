@@ -1,14 +1,13 @@
 // Next.js cannot resolve modules outside its project root, so this example uses
 // the package entry points instead of the `examples/_shared` helpers.
 import type { Knex } from 'knex';
-import type { Hono } from 'hono';
 import { createAnygrest, createSqliteKnex, type Anygrest } from 'anygrest';
 import { seedDemo } from './seed';
 
 /** URL prefix this example is mounted on (see `app/api/anygrest/[[...path]]`). */
 export const MOUNT = '/api/anygrest';
 
-export type { Anygrest, Hono, Knex };
+export type { Anygrest, Knex };
 
 // Route handlers are invoked per request, but the connection and schema cache
 // must live for the whole process.
@@ -25,7 +24,7 @@ function getInstance(): Promise<{ anygrest: Anygrest; db: Knex }> {
 }
 
 /**
- * Hono matches from the root, so the mount prefix has to be removed before
+ * Routes match from the root, so the mount prefix has to be removed before
  * dispatching (the route lives at `app/api/anygrest/[[...path]]`).
  */
 function rebaseRequest(request: Request): Request {
@@ -36,7 +35,7 @@ function rebaseRequest(request: Request): Request {
   return new Request(inner, request);
 }
 
-/** Dispatches a Next.js route request to the anygrest Hono app. */
+/** Dispatches a Next.js route request to the anygrest app. */
 export async function anygrestRequest(request: Request): Promise<Response> {
   const { anygrest } = await getInstance();
   return anygrest.app.fetch(rebaseRequest(request));

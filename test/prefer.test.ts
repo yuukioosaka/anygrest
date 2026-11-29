@@ -5,8 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -14,13 +13,13 @@ import { parsePrefer } from '../src/query/parser.ts';
 
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 async function request(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; body: unknown; headers: Headers }> {
-  const response = await app.request(`http://localhost${path}`, init);
+  const response = await app.fetch(new Request(`http://localhost${path}`, init));
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null, headers: response.headers };
 }
@@ -181,12 +180,12 @@ describe('Prefer: handling=strict (P5)', () => {
   });
 
   it('rejects the invalid tokens of several headers in one details line', async () => {
-    const response = await app.request('http://localhost/posts', {
+    const response = await app.fetch(new Request('http://localhost/posts', {
       headers: [
         ['prefer', 'handling=strict'],
         ['prefer', 'something, else'],
       ],
-    });
+    }));
     assert.equal(response.status, 400);
     assert.equal(((await response.json()) as { details: string }).details, 'Invalid preferences: something, else');
   });

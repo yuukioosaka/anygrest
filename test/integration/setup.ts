@@ -79,7 +79,8 @@ function runFile(container: string, command: string[], file: string): void {
 function runOracleFile(user: string, file: string): void {
   const input = sql(file).replace(/\r\n/g, '\n');
   const command = `sqlplus -s '${user}' <<'ANYGREST_SQL'\n${input}\nANYGREST_SQL\n`;
-  execFileSync('docker', ['exec', '-i', CONTAINERS.oracle, '/bin/sh', '-l', '-c', command], {
+  const oracleArgv = process.platform === 'linux' ? ['exec', '-i', CONTAINERS.oracle, '/bin/sh', '-l', '-c', command] : ['-e', 'docker', 'exec', '-i', CONTAINERS.oracle, '/bin/sh', '-l', '-c', command];
+  execFileSync(process.platform === 'linux' ? 'docker' : 'wsl', oracleArgv, {
     encoding: 'utf8',
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: 120_000,

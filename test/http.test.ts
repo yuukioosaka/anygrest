@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { AnygrestError } from '../src/errors.ts';
 import { methodNotAllowed, rangeStatus, tableAllow } from '../src/http/response.ts';
 import type { Database } from '../src/db/knex.ts';

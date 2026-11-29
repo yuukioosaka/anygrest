@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { introspectSchema, type TableMeta } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
@@ -10,13 +9,13 @@ import { relationCapabilities, type RelationRow } from '../src/db/introspect/vie
 
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 async function request(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; body: unknown }> {
-  const response = await app.request(`http://localhost${path}`, init);
+  const response = await app.fetch(new Request(`http://localhost${path}`, init));
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
@@ -82,7 +81,7 @@ describe('views (K7: exposed on every engine)', () => {
       );
       try {
         assert.equal(filtered.schema.table('published_posts'), undefined);
-        const response = await filtered.app.request('http://localhost/published_posts');
+        const response = await filtered.app.fetch(new Request('http://localhost/published_posts'));
         assert.equal(response.status, 404);
         assert.equal(((await response.json()) as { code: string }).code, 'PGRST205');
         // The filtered-out view leaves no relation behind that pointed at it.

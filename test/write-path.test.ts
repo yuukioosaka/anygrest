@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict';
 import knex from 'knex';
 import { describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { seedDemo } from '../src/demo.ts';
 import { replaceRows, insertRows } from '../src/sql/write.ts';
 import { writeResponse } from '../src/sql/write-read.ts';
@@ -11,7 +10,7 @@ import type { QueryAST } from '../src/query/ast.ts';
 import type { TableMeta } from '../src/db/schema.ts';
 
 let api: Anygrest;
-let app: Hono<any>;
+let app: AnygrestApp;
 let database: { knex: ReturnType<typeof knex>; dialect: 'sqlite' };
 
 async function setup(): Promise<void> {

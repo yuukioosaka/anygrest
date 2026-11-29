@@ -11,7 +11,7 @@ app.get('/health', (c) => c.json({ ok: true }));
 let anygrestPromise: Promise<Anygrest> | undefined;
 const anygrest = (): Promise<Anygrest> => (anygrestPromise ??= createDemoAnygrest());
 
-// Hono has no async route mounting, so dispatch through a single wildcard.
+// The app is built asynchronously, so dispatch every request through one route.
 app.all('*', async (c) => (await anygrest()).app.fetch(c.req.raw));
 
 export const handler = handle(app);

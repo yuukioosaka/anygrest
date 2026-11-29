@@ -11,8 +11,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { SchemaCache } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
@@ -20,13 +19,13 @@ import { seedDemo } from '../src/demo.ts';
 
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 async function request(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; body: unknown }> {
-  const response = await app.request(`http://localhost${path}`, init);
+  const response = await app.fetch(new Request(`http://localhost${path}`, init));
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
@@ -69,7 +68,7 @@ describe('a table name with reserved characters (weird requests)', () => {
   it('reads the request URL as sent, escapes and all', async () => {
     // The handler splits the path of the fetch `Request` before decoding it, so
     // the `%20` keeps the table name in one segment instead of splitting it.
-    const response = await app.request('http://localhost/Escap3e%3B%20Workaround2?select=so6meIdColumn');
+    const response = await app.fetch(new Request('http://localhost/Escap3e%3B%20Workaround2?select=so6meIdColumn'));
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), [{ so6meIdColumn: 1 }, { so6meIdColumn: 2 }]);
   });

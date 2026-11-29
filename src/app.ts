@@ -1,5 +1,3 @@
-import { Hono } from 'hono';
-import type { Context } from 'hono';
 import {
   anonymousClaims,
   claimsWithRole,
@@ -55,6 +53,7 @@ import {
   type MediaType,
   type ProtocolOptions,
 } from './http/response.js';
+import { createFetch, type RequestListener, type RouterRequest } from './router.js';
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parsePrefer } from './query/parser.js';
@@ -147,8 +146,35 @@ export interface AnygrestOptions {
   cors?: CorsOptions;
 }
 
+/**
+ * The request being served plus what the routing middleware learned about it:
+ * the verified claims, the served schema, the dialect and whether the request
+ * negotiated the profile with a header. This is the router's per-request state.
+ */
+interface RequestState extends RouterRequest {
+  vars: {
+    claims?: Claims;
+    schemaName?: string;
+    dialect?: Dialect;
+    profile?: boolean;
+  };
+}
+
+/**
+ * The app as a host mounts it: a `Request` → `Response` function, i.e. what
+ * `serve({ fetch })`, Bun, Deno, Cloudflare Workers and Lambda's `handle` take.
+ * It is not a Hono instance, so a Hono host mounts it by stripping the prefix
+ * from the request (see `examples/hono`).
+ */
+export interface AnygrestApp {
+  fetch: RequestListener;
+}
+
 export interface Anygrest {
-  app: Hono<any>;
+  /** Dispatch a request: the same function as {@link Anygrest.fetch}. */
+  app: AnygrestApp;
+  /** Dispatch a request, for `serve(app)`-style hosts that take a function. */
+  fetch: RequestListener;
   schema: SchemaCache;
   /** The schema this instance serves (`Accept-Profile` / `Content-Profile`). */
   readonly schemaName: string;
@@ -161,8 +187,7 @@ export interface Anygrest {
 }
 
 /**
- * Builds a Hono application exposing the PostgREST-compatible REST API for the
- * given database connection.
+ * Builds the PostgREST-compatible REST API for the given database connection.
  */
 export async function createAnygrest(
   database: DatabaseClient,
@@ -178,93 +203,94 @@ export async function createAnygrest(
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
 
-  const app = new Hono<{ Variables: { claims: Claims; schemaName: string; dialect?: Dialect; profile: boolean } }>();
+  const stateOf = (c: RouterRequest): RequestState => c as RequestState;
 
-  app.use('*', async (c, next) => {
-    // `errorResponse` needs the dialect to read `mssql`/`oracle` error numbers.
-    c.set('dialect', database.dialect);
-    // anygrest serves one schema, so `Content-Profile` is only sent when the
-    // request negotiated it with a profile header (`ApiRequest.hs:210-227`).
-    c.set('profile', negotiatedByProfile(c.req.method, c.req.raw.headers, [schema.schema]));
-    if (options.authenticate) {
-      const allowed = await options.authenticate(c.req.raw);
-      if (!allowed) return errorResponse(c, jwtTokenRequired(), false);
-    }
+  const protocol = (state: RequestState): ProtocolOptions => protocolFor(state, schema, options);
 
-    // Resolve the token before routing so 401s never touch the database.
-    c.set('claims', authenticateRequest(c.req.raw, options.jwt, verifier));
-    c.set('schemaName', schema.schema);
-    await next();
-    // Every response carries the CORS policy, `Vary` and — when the request
-    // negotiated one — `Content-Profile`.
-    if (c.finalized) c.res = finish(c.req.raw, c.res, protocolFor(c, schema, options));
-  });
-
-  // A CORS preflight is answered before the request reaches a route, so it
-  // never 401s (auth) or 404s (an unknown table or path).
-  app.use('*', async (c, next) => {
-    if (!isPreflight(c.req.raw)) return next();
-    return infoResponse(c.req.raw, TABLE_ALLOW, protocolFor(c, schema, options));
-  });
-
-  app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
-    // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
-    // `getResource [table]`), see `requestPathSegments`.
-    const [table = ''] = requestPathSegments(c.req.raw);
-    if (!session) return handleRequest(c, database, schema, table, options, protocolFor(c, schema, options));
-
-    // PostgREST runs every request in a transaction and applies the request
-    // variables inside it, so the role switch and claims are request-local.
-    const context = buildRequestContext(c, options.jwt);
+  // Runs the request inside PostgREST's transaction, with the request variables,
+  // the `db-pre-request` hook and — with `debug` — the SQL log.
+  const inTransaction = <T>(
+    state: RequestState,
+    work: (database: DbHandle) => Promise<T>,
+  ): Promise<T> => {
+    if (!session) return work(database);
+    const context = buildRequestContext(state, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
       withDebugTrace(trx, options.debug === true, () =>
-        withPreRequest(trx, database.dialect, options.preRequest, () =>
-          handleRequest(c, { knex: trx, dialect: database.dialect }, schema, table, options, protocolFor(c, schema, options)),
-        ),
+        withPreRequest(trx, database.dialect, options.preRequest, () => work({ knex: trx, dialect: database.dialect })),
       ),
     );
+  };
+
+  // The routing middleware reads the request and carries its state on it;
+  // `dispatch` is the router's `fetch`.
+  const dispatch: (c: RouterRequest) => Promise<Response> = createFetch({
+    // Middleware 1: `errorResponse` needs the dialect to read `mssql`/`oracle`
+    // error numbers.
+    async before(c) {
+      const state = c as RequestState;
+      state.vars = {};
+      state.vars.dialect = database.dialect;
+      // anygrest serves one schema, so `Content-Profile` is only sent when the
+      // request negotiated it with a profile header (`ApiRequest.hs:210-227`).
+      state.vars.profile = negotiatedByProfile(c.request.method, c.request.headers, [schema.schema]);
+      if (options.authenticate) {
+        const allowed = await options.authenticate(c.request);
+        if (!allowed) {
+          c.response = errorResponse(state, jwtTokenRequired(), false);
+          return false;
+        }
+      }
+
+      // Resolve the token before routing so 401s never touch the database.
+      state.vars.claims = authenticateRequest(c.request, options.jwt, verifier);
+      state.vars.schemaName = schema.schema;
+      return true;
+    },
+    // Middleware 2: a CORS preflight is answered before the request reaches a
+    // route, so it never 401s (auth) or 404s (an unknown table or path).
+    async preflight(c) {
+      if (!isPreflight(c.request)) return null;
+      return infoResponse(c.request, TABLE_ALLOW, protocol(stateOf(c)));
+    },
+    async table(c) {
+      const state = stateOf(c);
+      const selected = selectedPathSegments(state.request);
+      if (selected.length !== 1) return invalidPathResponse();
+      // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
+      // `getResource [table]`), see `requestPathSegments`.
+      const table = selected[0]!;
+      return inTransaction(state, (handle) => handleRequest(state, handle, schema, table, options, protocol(state)));
+    },
+    async rpc(c) {
+      const state = stateOf(c);
+      const selected = selectedPathSegments(state.request);
+      if (selected.length !== 2 || selected[0] !== 'rpc') return invalidPathResponse();
+      const routine = selected[1]!;
+      return inTransaction(state, (handle) => handleRpc(state, handle, schema, routine, protocol(state)));
+    },
+    // A bare `application/json` body would lose its charset; every JSON body
+    // here is the PostgREST one, with the charset and an explicit byte length.
+    root: () => jsonResponse(buildOpenApi(schema), { status: 200, headers: { 'content-type': JSON_CONTENT_TYPE } }),
+    // `POST /` is not a route (`_ -> Left InvalidResourcePath`), and without
+    // `openapi` the root is not served at all; both are `PGRST125`.
+    openapi: options.openapi !== false,
+    // The root, `/<table>` and `/rpc/<name>` all have routes, so a request that
+    // reaches this answer has a path `getResource` cannot serve — a
+    // depth-2-or-greater path, the `_ -> Left InvalidResourcePath` case — and
+    // it answers `PGRST125` (`Error.hs:124,171,198`).
+    notFound: invalidPathResponse,
+    error: (c, error) => errorResponse(stateOf(c), error, options.debug === true),
+    finish: (c, response) => finish(c.request, response, protocol(stateOf(c))),
   });
 
-  // Every method is routed: an unsupported one must reach `callFunction` to
-  // answer `405 PGRST101` (`ApiRequest.hs:183-196`), not Hono's 404.
-  app.all('/rpc/:name', async (c) => {
-    const [, name = ''] = requestPathSegments(c.req.raw);
-    if (!session) return handleRpc(c, database, schema, name, protocolFor(c, schema, options));
-
-    const context = buildRequestContext(c, options.jwt);
-    return withRequestContext(database.knex, session, context, (trx) =>
-      withPreRequest(trx, database.dialect, options.preRequest, () =>
-        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, name, protocolFor(c, schema, options)),
-      ),
-    );
-  });
-
-  if (options.openapi !== false) {
-    app.get('/', (c) =>
-      jsonResponse(buildOpenApi(schema), { status: 200, headers: { 'content-type': JSON_CONTENT_TYPE } }),
-    );
-  }
-
-  // Hono's `c.json` sends a bare `application/json`; every JSON body here is the
-  // PostgREST one, with the charset and an explicit byte length.
-  //
-  // The root, `/<table>` and `/rpc/<name>` all have routes, so a request that
-  // reaches this handler has a path `getResource` cannot serve. The root is one
-  // of PostgREST's resources (`ApiRequest.hs:177-184`), but anygrest's router
-  // matches it itself, so what lands here is a depth-2-or-greater path — the
-  // `_ -> Left InvalidResourcePath` case — and it answers `PGRST125`
-  // (`Error.hs:124,171,198`).
-  app.notFound((c) =>
-    jsonResponse(
-      { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
-      { status: 404, headers: { 'content-type': JSON_CONTENT_TYPE } },
-    ),
-  );
-
-  app.onError((error, c) => errorResponse(c, error, options.debug === true));
+  const app: AnygrestApp = {
+    fetch: async (request) => dispatch({ request }),
+  };
 
   return {
     app,
+    fetch: app.fetch,
     get schema() {
       return schema;
     },
@@ -291,17 +317,33 @@ export async function createAnygrest(
  * segment — the table `Escap3e; Workaround2` — and a `%2F` stays inside the name
  * it was written in.
  *
- * The path itself comes from `rawRequestPath`: `new URL(request.url).pathname`
- * is the wrong text to split, because the `URL` parser turns `%2F` into a
- * separator and re-encodes what it does not allow. A path a server hands over
- * already decoded (`/a b/c`) has no escape left to protect and splits at its
- * `/` like any other.
+ * The path itself comes from `rawRequestPath`, *not* from
+ * `new URL(request.url).pathname`: the `URL` parser turns a `%2F` back into a
+ * separator and re-encodes what it does not allow, so `odd%2Fname` would split
+ * into two segments. A path a server hands over already decoded (`/a b/c`) has
+ * no escape left to protect and splits at its `/` like any other.
  *
- * Only the table is read this way. The routes match on Hono's own decoded path
- * (`/:table`, `/rpc/:name`), and the query string goes to `searchParamsOf`.
+ * Only the table and routine names are read this way. The routes match on
+ * `decodedRoutePath` in `router.ts`, and the query string goes to
+ * `searchParamsOf`.
  */
 function requestPathSegments(request: Request): string[] {
   const trimmed = rawRequestPath(request).replace(/^\/+/, '').replace(/\/+$/, '');
+  return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
+}
+
+/**
+ * The segments of the request path among the ones a route matched: the raw path
+ * split the way `decodedRoutePath` splits it, each segment decoded on its own.
+ *
+ * The route decides on the decoded path (`/<table>`), where a `%2F` is a
+ * separator; the name has to come from the raw path, where it is still one
+ * segment. The two only differ on the name itself, so a path whose raw shape
+ * does not fit the route (`/a%2Fb` is `/a/b` to the router and `/a%2Fb` here)
+ * cannot be served: it is not the route it seemed to be.
+ */
+function selectedPathSegments(request: Request): string[] {
+  const trimmed = rawRequestPath(request).replace(/^\/+/, '');
   return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
 }
 
@@ -315,8 +357,8 @@ function decodePathSegment(segment: string): string {
 }
 
 /** The media type an `Accept` header asks for on a table route. */
-function responseMediaType(c: Context): MediaType {
-  return negotiateMediaType(c.req.raw.headers.get('accept'), JSON_MEDIA_TYPES);
+function responseMediaType(state: RequestState): MediaType {
+  return negotiateMediaType(state.request.headers.get('accept'), JSON_MEDIA_TYPES);
 }
 
 /**
@@ -324,12 +366,25 @@ function responseMediaType(c: Context): MediaType {
  * schema always names the negotiated one (`ApiRequest.hs:216`), a
  * single-schema server only does so once the request asked for its profile.
  */
-function protocolFor(c: Context, schema: SchemaCache, options: AnygrestOptions): ProtocolOptions {
+function protocolFor(state: RequestState, schema: SchemaCache, options: AnygrestOptions): ProtocolOptions {
   return {
     schemaName: schema.schema,
     ...(options.cors ? { cors: options.cors } : {}),
-    negotiatedByProfile: (c.get('profile') as boolean | undefined) === true,
+    negotiatedByProfile: state.vars.profile === true,
   };
+}
+
+/**
+ * The answer to a path no route serves. The root, `/<table>` and `/rpc/<name>`
+ * all have routes, so what lands here has a path `getResource` cannot serve — a
+ * depth-2-or-greater path, the `_ -> Left InvalidResourcePath` case — and it
+ * answers `PGRST125` (`Error.hs:124,171,198`).
+ */
+function invalidPathResponse(): Response {
+  return jsonResponse(
+    { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
+    { status: 404, headers: { 'content-type': JSON_CONTENT_TYPE } },
+  );
 }
 
 /**
@@ -427,7 +482,7 @@ async function loadSchema(database: DatabaseClient, options: AnygrestOptions): P
 }
 
 async function handleRequest(
-  c: Context,
+  state: RequestState,
   database: DbHandle,
   schema: SchemaCache,
   tableName: string,
@@ -435,24 +490,24 @@ async function handleRequest(
   protocol: ProtocolOptions,
 ): Promise<Response> {
   const table = schema.table(tableName);
-  const method = c.req.method.toUpperCase();
+  const method = state.request.method.toUpperCase();
 
-  if (method === 'OPTIONS') return tableInfo(c, database, schema, tableName, protocol);
+  if (method === 'OPTIONS') return tableInfo(state, database, schema, tableName, protocol);
 
   if (!table) throw AnygrestError.notFound(tableName, schema.schema);
   if (method !== 'GET' && method !== 'HEAD' && !WRITE_METHODS.has(method)) {
-    throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
+    throw methodNotAllowed(state.request, tableAllow(schema, tableName));
   }
 
   // PostgREST parses the *raw* query string and decodes every name and value
   // on its own (`QueryParams.hs:179`), so a pair with a stray `%` or a repeated
   // `select` still reaches the parser as it was written.
-  const search = searchParamsOf(new URL(c.req.url).search);
+  const search = searchParamsOf(new URL(state.request.url).search);
 
   try {
     if (method === 'GET' || method === 'HEAD') {
-      assertProfile(c.req.raw.headers, schema.schema, 'accept-profile');
-      const query = parseReadQuery(tableName, search, c.req.raw.headers, schema);
+      assertProfile(state.request.headers, schema.schema, 'accept-profile');
+      const query = parseReadQuery(tableName, search, state.request.headers, schema);
       rejectInvalidPreferences(query);
       // With `url-use-legacy-target-names` off, naming an aliased embed by its
       // relation name is `PGRST108` (`Plan.hs:1105-1108` `findLegacyUsage`).
@@ -462,7 +517,7 @@ async function handleRequest(
       }
       // `Range` restricts the requested page exactly like `limit`/`offset`
       // (PostgREST `ApiRequest.hs:230-246`), only for `GET`.
-      const range = parseRangeHeader(c.req.raw);
+      const range = parseRangeHeader(state.request);
       const paged = range.lower !== null || query.limit !== undefined || query.offset !== undefined;
       const window = pageWindow(range, query.limit, query.offset);
       const result = await executeRead(database, schema, tableName, query, {
@@ -472,17 +527,17 @@ async function handleRequest(
         ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
         ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
       });
-      return readResponse(c, result, window.offset, paged, method === 'HEAD', {
+      return readResponse(state, result, window.offset, paged, method === 'HEAD', {
         legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
         useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
       });
     }
 
-    assertProfile(c.req.raw.headers, schema.schema, 'content-profile');
-    const body = await readJsonBody(c);
-    const { mutation } = parseRequest(tableName, method, search, c.req.raw.headers, body, schema);
+    assertProfile(state.request.headers, schema.schema, 'content-profile');
+    const body = await readJsonBody(state);
+    const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema);
     if (!mutation) {
-      throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
+      throw methodNotAllowed(state.request, tableAllow(schema, tableName));
     }
     rejectInvalidPreferences(mutation.base.prefer);
 
@@ -512,7 +567,7 @@ async function handleRequest(
         mutation.base.prefer,
       );
       const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
-      return mutationResponse(c, result, mutation.base.prefer, status, responseMediaType(c));
+      return mutationResponse(state, result, mutation.base.prefer, status, responseMediaType(state));
     }
 
     if (mutation.kind === 'update') {
@@ -523,9 +578,9 @@ async function handleRequest(
         query,
         mutation.base.prefer,
         // `Prefer: handling`/`max-affected` until g6 parses them.
-        c.req.raw.headers.get('prefer'),
+        state.request.headers.get('prefer'),
       );
-      return mutationResponse(c, result, mutation.base.prefer, 200, responseMediaType(c));
+      return mutationResponse(state, result, mutation.base.prefer, 200, responseMediaType(state));
     }
 
     if (mutation.kind === 'replace') {
@@ -546,7 +601,7 @@ async function handleRequest(
         dialect: database.dialect,
         search,
       });
-      return mutationResponse(c, result, mutation.base.prefer, written.status, responseMediaType(c), written);
+      return mutationResponse(state, result, mutation.base.prefer, written.status, responseMediaType(state), written);
     }
 
     const result = await deleteRows(
@@ -555,9 +610,9 @@ async function handleRequest(
       query,
       mutation.base.prefer,
       // `Prefer: handling`/`max-affected` until g6 parses them.
-      c.req.raw.headers.get('prefer'),
+      state.request.headers.get('prefer'),
     );
-    return mutationResponse(c, result, mutation.base.prefer, 200, responseMediaType(c));
+    return mutationResponse(state, result, mutation.base.prefer, 200, responseMediaType(state));
   } catch (error) {
     // The parser reports PostgREST error codes itself (`PGRST100`, `PGRST123`,
     // `PGRST200`); anything else is a driver failure.
@@ -609,27 +664,27 @@ async function rpcBody(contentType: string | null, text: string | null): Promise
  * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
  */
 async function handleRpc(
-  c: Context,
+  state: RequestState,
   database: DbHandle,
   schema: SchemaCache,
   name: string,
   protocol: ProtocolOptions,
 ): Promise<Response> {
-  const method = c.req.method.toUpperCase();
+  const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine.
-  if (method === 'OPTIONS') return infoResponse(c.req.raw, rpcAllow(schema, name), protocol);
+  if (method === 'OPTIONS') return infoResponse(state.request, rpcAllow(schema, name), protocol);
 
-  const url = new URL(c.req.url);
+  const url = new URL(state.request.url);
   const search = searchParamsOf(url.search);
   // A routine call takes a JSON, form-urlencoded or bare text body
   // (`callFunction` parses all three), so the raw text is passed through.
-  const contentType = c.req.raw.headers.get('content-type');
-  const preferHeader = parsePrefer(c.req.raw.headers.get('prefer'));
+  const contentType = state.request.headers.get('content-type');
+  const preferHeader = parsePrefer(state.request.headers.get('prefer'));
   // A routine answers JSON only; an `Accept` naming any other type is a `406`
   // (`Plan/Negotiate.hs`, `SchemaCache.hs:1005-1013`).
-  const mediaType = negotiateMediaType(c.req.raw.headers.get('accept'), SCALAR_MEDIA_TYPES);
+  const mediaType = negotiateMediaType(state.request.headers.get('accept'), SCALAR_MEDIA_TYPES);
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
-  const text = method === 'POST' ? await c.req.text() : null;
+  const text = method === 'POST' ? await state.request.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
   const result = await callFunction(database, schema, name, search, body, method, {
     ...(contentType !== null ? { contentType } : {}),
@@ -702,7 +757,7 @@ function legacyTargetNameDisabled(name: { written: string; alias: string }): Any
  * table is a `404 PGRST205` once the schema cache is available.
  */
 async function tableInfo(
-  c: Context,
+  state: RequestState,
   database: DbHandle,
   schema: SchemaCache,
   tableName: string,
@@ -710,7 +765,7 @@ async function tableInfo(
 ): Promise<Response> {
   void database;
   if (!schema.table(tableName)) throw AnygrestError.notFound(tableName, schema.schema);
-  return infoResponse(c.req.raw, tableAllow(schema, tableName), protocol);
+  return infoResponse(state.request, tableAllow(schema, tableName), protocol);
 }
 
 /** A scalar function's single column, without its name. */
@@ -724,18 +779,18 @@ function scalarValue(row: Record<string, unknown> | undefined): unknown {
  * Builds the request state stored in the database. Without `jwt` options the
  * connecting role is used and the claims are empty (PostgREST's anon request).
  */
-function buildRequestContext(c: Context, jwt: JwtOptions | undefined): RequestContext {
-  const headers = headerObject(c.req.raw.headers);
-  const claims = (c.get('claims') as Claims | undefined) ?? {};
+function buildRequestContext(state: RequestState, jwt: JwtOptions | undefined): RequestContext {
+  const headers = headerObject(state.request.headers);
+  const claims = state.vars.claims ?? {};
   const requested = typeof claims.role === 'string' ? claims.role : undefined;
   const role = requested ? (jwt?.roles?.[requested] ?? requested) : undefined;
-  const url = new URL(c.req.url);
-  const timezone = readTimezone(c.req.raw.headers.get('prefer'));
+  const url = new URL(state.request.url);
+  const timezone = readTimezone(state.request.headers.get('prefer'));
 
   return {
     claims: role ? claimsWithRole(claims, role) : claims,
     role: role ?? undefined,
-    method: c.req.method.toUpperCase(),
+    method: state.request.method.toUpperCase(),
     path: `${url.pathname}${url.search}`,
     headers,
     cookies: parseCookies(headers),
@@ -830,10 +885,10 @@ function readTimezone(prefer: string | null): string | undefined {
   return undefined;
 }
 
-async function readJsonBody(c: Context): Promise<unknown> {
-  const method = c.req.method.toUpperCase();
+async function readJsonBody(state: RequestState): Promise<unknown> {
+  const method = state.request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE' || method === 'OPTIONS') return null;
-  const text = await c.req.text();
+  const text = await state.request.text();
   if (text.trim() === '') return {};
   try {
     return JSON.parse(text);
@@ -854,7 +909,7 @@ function assertProfile(headers: Headers, served: string, name: 'accept-profile' 
 }
 
 function readResponse(
-  c: Context,
+  state: RequestState,
   result: ReadResult,
   offset: number,
   partial: boolean,
@@ -865,7 +920,7 @@ function readResponse(
   // object, and a table read may also be `text/csv` (`Query/SqlFragment.hs:208`,
   // the CSV handler `SchemaCache.hs:1005-1013` adds to every relation). No
   // acceptable type is a `406 PGRST107`.
-  const mediaType = responseMediaType(c);
+  const mediaType = responseMediaType(state);
   const single = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const csv = mediaType === 'csv';
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
@@ -878,7 +933,7 @@ function readResponse(
   headers.set('content-range', contentRange);
   // `Content-Location` names the resource the page was read from
   // (`Response.hs:69-77`), with the query string canonicalised.
-  const url = new URL(c.req.url);
+  const url = new URL(state.request.url);
   headers.set('content-location', contentLocation(url.pathname, url.searchParams));
 
   // `nulls=stripped` drops every `null` field before the document is written
@@ -900,7 +955,7 @@ function readResponse(
 }
 
 function mutationResponse(
-  c: Context,
+  state: RequestState,
   result: { rows: Record<string, unknown>[]; count: number | null },
   prefer: {
     returnRepresentation: boolean;
@@ -911,7 +966,7 @@ function mutationResponse(
   mediaType: MediaType = 'json',
   written?: WriteResponse,
 ): Response {
-  const head = c.req.method.toUpperCase() === 'HEAD';
+  const head = state.request.method.toUpperCase() === 'HEAD';
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const csv = mediaType === 'csv';
   // `nulls=stripped` drops every `null` field of the written rows too
@@ -991,14 +1046,17 @@ function singularMultiple(rows: number): Record<string, unknown> {
   };
 }
 
-function errorResponse(c: Context, error: unknown, debug: boolean): Response {
+function errorResponse(state: RequestState, error: unknown, debug: boolean): Response {
+  const request = state.request;
+  // The state exists from the first middleware on; a request that failed
+  // before it (never the case today) still gets a response.
   if (error instanceof AnygrestError) {
     // `Allow` on a 405, `Content-Range` on a 416, `WWW-Authenticate` on a 401
     // (PostgREST `Error.hs`); the headers are post-processed so the protocol
     // layer (`Vary`, CORS) still merges into them.
     const headers = new Headers({ 'content-type': JSON_CONTENT_TYPE, ...error.headers });
     const response = jsonResponse(error.toJSON(), { status: error.status, headers });
-    return c.req.method.toUpperCase() === 'HEAD' ? headResponse(response) : response;
+    return request.method.toUpperCase() === 'HEAD' ? headResponse(response) : response;
   }
   // A query-string parse error carries PostgREST's own code and status
   // (`PGRST100` and friends); the parser throws it before a handler wraps it
@@ -1012,7 +1070,7 @@ function errorResponse(c: Context, error: unknown, debug: boolean): Response {
   // A driver failure that escaped a handler is translated like any other, so a
   // known SQLSTATE keeps its code and the statement is never echoed. Anything
   // else is PostgREST's opaque 500 (`Error.hs:490-500`).
-  const translated = isDbError(error) ? translateDbError(error, dialectOf(c)) : null;
+  const translated = isDbError(error) ? translateDbError(error, dialectOf(state)) : null;
   if (translated) {
     return jsonResponse(translated.toJSON(), {
       status: translated.status,
@@ -1038,8 +1096,8 @@ function isDbError(error: unknown): boolean {
 }
 
 /** The dialect stashed on the context by the routing middleware. */
-function dialectOf(c: Context): Dialect {
-  return ((c.get as (key: string) => unknown)('dialect') as Dialect | undefined) ?? 'postgres';
+function dialectOf(state: RequestState): Dialect {
+  return state.vars.dialect ?? 'postgres';
 }
 
 function buildOpenApi(schema: SchemaCache): Record<string, unknown> {

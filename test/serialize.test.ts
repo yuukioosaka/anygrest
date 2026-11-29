@@ -8,9 +8,8 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
 import type { Knex } from 'knex';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { connectDatabase } from '../src/db/knex.ts';
 import type { TableMeta } from '../src/db/schema.ts';
 import { pgJsonTemporal, rowSerializer, serializeValue } from '../src/sql/serialize.ts';
@@ -164,7 +163,7 @@ if (!SERVER_URL) {
   describe('scalar serialization over HTTP (PostgreSQL)', () => {
     let knex: Knex;
     let anygrest: Anygrest;
-    let app: Hono;
+    let app: AnygrestApp;
 
     before(async () => {
       const admin = connectDatabase({ client: 'postgres', connection: { connectionString: SERVER_URL }, pool: { min: 1, max: 1 } });
@@ -197,7 +196,7 @@ if (!SERVER_URL) {
     });
 
     async function request(path: string, init: RequestInit = {}) {
-      const response = await app.request(`http://localhost${path}`, init);
+      const response = await app.fetch(new Request(`http://localhost${path}`, init));
       const text = await response.text();
       return { status: response.status, text, body: text ? JSON.parse(text) : null };
     }

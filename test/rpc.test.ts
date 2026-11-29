@@ -22,9 +22,8 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
 import type { Knex } from 'knex';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { connectDatabase, type DbHandle } from '../src/db/knex.ts';
 import { callFunction } from '../src/sql/rpc.ts';
 
@@ -115,7 +114,7 @@ if (!URL) {
   describe('rpc over HTTP (PostgreSQL)', () => {
     let knex: Knex;
     let anygrest: Anygrest;
-    let app: Hono;
+    let app: AnygrestApp;
     let db: DbHandle;
 
     before(async () => {
@@ -144,7 +143,7 @@ if (!URL) {
     });
 
     async function request(path: string, init: RequestInit = {}) {
-      const response = await app.request(`http://localhost${path}`, init);
+      const response = await app.fetch(new Request(`http://localhost${path}`, init));
       const text = await response.text();
       let body: unknown = null;
       try {
