@@ -679,6 +679,7 @@ function regexpOperator(dialect: Dialect, insensitive: boolean): string {
  * as an invalid configuration rather than as an unknown operator.
  */
 function textSearchVariant(operator: string): boolean {
+  if (operator.includes('\n') || operator.includes('\r')) return false;
   for (const name of ['fts', 'plfts', 'phfts', 'wfts']) {
     if (operator === name) return true;
     if (operator.startsWith(`${name}(`) && operator.endsWith(')')) return true;
