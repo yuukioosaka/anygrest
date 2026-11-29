@@ -13,6 +13,12 @@ export class AnygrestError extends Error {
   readonly code: string;
   readonly details: string | null;
   readonly hint: string | null;
+  /**
+   * Extra response headers the error needs. PostgREST sends `Allow` with a
+   * `405` (method not allowed) and `Content-Range` with a `416` (broken range);
+   * the HTTP layer reads them when it renders the error.
+   */
+  readonly headers?: Record<string, string>;
 
   constructor(
     status: number,
@@ -20,6 +26,7 @@ export class AnygrestError extends Error {
     message: string,
     details: string | null = null,
     hint: string | null = null,
+    headers: Record<string, string> = {},
   ) {
     super(message);
     this.name = 'AnygrestError';
@@ -27,6 +34,7 @@ export class AnygrestError extends Error {
     this.code = code;
     this.details = details;
     this.hint = hint;
+    this.headers = headers;
   }
 
   toJSON(): ErrorBody {
