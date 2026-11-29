@@ -13,6 +13,7 @@ import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
 import { applyFilters, columnTypes, type ApplyFiltersOptions } from './filters.js';
 import { assertIdentifier, columnType, computedExpression } from './select.js';
+import { rowSerializer } from './serialize.js';
 import { validatedType } from './rpc-types.js';
 
 // ---------------------------------------------------------------------------
@@ -988,6 +989,12 @@ export async function readCall(
   const rows = ((await qb) as Record<string, unknown>[]).map(
     (row) => caseInsensitiveKeys(row) as Record<string, unknown>,
   );
+  // The call reads its columns as text like an entity read does (`db/knex.ts`
+  // keeps `int8` and friends as PostgreSQL's text), so its rows go through the
+  // same serializer: `bigint` becomes a JSON number and a computed `always_true`
+  // is the boolean its function returned, not `"1"` (`QuerySpec.hs:888-896`).
+  const serialize = rowSerializer(database.dialect, table, rpcProjectedTypes(projection));
+  for (const row of rows) serialize(row);
   // A composite row whose every value is NULL is the caller's `NULL` result,
   // not a row of the set (`RpcSpec.hs` "coerces a NULL composite to no row").
   const found = rows.filter((row) =>
@@ -1022,6 +1029,20 @@ function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('k
   if (!item.single) return knex.raw('?? as ??', [item.column, item.as]);
   if (item.scalar) return knex.raw('?? as "t"', [item.column]);
   return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [item.column, item.column, item.as]);
+}
+
+/**
+ * The output name → type of the values the call's `select` renders: a computed
+ * column is formatted by the function's return type, and an `as` alias renames
+ * it (`serializerFor`'s `projected` map).
+ */
+export function rpcProjectedTypes(projection: ProjectionItem[]): Map<string, string> | null {
+  const types = new Map<string, string>();
+  for (const item of projection) {
+    const type = item.computed?.returnType;
+    if (type) types.set(item.as.toLowerCase(), type);
+  }
+  return types.size === 0 ? null : types;
 }
 
 /**

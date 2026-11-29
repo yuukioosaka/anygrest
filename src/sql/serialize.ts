@@ -1,5 +1,5 @@
 import type { DialectInfo } from '../db/knex.js';
-import type { TableMeta } from '../db/schema.js';
+import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
 
 /**
  * Lossless row serialization for the response body.
@@ -72,9 +72,19 @@ export type RowSerializer = (row: Record<string, unknown>) => void;
 /** Leaves every row as the driver returned it. */
 const identity: RowSerializer = () => {};
 
+/**
+ * What a serializer reads of a table: its columns' types and the computed
+ * columns' return types. An RPC result passes its return type's columns, whose
+ * `dataType` is known only when the catalogue reported one.
+ */
+export type SerializedTable = Pick<TableMeta, 'name'> & {
+  columns: Array<{ name: string; dataType?: string }>;
+  computedColumns?: ComputedColumnMeta[];
+};
+
 /** The column name → conversion mapping of a table, built once per response. */
 export function serializerFor(
-  table: TableMeta | undefined,
+  table: SerializedTable | undefined,
   /**
    * Output name → type of the values the select actually renders, which wins
    * over the column's own type when a select casts it (`id::text`).
@@ -84,7 +94,7 @@ export function serializerFor(
   if (!table) return identity;
   const kinds = new Map<string, Kind>();
   for (const column of table.columns) {
-    const kind = kindOf(column.dataType);
+    const kind = column.dataType ? kindOf(column.dataType) : undefined;
     if (kind) kinds.set(column.name.toLowerCase(), kind);
   }
   // A computed column's value comes straight from the function, so its output
@@ -112,7 +122,7 @@ export function serializerFor(
 /** The serializer of a read: the PostgreSQL family converts, the other engines do not. */
 export function rowSerializer(
   dialect: DialectInfo,
-  table: TableMeta | undefined,
+  table: SerializedTable | undefined,
   projected?: Map<string, string> | null,
 ): RowSerializer {
   return table && isPostgresFamily(dialect) ? serializerFor(table, projected) : identity;
