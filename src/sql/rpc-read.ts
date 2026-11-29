@@ -1,0 +1,943 @@
+/**
+ * The read side of `/rpc/:name`: query-string routing, overload resolution,
+ * argument coercion and the projection of the function's rows.
+ *
+ * Kept apart from `rpc.ts` (which owns the database call) so the HTTP-shaped
+ * decisions are unit-testable without a database. Everything here mirrors
+ * PostgREST v12: the source references point at the Haskell modules.
+ */
+import type { FunctionMeta, SchemaCache } from '../db/schema.js';
+import { caseInsensitiveKeys, type DbHandle } from '../db/knex.js';
+import { AnygrestError } from '../errors.js';
+import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
+import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
+import { applyFilters } from './filters.js';
+import { assertIdentifier } from './select.js';
+import { validatedType } from './rpc-types.js';
+
+// ---------------------------------------------------------------------------
+// media types (`ApiRequest/Payload.hs:41-63`, `MediaType.hs:144-165`)
+// ---------------------------------------------------------------------------
+
+export type Media = 'json' | 'form' | 'text' | 'xml' | 'bytea' | 'other';
+
+const JSON_TYPES = new Set(['application/json', 'application/vnd.pgrst.object+json']);
+
+export function mediaOf(contentType: string | null | undefined): Media {
+  const mime = (contentType ?? 'application/json').split(';')[0]!.trim().toLowerCase();
+  if (mime === '' || JSON_TYPES.has(mime)) return 'json';
+  if (mime === 'application/x-www-form-urlencoded') return 'form';
+  if (mime === 'text/plain') return 'text';
+  if (mime === 'text/xml' || mime === 'application/xml') return 'xml';
+  if (mime === 'application/octet-stream') return 'bytea';
+  return 'other';
+}
+
+// ---------------------------------------------------------------------------
+// query string (`ApiRequest/QueryParams.hs:141-161`)
+// ---------------------------------------------------------------------------
+
+/** Parameters that are never function arguments. */
+const RESERVED = new Set(['select', 'order', 'limit', 'offset', 'and', 'or', 'not.and', 'not.or', 'on_conflict', 'columns']);
+
+/** `pOpExpr pSingleVal` — anything that starts with an operator and a dot. */
+const FILTER_VALUE =
+  /^(?:not\.)?(?:eq|neq|gt|gte|lt|lte|like|ilike|match|imatch|isdistinct|in|is|fts|plfts|phfts|wfts|cs|cd|ov|sl|sr|nxr|nxl|adj)(?:\([^()]*\))?\./i;
+/** Text-search operators are never valid argument values (`QueryParams.hs:158-160`). */
+const FTS_VALUE = /^(?:not\.)?(?:fts|plfts|phfts|wfts)(?:\([^()]*\))?\./i;
+
+export interface RpcQuery {
+  /** Arguments, last duplicate wins (`RpcSpec.hs:852`). */
+  args: Map<string, string>;
+  /** Every value of each repeated argument, for a variadic parameter. */
+  variadic: Map<string, string[]>;
+  /** `name::type` parameters: the type as written by the client. */
+  suggested: Array<{ name: string; type: string }>;
+  /** Argument names PostgREST reports (a sorted set, `Error.hs:253`). */
+  keys: string[];
+  /** Filter-looking parameters kept as arguments because a text search needs them. */
+  ftsArgs: Set<string>;
+  select: SelectNode[];
+  selectExplicit: boolean;
+  filters: FilterNode | null;
+  orders: OrderNode[];
+  limit?: number;
+  offset?: number;
+}
+
+/**
+ * Splits `/rpc/f?a=1&id=gt.2&select=id` into function arguments and result
+ * controls. On `GET`/`HEAD` a filter-looking value is a filter on the result
+ * (`pRequestFilter isRpcRead`); on `POST` it stays an argument, except for the
+ * text-search operators.
+ */
+export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean): RpcQuery {
+  const args = new Map<string, string>();
+  const variadic = new Map<string, string[]>();
+  const ftsArgs = new Set<string>();
+  const filterParams = new URLSearchParams();
+
+  // `arg::type=value` names both the argument and the type to cast it to
+  // (`Plan.hs:217`, PostgREST's explicit-cast syntax).
+  const suggested: Array<{ name: string; type: string }> = [];
+  for (const [rawKey, value] of search.entries()) {
+    if (RESERVED.has(rawKey)) continue;
+    const key = rawKey.toLowerCase();
+    if (FTS_VALUE.test(value) || (isRpcRead && FILTER_VALUE.test(value))) {
+      filterParams.append(rawKey, value);
+      continue;
+    }
+    args.set(key, value);
+    variadic.set(key, [...(variadic.get(key) ?? []), value]);
+
+    const cast = rawKey.lastIndexOf('::');
+    if (cast <= 0) continue;
+    const type = validatedType(rawKey.slice(cast + 2));
+    if (type !== null) suggested.push({ name: rawKey.slice(0, cast).toLowerCase(), type });
+  }
+
+  const keys = [...args.keys()].filter((key) => !ftsArgs.has(key)).sort();
+  const selectParam = search.get('select');
+  const selectExplicit = selectParam !== null && selectParam.trim() !== '' && selectParam.trim() !== '*';
+
+  return {
+    args,
+    variadic,
+    suggested,
+    keys,
+    ftsArgs,
+    select: parseRpcSelect(selectParam),
+    selectExplicit,
+    filters: parseRpcFilters(filterParams),
+    orders: parseRpcOrders(search.get('order')),
+    ...(numberParam(search.get('limit'), 'limit') !== undefined ? { limit: numberParam(search.get('limit'), 'limit')! } : {}),
+    ...(numberParam(search.get('offset'), 'offset') !== undefined ? { offset: numberParam(search.get('offset'), 'offset')! } : {}),
+  };
+}
+
+function numberParam(value: string | null, name: string): number | undefined {
+  if (value === null || value.trim() === '') return undefined;
+  const number = Number(value);
+  if (!Number.isInteger(number) || number < 0) {
+    throw new AnygrestError(400, 'PGRST100', `failed to parse ${name} parameter: '${value}'`);
+  }
+  return number;
+}
+
+function rethrow(error: unknown): never {
+  if (error instanceof AnygrestError) throw error;
+  const parseError = error as { status?: number; code?: string; message?: string };
+  throw new AnygrestError(
+    parseError.status ?? 400,
+    parseError.code ?? 'PGRST100',
+    parseError.message ?? String(error),
+  );
+}
+
+export function parseRpcSelect(selectParam: string | null): SelectNode[] {
+  if (selectParam === null || selectParam.trim() === '' || selectParam.trim() === '*') {
+    return [{ kind: 'column', column: '*', alias: '*' }];
+  }
+  try {
+    return parseSelect(selectParam, {});
+  } catch (error) {
+    rethrow(error);
+  }
+}
+
+export function parseRpcFilters(search: URLSearchParams): FilterNode | null {
+  if ([...search.keys()].length === 0) return null;
+  try {
+    return parseQuery(search, {}).filters;
+  } catch (error) {
+    rethrow(error);
+  }
+}
+
+export function parseRpcOrders(orderParam: string | null): OrderNode[] {
+  if (!orderParam) return [];
+  try {
+    return parseOrder(orderParam);
+  } catch (error) {
+    rethrow(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// body (`Payload.hs:60-63`)
+// ---------------------------------------------------------------------------
+
+export interface BodyArguments {
+  named: Map<string, unknown>;
+  raw: string | null;
+  /** `true` when the body is a JSON object (or empty, which means `{}`). */
+  isJsonObject: boolean;
+  /** Form-body parameters that filter the result instead of naming an argument. */
+  filters?: FilterNode | null;
+}
+
+/**
+ * A form body takes the query-parameter encoding, so `a=eq.1` in it is a
+ * filter on the result, exactly as on `GET`. A parameter that names a routine
+ * argument stays an argument (a filter can never be passed as one, because
+ * `pRequestFilter` runs before the routine is known from the body).
+ */
+function formFilters(form: Map<string, unknown>): FilterNode | null {
+  const search = new URLSearchParams();
+  for (const [key, value] of form) {
+    if (typeof value === 'string' && FILTER_VALUE.test(value)) search.append(key, value);
+  }
+  return parseRpcFilters(search);
+}
+
+/** Parses a `POST` body into named arguments, per content type. */
+export function bodyArguments(body: string | null, media: Media): BodyArguments {
+  const empty: BodyArguments = { named: new Map(), raw: null, isJsonObject: false };
+  if (body === null) return empty;
+  if (media === 'form') {
+    // PostgREST parses a form body as query parameters (`Payload.hs:60-61`),
+    // then hands the filters to the call plan like the query string does.
+    const form = lastWins(new URLSearchParams(body));
+    return { named: form, raw: body, isJsonObject: false, filters: formFilters(form) };
+  }
+  if (media === 'json') {
+    const text = body.trim();
+    if (text === '') return { named: new Map(), raw: body, isJsonObject: true };
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      // PostgREST drops the parser message for a generic one (`Payload.hs:59-60`).
+      throw new AnygrestError(400, 'PGRST102', 'Empty or invalid json');
+    }
+    if (Array.isArray(value)) {
+      // Only the first object of an array payload is used (`RpcSpec.hs:966`).
+      const first = value[0];
+      if (isPlainObject(first)) return { named: lowerKeys(first), raw: body, isJsonObject: true };
+      return { named: new Map(), raw: body, isJsonObject: false };
+    }
+    if (isPlainObject(value)) return { named: lowerKeys(value), raw: body, isJsonObject: true };
+    return { named: new Map(), raw: body, isJsonObject: false };
+  }
+  return { named: new Map(), raw: body, isJsonObject: false };
+}
+
+function lastWins(search: URLSearchParams): Map<string, unknown> {
+  const map = new Map<string, unknown>();
+  for (const [key, value] of search.entries()) map.set(key, value);
+  return map;
+}
+
+function lowerKeys(value: Record<string, unknown>): Map<string, unknown> {
+  const map = new Map<string, unknown>();
+  for (const [key, entry] of Object.entries(value)) map.set(key.toLowerCase(), entry);
+  return map;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** What the query string and body of one request contribute. */
+export interface RpcArguments {
+  query: RpcQuery;
+  body: BodyArguments;
+  media: Media;
+  method: string;
+}
+
+/** The argument set of a plain `GET` (no body). */
+export function matchQueryString(search: URLSearchParams): RpcArguments {
+  return {
+    query: rpcQueryParameters(search, true),
+    body: { named: new Map(), raw: null, isJsonObject: false },
+    media: 'json',
+    method: 'GET',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// overload resolution (`Plan.hs:276-327`)
+// ---------------------------------------------------------------------------
+
+export interface ProcMatch {
+  fn: FunctionMeta;
+  /** Named argument values, keyed by the lower-case parameter name. */
+  named: Map<string, unknown>;
+  /** `true` when the values came from a JSON body (unpacked with json_to_record). */
+  jsonBody: boolean;
+  /** A single unnamed argument supplied as raw text (text/xml/bytea bodies). */
+  raw?: string;
+  /** Every value of the variadic argument, in order (`K2`). */
+  variadicValues?: unknown[];
+}
+
+export function functionCandidates(schema: SchemaCache, name: string): FunctionMeta[] {
+  return schema.functionCandidates(name);
+}
+
+/**
+ * `SchemaCache` pairs argument names with types positionally, but it collects
+ * the names with `array_agg(x ORDER BY x)` (`db/schema.ts:344`), which
+ * alphabetizes them, so `total(amount, at_date, tags, …)` arrives as
+ * `at_date`→numeric. The name order is recovered from the value the request
+ * supplied (`suggested`), and every other type is marked `unknown` so it is
+ * bound without a cast and PostgreSQL infers it from the signature: a
+ * declaration order cannot be derived from the cache, but a *name* whose
+ * position is unknown can still be supplied by name. Requested as a
+ * `schema.ts` fix (alphabetizing `array_agg` → a positional `proargnames`).
+ */
+export function realignArguments(
+  fn: FunctionMeta,
+  suggested: Array<{ name: string; type: string }> = [],
+): FunctionMeta {
+  const names = fn.arguments.map((argument) => argument.name);
+  if (names.length < 2 || names.some((name) => name === null)) return fn;
+  const ordered = [...names].every((name, index) => index === 0 || names[index - 1]! <= name!);
+  if (ordered) return fn;
+  return {
+    ...fn,
+    arguments: fn.arguments.map((argument, index) => ({
+      name: argument.name,
+      type: suggested[index]?.name === argument.name ? suggested[index]!.type : 'unknown',
+    })),
+  };
+}
+
+/**
+ * `findProc`: matches the named-argument overloads first, then falls back to a
+ * function with a single unnamed parameter of the body's media type.
+ */
+export function resolveFunction(
+  schema: SchemaCache,
+  name: string,
+  args: RpcArguments,
+  method: string,
+): ProcMatch {
+  const { query, body, media } = args;
+  const candidates = declaredOrder(schema.functionCandidates(name), query.keys).map((fn) =>
+    realignArguments(fn, query.suggested),
+  );
+  const isInvokePost = method.toUpperCase() === 'POST';
+  const keys = new Set<string>([...query.keys, ...body.named.keys()]);
+
+  const matched: ProcMatch[] = [];
+  const fallback: FunctionMeta[] = [];
+  for (const candidate of candidates) {
+    if (matchesParams(candidate, keys, { method, media })) {
+      matched.push(assemble(candidate, query, body));
+    } else if (hasSingleUnnamedParam(candidate, media, isInvokePost)) {
+      fallback.push(candidate);
+    }
+  }
+
+  if (matched.length === 1) return matched[0]!;
+  if (matched.length > 1) {
+    // Like `findProc` (`SchemaCache.hs:369-423`), the overload whose parameters
+    // are exactly the supplied ones wins over one that would run on defaults,
+    // so `overloaded()` and `overloaded(a, b)` are not ambiguous for `?a=&b=`.
+    const exact = matched.filter((entry) => entry.fn.arguments.length === keys.size);
+    const pool = exact.length > 0 ? exact : matched;
+    if (pool.length === 1) return pool[0]!;
+    // Overloads whose parameter names are identical are told apart by the
+    // value: an explicit cast, or the value's own literals (`arg=value` is
+    // `text`, `arg=1` is not). A JSON body value is typed too.
+    const narrowed = narrowByValues(pool, args);
+    if (narrowed.length === 1) return narrowed[0]!;
+    throw ambiguous(schema.schema, name, narrowed.map((entry) => entry.fn));
+  }
+  if (fallback.length === 1) {
+    const fn = fallback[0]!;
+    return { fn, named: new Map(), jsonBody: false, raw: body.raw ?? '' };
+  }
+  if (fallback.length > 1) throw ambiguous(schema.schema, name, fallback);
+  throw noRpcError(schema, name, [...keys].sort(), { method, media }, candidates);
+}
+
+function matchesParams(fn: FunctionMeta, keys: Set<string>, shape: { method: string; media: Media }): boolean {
+  const params = fn.arguments;
+  const isInvokePost = shape.method.toUpperCase() === 'POST';
+  const rawMedia = shape.media === 'text' || shape.media === 'xml' || shape.media === 'bytea';
+  if (params.length === 0) return keys.size === 0 && !(isInvokePost && rawMedia);
+
+  const named = params.filter((param) => param.name !== null);
+  if (named.length !== params.length) return false;
+  // Unknown arguments never match (PostgREST does not ignore them,
+  // `RpcSpec.hs:299-310`). Missing parameters are left to their defaults; the
+  // engine reports the "no value for parameter" error if there are none.
+  return [...keys].every((key) => named.some((param) => param.name === key));
+}
+
+/**
+ * Puts the cache's (alphabetized) parameter names back into declaration order
+ * when the request named every parameter in the signature (a JSON object's
+ * keys keep the order they were written in, which is usually the declaration
+ * order). Only then is the positional name→type pairing of the cache right;
+ * otherwise the declaration order is unknowable from the cache, and the
+ * cache's types are dropped as a unit (`realignArguments`).
+ */
+function declaredOrder(candidates: FunctionMeta[], keys: string[]): FunctionMeta[] {
+  return candidates.map((fn) => {
+    const names = fn.arguments.map((argument) => argument.name);
+    if (names.length !== keys.length || names.some((name) => name === null)) return fn;
+    const sorted = [...names].sort();
+    if (keys.length !== new Set(keys).size) return fn;
+    const wanted = [...keys].sort();
+    let ordered = false;
+    for (let index = 0; index < wanted.length; index += 1) {
+      if (wanted[index] !== sorted[index]) return fn;
+      if (keys[index] !== sorted[index]) ordered = true;
+    }
+    if (!ordered) return fn;
+    return {
+      ...fn,
+      arguments: keys.map((key, index) => ({ name: key, type: fn.arguments[index]!.type })),
+    };
+  });
+}
+
+/**
+ * PostgREST hands every overload with the same parameter names to PostgreSQL
+ * and lets it choose. Without a statement the choice is emulated: a parameter
+ * value written with a cast (`arg::text=eq.x`) or a JSON body value picks the
+ * overload whose type the value has.
+ */
+function narrowByValues(matches: ProcMatch[], args: RpcArguments): ProcMatch[] {
+  const hint = new Map<string, string>();
+  for (const [key, value] of args.query.args) {
+    if (!key.endsWith('::')) continue;
+    hint.set(key.slice(0, -2), value);
+  }
+  for (const [key, value] of args.body.named) {
+    hint.set(key, jsonTypeOf(value));
+  }
+  for (const [key, raw] of args.query.args) {
+    if (!hint.has(key)) hint.set(key, 'text');
+  }
+  if (hint.size === 0) return matches;
+  const compatible = matches.filter((match) =>
+    [...hint].every(([name, kind]) => {
+      const param = match.fn.arguments.find((argument) => argument.name === name);
+      if (!param) return false;
+      const type = (validatedType(param.type) ?? '').toLowerCase();
+      if (type === '') return true;
+      return typeAccepts(type, kind);
+    }),
+  );
+  return compatible.length > 0 ? compatible : matches;
+}
+
+/** A JSON value's PostgreSQL family. */
+function jsonTypeOf(value: unknown): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'boolean') return 'boolean';
+  if (typeof value === 'number') return Number.isInteger(value) ? 'integer' : 'numeric';
+  if (typeof value === 'string') return 'text';
+  return 'json';
+}
+
+function typeAccepts(type: string, kind: string): boolean {
+  const base = type.replace(/\[\d*\]/g, '').replace(/\(.*\)$/, '').trim();
+  switch (kind) {
+    case 'text':
+      return ['text', 'character varying', 'varchar', 'character', 'char', 'name', 'json', 'jsonb'].includes(base);
+    case 'integer':
+      return ['integer', 'int', 'int4', 'bigint', 'int8', 'smallint', 'int2', 'numeric', 'decimal', 'real', 'float4', 'double precision', 'float8', 'text'].includes(base);
+    case 'numeric':
+      return ['numeric', 'decimal', 'real', 'float4', 'double precision', 'float8', 'integer', 'int4', 'bigint', 'int8', 'smallint', 'int2', 'text'].includes(base);
+    case 'boolean':
+      return base === 'boolean' || base === 'bool' || base === 'text';
+    case 'json':
+      return base === 'json' || base === 'jsonb' || base === 'text';
+    default:
+      return true;
+  }
+}
+
+function hasSingleUnnamedParam(fn: FunctionMeta, media: Media, isInvokePost: boolean): boolean {
+  if (!isInvokePost) return false;
+  if (fn.arguments.length !== 1) return false;
+  const param = fn.arguments[0]!;
+  if (param.name !== null) return false;
+  const type = (param.type ?? '').toLowerCase();
+  switch (media) {
+    case 'json':
+      return type === 'json' || type === 'jsonb';
+    case 'text':
+      return type === 'text';
+    case 'xml':
+      return type === 'xml';
+    case 'bytea':
+      return type === 'bytea';
+    default:
+      return false;
+  }
+}
+
+function assemble(fn: FunctionMeta, query: RpcQuery, body: BodyArguments): ProcMatch {
+  const named = new Map<string, unknown>();
+  for (const param of fn.arguments) {
+    if (param.name === null) continue;
+    if (body.named.has(param.name)) named.set(param.name, body.named.get(param.name));
+    else if (query.args.has(param.name)) named.set(param.name, query.args.get(param.name));
+  }
+  const variadic = variadicParam(fn);
+  // A repeated argument keeps its last value (`Map`), but a variadic one takes
+  // every value (PostgREST repeats the parameter for each).
+  const variadicValues =
+    variadic && variadic.name !== null && query.variadic.has(variadic.name)
+      ? [...query.variadic.get(variadic.name)!]
+      : undefined;
+  return { fn, named, jsonBody: body.isJsonObject, ...(variadicValues ? { variadicValues } : {}) };
+}
+
+export function ambiguous(schemaName: string, name: string, overloads: FunctionMeta[]): AnygrestError {
+  // `Error.hs:256`: `pdSchema <> "." <> pdName <> "(" <> params <> ")"`.
+  const signatures = overloads
+    .map(
+      (fn) =>
+        `${schemaName}.${name}(${fn.arguments
+          .map((argument) => `${argument.name ?? ''} => ${argument.type}`)
+          .join(', ')})`,
+    )
+    .join(', ');
+  return new AnygrestError(
+    300,
+    'PGRST203',
+    'Could not choose the best candidate function between: ' + signatures,
+    null,
+    'Try renaming the parameters or the function itself in the database so function overloading can be resolved',
+  );
+}
+
+// ---------------------------------------------------------------------------
+// errors (`Error.hs:249-292`)
+// ---------------------------------------------------------------------------
+
+export function noRpcError(
+  schema: SchemaCache,
+  name: string,
+  argumentKeys: string[],
+  shape: { method: string; media: Media },
+  allCandidates: FunctionMeta[],
+): AnygrestError {
+  const isInvokePost = shape.method.toUpperCase() === 'POST';
+  const onlySingleParams =
+    isInvokePost && (shape.media === 'text' || shape.media === 'xml' || shape.media === 'bytea');
+  const func = `${schema.schema}.${name}`;
+  const prms = argumentKeys.join(', ');
+  const prmsMsg = argumentKeys.length === 0 ? ' without parameters' : `(${prms})`;
+  const message = `Could not find the function ${func}${onlySingleParams ? '' : prmsMsg} in the schema cache`;
+
+  let searched: string;
+  if (isInvokePost && shape.media === 'text') searched = ' with a single unnamed text parameter';
+  else if (isInvokePost && shape.media === 'xml') searched = ' with a single unnamed xml parameter';
+  else if (isInvokePost && shape.media === 'bytea') searched = ' with a single unnamed bytea parameter';
+  else if (isInvokePost && shape.media === 'json') {
+    searched =
+      (argumentKeys.length === 0
+        ? ' without parameters'
+        : ` with parameter${argumentKeys.length > 1 ? 's ' : ' '}${prms}`) +
+      ' or with a single unnamed json/jsonb parameter';
+  } else {
+    searched = argumentKeys.length === 0 ? ' without parameters' : ` with parameter${argumentKeys.length > 1 ? 's ' : ' '}${prms}`;
+  }
+  const details = `Searched for the function ${func}${searched}, but no matches were found in the schema cache.`;
+  const hint = onlySingleParams ? null : rpcHint(schema, name, argumentKeys, allCandidates);
+  return new AnygrestError(404, 'PGRST202', message, details, hint);
+}
+
+/** `noRpcHint` (`Error.hs:375-388`) with a bigram similarity as the fuzzy set. */
+export function rpcHint(
+  schema: SchemaCache,
+  name: string,
+  argumentKeys: string[],
+  allCandidates: FunctionMeta[],
+): string | null {
+  if (allCandidates.length === 0) {
+    const names = [...schema.functions.keys()].filter((candidate) => candidate !== name);
+    const suggestion = closest(name, names, 0.75);
+    return suggestion ? `Perhaps you meant to call the function ${schema.schema}.${suggestion}` : null;
+  }
+  if (argumentKeys.length === 0) return null;
+  const groups = allCandidates
+    .filter((fn) => fn.arguments.every((argument) => argument.name !== null))
+    .map((fn) => `(${fn.arguments.map((argument) => argument.name!).sort().join(', ')})`);
+  const suggestion = closest(`(${[...argumentKeys].sort().join(', ')})`, groups, 0.33);
+  return suggestion ? `Perhaps you meant to call the function ${schema.schema}.${name}${suggestion}` : null;
+}
+
+function closest(needle: string, candidates: string[], minScore: number): string | null {
+  let best: string | null = null;
+  let bestScore = minScore;
+  for (const candidate of candidates) {
+    const score = similarity(needle.toLowerCase(), candidate.toLowerCase());
+    if (score > bestScore) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/** Sørensen–Dice over character bigrams (what a fuzzy set approximates). */
+function similarity(a: string, b: string): number {
+  if (a === b) return 1;
+  const grams = (value: string): Map<string, number> => {
+    const out = new Map<string, number>();
+    for (let index = 0; index < value.length - 1; index += 1) {
+      const gram = value.slice(index, index + 2);
+      out.set(gram, (out.get(gram) ?? 0) + 1);
+    }
+    return out;
+  };
+  const left = grams(a);
+  const right = grams(b);
+  const total = (map: Map<string, number>): number => [...map.values()].reduce((sum, value) => sum + value, 0);
+  if (total(left) === 0 || total(right) === 0) return 0;
+  let shared = 0;
+  for (const [gram, count] of left) shared += Math.min(count, right.get(gram) ?? 0);
+  return (2 * shared) / (total(left) + total(right));
+}
+
+// ---------------------------------------------------------------------------
+// projection over the call result (K4)
+// ---------------------------------------------------------------------------
+
+export interface ProjectionItem {
+  column: string;
+  as: string;
+  /** `true` when the column is read with `row_to_json(…) ->> 'column'`. */
+  single: boolean;
+  /** A `count` aggregate over the column (an embedded relation's `count()`). */
+  count: boolean;
+  /** A `SETOF <scalar>` call aliased as `pgrst_scalar`: one column already. */
+  scalar: boolean;
+}
+
+/**
+ * The columns a result `select` projects over the derived table. Throws the
+ * PostgREST `42703` body for an unknown column, and a `400` when the function
+ * does not return rows to project from.
+ */
+export function rpcProjection(
+  table: { name: string; columns: Array<{ name: string }> } | undefined,
+  select: SelectNode[],
+): ProjectionItem[] {
+  const wantsAll = select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*');
+  if (wantsAll) return [];
+  if (!table) {
+    throw new AnygrestError(
+      400,
+      'PGRST102',
+      'Cannot select columns of a function that does not return a set of rows',
+    );
+  }
+  const columns = new Set(table.columns.map((column) => column.name));
+  const items: ProjectionItem[] = [];
+  for (const node of select) {
+    if (node.kind !== 'column' || node.column === '*') continue;
+    if (!columns.has(node.column)) {
+      throw new AnygrestError(
+        400,
+        '42703',
+        `column ${table.name}.${node.column} does not exist`,
+      );
+    }
+    items.push({
+      column: node.column,
+      as: node.alias || node.column,
+      single: false,
+      count: node.aggregate === 'count',
+      scalar: table.columns.length === 1 && table.columns[0]!.name === node.column,
+    });
+  }
+  return items;
+}
+
+// ---------------------------------------------------------------------------
+// argument values (`QueryBuilder.hs:226-238`)
+// ---------------------------------------------------------------------------
+
+/**
+ * How an argument value is bound: PostgREST binds the raw text as `unknown`
+ * and lets the `::type` cast parse it. Arrays are sent as a PostgreSQL array
+ * literal, JSON values as their JSON text.
+ */
+export function argumentBinding(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (Array.isArray(value)) return arrayLiteral(value.map((item) => String(item)));
+  return JSON.stringify(value);
+}
+
+function arrayLiteral(values: string[]): string {
+  const escaped = values.map((value) => `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`);
+  return `{${escaped.join(',')}}`;
+}
+
+/**
+ * The value of a `VARIADIC` parameter. PostgREST repeats the parameter name
+ * for each value, which is the same as passing one array, so the values are
+ * collected into an array literal (Text is bound as a real `text[]` there).
+ */
+export function variadicBinding(values: unknown[]): unknown {
+  // A single array value is passed through as it was written (`{a,b}` or JSON).
+  if (values.length === 1 && Array.isArray(values[0])) return argumentBinding(values[0]!);
+  const entries = values.map((value) => String(value));
+  return arrayLiteral(entries);
+}
+
+// ---------------------------------------------------------------------------
+// the call itself (K1) and the read over its result (K4)
+// ---------------------------------------------------------------------------
+
+/** `public.<name>` — the name PostgREST reports and calls because of `search_path`. */
+export function scriptName(schema: string, name: string, _args: FunctionMeta['arguments'] = []): string {
+  return `${schema}.${name}`;
+}
+
+/**
+ * The parameter of a routine that takes `VARIADIC` arguments
+ * (`QueryBuilder.hs:229`). `schema.ts` reports the routine as variadic but not
+ * which parameter is, so the last `array` parameter is taken; a variadic
+ * parameter always has an array type and is conventionally last.
+ */
+export function variadicParam(fn: FunctionMeta): FunctionMeta['arguments'][number] | undefined {
+  if (!fn.variadic) return undefined;
+  const params = fn.arguments;
+  for (let index = params.length - 1; index >= 0; index -= 1) {
+    const type = (params[index]!.type ?? '').trim().toLowerCase();
+    if (type.endsWith(']')) return params[index]!;
+  }
+  return undefined;
+}
+
+/** The validated type of an argument, or `null` when it cannot be interpolated. */
+export function typeOf(argument: FunctionMeta['arguments'][number]): string | null {
+  return validatedType(argument.type);
+}
+
+interface BuiltCall {
+  sql: string;
+  bindings: unknown[];
+}
+
+/**
+ * Builds `select * from <name>(…)` for the matched overload.
+ *
+ * Type text reaches the statement only through `validatedType`; an argument
+ * whose type is not a plain PostgreSQL type name is bound without a cast and
+ * PostgreSQL infers it from the function signature. A JSON body uses
+ * `json_to_record` so array and json arguments keep their type
+ * (`SqlFragment.hs:342-378`), because a bare `unknown` literal cannot be
+ * inferred for them.
+ */
+export function buildCall(
+  database: DbHandle,
+  match: ProcMatch,
+  schemaName: string,
+  /** The `FROM` alias of the call (`pgrst_call`/`pgrst_scalar`); defaults to `t`. */
+  alias = 't',
+  /** `true` when the result is a single value: `SELECT (f(…)) AS t`. */
+  value = false,
+): BuiltCall {
+  const { knex } = database;
+  const fn = match.fn;
+  const quote = (value: string): string => knex.client.wrapIdentifier(value, {}) as unknown as string;
+  // The transaction's `search_path` is set from the request context, so the
+  // routine is named explicitly (`QueryBuilder.hs:216-217` quotes it with
+  // `fromQi`); an unqualified call would miss the served schema.
+  const name = schemaName === '' ? quote(fn.name) : `${quote(schemaName)}.${quote(fn.name)}`;
+  const params = fn.arguments;
+  const variadic = variadicParam(fn);
+  // `value` makes the statement one text column holding the call's result, so
+  // a composite/scalar survives the driver (no RowDescription otherwise).
+  const from = quote(alias);
+  const call = (props: string): string =>
+    value ? `select (${name}(${props})) as ${from}` : `select * from ${name}(${props}) as ${from}`;
+  // A single unnamed argument (`QueryBuilder.hs:159-166`, `:202-204`).
+  if (params.length === 1 && params[0]!.name === null) {
+    const type = validatedType(params[0]!.type);
+    const sqlType = type === null ? '' : `::${type}`;
+    return { sql: call(`?${sqlType}`), bindings: [match.raw ?? ''] };
+  }
+
+  const supplied = params.filter((param) => param.name !== null && match.named.has(param.name));
+  if (supplied.length === 0) {
+    return { sql: call(''), bindings: [] };
+  }
+
+  // A JSON body keeps the value types PostgreSQL infers for json_to_record.
+  if (match.jsonBody) {
+    const fields = params
+      .filter((param) => param.name !== null && match.named.has(param.name) && validatedType(param.type) !== null)
+      .map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`);
+    const json = jsonBodyText(match.named);
+    if (fields.length === params.length) {
+      const named = params.map(
+        (param) => `${param === variadic ? 'variadic ' : ''}${param.name} := pgrst_body.${quote(param.name!)}`,
+      );
+      return {
+        sql: value
+          ? `select (${name}(${named.join(', ')})) as ${from} from` +
+            ` json_to_record(?::json) as pgrst_body(${fields.join(', ')})`
+          : `select * from json_to_record(?::json) as pgrst_body(${fields.join(', ')})` +
+            `, lateral ${name}(${named.join(', ')}) ${from}`,
+        bindings: [json],
+      };
+    }
+  }
+
+  const args: string[] = [];
+  const bindings: unknown[] = [];
+  for (const param of supplied) {
+    // A data-type cast has been observed to make PostgreSQL's named-argument
+    // lookup fail for a routine with several parameters, while the `unknown`
+    // literal PostgREST binds is inferred from the signature (`:235-237`).
+    // Only array types keep the cast (it has no such effect and an array
+    // literal needs it), and a type that does not validate is never emitted.
+    const type = arrayType(param.type);
+    // `VARIADIC` marks the argument, not the expression (`QueryBuilder.hs:229`
+    // writes it before the parameter name): `v := variadic $1` is a syntax
+    // error, `variadic v := $1` is not.
+    args.push(
+      `${param === variadic ? 'variadic ' : ''}${param.name} := ?${type === null ? '' : `::${type}`}`,
+    );
+    bindings.push(
+      param === variadic
+        ? variadicBinding(match.variadicValues ?? [])
+        : type === null
+          ? argumentBinding(match.named.get(param.name!))
+          : arrayValue(match.named.get(param.name!)),
+    );
+  }
+  return { sql: call(args.join(', ')), bindings };
+}
+
+/** `validatedType` when the type is an array, `null` otherwise. */
+function arrayType(type: string | null | undefined): string | null {
+  const value = validatedType(type);
+  return value !== null && value.endsWith(']') ? value : null;
+}
+
+/** The JSON text of the arguments (the body itself, when it is one). */
+function jsonBodyText(values: Map<string, unknown>): string {
+  const object: Record<string, unknown> = {};
+  for (const [key, value] of values) object[key] = value;
+  return JSON.stringify(object);
+}
+
+/**
+ * A value written for an array parameter. PostgREST wants a PostgreSQL array
+ * literal (`encodeArg (Variadic v)`), but a JSON body naturally carries an
+ * array, and a query string may carry either; both are accepted.
+ */
+export function arrayValue(value: unknown): unknown {
+  if (Array.isArray(value)) return argumentBinding(value);
+  if (typeof value === 'string' && value.trim().startsWith('[')) {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      if (Array.isArray(parsed)) return argumentBinding(parsed);
+    } catch {
+      // Not JSON: taken as an array literal, as the engine expects.
+    }
+  }
+  return value;
+}
+
+export interface RpcReadOptions {
+  select: SelectNode[];
+  filters: FilterNode | null;
+  orders: OrderNode[];
+  limit?: number;
+  offset?: number;
+  count?: 'exact' | 'planned' | 'estimated';
+  /** `true` when the function returns at most one row. */
+  single: boolean;
+}
+
+export interface RpcReadResult {
+  rows: Record<string, unknown>[];
+  count: number | null;
+}
+
+/** Runs the call wrapped in a derived table and applies the read controls. */
+export async function readCall(
+  database: DbHandle,
+  call: BuiltCall,
+  options: RpcReadOptions,
+  table?: { name: string; columns: Array<{ name: string }> },
+): Promise<RpcReadResult> {
+  const { knex } = database;
+  const subquery = (): import('knex').Knex.Raw =>
+    knex.raw(`(${call.sql}) as ??`, [...(call.bindings as import('knex').Knex.RawBinding[]), 'anygrest_rpc']);
+
+  let count: number | null = null;
+  if (options.count) {
+    const countQuery = knex.from(subquery()).count<Array<Record<string, unknown>>>({ c: '*' });
+    applyFilters(countQuery, options.filters, { dialect: database.dialect, knex });
+    const [raw] = await countQuery;
+    const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
+    count = Number(row?.c ?? 0);
+  }
+
+  const projection = rpcProjection(table, options.select);
+  const qb = knex.from(subquery());
+  if (projection.length === 0) qb.select('*');
+  else for (const item of projection) qb.select(selectionOf(knex, item));
+
+  // A singular request must see at most one row (`RpcSpec.hs:1150-1160`); the
+  // limit is applied after the filters, like the entity read path does.
+  if (options.single && options.limit === undefined) qb.limit(2);
+
+  applyFilters(qb, options.filters, { dialect: database.dialect, knex });
+  applyOrders(qb, options.orders);
+  if (options.limit !== undefined) qb.limit(options.limit);
+  if (options.offset !== undefined) qb.offset(options.offset);
+
+  const rows = ((await qb) as Record<string, unknown>[]).map(
+    (row) => caseInsensitiveKeys(row) as Record<string, unknown>,
+  );
+  if (options.single && rows.length > 1) {
+    throw new AnygrestError(
+      406,
+      'PGRST116',
+      'Cannot coerce the result to a single JSON object',
+      `The result contains ${rows.length} rows`,
+    );
+  }
+  return { rows: options.single ? rows.slice(0, 1) : rows, count };
+}
+
+/**
+ * One selected column of the result (`pgFmtAs`/`pgFmtSelectItem` in
+ * `QueryBuilder.hs`): a plain column is a reference, a composite one is read
+ * as an object and a `count()` as a number.
+ */
+function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('knex').Knex.Raw {
+  if (item.count) return knex.raw('count(??)::integer as ??', [item.column, item.as]);
+  if (!item.single) return knex.raw('?? as ??', [item.column, item.as]);
+  if (item.scalar) return knex.raw('?? as "t"', [item.column]);
+  return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [item.column, item.column, item.as]);
+}
+
+/**
+ * The column type a `row_to_json(…)::json ->> 'x'` object is read as. It is a
+ * member of the `json` family, not a composite, because the driver would try
+ * to decode a `record` into columns it does not know.
+ */
+export const RPC_SHAPE = 'json';
+
+function applyOrders(qb: import('knex').Knex.QueryBuilder, orders: OrderNode[]): void {
+  const seen = new Set<string>();
+  for (const order of orders) {
+    if (order.foreignTable) continue;
+    const key = `${order.column}:${order.ascending}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    qb.orderBy(assertIdentifier(order.column), order.ascending ? 'asc' : 'desc');
+  }
+}
+
