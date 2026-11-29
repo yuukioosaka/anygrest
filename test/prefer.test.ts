@@ -121,7 +121,9 @@ describe('Prefer: count=planned|estimated produces a real count (P2)', () => {
       const { status, headers } = await request('/posts?select=id&limit=2', {
         headers: { prefer: `count=${mode}` },
       });
-      assert.equal(status, 200);
+      // A partial response answers `206` with the total of the full result set
+      // (`RangeQuery.hs:105-142`), as `count=exact` does.
+      assert.equal(status, 206, mode);
       assert.equal(headers.get('content-range'), '0-1/3', mode);
     }
   });
@@ -130,7 +132,7 @@ describe('Prefer: count=planned|estimated produces a real count (P2)', () => {
     const { headers } = await request('/posts?select=id&user_id=eq.1&offset=1&limit=1', {
       headers: { prefer: 'count=estimated' },
     });
-    assert.equal(headers.get('content-range'), '0-0/2');
+    assert.equal(headers.get('content-range'), '1-1/2');
   });
 
   it('reports the count of a HEAD request', async () => {

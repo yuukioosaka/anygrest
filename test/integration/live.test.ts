@@ -390,7 +390,9 @@ for (const target of targets) {
         const { status, body, headers } = await request('/users?select=name&id=gte.1&order=id.desc&limit=2', {
           headers: { prefer: 'count=exact' },
         });
-        assert.equal(status, 200);
+        // A page shorter than the table total is `206 Partial Content`
+        // (PostgREST `RangeQuery.hs:116-118`).
+        assert.equal(status, 206);
         assert.deepEqual(body, [{ name: 'Grace Hopper' }, { name: 'Alan Turing' }]);
         assert.match(headers.get('content-range') ?? '', /^0-1\/3$/);
       });

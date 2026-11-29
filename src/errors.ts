@@ -15,8 +15,13 @@ export class AnygrestError extends Error {
   readonly code: string;
   readonly details: string | null;
   readonly hint: string | null;
-  /** Response headers PostgREST adds to the error (`Allow` on 405, `Content-Range` on 416). */
-  readonly headers: Record<string, string>;
+  /**
+   * Extra response headers the error needs. PostgREST sends `Allow` with a
+   * `405` (method not allowed), `Content-Range` with a `416` (broken range),
+   * and `WWW-Authenticate` with a `401`; the HTTP layer reads them when it
+   * renders the error.
+   */
+  readonly headers?: Record<string, string>;
 
   constructor(
     status: number,

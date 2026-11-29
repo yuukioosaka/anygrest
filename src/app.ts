@@ -27,6 +27,20 @@ import {
   type RequestContext,
 } from './db/session.js';
 import { AnygrestError, translateDbError } from './errors.js';
+import {
+  TABLE_ALLOW,
+  finish,
+  infoResponse,
+  isPreflight,
+  methodNotAllowed,
+  pageWindow,
+  parseRangeHeader,
+  rangeStatus,
+  rpcAllow,
+  tableAllow,
+  type CorsOptions,
+  type ProtocolOptions,
+} from './http/response.js';
 import type { QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parseReadQuery, parseRequest } from './query/request.js';
@@ -94,6 +108,12 @@ export interface AnygrestOptions {
   preRequest?: string;
   /** Emit `console.error` for unexpected failures. */
   debug?: boolean;
+  /**
+   * CORS policy (PostgREST `server-cors-allowed-origins`, `Cors.hs`). Applied
+   * to every response that carries an `Origin` request header. The default,
+   * `*`, allows any origin.
+   */
+  cors?: CorsOptions;
 }
 
 export interface Anygrest {
@@ -128,6 +148,7 @@ export async function createAnygrest(
   const verifier = createVerifier(options.jwt);
 
   const app = new Hono<{ Variables: { claims: Claims; schemaName: string; dialect?: Dialect } }>();
+  const protocol: ProtocolOptions = { schemaName: schema.schema, ...(options.cors ? { cors: options.cors } : {}) };
 
   app.use('*', async (c, next) => {
     // `errorResponse` needs the dialect to read `mssql`/`oracle` error numbers.
@@ -141,11 +162,20 @@ export async function createAnygrest(
     c.set('claims', authenticateRequest(c.req.raw, options.jwt, verifier));
     c.set('schemaName', schema.schema);
     await next();
+    // Every response carries the CORS policy, `Vary` and `Content-Profile`.
+    if (c.finalized) c.res = finish(c.req.raw, c.res, protocol);
+  });
+
+  // A CORS preflight is answered before the request reaches a route, so it
+  // never 401s (auth) or 404s (an unknown table or path).
+  app.use('*', async (c, next) => {
+    if (!isPreflight(c.req.raw)) return next();
+    return infoResponse(c.req.raw, TABLE_ALLOW, protocol);
   });
 
   app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
     const table = c.req.param('table');
-    if (!session) return handleRequest(c, database, schema, table, options);
+    if (!session) return handleRequest(c, database, schema, table, options, protocol);
 
     // PostgREST runs every request in a transaction and applies the request
     // variables inside it, so the role switch and claims are request-local.
@@ -153,7 +183,7 @@ export async function createAnygrest(
     return withRequestContext(database.knex, session, context, (trx) =>
       withDebugTrace(trx, options.debug === true, () =>
         withPreRequest(trx, database.dialect, options.preRequest, () =>
-          handleRequest(c, { knex: trx, dialect: database.dialect }, schema, table, options),
+          handleRequest(c, { knex: trx, dialect: database.dialect }, schema, table, options, protocol),
         ),
       ),
     );
@@ -161,12 +191,12 @@ export async function createAnygrest(
 
   app.on(['GET', 'HEAD', 'POST', 'OPTIONS'], '/rpc/:name', async (c) => {
     const name = c.req.param('name');
-    if (!session) return handleRpc(c, database, schema);
+    if (!session) return handleRpc(c, database, schema, protocol);
 
     const context = buildRequestContext(c, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
       withPreRequest(trx, database.dialect, options.preRequest, () =>
-        handleRpc(c, { knex: trx, dialect: database.dialect }, schema),
+        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, protocol),
       ),
     );
   });
@@ -299,33 +329,43 @@ async function handleRequest(
   schema: SchemaCache,
   tableName: string,
   options: AnygrestOptions,
+  protocol: ProtocolOptions,
 ): Promise<Response> {
   const table = schema.table(tableName);
-  if (!table) throw AnygrestError.notFound(tableName);
-
   const method = c.req.method.toUpperCase();
+
+  if (method === 'OPTIONS') return tableInfo(c, database, schema, tableName, protocol);
+
+  if (!table) throw AnygrestError.notFound(tableName);
+  if (method !== 'GET' && method !== 'HEAD' && !WRITE_METHODS.has(method)) {
+    throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
+  }
+
   const search = new URL(c.req.url).searchParams;
 
   try {
     if (method === 'GET' || method === 'HEAD') {
       assertProfile(c.req.raw.headers, schema.schema, 'accept-profile');
       const query = parseReadQuery(tableName, search, c.req.raw.headers, schema);
+      // `Range` restricts the requested page exactly like `limit`/`offset`
+      // (PostgREST `ApiRequest.hs:230-246`), only for `GET`.
+      const range = parseRangeHeader(c.req.raw);
+      const paged = range.lower !== null || query.limit !== undefined || query.offset !== undefined;
+      const window = pageWindow(range, query.limit, query.offset);
       const result = await executeRead(database, schema, tableName, query, {
         maxRows: options.maxRows,
+        offset: window.offset,
+        ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
       });
-      return readResponse(c, result, query, method === 'HEAD');
-    }
-
-    if (method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: allowHeaders() });
+      return readResponse(c, result, window.offset, paged, method === 'HEAD');
     }
 
     assertProfile(c.req.raw.headers, schema.schema, 'content-profile');
     const body = await readJsonBody(c);
     const { mutation } = parseRequest(tableName, method, search, c.req.raw.headers, body, schema);
     if (!mutation) {
-      throw new AnygrestError(405, 'PGRST117', `Unsupported HTTP method ${method}`);
+      throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
     }
 
     const query: QueryAST = {
@@ -393,19 +433,43 @@ async function handleRequest(
 /**
  * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
  */
-async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache): Promise<Response> {
+async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, protocol: ProtocolOptions): Promise<Response> {
   const name = c.req.param('name') ?? '';
   const method = c.req.method.toUpperCase();
-  if (method === 'OPTIONS') return new Response(null, { status: 204, headers: allowHeaders() });
+  // PostgREST answers `OPTIONS /rpc/:name` without calling the routine.
+  if (method === 'OPTIONS') return infoResponse(c.req.raw, rpcAllow(schema, name), protocol);
 
   const url = new URL(c.req.url);
   const body = method === 'POST' ? await readJsonBody(c) : null;
   const result = await callFunction(database, schema, name, url.searchParams, body, method);
 
-  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
+  // The `Content-Range` of a function result follows the same rule as a read
+  // (PostgREST `Response.hs` `CallReadPlan`), with no table total available.
+  const contentRange = `0-${result.rows.length - 1}/*`;
+  const headers = new Headers({ 'content-type': 'application/json; charset=utf-8', 'content-range': contentRange });
   const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
   if (method === 'HEAD') return new Response(null, { headers });
   return new Response(JSON.stringify(payload), { headers });
+}
+
+/** The `Allow` methods of a table route; any other method is a `PGRST117`. */
+const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
+
+/**
+ * `OPTIONS /:table` — PostgREST's INFO answer (`Response.hs:238`): `200` with
+ * `Allow` and `Access-Control-Allow-Origin: *`, for any table name. An unknown
+ * table is a `404 PGRST205` once the schema cache is available.
+ */
+async function tableInfo(
+  c: Context,
+  database: DbHandle,
+  schema: SchemaCache,
+  tableName: string,
+  protocol: ProtocolOptions,
+): Promise<Response> {
+  void database;
+  if (!schema.table(tableName)) throw AnygrestError.notFound(tableName);
+  return infoResponse(c.req.raw, tableAllow(schema, tableName), protocol);
 }
 
 /** A scalar function's single column, without its name. */
@@ -548,24 +612,22 @@ function assertProfile(headers: Headers, served: string, name: 'accept-profile' 
   throw AnygrestError.unknownProfile([served]);
 }
 
-function readResponse(c: Context, result: ReadResult, query: QueryAST, head: boolean): Response {
+function readResponse(c: Context, result: ReadResult, offset: number, partial: boolean, head: boolean): Response {
   const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
   headers.set('content-profile', c.get('schemaName'));
+  // Every read carries `Content-Range`; it is only fully known with a count.
+  const { status, contentRange } = rangeStatus(offset, result.rows.length, result.count, partial);
+  headers.set('content-range', contentRange);
   const single = isSingular(c.req.raw.headers);
-  const count = query.count ?? null;
-  if (count) {
-    const range = result.rows.length === 0 ? '*' : `0-${result.rows.length - 1}`;
-    headers.set('content-range', `${range}/${result.count ?? '*'}`);
-  }
 
   if (single) {
     const row = result.rows[0];
     if (!row) return new Response(JSON.stringify(singularNoRows()), { status: 406, headers });
-    return head ? new Response(null, { headers }) : new Response(JSON.stringify(row), { headers });
+    return head ? new Response(null, { status, headers }) : new Response(JSON.stringify(row), { status, headers });
   }
 
-  if (head) return new Response(null, { headers });
-  return new Response(JSON.stringify(result.rows), { headers });
+  if (head) return new Response(null, { status, headers });
+  return new Response(JSON.stringify(result.rows), { status, headers });
 }
 
 function mutationResponse(
@@ -641,20 +703,11 @@ function isSingular(headers: Headers): boolean {
   return accept.includes('application/vnd.pgrst.object+json');
 }
 
-function allowHeaders(): Record<string, string> {
-  return {
-    'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET, HEAD, POST, PATCH, DELETE, OPTIONS',
-    'access-control-allow-headers':
-      'authorization, apikey, content-type, prefer, accept, content-profile, range, x-client-info',
-    'access-control-expose-headers': 'content-range, content-location, location',
-  };
-}
-
 function errorResponse(c: Context, error: unknown, debug: boolean): Response {
   if (error instanceof AnygrestError) {
-    // `Allow` (405), `Content-Range` (416) and `WWW-Authenticate` (401) travel
-    // with the error, as in PostgREST's `Error.hs` `headers` instance.
+    // `Allow` on a 405, `Content-Range` on a 416, `WWW-Authenticate` on a 401
+    // (PostgREST `Error.hs`); the headers are post-processed so the protocol
+    // layer (`Vary`, CORS) still merges into them.
     const response = c.json(error.toJSON(), error.status as 400);
     for (const [name, value] of Object.entries(error.headers ?? {})) response.headers.set(name, value);
     return response;

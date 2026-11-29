@@ -53,11 +53,11 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 | | |
 | --- | --- |
-| `GET /:table` | Rows as a JSON array. `Accept: application/vnd.pgrst.object+json` returns a single object (406 on 0 or many). |
+| `GET /:table` | Rows as a JSON array, with `Content-Range` on every response. `Accept: application/vnd.pgrst.object+json` returns a single object (406 on 0 or many). `Range: 0-9` pages like `limit`/`offset`; a page shorter than the table total is `206 Partial Content`. |
 | `POST /:table` | Insert one row or an array. Returns `201` + rows with `Prefer: return=representation`, otherwise `204`. |
 | `PATCH /:table?…` | Update rows matching the filters. |
 | `DELETE /:table?…` | Delete rows matching the filters (`return=representation` returns them). |
-| `OPTIONS /:table` | CORS preflight. |
+| `OPTIONS /:table` | `200` with an `Allow` header (CORS preflights are answered for any path with a `200`, never 401/404). |
 | `GET /` | OpenAPI 3.0 document generated from the schema cache. |
 
 ### Query syntax
@@ -76,7 +76,9 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 Writes with `Prefer: return=representation` honour `?select=` (columns and aliases; a `PATCH` cannot return embedded relations). `Accept-Profile` / `Content-Profile` naming any schema but the one served (`public` unless configured) are rejected with `406 PGRST106`.
 
-Errors follow PostgREST: `PGRST106`, `PGRST116`, `PGRST200`, `PGRST204`, `PGRST205`, and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input). `details` carries the driver's constraint text.
+Errors follow PostgREST: `PGRST101`/`PGRST117` (method not allowed, with `Allow`), `PGRST103` (range/offset out of bounds), `PGRST106`, `PGRST116`, `PGRST200`, `PGRST204`, `PGRST205`, and SQLSTATE codes such as `23505` (unique), `23503` (foreign key), `23502` (not null), `22P02` (invalid input). `details` carries the driver's constraint text.
+
+Every response — success, error or 404 — carries `Vary: Accept, Prefer, Range` and, when the request has an `Origin`, the CORS policy.
 
 The official Supabase client works through a `/rest/v1` prefix (`test/supabase-js.test.ts` drives it via `mountAt` from `examples/_shared/mount.ts`).
 
@@ -90,6 +92,7 @@ const anygrest = await createAnygrest(database, {
     req.headers.get('authorization') === `Bearer ${process.env.API_KEY}`,
   openapi: true,                       // serve OpenAPI at `/`
   debug: true,                         // log unexpected errors
+  cors: { allowedOrigins: ['https://app.example.com'] }, // default: any origin (`*`)
 });
 
 anygrest.schema;   // introspected tables, columns, keys, relations

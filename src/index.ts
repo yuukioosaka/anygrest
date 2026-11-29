@@ -54,6 +54,7 @@ export {
 } from './db/schema.js';
 export { createSqliteKnex } from './db/sqlite.js';
 export { AnygrestError, translateDbError } from './errors.js';
+export { contentRangeH, finish, rangeStatus, type CorsOptions } from './http/response.js';
 export type {
   ColumnNode,
   ConditionNode,
