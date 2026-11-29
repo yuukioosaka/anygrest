@@ -144,13 +144,11 @@ function buildEmbeddedFilterMap(
     const target = schema.table(relation.table);
     if (!target) continue;
     const columns = new Set(target.columns.map((column) => column.name));
-    if (control.duplicateKeys && control.duplicateKeys.length > 0) {
-      throw duplicateEmbeddedKey(control.table, control.duplicateKeys[0]!);
-    }
-    // The map carries only the column filters (`?comments.body=eq.x`). The
-    // `?comments.or=` groups, repeated or not, are resolved onto the select
-    // node by `applyLogicGroups` (`RelationNode.filters`).
-    const filters = filtersFromParams(control.filters, columns);
+    // The map carries only the column filters (`?comments.body=eq.x`), a
+    // repeated key included: upstream keeps every pair and ANDs them
+    // (`qsFilters` -> `addFilterToLogicForest`, Plan.hs:1248-1249), so
+    // `?comments.id=eq.1&comments.id=eq.2` is two conditions, not one.
+    const filters = filtersFromParams(control.filters, columns, control.filterList);
     if (filters) map.set(relation.alias, filters);
   }
 
@@ -193,23 +191,6 @@ function andAll(nodes: Array<FilterNode | null | undefined>): FilterNode {
   return present.length === 1
     ? present[0]!
     : { kind: 'logic', operator: 'and', negated: false, children: present };
-}
-
-/**
- * A repeated `?<embed>.<col>=` key is rejected like a malformed query string:
- * the URL carries two conditions under one name, which PostgREST's grammar
- * cannot represent (a filter key is parsed once, `QueryParams.hs` reads every
- * `(key, value)` pair into the embed's filter tree), so `?comments.id=eq.1&
- * comments.id=eq.2` answers `400 PGRST100` instead of silently returning the
- * first or the last condition.
- */
-function duplicateEmbeddedKey(embed: string, key: string): AnygrestError {
-  return new AnygrestError(
-    400,
-    'PGRST100',
-    `duplicate key '${embed}.${key}' in the query string`,
-    `The parameter '${embed}.${key}' is repeated; use '${embed}.or=(${embed}.${key}.eq.a,${embed}.${key}.eq.b)' to combine values.`,
-  );
 }
 
 /** Every relation of the select tree, depth first. */
@@ -767,7 +748,20 @@ function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[], qualifier?: st
     if (seen.has(order.column)) continue;
     seen.add(order.column);
     const column = assertIdentifier(order.column);
-    qb.orderBy(qualifier ? `${qualifier}.${column}` : column, order.ascending ? 'asc' : 'desc');
+    // `pgFmtOrderTerm` (SqlFragment.hs:387-403) always writes the direction and
+    // the nulls order itself, so without an explicit `nullsfirst` / `nullslast`
+    // it is PostgreSQL's default for the direction: `NULLS LAST` for `ASC` and
+    // `NULLS FIRST` for `DESC`. Knex writes the bare direction, which is that
+    // default, so only an explicit modifier becomes SQL.
+    const direction = order.ascending ? 'asc' : 'desc';
+    if (order.nulls) {
+      // The column is the only `??` (the direction / nulls order are fixed
+      // keywords, never request input); it must come first, because Knex renders
+      // a leading identifier binding as a bare keyword.
+      qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [qualifier ? `${qualifier}.${column}` : column]);
+    } else {
+      qb.orderBy(qualifier ? `${qualifier}.${column}` : column, direction);
+    }
   }
 }
 

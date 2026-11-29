@@ -102,6 +102,25 @@ export type FilterOperator =
   | 'not.isdistinct'
   | 'not.in'
   | 'not.is'
+  // Range / array operators taking one literal operand (`simpleOperator`,
+  // QueryParams.hs:215-225): `cs` `@>` contains, `cd` `<@` contained by,
+  // `ov` `&&` overlaps, `sl` `<<`, `sr` `>>`, `nxr` `&<`, `nxl` `&>`, `adj` `-|-`.
+  | 'cs'
+  | 'cd'
+  | 'ov'
+  | 'sl'
+  | 'sr'
+  | 'nxr'
+  | 'nxl'
+  | 'adj'
+  | 'not.cs'
+  | 'not.cd'
+  | 'not.ov'
+  | 'not.sl'
+  | 'not.sr'
+  | 'not.nxr'
+  | 'not.nxl'
+  | 'not.adj'
   | 'like(anyof)'
   | 'like(allof)'
   | 'ilike(anyof)'
@@ -185,11 +204,12 @@ export interface EmbeddedControl {
    */
   logic?: LogicGroup[];
   /**
-   * Filter keys written more than once (`comments.id=eq.1&comments.id=eq.2`).
-   * `filters` keeps the first value; this list makes the repetition a `400`
-   * instead of silently dropping a condition.
+   * Every filter of the embed in URL order, a repeated key included
+   * (`comments.id=eq.1&comments.id=eq.2` is two conditions, AND-ed like
+   * PostgREST's `qsFilters`, Plan.hs:1248-1249). `filters` keeps the first
+   * value for the callers that only need one.
    */
-  duplicateKeys?: string[];
+  filterList?: Array<[string, string]>;
 }
 
 /**

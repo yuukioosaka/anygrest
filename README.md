@@ -66,8 +66,12 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 ?select=id,name,posts(title,comments(*))          # columns, aliases (alias:col), embedded relations
 ?select=*,author:users(name)
 ?id=eq.1&name=ilike.*ada*                         # eq neq gt gte lt lte like ilike in is
+?id=in.(1,2,3)&name=in.("Ada, Lovelace",Grace)     # quoted list values keep commas
+?tags=cs.{a,b}                                     # cs cd ov sl sr nxr nxl adj, each with not.
+?id=eq(any).{1,2,3}
 ?id=in.(1,2,3)&deleted_at=is.null
 ?or=(status.eq.active,views.gt.100)&and=(id.gt.10,id.lt.20)
+?order=created_at.desc.nullslast,name.asc          # asc desc nullsfirst nullslast
 ?order=created_at.desc&limit=10&offset=20
 ?comments.body=ilike.*sql*&comments.order=created_at.asc     # filter / order inside an embed
 ```

@@ -1,6 +1,7 @@
 /**
- * Embed-control query parameters: a repeated `?<embed>.<col>=` key is refused
- * and every repeated `?<embed>.or=(...)` group is applied (H4, embed half).
+ * Embed-control query parameters: a repeated `?<embed>.<col>=` key is AND-ed
+ * and every repeated `?<embed>.or=(...)` group is applied, as PostgREST does
+ * (`qsFilters`, Plan.hs:1248-1249).
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
@@ -10,6 +11,9 @@ import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { executeRead } from '../src/sql/read.ts';
+import { applyFilters } from '../src/sql/filters.ts';
+import { connectDatabase } from '../src/db/knex.ts';
+import { parseFilters, resolvePlaceholder } from '../src/query/parser.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -36,16 +40,26 @@ after(async () => {
 });
 
 describe('embedded filter keys (H4)', () => {
-  it('rejects a repeated <embed>.<col> key with 400', async () => {
-    const { status, body } = await request('/users?select=id,posts(id)&posts.id=eq.1&posts.id=eq.2');
-    assert.equal(status, 400);
-    assert.equal((body as { code: string }).code, 'PGRST100');
-    assert.match((body as { message: string }).message, /posts\.id/);
+  it('ANDs a repeated <embed>.<col> key', async () => {
+    // Both pairs reach the embed's `WHERE` forest (`qsFilters`,
+    // Plan.hs:1248-1249): `posts.id = 1` and `posts.id <> 2` keeps post 1.
+    const { status, body } = await request('/users?select=id,posts(id)&posts.id=eq.1&posts.id=neq.2');
+    assert.equal(status, 200);
+    const rows = body as Array<{ posts: Array<{ id: number }> }>;
+    assert.deepEqual(rows.flatMap((row) => row.posts).map((post) => post.id), [1]);
+    // Control: the second condition alone would keep posts 1 and 3.
+    const alone = await request('/users?select=id,posts(id)&posts.id=neq.2');
+    assert.deepEqual(
+      (alone.body as Array<{ posts: Array<{ id: number }> }>).flatMap((row) => row.posts).map((post) => post.id),
+      [1, 3],
+    );
   });
 
-  it('rejects a repeated key written as an ambient parameter', async () => {
-    const { status } = await request('/users?select=id,posts(id)&posts.user_id=eq.1&posts.user_id=eq.2');
-    assert.equal(status, 400);
+  it('ANDs a repeated key written as an ambient parameter', async () => {
+    const { status, body } = await request('/users?select=id,posts(id)&posts.user_id=eq.1&posts.user_id=neq.2');
+    assert.equal(status, 200);
+    const rows = body as Array<{ posts: Array<{ id: number }> }>;
+    assert.deepEqual(rows.flatMap((row) => row.posts).map((post) => post.id), [1, 2]);
   });
 
   it('keeps a single filter on an embed working', async () => {
@@ -165,5 +179,115 @@ describe('ReadResult paging fields (P9)', () => {
     );
     assert.equal(result.limit, 2);
     assert.equal(result.offset, 0);
+  });
+});
+
+/**
+ * `order=…nullsfirst|nullslast` reaches SQL as `NULLS FIRST` / `NULLS LAST`
+ * (`pgFmtOrderTerm`, SqlFragment.hs:387-403); without either the bare direction
+ * keeps PostgreSQL's default (`ASC` = nulls last, `DESC` = nulls first).
+ */
+describe('order nulls (G)', () => {
+  const names = async (path: string): Promise<string[]> => {
+    const { status, body } = await request(path);
+    assert.equal(status, 200);
+    return (body as Array<{ name: string }>).map((row) => row.name);
+  };
+
+  // Only an explicit modifier is engine-independent: SQLite's own default is the
+  // opposite of PostgreSQL's (`DESC` puts NULLs last there). Grace has no bio,
+  // and `C` sorts before `Z`, so the direction shows too.
+  it('puts NULLs last after `desc.nullslast`', async () => {
+    assert.deepEqual(await names('/users?select=name&order=bio.desc.nullslast'), ['Grace Hopper', 'Ada Lovelace', 'Alan Turing']);
+  });
+
+  it('puts NULLs first after `desc.nullsfirst`', async () => {
+    assert.deepEqual(await names('/users?select=name&order=bio.desc.nullsfirst'), ['Alan Turing', 'Grace Hopper', 'Ada Lovelace']);
+  });
+
+  it('puts NULLs first after a bare `nullsfirst` (ASC)', async () => {
+    assert.deepEqual(await names('/users?select=name&order=bio.nullsfirst'), ['Alan Turing', 'Ada Lovelace', 'Grace Hopper']);
+  });
+
+  it('keeps a nulls modifier on the second term of a composed order', async () => {
+    // Posts per user, oldest first by default; the second term's modifier is
+    // part of the `order by` even though `user_id` is the leading term.
+    const { status, body } = await request('/posts?select=id&order=user_id.desc,id.asc.nullslast');
+    assert.equal(status, 200);
+    assert.deepEqual((body as Array<{ id: number }>).map((row) => row.id), [3, 1, 2]);
+  });
+});
+
+/**
+ * `cs` / `cd` / `ov` / `sl` / `sr` / `nxr` / `nxl` / `adj` are one SQL operator
+ * each (`simpleOperator`, SqlFragment.hs:131-138) applied to the operand as
+ * written (`pgFmtFilter`, SqlFragment.hs:424-426).
+ */
+describe('range / array operators (F)', () => {
+  // One client per dialect (the strings are never executed), dropped in `after`.
+  const clients = new Map<'postgres' | 'sqlite' | 'mssql', ReturnType<typeof connectDatabase>>();
+  for (const dialect of ['postgres', 'sqlite', 'mssql'] as const) clients.set(dialect, connectDatabase({ client: dialect }));
+  after(async () => {
+    await Promise.all([...clients.values()].map((client) => client.knex.destroy()));
+  });
+
+  const compiled = (value: string, dialect: 'postgres' | 'sqlite' | 'mssql'): string => {
+    const search = new URLSearchParams();
+    search.append('arr_data', value);
+    // `id=eq.1` keeps `eq` on Knex's own builder, so one `?` is the operand.
+    search.append('id', 'eq.1');
+    const filters = resolvePlaceholder(parseFilters(search)!);
+    const { knex } = clients.get(dialect)!;
+    const qb = knex.select('id').from('items').where((builder: import('knex').Knex.QueryBuilder) =>
+      applyFilters(builder, filters, { knex, dialect }),
+    );
+    // `toSQL` keeps the placeholders (and their bindings) apart from the text.
+    return (qb.toSQL() as unknown as { sql: string }).sql;
+  };
+
+  // `simpleOperator` (SqlFragment.hs:131-138) spells every operator as is,
+  // `-|-` included: PostgreSQL has no `-||-`, so the bare name resolves.
+  const operators: Record<string, string> = {
+    cs: '@>',
+    cd: '<@',
+    ov: '&&',
+    sl: '<<',
+    sr: '>>',
+    nxr: '&<',
+    nxl: '&>',
+    adj: '-|-',
+  };
+
+  it('renders each operator bare, with one placeholder operand', () => {
+    for (const dialect of ['postgres', 'sqlite', 'mssql'] as const) {
+      for (const [operator, sqlOperator] of Object.entries(operators)) {
+        const sql = compiled(`${operator}.{1,2}`, dialect);
+        assert.ok(
+          sql.includes(`${sqlOperator} ?`),
+          `${operator} should bind its operand as ${sqlOperator} ? on ${dialect}: ${sql}`,
+        );
+      }
+    }
+  });
+
+  it('negates a range operator with NOT', () => {
+    const sql = compiled('not.cs.{2}', 'postgres');
+    assert.match(sql, /not \("arr_data" @> \?\)/i);
+  });
+
+  it('binds the operand as written', () => {
+    // `pgFmtUnknownLiteralForField` (SqlFragment.hs:409-412) leaves `Op` values
+    // alone, so `cs.{2}` reaches PostgreSQL as a PostgreSQL array literal.
+    const bindingsOf = (value: string): unknown[] => {
+      const { knex } = clients.get('postgres')!;
+      const filters = resolvePlaceholder(parseFilters(new URLSearchParams({ arr_data: value }))!);
+      const qb = knex.select('id').from('items').where((builder: import('knex').Knex.QueryBuilder) =>
+        applyFilters(builder, filters, { knex, dialect: 'postgres' }),
+      );
+      return (qb.toSQL() as unknown as { bindings: unknown[] }).bindings;
+    };
+    assert.deepEqual(bindingsOf('cs.{2}'), ['{2}']);
+    assert.deepEqual(bindingsOf('cd.{1,2,4}'), ['{1,2,4}']);
+    assert.deepEqual(bindingsOf('cs.[1,2]'), ['[1,2]']);
   });
 });

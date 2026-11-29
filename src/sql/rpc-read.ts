@@ -942,7 +942,15 @@ function applyOrders(qb: import('knex').Knex.QueryBuilder, orders: OrderNode[]):
     const key = `${order.column}:${order.ascending}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    qb.orderBy(assertIdentifier(order.column), order.ascending ? 'asc' : 'desc');
+    const column = assertIdentifier(order.column);
+    const direction = order.ascending ? 'asc' : 'desc';
+    // An explicit `nullsfirst` / `nullslast` becomes `NULLS …`; without one the
+    // direction keeps PostgreSQL's own default (`pgFmtOrderTerm`,
+    // SqlFragment.hs:387-403).
+    // The column is the only `??` (direction and `nulls first|last` are fixed
+    // keywords) and it comes first, or Knex renders the binding as a keyword.
+    if (order.nulls) qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [column]);
+    else qb.orderBy(column, direction);
   }
 }
 

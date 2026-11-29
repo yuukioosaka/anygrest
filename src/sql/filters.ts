@@ -33,10 +33,18 @@ function prune(node: FilterNode, columns: Set<string>): FilterNode | null {
   return { ...node, children };
 }
 
-/** Parses `column=op.value` params of an embedded entity into a filter AST. */
-export function filtersFromParams(params: Record<string, string>, columns: Set<string>): FilterNode | null {
+/**
+ * Parses `column=op.value` params of an embedded entity into a filter AST.
+ * `pairs` keeps a repeated key once per occurrence (AND-ed); without it the
+ * object form is used.
+ */
+export function filtersFromParams(
+  params: Record<string, string>,
+  columns: Set<string>,
+  pairs?: Array<[string, string]>,
+): FilterNode | null {
   const search = new URLSearchParams();
-  for (const [key, value] of Object.entries(params)) search.append(key, value);
+  for (const [key, value] of pairs ?? Object.entries(params)) search.append(key, value);
   const filters = parseFilters(search);
   return filterForEntity(filters ? resolvePlaceholder(filters) : null, columns);
 }
@@ -223,7 +231,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       const list = Array.isArray(value) ? [...value] : [value];
       const nonNull = list.filter((item) => item !== null) as string[];
       const hasNull = list.some((item) => item === null);
-      // `in` is compiled to an OR list (what PostgREST emits) rather than
+      // `in` is compiled to an OR list rather than
       // `IN (...)`, because SQL Server rejects an `IN` statement that sits in a
       // group (`where (a in (?) and b in (?))`), which embeds need.
       const terms = nonNull.map(() => `${cast} = ?`);
@@ -233,6 +241,27 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         return;
       }
       qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
+      return;
+    }
+    case 'cs':
+    case 'cd':
+    case 'ov':
+    case 'sl':
+    case 'sr':
+    case 'nxr':
+    case 'nxl':
+    case 'adj': {
+      // One SQL operator, the operand bound as written (`pgFmtFilter` ->
+      // `Op op val` -> `" " <> simpleOperator op <> " " <> pgFmtUnknownLiteralForField
+      // (unknownLiteral val) fld`, SqlFragment.hs:424-426). `pgFmtUnknownLiteralForField`
+      // only applies a domain transform, so no cast or array rebuild happens
+      // here: `cs.[1,2]` reaches PostgreSQL as the range literal it is, and
+      // `cs.{1,2}` as the array literal (both upstream specs,
+      // test/spec/Feature/Query/AndOrParamsSpec.hs:141 and :179).
+      // `-|-` is written bare, as upstream does (`simpleOperator`,
+      // SqlFragment.hs:138): PostgreSQL has no `-||-`, so the name resolves.
+      const simple = SIMPLE_SQL_OPERATOR[operator];
+      qb.whereRaw(`${cast} ${simple} ?`, [value as string]);
       return;
     }
     case 'match':
@@ -291,6 +320,18 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       throw AnygrestError.badRequest(`unsupported operator '${operator}'`);
   }
 }
+
+/** The eight one-literal operators (`simpleOperator`, SqlFragment.hs:131-138). */
+const SIMPLE_SQL_OPERATOR: Record<'cs' | 'cd' | 'ov' | 'sl' | 'sr' | 'nxr' | 'nxl' | 'adj', string> = {
+  cs: '@>',
+  cd: '<@',
+  ov: '&&',
+  sl: '<<',
+  sr: '>>',
+  nxr: '&<',
+  nxl: '&>',
+  adj: '-|-',
+};
 
 function placeholder(options: ApplyFiltersOptions, column: string): string {
   if (column.includes('.')) {
