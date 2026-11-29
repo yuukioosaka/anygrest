@@ -1,6 +1,18 @@
 import type { Knex } from 'knex';
 import { AnygrestError } from '../errors.js';
 import type { Dialect, DialectInfo } from './knex.js';
+import {
+  ORACLE_OBJECT_COLUMNS_SQL,
+  ORACLE_SCOPE,
+  SQLITE_RELATIONS_SQL,
+  readRelations,
+  relationCapabilities,
+  sqliteForeignKeyListSql,
+  sqliteIndexInfoSql,
+  sqliteIndexListSql,
+  sqliteTableInfoSql,
+  viewCatalog,
+} from './introspect/views.js';
 
 export interface ColumnMeta {
   name: string;
@@ -26,9 +38,25 @@ export interface RelationMeta {
   cardinality: 'one' | 'many';
 }
 
-export interface TableMeta {
+/** Relation kinds PostgREST exposes (`pg_class.relkind` `r`/`p`/`v`/`m`/`f`). */
+export type RelationKind = 'table' | 'view' | 'materialized view' | 'foreign table';
+
+/** What the engine says about a relation, mirroring PostgREST's relation metadata. */
+export interface TableCapabilities {
+  /** Plain relation (table/partitioned table) or one of the view kinds. */
+  kind?: RelationKind;
+  /** No DML at all (materialised view, or a view the engine calls read-only). */
+  readOnly?: boolean;
+  /** `pg_relation_is_updatable` INSERT bit; unset for plain tables (always true). */
+  insertable?: boolean;
+  updatable?: boolean;
+  deletable?: boolean;
+}
+
+export interface TableMeta extends TableCapabilities {
   name: string;
   columns: ColumnMeta[];
+  /** Empty for views: PostgREST never invents a primary key for one. */
   primaryKey: string[];
   /** Relations inferred from this table's outgoing foreign keys. */
   forward: RelationMeta[];
@@ -227,12 +255,16 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
 
   for (const [name, columns] of raw.columns) {
     const key = name.toLowerCase();
+    const relation = raw.relations.get(key);
     tables.set(key, {
       name: key,
       columns,
+      // A view has no primary key; none is invented (PostgREST: `pk_cols` from
+      // pg_constraint, which views do not have — SchemaCache.hs:644-660).
       primaryKey: raw.primaryKeys.get(key) ?? [],
       forward: [],
       reverse: [],
+      ...(relation ? { kind: relation.kind, ...relation.capabilities } : {}),
     });
   }
 
@@ -374,10 +406,17 @@ interface ForeignKeyRow {
   targetColumn: string;
 }
 
+interface RawRelation {
+  kind: RelationKind;
+  capabilities: TableCapabilities;
+}
+
 interface RawSchema {
   columns: Map<string, ColumnMeta[]>;
   primaryKeys: Map<string, string[]>;
   foreignKeys: ForeignKeyRow[];
+  /** Keyed by lower-case name; absent entries are plain tables. */
+  relations: Map<string, RawRelation>;
 }
 
 async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
@@ -459,6 +498,42 @@ const PG_COLUMNS_SQL = `
   ORDER BY c.relname, a.attnum
 `;
 
+/*
+ * Relation kinds and DML capability, as PostgREST reads them
+ * (`SchemaCache.hs:662-700`): `r`/`p` are always writable, `m` never, and a
+ * `v`/`f` follows `pg_relation_is_updatable` (bits 4 = UPDATE, 8 = INSERT,
+ * 16 = DELETE). `?` is the schema (empty = `current_schema()`).
+ *
+ * Kept separate from the column query so the common path stays one statement
+ * per purpose and views with zero columns still appear.
+ */
+const PG_RELATIONS_SQL = `
+  SELECT c.relname AS "table",
+         c.relkind AS "relkind",
+         (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 8) = 8)) AS "insertable",
+         (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 4) = 4)) AS "updatable",
+         (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 16) = 16)) AS "deletable"
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = ${PG_SCOPE}
+    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND NOT c.relispartition
+  ORDER BY c.relname
+`;
+
+function pgKind(relkind: unknown): RelationKind {
+  switch (String(relkind)) {
+    case 'v':
+      return 'view';
+    case 'm':
+      return 'materialized view';
+    case 'f':
+      return 'foreign table';
+    default:
+      return 'table';
+  }
+}
+
 const PG_FK_SQL = `
   SELECT con.conname AS "name",
          src.relname AS "sourceTable",
@@ -481,9 +556,30 @@ async function readPostgresSchema(
   const schema = options.schema ?? '';
   const columnRows = await queryRows<ColumnInfoRow>(db, PG_COLUMNS_SQL, [schema]);
   const fkRows = await queryRows<ForeignKeyRow>(db, PG_FK_SQL, [schema]);
+  // CockroachDB lacks `pg_relation_is_updatable`; its views are treated as
+  // writable (the server decides), which is also PostgREST's behaviour there.
+  const relations = new Map<string, RawRelation>();
+  if (!options.cockroach) {
+    const relationRows = await queryRows<{ table: string; relkind: string } & Record<string, unknown>>(db, PG_RELATIONS_SQL, [
+      schema,
+    ]);
+    for (const row of relationRows) {
+      const kind = pgKind(row.relkind);
+      if (kind === 'table') continue;
+      const capabilities = relationCapabilities({
+        name: String(row.table),
+        kind,
+        insertable: row.insertable,
+        updatable: row.updatable,
+        deletable: row.deletable,
+      });
+      relations.set(String(row.table).toLowerCase(), capabilities);
+    }
+  }
   return buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
+    relations,
   );
 }
 
@@ -523,10 +619,41 @@ const MYSQL_FK_SQL = `
     AND k.REFERENCED_COLUMN_NAME IS NOT NULL
 `;
 
+/** Views are columns from `information_schema.COLUMNS`, which lists both kinds. */
+const MYSQL_COLUMNS_WITH_VIEWS_SQL = `
+  SELECT c.TABLE_NAME AS \`table\`,
+         c.COLUMN_NAME AS \`name\`,
+         c.DATA_TYPE AS dataType,
+         c.IS_NULLABLE = 'YES' AS \`nullable\`,
+         c.COLUMN_DEFAULT AS defaultValue,
+         (c.EXTRA LIKE '%auto_increment%' OR c.EXTRA LIKE '%GENERATED%') AS isGenerated,
+         (c.COLUMN_KEY = 'PRI') AS isPrimaryKey,
+         (c.COLUMN_KEY = 'UNI') AS isUnique
+  FROM information_schema.COLUMNS c
+  JOIN information_schema.TABLES t
+    ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME
+  WHERE c.TABLE_SCHEMA = DATABASE()
+    AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW')
+  ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
+`;
+
 async function readMysqlSchema(db: Knex): Promise<RawSchema> {
-  const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_SQL);
+  const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_WITH_VIEWS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
-  return buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows);
+  const relations = await readCatalogue(db, 'mysql', '');
+  return buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations);
+}
+
+/** Reads the view catalogue of an engine (none for PostgreSQL family / SQLite). */
+async function readCatalogue(db: Knex, dialect: string, schema: string): Promise<Map<string, RawRelation>> {
+  const relations = new Map<string, RawRelation>();
+  const catalog = viewCatalog(dialect);
+  if (!catalog) return relations;
+  const rows = await readRelations((sql, bindings) => queryRows<Record<string, unknown>>(db, sql, bindings), catalog, schema);
+  for (const row of rows) {
+    relations.set(row.name.toLowerCase(), relationCapabilities(row));
+  }
+  return relations;
 }
 
 function normalizeBooleans(row: ColumnInfoRow): Pick<ColumnInfoRow, 'nullable' | 'isGenerated' | 'isPrimaryKey' | 'isUnique'> {
@@ -556,28 +683,29 @@ function toBool(value: unknown): boolean {
 // ---------------------------------------------------------------------------
 
 async function readSqliteSchema(db: Knex): Promise<RawSchema> {
-  const tableRows = await queryRows<Record<string, unknown>>(
-    db,
-    `SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
-  );
+  const tableRows = await queryRows<Record<string, unknown>>(db, SQLITE_RELATIONS_SQL);
 
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
   const foreignKeys: ForeignKeyRow[] = [];
+  const relations = new Map<string, RawRelation>();
 
   for (const tableRow of tableRows) {
     const table = String(tableRow.name);
-    const info = await queryRows<Record<string, unknown>>(db, `PRAGMA table_info(${quoteSqlite(table)})`);
-    const indexList = await queryRows<Record<string, unknown>>(db, `PRAGMA index_list(${quoteSqlite(table)})`);
-    const foreignKeyList = await queryRows<Record<string, unknown>>(db, `PRAGMA foreign_key_list(${quoteSqlite(table)})`);
+    // SQLite views accept no DML at all (only INSTEAD OF triggers could, and
+    // the catalogue cannot report those), so all three verbs are false.
+    const relation = relationCapabilities({ name: table, kind: sqliteKind(tableRow.kind), insertable: 0, updatable: 0, deletable: 0 });
+    if (relation.kind !== 'table') relations.set(table.toLowerCase(), relation);
+    // `PRAGMA table_info` resolves a view's columns from its SELECT (types are
+    // empty for expressions) and reports no primary key, which is what we want.
+    const info = await queryRows<Record<string, unknown>>(db, sqliteTableInfoSql(table));
+    const indexList = await queryRows<Record<string, unknown>>(db, sqliteIndexListSql(table));
+    const foreignKeyList = await queryRows<Record<string, unknown>>(db, sqliteForeignKeyListSql(table));
 
     const uniqueColumns = new Set<string>();
     for (const index of indexList) {
       if (!toBool(index.unique)) continue;
-      const indexColumns = await queryRows<Record<string, unknown>>(
-        db,
-        `PRAGMA index_info(${quoteSqlite(String(index.name))})`,
-      );
+      const indexColumns = await queryRows<Record<string, unknown>>(db, sqliteIndexInfoSql(String(index.name)));
       if (indexColumns.length === 1 && indexColumns[0]) uniqueColumns.add(String(indexColumns[0].name));
     }
 
@@ -615,17 +743,17 @@ async function readSqliteSchema(db: Knex): Promise<RawSchema> {
     primaryKeys.set(table, pkColumns);
   }
 
-  return { columns, primaryKeys, foreignKeys };
+  return { columns, primaryKeys, foreignKeys, relations };
+}
+
+function sqliteKind(kind: unknown): RelationKind {
+  return String(kind ?? 'table').trim().toLowerCase() === 'view' ? 'view' : 'table';
 }
 
 async function primaryKeyOf(db: Knex, table: string): Promise<string | null> {
-  const info = await queryRows<Record<string, unknown>>(db, `PRAGMA table_info(${quoteSqlite(table)})`);
+  const info = await queryRows<Record<string, unknown>>(db, sqliteTableInfoSql(table));
   const pk = info.find((row) => Number(row.pk ?? 0) > 0);
   return pk ? String(pk.name) : null;
-}
-
-function quoteSqlite(identifier: string): string {
-  return `"${identifier.replace(/"/g, '""')}"`;
 }
 
 // ---------------------------------------------------------------------------
@@ -676,11 +804,16 @@ const MSSQL_FK_SQL = `
 `;
 
 async function readMssqlSchema(db: Knex): Promise<RawSchema> {
-  const columnRows = await queryRows<ColumnInfoRow>(db, MSSQL_COLUMNS_SQL);
+  const catalog = viewCatalog('mssql');
+  // `sys.objects` (U + V) already spans tables and views, so the view-aware
+  // column query replaces the table-only one.
+  const columnRows = await queryRows<ColumnInfoRow>(db, catalog?.columnsSql ?? MSSQL_COLUMNS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MSSQL_FK_SQL);
+  const relations = await readCatalogue(db, 'mssql', '');
   return buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
+    relations,
   );
 }
 
@@ -689,35 +822,11 @@ async function readMssqlSchema(db: Knex): Promise<RawSchema> {
 // ---------------------------------------------------------------------------
 
 // `?` is the owning schema; an empty string means `current_schema`.
-const ORACLE_SCOPE = `COALESCE(NULLIF(?, ''), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))`;
-
-const ORACLE_COLUMNS_SQL = `
-  SELECT c.table_name AS "table",
-         c.column_name AS "name",
-         LOWER(c.data_type) AS "dataType",
-         CASE c.nullable WHEN 'Y' THEN 1 ELSE 0 END AS "nullable",
-         c.data_default AS "defaultValue",
-         CASE WHEN ic.column_name IS NOT NULL OR c.virtual_column = 'YES' THEN 1 ELSE 0 END AS "isGenerated",
-         CAST(CASE WHEN pk.column_name IS NULL THEN 0 ELSE 1 END AS NUMBER(1)) AS "isPrimaryKey",
-         CAST(0 AS NUMBER(1)) AS "isUnique"
-  FROM all_tab_cols c
-  LEFT JOIN all_tab_identity_cols ic
-    ON ic.owner = c.owner AND ic.table_name = c.table_name AND ic.column_name = c.column_name
-  LEFT JOIN (
-    SELECT acc.owner, acc.table_name, acc.column_name
-    FROM all_constraints ac
-    JOIN all_cons_columns acc
-      ON acc.owner = ac.owner AND acc.constraint_name = ac.constraint_name AND acc.table_name = ac.table_name
-    WHERE ac.constraint_type = 'P'
-  ) pk ON pk.owner = c.owner AND pk.table_name = c.table_name AND pk.column_name = c.column_name
-  WHERE c.owner = ${ORACLE_SCOPE}
-    AND c.hidden_column = 'NO'
-    AND NOT EXISTS (
-      SELECT 1 FROM all_views v
-      WHERE v.owner = c.owner AND v.view_name = c.table_name
-    )
-  ORDER BY c.table_name, c.column_id
-`;
+/**
+ * Columns of tables *and* views (`all_tab_cols` spans both; the former
+ * `NOT EXISTS all_views` filter is what kept `/view` at 404 PGRST205).
+ */
+const ORACLE_COLUMNS_SQL = ORACLE_OBJECT_COLUMNS_SQL;
 
 const ORACLE_FK_SQL = `
   SELECT a.constraint_name AS "name",
@@ -740,8 +849,10 @@ const ORACLE_FK_SQL = `
 async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
   // Oracle stores unquoted identifiers upper-case.
   const scope = schema.toUpperCase();
-  const columnRows = await queryRows<ColumnInfoRow & { targetConstraint?: string }>(db, ORACLE_COLUMNS_SQL, [scope]);
+  const columnsSql = viewCatalog('oracle')?.columnsSql ?? ORACLE_COLUMNS_SQL;
+  const columnRows = await queryRows<ColumnInfoRow & { targetConstraint?: string }>(db, columnsSql, [scope]);
   const fkRows = await queryRows<ForeignKeyRow & { targetConstraint?: string }>(db, ORACLE_FK_SQL, [scope]);
+  const relations = await readCatalogue(db, 'oracle', scope);
 
   // The unique index lookup is separate so the main query stays cheap.
   const uniqueRows = await queryRows<{ table: string; name: string }>(
@@ -767,6 +878,7 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
       isUnique: unique.has(`${row.table}.${row.name}`),
     })),
     fkRows,
+    relations,
   );
 }
 
@@ -774,7 +886,11 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
 // shared
 // ---------------------------------------------------------------------------
 
-function buildRawSchema(columnRows: ColumnInfoRow[], foreignKeys: ForeignKeyRow[]): RawSchema {
+function buildRawSchema(
+  columnRows: ColumnInfoRow[],
+  foreignKeys: ForeignKeyRow[],
+  relations: Map<string, RawRelation> = new Map(),
+): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
 
@@ -791,7 +907,7 @@ function buildRawSchema(columnRows: ColumnInfoRow[], foreignKeys: ForeignKeyRow[
     }
   }
 
-  return { columns, primaryKeys, foreignKeys };
+  return { columns, primaryKeys, foreignKeys, relations };
 }
 
 async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {
