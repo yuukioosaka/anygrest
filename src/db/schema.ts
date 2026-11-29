@@ -395,14 +395,27 @@ export class SchemaCache {
     let hintsMatched = true;
     // A junction table is also a table of the schema, so a hint naming it
     // resolves the embed to the junction itself rather than to the related
-    // table (`users?select=*,users_tasks(...)`).
-    if (alias !== table.name && hints.every((hint) => hint === alias)) {
-      const toJunction = table.forward.find((rel) => rel.junction !== undefined && rel.junction.table === alias);
+    // table (`users?select=*,users_tasks(...)`). A hint that names the junction
+    // of a pair this table reaches embeds the pair instead (`files!touched_files`,
+    // `Plan.hs:667` matches it as `matchJunction`): `addM2MRels` replaces the
+    // junction's own key with it, so the pair wins over the intermediate row.
+    const hintedJunction = hints.length === 1 ? this.table(hints[0]!) : undefined;
+    if (hintedJunction !== undefined) {
+      const pairs = [...table.forward, ...table.reverse].filter(
+        (rel) =>
+          rel.junction !== undefined &&
+          rel.junction.table === hintedJunction.name &&
+          rel.targetTable === alias,
+      );
+      if (pairs.length > 0) {
+        const target = pairs[0]!.targetTable;
+        const pair = pairs.find((rel) => rel.targetTable === target);
+        if (pair) return { meta: pair, forward: table.forward.includes(pair) };
+      }
+      const name = hintedJunction.name;
+      const toJunction = table.forward.find((rel) => rel.junction !== undefined && rel.junction.table === name);
       if (toJunction) return { meta: toJunction, forward: true };
-      // The pair's metadata is built from the junction's columns, so its source
-      // side is the junction's first key whichever way this table is related to
-      // it: a reverse pair joins on its target side instead.
-      const fromJunction = table.reverse.find((rel) => rel.junction !== undefined && rel.junction.table === alias);
+      const fromJunction = table.reverse.find((rel) => rel.junction !== undefined && rel.junction.table === name);
       if (fromJunction) return { meta: fromJunction, forward: false };
     }
     // The junction table's own name addresses the many-to-many relation when it
@@ -421,34 +434,43 @@ export class SchemaCache {
       return { meta, forward: table.forward.includes(meta) };
     }
     /** The table a hint names, when the hint is a table of the schema. */
-    const viaTable = hints.length === 1 ? this.table(hints[0]!)?.name : undefined;
+    const viaTableName = hints.length === 1 ? this.table(hints[0]!)?.name : undefined;
+    const viaTable = viaTableName !== undefined ? this.table(viaTableName) : undefined;
     for (const hint of hints) {
       // A hint that is a table names the table the relation goes through
       // (`files!touched_files`, the junction between the two tables).
-      const relationTarget = viaTable !== undefined && viaTable !== alias ? viaTable : alias;
+      const relationTarget = viaTableName !== undefined && viaTableName !== alias ? viaTableName : alias;
       // A junction table names the many-to-many relation it joins through
       // (`tasks!users_tasks`, `Plan.hs:667` `matchJunction` matches the hint
       // against `qiName junTable` only, not against the junction's foreign keys).
-      const junction = [
-        ...table.forward.filter(
-          (rel) => rel.junction !== undefined && rel.junction.table === hint && rel.targetTable === alias,
-        ),
-        ...table.reverse.filter(
-          (rel) => rel.junction !== undefined && rel.junction.table === hint && rel.sourceTable === alias,
-        ),
-      ];
+      // The pair's metadata is built from the junction's columns, so the related
+      // table is its target whichever side this table stands on.
+      const junction = [...table.forward, ...table.reverse].filter(
+        (rel) => rel.junction !== undefined && rel.junction.table === hint && rel.targetTable === alias,
+      );
       // The many-to-one and one-to-many views of a foreign key are the same
       // relation, so a constraint or column name selects it either way.
+      // When the hint names a junction whose pair reaches the target, the pair is
+      // what the request selects: PostgREST replaces the junction's own key with
+      // it (`addM2MRels`), so the key is not a candidate of its own.
       const plainRelations = [...table.forward, ...table.reverse].filter(
         (rel) =>
-          rel.junction === undefined && (rel.targetTable === relationTarget || rel.sourceTable === relationTarget),
+          rel.junction === undefined &&
+          (rel.targetTable === relationTarget || rel.sourceTable === relationTarget) &&
+          !isJunctionKey(viaTable, rel),
       );
       const named = plainRelations.find(
         (rel) => rel.name === hint || rel.sourceColumn === hint || rel.targetColumn === hint,
       );
       // Without a matching name, a hint that is a table of the schema names the
-      // table the relation goes through or points at (`files!touched_files`).
-      const fallback = viaTable !== undefined && viaTable !== alias ? plainRelations : junction;
+      // table the relation goes through or points at (`files!touched_files`):
+      // an intermediate table selects the keys that reach the target, while a
+      // table hinting itself (`touched_files` → `files`) selects the one key
+      // that does.
+      const fallback =
+        viaTableName !== undefined && viaTableName !== alias
+          ? plainRelations.filter((rel) => rel.targetTable === alias)
+          : junction;
       const matched: RelationReference[] =
         named !== undefined
           ? [{ meta: named, forward: table.forward.includes(named) }]
@@ -752,6 +774,24 @@ function foreignKeyPairs(
       foreignColumn: fk.sourceColumn,
     }))
     .filter((pair) => pair.column !== '' && pair.foreignColumn !== '');
+}
+
+/**
+ * Whether a relation is one of `junction`'s own foreign keys, seen from the table
+ * it points at. `addM2MRels` replaces those keys with the pair it adds
+ * (`SchemaCache.hs:515-535`), so a request that names the junction selects the
+ * pair, and the intermediate key is not a candidate of its own.
+ *
+ * A table that is its own junction (`touched_files` embeds `files`) keeps its
+ * keys: there the hint names the table being embedded through, not a pair.
+ */
+function isJunctionKey(junction: TableMeta | undefined, relation: RelationMeta): boolean {
+  return (
+    junction !== undefined &&
+    junction.name !== relation.sourceTable &&
+    relation.sourceTable === junction.name &&
+    junction.forward.some((key) => key.name === relation.name && key.targetTable === relation.targetTable)
+  );
 }
 
 /** Whether the columns are exactly a primary key or a unique key of the table. */

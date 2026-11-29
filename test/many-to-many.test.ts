@@ -247,3 +247,108 @@ describe('embedding controls', () => {
     ]);
   });
 });
+
+/*
+ * A junction with composite foreign keys, the shape PostgREST's query spec uses
+ * for `files` ↔ `users_tasks` through `touched_files` (`QuerySpec.hs:790-820`):
+ * the pairing is only identified by both columns of each key, so the join has
+ * to use the whole pair. The junction's key also covers more than the two
+ * foreign keys, which `addM2MRels` still accepts (`S.isSubsetOf`).
+ */
+describe('many-to-many over composite foreign keys', () => {
+  let composite: Anygrest;
+  let compositeApp: Hono;
+  let compositeDatabase: Database;
+
+  async function fetch(path: string): Promise<{ status: number; body: unknown }> {
+    const response = await compositeApp.request(`http://localhost${path}`);
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null };
+  }
+
+  before(async () => {
+    compositeDatabase = { knex: createSqliteKnex(), dialect: 'sqlite' };
+    const knex = compositeDatabase.knex;
+    await knex.raw('PRAGMA foreign_keys = ON');
+    await knex.raw('CREATE TABLE tasks (user_id INTEGER NOT NULL, id INTEGER NOT NULL, PRIMARY KEY (user_id, id))');
+    await knex.raw('CREATE TABLE files (project_id INTEGER NOT NULL, filename TEXT NOT NULL, PRIMARY KEY (project_id, filename))');
+    await knex.raw(
+      'CREATE TABLE touched_files (' +
+        'user_id INTEGER NOT NULL, task_id INTEGER NOT NULL, ' +
+        'project_id INTEGER NOT NULL, filename TEXT NOT NULL, ' +
+        'PRIMARY KEY (user_id, task_id, project_id, filename), ' +
+        'FOREIGN KEY (user_id, task_id) REFERENCES tasks(user_id, id), ' +
+        'FOREIGN KEY (project_id, filename) REFERENCES files(project_id, filename))',
+    );
+    await knex('tasks').insert([
+      { user_id: 1, id: 1 },
+      { user_id: 1, id: 2 },
+    ]);
+    await knex('files').insert([
+      { project_id: 1, filename: 'autoexec.bat' },
+      { project_id: 1, filename: 'command.com' },
+      { project_id: 2, filename: 'README.md' },
+      { project_id: 2, filename: 'marketing.key' },
+    ]);
+    await knex('touched_files').insert([
+      { user_id: 1, task_id: 1, project_id: 1, filename: 'autoexec.bat' },
+      { user_id: 1, task_id: 1, project_id: 1, filename: 'command.com' },
+      { user_id: 1, task_id: 1, project_id: 2, filename: 'README.md' },
+      { user_id: 1, task_id: 2, project_id: 2, filename: 'marketing.key' },
+    ]);
+    composite = await createAnygrest(compositeDatabase, { maxRows: 100 });
+    compositeApp = composite.app;
+  });
+
+  after(async () => {
+    await compositeDatabase.knex.destroy();
+  });
+
+  it('infers the pair for a junction keyed by more than its foreign keys', () => {
+    const files = composite.schema.table('files');
+    const pair = files?.forward.find((relation) => relation.targetTable === 'tasks');
+    assert.ok(pair);
+    assert.equal(pair.junction?.table, 'touched_files');
+    // The whole join condition, source side first: both columns of each key.
+    assert.deepEqual(pair.junction?.sourcePairs, [
+      { column: 'project_id', foreignColumn: 'project_id' },
+      { column: 'filename', foreignColumn: 'filename' },
+    ]);
+    assert.deepEqual(pair.junction?.targetPairs, [
+      { column: 'user_id', foreignColumn: 'user_id' },
+      { column: 'task_id', foreignColumn: 'id' },
+    ]);
+  });
+
+  it('embeds the related rows on every column of the pair', async () => {
+    const { status, body } = await fetch(
+      '/tasks?user_id=eq.1&id=eq.1&select=user_id,id,files(filename)&files.order=filename',
+    );
+    assert.equal(status, 200);
+    // Only the pairings of task 1: `project_id` alone would have pulled in
+    // `marketing.key` of task 2 (same project, different task).
+    assert.deepEqual(body, [
+      { user_id: 1, id: 1, files: [{ filename: 'README.md' }, { filename: 'autoexec.bat' }, { filename: 'command.com' }] },
+    ]);
+  });
+
+  it('embeds the pair named by the junction table', async () => {
+    const explicit = await fetch(
+      '/tasks?user_id=eq.1&id=eq.1&select=user_id,id,files!touched_files(filename)&files.order=filename',
+    );
+    const implicit = await fetch('/tasks?user_id=eq.1&id=eq.1&select=user_id,id,files(filename)&files.order=filename');
+    assert.equal(explicit.status, 200);
+    assert.deepEqual(explicit.body, implicit.body);
+  });
+
+  it('embeds the pair in the reverse direction', async () => {
+    const { status, body } = await fetch(
+      '/files?project_id=eq.2&select=project_id,filename,tasks(user_id,id)',
+    );
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { project_id: 2, filename: 'README.md', tasks: [{ user_id: 1, id: 1 }] },
+      { project_id: 2, filename: 'marketing.key', tasks: [{ user_id: 1, id: 2 }] },
+    ]);
+  });
+});
