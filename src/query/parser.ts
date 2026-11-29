@@ -42,7 +42,11 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.isdistinct',
   'not.in',
   'not.is',
-  /** `like(anyof)` / `like(allof)` and their case-insensitive twins. */
+  /**
+   * `like(anyof)` / `like(allof)` and their case-insensitive twins.
+   * `(any)` / `(all)` are the quantifier spelling postgrest-js sends
+   * (`.likeAnyOf`), parsed into the same operators.
+   */
   'like(anyof)',
   'like(allof)',
   'ilike(anyof)',
@@ -51,6 +55,14 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.like(allof)',
   'not.ilike(anyof)',
   'not.ilike(allof)',
+  'like(any)',
+  'like(all)',
+  'ilike(any)',
+  'ilike(all)',
+  'not.like(any)',
+  'not.like(all)',
+  'not.ilike(any)',
+  'not.ilike(all)',
   /** Full-text search (`fts` / `plfts` / `phfts` / `wfts`, optional `(config)`). */
   'fts',
   'plfts',
@@ -399,9 +411,45 @@ function findEmbedBrace(input: string): number {
 // filters
 // ---------------------------------------------------------------------------
 
+/**
+ * A logic modifier on a key rather than a column (`?not=and=(…)`), as PostgREST
+ * splits a trailing `and`/`or` off every filter key.
+ */
+export function isLogicKey(key: string): boolean {
+  return /^(?:not\.)*(?:and|or)$/.test(key);
+}
+
+/** A control parameter of the routed table or of an embed (`order`, `comments.limit`). */
+export function isControlKey(key: string, isRelation?: (name: string) => boolean): boolean {
+  if (RESERVED_PARAMS.has(key)) return true;
+  const dot = key.indexOf('.');
+  if (dot === -1) return false;
+  // `not.and` / `not.or` are reserved as a whole, before the embed check.
+  if (key === 'not.and' || key === 'not.or') return true;
+  const head = key.slice(0, dot);
+  // A dotted key that names an embed is its control; anything else (`data.x`)
+  // is a filter key on a column, whatever the column is called.
+  return isRelation ? isRelation(head) : false;
+}
+
+/** Rejects the second occurrence of a key PostgREST parses only once. */
+function assertNotRepeated(key: string, seen: Set<string>, shown = key): void {
+  if (seen.has(key)) {
+    throw new QueryParseError(
+      `failed to parse filter (${shown}): the '${key}' parameter is repeated`,
+    );
+  }
+  seen.add(key);
+}
+
 export function parseFilters(search: URLSearchParams, options: ParseOptions = {}): FilterNode | null {
   const conditions: FilterNode[] = [];
   const isRelation = options.isRelation;
+  // PostgREST answers `PGRST100` when the same key is sent twice (the query
+  // string parser keeps a list, the plan builder a single filter per key),
+  // instead of AND-ing both filters. Repeated reserved parameters are ignored
+  // the same way PostgREST does (`order=` keeps the last value).
+  const seen = new Set<string>();
 
   for (const [key, rawValue] of search.entries()) {
     if (RESERVED_PARAMS.has(key)) {
@@ -409,16 +457,30 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
       // to the embedded resource, not to the routed table.
       if (referencesEmbedded(rawValue, isRelation)) continue;
       if (key === 'and' || key === 'or') {
+        // PostgREST applies every `or=`/`and=` parameter, so repeated trees are
+        // AND-ed together instead of replacing each other.
         const node = parseLogicNode(key, rawValue, false, options);
         if (node) conditions.push(node);
       } else if (key === 'not.and' || key === 'not.or') {
+        assertNotRepeated(key, seen);
         const node = parseLogicNode(key.slice(4), rawValue, true, options);
         if (node) conditions.push(node);
       }
       continue;
     }
-    if (key.includes('.')) continue; // embedded relation parameter, handled separately
-    if (!rawValue.includes('.')) continue; // not a filter (e.g. ?foo=bar)
+    // A control of an embed (`comments.order`, `x.select`); validated with the
+    // embed itself.
+    if (isControlKey(key, isRelation)) continue;
+    // `apikey` is carried by clients such as supabase-js on every request; an
+    // instance that does not authenticate from it ignores the parameter.
+    if (key === 'apikey' && !rawValue.includes('.')) continue;
+    // PostgREST always parses the value of every non-reserved key as a filter
+    // (`pRequestFilter`), so `?bio=Analytical` or `?id` is `PGRST100`, never a
+    // filter that is silently dropped (which would make a PATCH hit every row).
+    if (rawValue === '' || (!rawValue.toLowerCase().startsWith('not.') && !splitOperator(rawValue))) {
+      throw new QueryParseError(`failed to parse filter (${key}=${rawValue})`);
+    }
+    assertNotRepeated(key, seen, `${key}=${rawValue}`);
     const { column: source, jsonPath } = splitJsonPath(key);
     const { column, cast } = splitCast(source);
     const condition = parseCondition(column, rawValue);
@@ -568,8 +630,33 @@ export function parseCondition(column: string, rawValue: string, operatorOverrid
     );
   }
 
+  if (isPatternList(operator) && !/^[({].*[)}]$/.test(rest)) {
+    throw new QueryParseError(
+      `failed to parse filter (${column}=${rawValue}): expected (...) or {...} but got '${rest}'`,
+    );
+  }
+
   const { value, raw } = parseValue(operator, rest);
-  return { kind: 'condition', column, operator, value, raw };
+  // `like` / `ilike` read `*` as the SQL wildcard (`%`); a `%` the client sent
+  // stays one, so only `*` is rewritten (SqlFragment.hs:429-430,455).
+  return { kind: 'condition', column, operator, value: applyStarWildcard(operator, value), raw };
+}
+
+function isPatternList(operator: FilterOperator): boolean {
+  return operator.endsWith('(anyof)') || operator.endsWith('(allof)');
+}
+
+/** PostgREST maps `*` to `%` in every `like` / `ilike` operand. */
+const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:anyof|allof|any)\))?$/;
+
+function applyStarWildcard(
+  operator: FilterOperator,
+  value: ConditionNode['value'],
+): ConditionNode['value'] {
+  if (!PATTERN_OPERATOR.test(operator)) return value;
+  const swap = (item: string): string => item.replace(/\*/g, '%');
+  if (Array.isArray(value)) return value.map((item) => (item === null ? null : swap(item)));
+  return typeof value === 'string' ? swap(value) : value;
 }
 
 /**
@@ -579,9 +666,16 @@ export function parseCondition(column: string, rawValue: string, operatorOverrid
  */
 function splitOperator(input: string): { operator: FilterOperator; rest: string } | null {
   // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix.
-  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|[A-Za-z_][\w ]*)\))?\./i.exec(input);
+  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|any|all|[A-Za-z_][\w ]*)\))?\./i.exec(input);
   if (!match) return null;
-  return { operator: match[0].slice(0, -1) as FilterOperator, rest: input.slice(match[0].length) };
+  return { operator: normalizeOperator(match[0].slice(0, -1)), rest: input.slice(match[0].length) };
+}
+
+/** `like(any)` / `ilike(all)` are the quantifier spelling of `(anyof)` / `(allof)`. */
+function normalizeOperator(operator: string): FilterOperator {
+  return operator.replace(/\((any|all)\)$/, (_all, quantifier: string) =>
+    quantifier.toLowerCase() === 'any' ? '(anyof)' : '(allof)',
+  ) as FilterOperator;
 }
 
 function parseValue(
@@ -590,8 +684,17 @@ function parseValue(
 ): { value: ConditionNode['value']; raw: string } {
   const anyof = operator.endsWith('(anyof)') || operator.endsWith('(allof)');
   if (operator === 'in' || operator === 'not.in' || anyof) {
+    // PostgREST's `pSingleVal` takes the rest of the value as is; for the
+    // pattern lists a PostgreSQL array literal (`{a,b}`, what postgrest-js
+    // sends) means the same as the documented `(a,b)` list.
+    const braces = rest.startsWith('{') && rest.endsWith('}');
+    if (anyof && braces) {
+      const items = splitTopLevel(rest.slice(1, -1)).map((item) => unquote(item));
+      return { value: items, raw: rest };
+    }
     if (!rest.startsWith('(') || !rest.endsWith(')')) {
-      throw new QueryParseError(`failed to parse in filter, expected (...) but got '${rest}'`);
+      const expected = anyof ? '(...) or {...}' : '(...)';
+      throw new QueryParseError(`failed to parse in filter, expected ${expected} but got '${rest}'`);
     }
     const items = splitTopLevel(rest.slice(1, -1)).map((item) => unquote(item));
     return { value: items, raw: rest };
@@ -738,6 +841,186 @@ export function embeddedTermParam(entry: string): { table: string; key: string; 
     key: entry.slice(dot + 1, dot + 1 + next),
     value: entry.slice(dot + 1 + next + 1).trim(),
   };
+}
+
+// ---------------------------------------------------------------------------
+// filter validation against the schema cache
+// ---------------------------------------------------------------------------
+
+/** A column of an entity: its type and whether it stores JSON. */
+interface FilterColumn {
+  dataType: string;
+  json: boolean;
+}
+
+/** The schema cache, as far as filter validation needs it. */
+export interface FilterSchema {
+  table(name: string): { columns: ReadonlyArray<{ name: string; dataType: string }> } | undefined;
+}
+
+function columnsOf(entity: string, schema: FilterSchema): Map<string, FilterColumn> | undefined {
+  const meta = schema.table(entity);
+  if (!meta) return undefined;
+  const columns = new Map<string, FilterColumn>();
+  for (const column of meta.columns) {
+    const dataType = String(column.dataType ?? '').toLowerCase();
+    columns.set(column.name.toLowerCase(), { dataType, json: /^(json|jsonb)$/.test(dataType) });
+  }
+  return columns;
+}
+
+/** `comments.body` names the column `body` of the embed `comments`. */
+function splitFilterKey(
+  key: string,
+  table: string,
+  schema: FilterSchema,
+): { path: string[]; column: string } {
+  const segments = key.split('.').map((segment) => segment.trim());
+  const column = segments.pop() ?? key;
+  const path: string[] = [];
+  let current = table;
+  for (const segment of segments) {
+    if (columnsOf(current, schema)?.has(segment.toLowerCase())) {
+      // Past a column: the rest is one (dotted) name, not an embed path.
+      return { path, column: [...segments.slice(path.length), column].join('.') };
+    }
+    path.push(segment);
+    current = segment;
+  }
+  return { path, column };
+}
+
+/** SQLite column affinities (https://sqlite.org/datatype3.html#determination_of_column_affinity). */
+type Affinity = 'integer' | 'real' | 'numeric' | 'text' | 'blob';
+
+function affinityOf(dataType: string): Affinity {
+  if (/int/.test(dataType)) return 'integer';
+  if (/char|clob|text/.test(dataType)) return 'text';
+  if (/blob|^$/.test(dataType)) return 'blob';
+  if (/real|floa|doub/.test(dataType)) return 'real';
+  return 'numeric';
+}
+
+const COMPARISONS: Record<string, string> = {
+  eq: 'equal',
+  neq: 'not equal',
+  gt: 'greater',
+  gte: 'greater or equal',
+  lt: 'less',
+  lte: 'less or equal',
+  in: 'in',
+  isdistinct: 'distinct from',
+};
+
+/** A value PostgreSQL casts to a date/time: UTC or numeric-offset, not a bare date. */
+const ISO_DATE_TIME =
+  /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/;
+
+function isDateTimeType(dataType: string): boolean {
+  return /date|time/.test(dataType);
+}
+
+function isValidDateTime(literal: string): boolean {
+  const [date, time] = literal.split(/[T ]/);
+  const [year, month, day] = (date ?? '').split('-').map(Number);
+  if (!year || !month || month < 1 || month > 12 || !day || day < 1) return false;
+  // Rejects `2024-02-31`: the day must exist in the month.
+  if (day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return false;
+  if (time === undefined) return true;
+  const [clock, offset] = time.split(/(?=[Z+-])/);
+  const parts = (clock ?? '').split(':').map(Number);
+  const [hours = 0, minutes = 0, seconds = 0] = parts;
+  if (parts.length < 2 || hours > 23 || minutes > 59 || seconds > 59) return false;
+  return offset === undefined || offset === 'Z' || /^[+-]\d{2}(?::?\d{2})?$/.test(offset);
+}
+
+/**
+ * SQLite turns a literal compared with a numeric or date column into `0`
+ * (`?id=lt.abc`, `?created_at=lt.notadate`), so `?id=lt.abc` matched every
+ * row. PostgreSQL rejects the cast (`22P02`) and MySQL / SQL Server raise their
+ * own conversion error; on SQLite the literal is checked here and refused with
+ * `PGRST100` instead of returning rows.
+ */
+function assertComparableLiteral(
+  condition: ConditionNode,
+  entity: string,
+  column: string,
+  meta: FilterColumn,
+): void {
+  const { operator, value } = condition;
+  const comparison = COMPARISONS[operator.replace(/^not\./, '')];
+  if (!comparison) return;
+  const numeric = ['integer', 'real', 'numeric'].includes(affinityOf(meta.dataType));
+  const temporal =
+    !numeric && isDateTimeType(meta.dataType) && !/interval/.test(meta.dataType);
+  if (!numeric && !temporal) return;
+  const items = Array.isArray(value) ? value : [value];
+  for (const item of items) {
+    if (item === null || typeof item === 'boolean') continue;
+    const literal = item.trim();
+    if (literal === '') continue;
+    const valid = numeric
+      ? Number.isFinite(Number(literal))
+      : ISO_DATE_TIME.test(literal) && isValidDateTime(literal);
+    if (valid) continue;
+    throw new QueryParseError(
+      `failed to parse filter (${column}=${condition.operator}.${condition.raw}): ` +
+        `invalid input syntax for type ${meta.dataType || 'numeric'}: "${literal}"`,
+    );
+  }
+}
+
+function visitFilters(node: FilterNode, visit: (condition: ConditionNode) => void): void {
+  if (node.kind === 'condition') {
+    // A placeholder (`anygrest-json:…`) is re-parsed by the SQL builder.
+    if (!node.column.startsWith(JSON_PATH_MARKER)) visit(node);
+    return;
+  }
+  if (node.kind === 'not') {
+    visitFilters(node.child, visit);
+    return;
+  }
+  for (const child of node.children) visitFilters(child, visit);
+}
+
+/**
+ * Resolves every filter against the schema cache before any SQL is built, the
+ * way PostgREST plans filters (`QueryParams.hs:255-271`, `Plan.hs:906-919`):
+ *
+ * - A key that is not a column of the routed table, or not a column of the
+ *   embed it names (`comments.body`), is `PGRST204` — PostgREST's
+ *   "Could not find the '<col>' column of '<table>' in the schema cache". On
+ *   PostgreSQL its own engine answers `42703`; SQLite only says
+ *   `no such column`, which reached the client as `PGRST102` with the SQL text.
+ * - On SQLite a literal that cannot be compared with a numeric column is
+ *   refused here, because SQLite coerces it to `0` instead of failing.
+ */
+export function validateFilters(
+  filters: FilterNode | null,
+  table: string,
+  schema: FilterSchema | undefined,
+  dialect: string,
+): void {
+  if (!filters || !schema) return;
+  visitFilters(filters, (condition) => {
+    const { path, column } = splitFilterKey(condition.column, table, schema);
+    const entity = path.length === 0 ? table : path[path.length - 1]!;
+    const columns = columnsOf(entity, schema);
+    if (!columns) return;
+    const json = condition.jsonPath !== undefined || column.includes('->');
+    const name = (json ? column.split('->')[0]! : column).replace(/::[\w\s[\]]+$/, '').trim();
+    const meta = columns.get(name.toLowerCase());
+    if (!meta) {
+      throw new QueryParseError(
+        `Could not find the '${name}' column of '${entity}' in the schema cache`,
+        400,
+        'PGRST204',
+      );
+    }
+    if (dialect === 'sqlite' && !json && condition.cast === undefined) {
+      assertComparableLiteral(condition, entity, name, meta);
+    }
+  });
 }
 
 /** `comments.body.eq.x` -> `comments.body` + `eq.x` (`not.or` trees included). */

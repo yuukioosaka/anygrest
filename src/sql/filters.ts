@@ -116,9 +116,25 @@ function applyNode(
     return;
   }
 
+  // Each member is compiled on its own: Knex always joins the first *grouped*
+  // expression of a group with `where` even when it was added with `orWhere`,
+  // so `(or A) and (or B)` collapsed to `A and B` (repeated `or=` trees, H4).
+  const rendered = node.children.map((child) => renderFilter(child, options));
+  const inner = rendered.map((body) => `(${body.sql})`).join(node.operator === 'or' ? ' or ' : ' and ');
   qb[method]((sub: KnexInstance.QueryBuilder) => {
-    for (const child of node.children) applyNode(sub, child, options, node.operator, depth + 1);
+    sub.whereRaw(inner, rendered.flatMap((body) => body.bindings) as string[]);
   });
+}
+
+/** A filter tree as a self-contained SQL expression (parentheses included). */
+function renderFilter(node: FilterNode, options: ApplyFiltersOptions): { sql: string; bindings: unknown[] } {
+  const sub = options.knex('filter_expression').where((builder: KnexInstance.QueryBuilder) =>
+    applyNode(builder, node, options, 'and', 0),
+  );
+  const { sql, bindings } = sub.toSQL();
+  const marker = sql.toLowerCase().lastIndexOf(' where ');
+  // Compiled with the dialect's own placeholders, so the caller re-binds them.
+  return { sql: sql.slice(marker + ' where '.length).trim(), bindings: [...bindings] };
 }
 
 function qualify(options: ApplyFiltersOptions, column: string): string {

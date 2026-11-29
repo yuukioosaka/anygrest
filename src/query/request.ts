@@ -11,14 +11,18 @@ import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
 import {
   embeddedParams,
+  isControlKey,
+  isLogicKey,
+  parseEmbeddedFilters,
   parseFilters,
   parseNonNegativeInt,
   parseOrder,
   parsePrefer,
   parseQuery,
   parseSelect,
+  validateFilters,
 } from './parser.js';
-import type { ParseOptions } from './parser.js';
+import type { FilterSchema, ParseOptions } from './parser.js';
 
 /**
  * Reads a PostgREST style request (method + URL search + headers + body) into
@@ -91,7 +95,7 @@ export function parseReadQuery(
   const prefer = parsePrefer(preferHeaderValue(headers));
   const withCount = prefer.count ? { ...query, count: prefer.count } : query;
   const { filters: ambient, logic: ambientLogic } = parseAmbientFiltersWithLogic(search, table, schema);
-  return {
+  const ast: QueryAST = {
     ...withCount,
     ...(prefer.handling ? { handling: prefer.handling } : {}),
     ...(prefer.invalidPreferences ? { invalidPreferences: prefer.invalidPreferences } : {}),
@@ -100,6 +104,10 @@ export function parseReadQuery(
     ...(ambient.size > 0 ? { ambientFilters: ambient } : {}),
     ...(ambientLogic.size > 0 ? { ambientLogic } : {}),
   };
+  // PostgREST plans every filter (root and embedded) before building SQL, so an
+  // unknown column or a duplicated key is refused there too.
+  validateFilterRequest(ast, search, schema);
+  return ast;
 }
 
 /**
@@ -113,6 +121,71 @@ function preferHeaderValue(headers: Headers | undefined): string | null {
   const all = typeof raw.raw === 'function' ? (raw.raw()['prefer'] ?? []) : [];
   if (all.length > 0) return all.join(',');
   return headers.get('prefer');
+}
+
+/**
+ * A top-level key that is a filter of the routed table (`?id=eq.1`).
+ */
+function isRootFilterKey(key: string, isRelation: (name: string) => boolean): boolean {
+  if (key === 'apikey' || isLogicKey(key) || isControlKey(key, isRelation)) return false;
+  return true;
+}
+
+/**
+ * Checks the filters of a query against the schema cache: the routed table's
+ * own filters and every embed named by a control (`comments.body=eq.x`).
+ */
+function validateFilterRequest(
+  query: QueryAST,
+  search: URLSearchParams,
+  schema?: Pick<SchemaCache, 'table'>,
+): void {
+  if (!schema) return;
+  const dialect = (schema as { dialect?: string }).dialect ?? 'postgres';
+  const isRelation = relationMatcher(query.table, schema);
+  const entityFilters: Array<{ table: string; filters: FilterNode | null }> = [
+    { table: query.table, filters: query.filters },
+  ];
+  // An ambient filter (`comments.body=eq.x` applied to the embed) fails on the
+  // table it lands on; without an embed it is the routed table that answers.
+  const seen = new Set<string>();
+  for (const [key, value] of search.entries()) {
+    if (!isRootFilterKey(key, isRelation)) continue;
+    const root = filtersFromParams({ [key]: value }, new Set<string>());
+    const target = relationForFilterKey(key, query.table, schema, isRelation);
+    entityFilters.push({ table: target ?? query.table, filters: root });
+  }
+  for (const control of query.embeddings ?? []) {
+    for (const key of Object.keys(control.filters)) {
+      if (seen.has(`${control.table}.${key}`)) {
+        throw new QueryParseError(`failed to parse filter (${key}): the '${key}' parameter is repeated`);
+      }
+      seen.add(`${control.table}.${key}`);
+    }
+    const filters = parseEmbeddedFilters(control);
+    if (filters) entityFilters.push({ table: control.table, filters });
+  }
+  for (const [table, filters] of query.ambientFilters ?? []) {
+    entityFilters.push({ table, filters });
+  }
+  for (const entry of entityFilters) {
+    validateFilters(entry.filters ?? null, entry.table, schema as FilterSchema, dialect);
+  }
+}
+
+/** The embed a dotted filter key targets, if the key names a reachable relation. */
+function relationForFilterKey(
+  key: string,
+  table: string,
+  schema: Pick<SchemaCache, 'table'>,
+  isRelation: (name: string) => boolean,
+): string | undefined {
+  const dot = key.indexOf('.');
+  if (dot === -1) return undefined;
+  const head = key.slice(0, dot);
+  // A key that is a column of the routed table (`posts.title`) stays on it.
+  if (schema.table(table)?.columns.some((column) => column.name === head)) return undefined;
+  return isRelation(head) ? head : undefined;
 }
 
 /**
@@ -465,11 +538,19 @@ function parseMutationBase(
 
   const limit = search.get('limit');
   const onConflict = search.get('on_conflict');
+  const filters = parseFilters(search, {
+    isRelation: schema === undefined ? undefined : relationMatcher(table, schema),
+  });
+
+  // A PATCH/DELETE filters the rows it writes: the filters are resolved before
+  // the statement is built, so a key that is not a column cannot reach the
+  // whole table (PostgREST plans the mutation's filters too, `Plan.hs:906-919`).
+  if (schema) {
+    validateFilters(filters, table, schema, (schema as { dialect?: string }).dialect ?? 'postgres');
+  }
 
   return {
-    filters: parseFilters(search, {
-      isRelation: schema === undefined ? undefined : relationMatcher(table, schema),
-    }),
+    filters,
     select,
     orders: parseOrder(search.get('order')),
     embeddings,
