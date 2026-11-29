@@ -1,0 +1,66 @@
+/**
+ * anygrest configured like the PostgREST instance the upstream Haskell spec
+ * suite expects, for the port of `postgrest/test/spec` in `test/postgrest-spec`.
+ *
+ * The database is the stack in `test/postgrest-spec/docker-compose.yml`
+ * (PostgreSQL + PostGIS + pg-safeupdate) with `test/spec/fixtures` loaded:
+ *
+ *   wsl -e docker compose -p anygrest-spec \
+ *     -f test/postgrest-spec/docker-compose.yml up -d
+ *
+ * Settings mirror `nix/tools/withTools.nix`, which is what the suite runs
+ * against upstream:
+ *
+ *   PGRST_DB_SCHEMAS=test        -> ANYGREST_SCHEMA
+ *   PGOPTIONS=-c search_path=public,test  -> the login's own search_path
+ *   PGRST_DB_ANON_ROLE=postgrest_test_anonymous
+ *   PGRST_JWT_SECRET             -> JWT_SECRET (`test/spec/fixtures/jwt.sql`)
+ *
+ * Port 4300 by default: the `examples/*` examples take 4200-4299, so the two
+ * never collide.
+ *
+ *   DATABASE_URL=postgres://Postgrest_Test_Authenticator:postgres@127.0.0.1:5432/postgres \
+ *   npm run dev:postgrest-spec
+ */
+import { serve } from '@hono/node-server';
+import { createAnygrest, type Anygrest } from '../../src/app.ts';
+import { connectDatabase } from '../../src/db/knex.ts';
+
+const url =
+  process.env.DATABASE_URL ??
+  'postgres://Postgrest_Test_Authenticator:postgres@127.0.0.1:5432/postgres';
+
+const { knex, dialect } = connectDatabase({
+  client: 'postgres',
+  connection: url,
+});
+
+const anygrest: Anygrest = await createAnygrest(
+  { knex, dialect },
+  {
+    jwt: {
+      secret: process.env.JWT_SECRET ?? 'secret',
+      anonymousRole: 'postgrest_test_anonymous',
+      roleClaimKey: '$.role',
+      // A token is optional, like PostgREST: without one the request runs as
+      // the anonymous role.
+      required: false,
+    },
+    // `db-schemas`: the schema `/` and `Accept-Profile` address. It also becomes
+    // the transaction's `search_path` (`db-schemas` + `db-extra-search-path`),
+    // which is why statements must not quote the schema into the relation name
+    // (`"test"."authors"` would bypass the role swap PostgREST relies on).
+    context: { schema: process.env.ANYGREST_SCHEMA ?? 'test', extraSearchPath: ['public'] },
+    // `db-pre-request`; the suite sets it per spec (`test.load_safeupdate`).
+    preRequest: process.env.ANYGREST_PRE_REQUEST,
+    maxRows: Number(process.env.MAX_ROWS ?? 1000),
+  },
+);
+
+const port = Number(process.env.PORT ?? 4300);
+serve({ fetch: anygrest.app.fetch, port }, (info) => {
+  console.log(`anygrest (${dialect}, schema ${anygrest.schemaName}) on http://localhost:${info.port}`);
+  console.log('  anon: curl "http://localhost:%d/authors?select=id,name"', info.port);
+});
+
+export { anygrest };

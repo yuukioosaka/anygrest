@@ -1,0 +1,7 @@
+# pg-safeupdate 1.7 (eradman/pg-safeupdate, BSD-3)
+# The module ships without extension objects; it is loaded with
+# LOAD 'safeupdate' (PgSafeUpdateSpec.hs pre-request).
+comment = 'Reject UPDATE and DELETE without a WHERE clause'
+default_version = '1.7'
+module_pathname = '$libdir/safeupdate'
+relocatable = true

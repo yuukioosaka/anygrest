@@ -1,0 +1,3 @@
+-- pg-safeupdate is a preloadable module with no extension objects, so the
+-- extension only has to exist so `CREATE EXTENSION` succeeds and the shared
+-- object is present for `LOAD 'safeupdate'`.

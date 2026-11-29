@@ -30,7 +30,8 @@
     "test:live": "node --import tsx --test test/integration/live.test.ts",
     "test:examples": "bash examples/run-example-tests.sh",
     "test:all": "npm test && npm run test:examples",
-    "dev:postgres": "tsx examples/postgres/server.ts"
+    "dev:postgres": "tsx examples/postgres/server.ts",
+    "dev:postgrest-spec": "tsx examples/postgrest-spec/server.ts"
   },
   "engines": {
     "node": ">=20"

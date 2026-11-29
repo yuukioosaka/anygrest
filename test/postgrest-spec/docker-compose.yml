@@ -1,0 +1,50 @@
+# Database and API server for running the PostgREST Haskell spec suite against
+# an anygrest endpoint.
+#
+#   wsl -e docker compose -p anygrest-spec -f test/postgrest-spec/docker-compose.yml up -d
+#
+# `postgres` starts empty. Startup only enables the two server extensions the
+# upstream suite assumes (`init/10-extensions.sql`):
+#
+#   postgis         `schema.sql` creates geometry columns
+#                   (`CREATE EXTENSION postgis WITH SCHEMA extensions`)
+#   pg_safeupdate   loaded per session by the `test.load_safeupdate`
+#                   pre-request routine (PgSafeUpdateSpec.hs)
+#
+# Every table, role and schema of the fixtures is created by the loader, so the
+# database stays reproducible.
+#
+# The API server runs on the same docker network, so `wsl -e docker run` can
+# reach `postgres:5432` by name; the published port is bound to 127.0.0.1 only.
+services:
+  postgres:
+    # Built from Dockerfile: PostGIS plus the vendored pg-safeupdate module.
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: anygrest-spec-postgres:16
+    container_name: anygrest-spec-postgres
+    environment:
+      POSTGRES_PASSWORD: postgres
+      # Both databases are recreated from template0 by `init/10-extensions.sql`,
+      # because `schema.sql` starts with `CREATE SCHEMA public`.
+      POSTGRES_DB: app
+    ports: ["127.0.0.1:5432:5432"]
+    command:
+      - -c
+      - max_connections=200
+      - -c
+      - fsync=off
+      - -c
+      - full_page_writes=off
+    volumes:
+      - ./init:/docker-entrypoint-initdb.d:ro
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  pgdata:

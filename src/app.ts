@@ -276,21 +276,21 @@ async function withDebugTrace<T>(trx: unknown, enabled: boolean, work: () => Pro
  */
 async function withPreRequest<T>(trx: unknown, dialect: Dialect, name: string | undefined, work: () => Promise<T>): Promise<T> {
   if (!name) return work();
-  assertIdentifier(name);
   const raw = (trx as { raw?: (sql: string) => Promise<unknown> }).raw;
   if (typeof raw !== 'function') return work();
+  const routine = quoteRoutine(dialect, name);
   let statement: string | null;
   switch (dialect) {
     case 'postgres':
     case 'cockroachdb':
     case 'redshift':
-      statement = `select * from ${wrap(dialect, name)}()`;
+      statement = `select * from ${routine}()`;
       break;
     case 'mssql':
-      statement = `exec ${wrap(dialect, name)}`;
+      statement = `exec ${routine}`;
       break;
     case 'oracle':
-      statement = `begin ${wrap(dialect, name)}; end;`;
+      statement = `begin ${routine}; end;`;
       break;
     default:
       statement = null;
@@ -307,6 +307,16 @@ async function withPreRequest<T>(trx: unknown, dialect: Dialect, name: string | 
 /** Oracle stores unquoted names upper-case, so the hook is quoted the same way. */
 function wrap(dialect: Dialect, name: string): string {
   return dialect === 'oracle' ? `"${name.toUpperCase()}"` : `"${name}"`;
+}
+
+/**
+ * `db-pre-request` names a routine like PostgREST's `db-pre-request`, which is
+ * resolved through `search_path` (`test.load_safeupdate` in the spec fixtures).
+ * Each part is quoted on its own so a schema-qualified name is one identifier
+ * per part rather than one literal name.
+ */
+function quoteRoutine(dialect: Dialect, name: string): string {
+  return name.split('.').map((part) => wrap(dialect, assertIdentifier(part))).join('.');
 }
 
 async function loadSchema(database: DatabaseClient, options: AnygrestOptions): Promise<SchemaCache> {
