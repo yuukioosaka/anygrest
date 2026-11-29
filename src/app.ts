@@ -29,6 +29,7 @@ import {
 import { AnygrestError, translateDbError } from './errors.js';
 import {
   TABLE_ALLOW,
+  contentRangeH,
   finish,
   infoResponse,
   isPreflight,
@@ -43,11 +44,13 @@ import {
 } from './http/response.js';
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
+import { parsePrefer } from './query/parser.js';
 import { parseReadQuery, parseRequest } from './query/request.js';
 import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
-import { deleteRows, insertRows, updateRows } from './sql/write.js';
+import { deleteRows, insertRows, replaceRows, updateRows } from './sql/write.js';
+import { writeResponse, type WriteResponse } from './sql/write-read.js';
 
 /** JWT authentication settings (the subset of PostgREST's auth options). */
 export interface JwtOptions {
@@ -189,7 +192,9 @@ export async function createAnygrest(
     );
   });
 
-  app.on(['GET', 'HEAD', 'POST', 'OPTIONS'], '/rpc/:name', async (c) => {
+  // Every method is routed: an unsupported one must reach `callFunction` to
+  // answer `405 PGRST101` (`ApiRequest.hs:183-196`), not Hono's 404.
+  app.all('/rpc/:name', async (c) => {
     const name = c.req.param('name');
     if (!session) return handleRpc(c, database, schema, protocol);
 
@@ -412,6 +417,27 @@ async function handleRequest(
       return mutationResponse(result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
     }
 
+    if (mutation.kind === 'replace') {
+      const result = await replaceRows(
+        { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+        table,
+        mutation.rows ?? [],
+        query,
+        mutation.base.prefer,
+      );
+      // `201` when the row was inserted, `200` when it replaced one
+      // (`Response.hs:148-164`, the `PUT` arm).
+      const written = writeResponse({
+        kind: 'replace',
+        table,
+        prefer: mutation.base.prefer,
+        outcome: { rows: result.rows, count: result.count ?? null, created: result.created === true },
+        dialect: database.dialect,
+        search,
+      });
+      return mutationResponse(result, mutation.base.prefer, written.status, schema.schema, isSingular(c.req.raw.headers), written);
+    }
+
     const result = await deleteRows(
       { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
       table,
@@ -449,6 +475,26 @@ function rejectInvalidPreferences(prefer: { handling?: 'strict' | 'lenient'; inv
 }
 
 /**
+ * The body of an `/rpc/:name` call: JSON is parsed, form-urlencoded is kept as a
+ * string for `callFunction` to read as arguments, and anything else is passed
+ * through as the bare text of a single unnamed argument (`RpcBody`).
+ */
+async function rpcBody(contentType: string | null, text: string | null): Promise<unknown> {
+  if (text === null) return null;
+  const media = (contentType ?? '').split(';')[0]!.trim().toLowerCase();
+  if (media === 'application/x-www-form-urlencoded') return text;
+  if (media === 'text/plain' || (media !== '' && media !== 'application/json' && !media.endsWith('+json'))) {
+    return text;
+  }
+  if (text.trim() === '') return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new AnygrestError(400, 'PGRST102', 'Failed to parse request body as JSON');
+  }
+}
+
+/**
  * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
  */
 async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, protocol: ProtocolOptions): Promise<Response> {
@@ -458,16 +504,34 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   if (method === 'OPTIONS') return infoResponse(c.req.raw, rpcAllow(schema, name), protocol);
 
   const url = new URL(c.req.url);
-  const body = method === 'POST' ? await readJsonBody(c) : null;
-  const result = await callFunction(database, schema, name, url.searchParams, body, method);
+  // A routine call takes a JSON, form-urlencoded or bare text body
+  // (`callFunction` parses all three), so the raw text is passed through.
+  const contentType = c.req.raw.headers.get('content-type');
+  const preferHeader = parsePrefer(c.req.raw.headers.get('prefer'));
+  const accept = c.req.raw.headers.get('accept') ?? '';
+  const text = method === 'POST' ? await c.req.text() : null;
+  const body = method === 'POST' ? await rpcBody(contentType, text) : null;
+  const result = await callFunction(database, schema, name, url.searchParams, body, method, {
+    ...(contentType !== null ? { contentType } : {}),
+    ...(text !== null ? { text } : {}),
+    ...(preferHeader ? { count: preferHeader.count } : {}),
+    ...(accept.includes('application/vnd.pgrst.object+json') ? { object: true } : {}),
+  });
 
   // The `Content-Range` of a function result follows the same rule as a read
-  // (PostgREST `Response.hs` `CallReadPlan`), with no table total available.
-  const contentRange = `0-${result.rows.length - 1}/*`;
+  // (PostgREST `Response.hs` `CallReadPlan`), with the total the routine
+  // reports when `count=` was asked for.
+  // A table function's result is a page of a larger set, so it is a `206`; a
+  // scalar routine answers the whole result (`Response.hs` `CallReadPlan`).
+  const setReturning = !result.scalar && (result.total !== null || url.searchParams.has('limit')
+    || url.searchParams.has('offset'));
+  const status = setReturning ? 206 : 200;
+  const start = Number(url.searchParams.get('offset') ?? 0);
+  const contentRange = contentRangeH(start, start + result.rows.length - 1, result.total ?? result.rows.length);
   const headers = new Headers({ 'content-type': 'application/json; charset=utf-8', 'content-range': contentRange });
   const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
-  if (method === 'HEAD') return new Response(null, { headers });
-  return new Response(JSON.stringify(payload), { headers });
+  if (method === 'HEAD') return new Response(null, { status, headers });
+  return new Response(JSON.stringify(payload), { status, headers });
 }
 
 /** The `Allow` methods of a table route; any other method is a `PGRST117`. */
@@ -658,9 +722,20 @@ function mutationResponse(
   status: number,
   schemaName: string,
   singular = false,
+  written?: WriteResponse,
 ): Response {
   const headers = new Headers({ 'content-type': 'application/json; charset=utf-8' });
   headers.set('content-profile', schemaName);
+  // A `PUT` decides its own status, headers and body (`write-read.ts`).
+  if (written) {
+    if (written.contentLocation) headers.set('content-location', written.contentLocation);
+    if (written.location) headers.set('location', written.location);
+    if (written.contentRange) headers.set('content-range', written.contentRange);
+    if (written.preferenceApplied) headers.set('preference-applied', written.preferenceApplied);
+    if (!written.sendBody) return new Response(null, { status: written.status, headers });
+    const payload = singular ? result.rows[0] : result.rows;
+    return new Response(JSON.stringify(payload ?? null), { status: written.status, headers });
+  }
   if (prefer.count) {
     // PostgREST renders an empty range as `*` (e.g. `*/*` or `*/0`); a
     // representation-less response (204) always has the empty range and reports

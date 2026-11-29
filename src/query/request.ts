@@ -76,6 +76,16 @@ export function parseRequest(
   if (upper === 'DELETE') {
     return { query: null, mutation: { kind: 'delete', table, base: mutationBase }, prefer };
   }
+  // `PUT` is PostgREST's insert-or-replace of the single row its primary key
+  // filters name (`ApiRequest.hs` `MutationSingleUpsert`, `Plan.hs:1104-1133`).
+  if (upper === 'PUT') {
+    const rows = bodyRows(body);
+    return {
+      query: null,
+      mutation: { kind: 'replace', table, rows, base: { ...mutationBase, columns: insertColumns(rows) } },
+      prefer,
+    };
+  }
 
   return { query: null, mutation: null, prefer };
 }
@@ -513,7 +523,7 @@ export interface MutationBase {
 }
 
 export interface MutationRequest {
-  kind: 'insert' | 'update' | 'delete';
+  kind: 'insert' | 'update' | 'delete' | 'replace';
   table: string;
   base: MutationBase;
   rows?: Record<string, unknown>[];
@@ -606,6 +616,11 @@ function normalizePatchBody(body: unknown): Record<string, unknown> {
   const merged: Record<string, unknown> = {};
   for (const row of rows) Object.assign(merged, row);
   return merged;
+}
+
+/** The rows of a write payload; a bare object is a one-row payload. */
+function bodyRows(body: unknown): Record<string, unknown>[] {
+  return (Array.isArray(body) ? body : [body]).map((row) => assertObject(row));
 }
 
 /** `missing=ignore`: every row keeps only the columns the whole batch carries. */

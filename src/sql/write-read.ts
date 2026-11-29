@@ -11,6 +11,7 @@
  */
 import type { FilterNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import type { TableMeta } from '../db/schema.js';
+import { AnygrestError } from '../errors.js';
 
 /** What `Prefer: return=` asked for. PostgREST's default is `minimal`. */
 export type Representation = 'full' | 'headers-only' | 'minimal';
@@ -249,13 +250,8 @@ function flatConditions(node: FilterNode | null): Array<FilterNode & { kind: 'co
   return [];
 }
 
-function replaceError(status: number, code: string, message: string): Error {
-  const error = new Error(message) as Error & { status: number; code: string; details: null; hint: null };
-  error.status = status;
-  error.code = code;
-  error.details = null;
-  error.hint = null;
-  return error;
+function replaceError(status: number, code: string, message: string): AnygrestError {
+  return new AnygrestError(status, code, message);
 }
 
 /** `true` for a select that asks for the whole row (no column list). */

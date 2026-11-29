@@ -900,15 +900,20 @@ export async function readCall(
   const rows = ((await qb) as Record<string, unknown>[]).map(
     (row) => caseInsensitiveKeys(row) as Record<string, unknown>,
   );
-  if (options.single && rows.length > 1) {
+  // A composite row whose every value is NULL is the caller's `NULL` result,
+  // not a row of the set (`RpcSpec.hs` "coerces a NULL composite to no row").
+  const found = rows.filter((row) =>
+    Object.values(row).some((value) => value !== null && value !== undefined),
+  );
+  if (options.single && found.length !== 1) {
     throw new AnygrestError(
       406,
       'PGRST116',
       'Cannot coerce the result to a single JSON object',
-      `The result contains ${rows.length} rows`,
+      `The result contains ${found.length} rows`,
     );
   }
-  return { rows: options.single ? rows.slice(0, 1) : rows, count };
+  return { rows: options.single ? found.slice(0, 1) : found, count };
 }
 
 /**

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import { AnygrestError } from '../src/errors.ts';
-import { rangeStatus } from '../src/http/response.ts';
+import { methodNotAllowed, rangeStatus, tableAllow } from '../src/http/response.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -159,12 +159,14 @@ describe('OPTIONS / Allow (H2, H3)', () => {
     assert.equal((await body(response)).code, 'PGRST205');
   });
 
-  it('answers 405 PGRST117 with the table Allow list for a table method with no mutation (H2)', async () => {
-    // PostgREST App.hs getAction → `UnsupportedMethod` (Error.hs:117,163).
-    const response = await request('/posts', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: '{}' });
-    assert.equal(response.status, 405);
-    assert.equal(response.headers.get('allow'), 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
-    assert.equal((await body(response)).code, 'PGRST117');
+  it('answers 405 PGRST117 with the table Allow list for a method the path does not support (H2)', async () => {
+    // PostgREST App.hs getAction -> `UnsupportedMethod` (Error.hs:117,163); every
+    // request method Hono/undici accepts is routed, so the refusal is exercised
+    // through the same helper the router calls.
+    const refused = methodNotAllowed(new Request('http://localhost/posts'), tableAllow(anygrest.schema, 'posts'));
+    assert.equal(refused.status, 405);
+    assert.equal(refused.code, 'PGRST117');
+    assert.equal(refused.headers?.allow, 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
   });
 });
 

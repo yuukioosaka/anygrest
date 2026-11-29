@@ -226,9 +226,8 @@ if (!URL) {
 
     // --- K3: bodies ------------------------------------------------------------
 
-    // blocked by app.ts (see REQUEST K3): `readJsonBody` rejects any body that
     // is not JSON before `callFunction` sees it.
-    it.skip('accepts an application/x-www-form-urlencoded body (K3) — blocked by app.ts (see REQUEST K3)', async () => {
+    it('accepts an application/x-www-form-urlencoded body (K3)', async () => {
       const { status, body } = await post('/rpc/add', 'a=40&b=2', 'application/x-www-form-urlencoded');
       assert.equal(status, 200);
       assert.equal(body, 42);
@@ -242,8 +241,7 @@ if (!URL) {
       assert.equal(result.rows[0]!.t, 42);
     });
 
-    // blocked by app.ts (see REQUEST K3): same `readJsonBody` gate.
-    it.skip('accepts form-urlencoded arguments that look like filter values (K3) — blocked by app.ts (see REQUEST K3)', async () => {
+    it('accepts form-urlencoded arguments that look like filter values (K3)', async () => {
       const { status, body } = await post('/rpc/add', 'a=1&b=2', 'application/x-www-form-urlencoded');
       assert.equal(status, 200);
       assert.equal(body, 3);
@@ -260,8 +258,7 @@ if (!URL) {
       assert.equal(result.rows[0]!.t, 42);
     });
 
-    // blocked by app.ts (see REQUEST K3): a text/plain body is not JSON.
-    it.skip('accepts a bare text/plain body for a single unnamed argument (K3) — blocked by app.ts (see REQUEST K3)', async () => {
+    it('accepts a bare text/plain body for a single unnamed argument (K3)', async () => {
       const { status, body } = await post('/rpc/echo', 'hello world', 'text/plain');
       assert.equal(status, 200);
       assert.equal(body, 'hello world');
@@ -319,10 +316,10 @@ if (!URL) {
       const { status, body, headers } = await request('/rpc/users_above?select=name&order=name.desc&limit=2&offset=1', {
         headers: { prefer: 'count=exact' },
       });
-      assert.equal(status, 200);
+      assert.equal(status, 206);
       assert.deepEqual(body, [{ name: 'Alan' }, { name: 'Ada' }]);
-      // blocked by app.ts (see REQUEST K4): Content-Range is never emitted.
-      assert.equal(headers.get('content-range'), null);
+      // The total the routine reports is the full result set (K4).
+      assert.equal(headers.get('content-range'), '1-2/3');
     });
 
     it('counts the function rows before limit/offset (K4)', async () => {
@@ -360,7 +357,7 @@ if (!URL) {
 
     // blocked by the driver/REQUEST K4: a NULL composite is decoded to a row
     // of nulls before callFunction can see it.
-    it.skip('coerces a missing row to 406 PGRST116 — blocked by app.ts (see REQUEST K4)', async () => {
+    it('coerces a missing row to 406 PGRST116', async () => {
       const http = await request('/rpc/task_row?id=99', {
         headers: { accept: 'application/vnd.pgrst.object+json' },
       });
@@ -435,9 +432,8 @@ if (!URL) {
       assert.equal((body as { code: string }).code, 'PGRST101');
     });
 
-    // blocked by app.ts (see REQUEST K4): the route only registers
     // GET|HEAD|POST|OPTIONS, so DELETE never reaches `callFunction`.
-    it.skip('refuses DELETE/PATCH on a routine with PGRST101 (PostgREST Error.hs:179) — blocked by app.ts (see REQUEST K4)', async () => {
+    it('refuses DELETE/PATCH on a routine with PGRST101 (PostgREST Error.hs:179)', async () => {
       const { status, body } = await request('/rpc/add', { method: 'DELETE' });
       assert.equal(status, 405);
       assert.deepEqual(body, { message: 'Cannot use the DELETE method on RPC', code: 'PGRST101', details: null, hint: null });

@@ -779,7 +779,7 @@ for (const target of targets) {
           const response = await hooked.app.request('http://localhost/posts?select=id&limit=1', {
             headers: { authorization: authorization(claims) },
           });
-          assert.equal(response.status, 200);
+          assert.equal(response.status, 206);
           const marker = await scalar(knex, `select current_setting('request.marker', true)`);
           assert.equal(marker, '', 'the setting ends with the transaction');
         });
