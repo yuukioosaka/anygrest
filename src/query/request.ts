@@ -8,7 +8,9 @@ import type {
   SelectNode,
 } from './ast.js';
 import type { SchemaCache, TableMeta } from '../db/schema.js';
+import { AnygrestError } from '../errors.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
+import { missingRelationHint } from '../sql/read.js';
 import {
   embeddedParams,
   isControlKey,
@@ -186,8 +188,66 @@ export function parseReadQuery(
   // PostgREST plans every filter (root and embedded) before building SQL, so an
   // unknown column or a duplicated key is refused there too. Root filters were
   // already planned by `parseQuery`; only the controls are checked here.
+  // The embeds are resolved first, like `addRels`, so a partition child named in
+  // the select is `PGRST200` and not `PGRST204` for its filter columns.
+  refuseMissingEmbeds(ast, query.select, schema);
   validateFilterRequest(ast, search, schema);
   return ast;
+}
+
+/**
+ * `<partition child>` in the select on its partition parent.
+ *
+ * A partition child is not in the schema cache (PostgREST's `not
+ * c.relispartition`), so the embed no relation resolves to. PostgREST resolves
+ * the embeds (`Plan.hs` `addRels`, `findRel` answers `PGRST200`) before it
+ * plans the filters, so such a request never reaches `PGRST204` for the child's
+ * columns read as columns of the routed table (`QuerySpec.hs` "cannot request
+ * partitions as children from a partitioned table").
+ */
+function refuseMissingEmbeds(
+  query: QueryAST,
+  select: readonly SelectNode[],
+  schema?: Pick<SchemaCache, 'table'> & { schema?: string },
+): void {
+  const table = schema?.table(query.table);
+  if (!table || !schema) return;
+  const embed = missingEmbed(query.table, select, schema);
+  if (embed === undefined) return;
+  throw new AnygrestError(
+    400,
+    'PGRST200',
+    `Could not find a relationship between '${query.table}' and '${embed}' in the schema cache`,
+    `Searched for a foreign key relationship between '${query.table}' and '${embed}' in the schema '${schema.schema ?? ''}', but no matches were found.`,
+    missingRelationHint(table, embed, schema),
+  );
+}
+
+/**
+ * The first embed of the select tree no relation of the routed table resolves
+ * to (`Plan.hs` `findRel`): a table the schema cache does not know, such as a
+ * partition child.
+ */
+function missingEmbed(
+  table: string,
+  select: readonly SelectNode[],
+  schema: Pick<SchemaCache, 'table'>,
+): string | undefined {
+  const parent = schema.table(table);
+  if (!parent) return undefined;
+  return embeddedNames(select).find(
+    (name) => schema.table(name) === undefined && !resolvesToTable(parent, name, schema),
+  );
+}
+
+/** Every relation name a select tree embeds, depth first. */
+function embeddedNames(nodes: readonly SelectNode[]): string[] {
+  const names: string[] = [];
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    names.push(node.table, ...embeddedNames(node.children));
+  }
+  return names;
 }
 
 /**
@@ -1162,3 +1222,4 @@ export function findRelation(nodes: SelectNode[], name: string): RelationNode | 
 }
 
 export type { ColumnNode, SelectNode }
+

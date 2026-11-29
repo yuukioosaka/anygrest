@@ -49,6 +49,13 @@ export interface RelationMeta {
   /** `one` when the fk column is unique, `many` otherwise. */
   cardinality: 'one' | 'many';
   /**
+   * Every column pair of a composite foreign key, in key order. A composite
+   * constraint is one relation with several pairs, not one relation per
+   * column (`Relationship` of `SchemaCache.hs` carries `[(Column,
+   * Column)]`); `sourceColumn`/`targetColumn` are the first pair.
+   */
+  columns?: Array<{ column: string; foreignColumn: string }>;
+  /**
    * Set on a many-to-many relation: the junction table that joins the two
    * tables (`SchemaCache.hs` `addM2MRels`, `Relationship` `Junction`).
    */
@@ -531,40 +538,56 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     if (table) table.computedColumns = computed;
   }
 
+  // A foreign key is one relation, however many columns it has: the rows of
+  // `foreignKeys` are the column pairs of a constraint (a composite key has
+  // one per position), grouped here by constraint name and table pair.
+  const relations = new Map<string, ForeignKeyRow[]>();
   for (const fk of raw.foreignKeys) {
     const sourceTable = String(fk.sourceTable ?? '');
     const targetTable = String(fk.targetTable ?? '');
-    const sourceColumnName = String(fk.sourceColumn ?? '');
-    const targetColumnName = String(fk.targetColumn ?? '');
-    if (!sourceTable || !targetTable || !sourceColumnName || !targetColumnName) continue;
-    const source = tables.get(sourceTable);
-    const target = tables.get(targetTable);
+    if (!sourceTable || !targetTable || !String(fk.sourceColumn ?? '') || !String(fk.targetColumn ?? '')) continue;
+    const key = `${sourceTable.toLowerCase()}\u0000${fk.name ?? ''}\u0000${targetTable.toLowerCase()}`;
+    const rows = relations.get(key);
+    if (rows) rows.push(fk);
+    else relations.set(key, [fk]);
+  }
+
+  for (const rows of relations.values()) {
+    const first = rows[0]!;
+    const sourceTable = String(first.sourceTable ?? '');
+    const targetTable = String(first.targetTable ?? '');
+    const source = tables.get(sourceTable.toLowerCase());
+    const target = tables.get(targetTable.toLowerCase());
     if (!source || !target) continue;
 
-    const sourceColumn = source.columns.find((c) => c.name === sourceColumnName);
+    const sourceColumn = source.columns.find((c) => c.name === String(first.sourceColumn).toLowerCase());
     if (!sourceColumn) continue;
 
     if (!sourceColumn.isPrimaryKey) {
-      sourceColumn.foreignKey = { table: target.name, column: targetColumnName };
+      sourceColumn.foreignKey = { table: target.name, column: String(first.targetColumn).toLowerCase() };
     }
     // PostgREST refines a many-to-one into a one-to-one (`O2O`) when the fk
     // columns are the whole of a primary key / unique key of the source table
     // (`SchemaCache.hs` `allM2OandO2ORels`), not only when one column is unique.
-    const keyColumns = foreignKeyColumns(String(fk.name ?? ''), raw.foreignKeys, 'sourceColumn');
+    const keyColumns = rows.map((fk) => String(fk.sourceColumn).toLowerCase());
     const isToOne = keyColumns.length > 0 ? isUniqueKey(source, keyColumns) : sourceColumn.isUnique;
     const relation: RelationMeta = {
-      name: String(fk.name ?? ''),
+      name: String(first.name ?? ''),
       sourceTable: source.name,
       sourceColumn: sourceColumn.name,
       targetTable: target.name,
-      targetColumn: targetColumnName,
+      targetColumn: String(first.targetColumn).toLowerCase(),
       cardinality: isToOne ? 'one' : 'many',
+      columns: rows.map((fk) => ({
+        column: String(fk.sourceColumn).toLowerCase(),
+        foreignColumn: String(fk.targetColumn).toLowerCase(),
+      })),
     };
     source.forward.push(relation);
     target.reverse.push(relation);
   }
 
-  addManyToManyRelations(tables, raw.foreignKeys);
+  addManyToManyRelations(tables);
 
   // Functions are a PostgreSQL feature (PostgREST's `db-schemas` functions).
   const wantsFunctions = options.functions ?? (dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift');
@@ -699,6 +722,14 @@ function foreignKeyColumns(name: string, foreignKeys: readonly ForeignKeyRow[], 
     .filter((column) => column !== '');
 }
 
+/**
+ * The columns of a relation's key, in key order. Only the first pair's columns
+ * were known before composite keys carried every pair.
+ */
+function relationPairs(meta: RelationMeta): Array<{ column: string; foreignColumn: string }> {
+  return meta.columns ?? [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
+}
+
 /** The (target, source) column pairs of a foreign key, in key order. */
 function foreignKeyPairs(
   name: string,
@@ -737,28 +768,26 @@ const MAX_JUNCTION_FOREIGN_KEYS = 2;
 
 /**
  * Many-to-many relations, as PostgREST's `addM2MRels` (`SchemaCache.hs`
- * `addM2MRels`): a table whose key columns are exactly the columns of two of
- * its foreign keys joins the two tables those keys point at. Both directions
- * are added and carry the junction table's name, which is what a `!hint`
- * (`tasks!users_tasks`) or the junction table itself selects (`Query.hs`
- * `matchJunction`).
+ * `addM2MRels`): a table with foreign keys to two other tables whose columns
+ * are all part of its primary key joins those two tables. Every order pair of
+ * such keys is a relation, so a junction with three keys joins each pair of
+ * them; both directions are added and carry the junction table's name, which
+ * is what a `!hint` (`tasks!users_tasks`) or the junction table itself selects
+ * (`Query.hs` `matchJunction`).
  */
-function addManyToManyRelations(tables: Map<string, TableMeta>, foreignKeys: readonly ForeignKeyRow[]): void {
+function addManyToManyRelations(tables: Map<string, TableMeta>): void {
   for (const junction of tables.values()) {
     // PostgREST only looks at tables: relations come from `pg_constraint`.
     if (junction.kind && junction.kind !== 'table') continue;
     if (junction.primaryKey.length === 0) continue;
     if (junction.forward.length === 0 || junction.forward.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
 
-    const primaryKey = [...new Set(junction.primaryKey)].sort();
+    const primaryKey = new Set(junction.primaryKey.map((column) => column.toLowerCase()));
     const keyFks = junction.forward.filter((fk) => {
-      const columns = foreignKeyColumns(fk.name, foreignKeys, 'sourceColumn');
-      return columns.length > 0 && columns.every((column) => primaryKey.includes(column));
+      const columns = fk.columns ?? [{ column: fk.sourceColumn }];
+      return columns.length > 0 && columns.every(({ column }) => primaryKey.has(column));
     });
-    if (keyFks.length === 0 || keyFks.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
-    // The key columns of the key foreign keys together have to be the whole key.
-    const covered = new Set(keyFks.flatMap((fk) => foreignKeyColumns(fk.name, foreignKeys, 'sourceColumn')));
-    if (covered.size !== primaryKey.length || !primaryKey.every((column) => covered.has(column))) continue;
+    if (keyFks.length < 2 || keyFks.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
 
     for (const first of keyFks) {
       for (const second of keyFks) {
@@ -777,8 +806,8 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, foreignKeys: rea
             table: junction.name,
             sourceName: first.name,
             targetName: second.name,
-            sourceColumns: foreignKeyPairs(first.name, foreignKeys, junction.name, source.name),
-            targetColumns: foreignKeyPairs(second.name, foreignKeys, junction.name, target.name),
+            sourceColumns: relationPairs(first),
+            targetColumns: relationPairs(second),
           },
         };
         source.forward.push(relation);
@@ -1007,6 +1036,21 @@ function pgKind(relkind: unknown): RelationKind {
   }
 }
 
+/*
+ * One row per column of the key: a composite foreign key has a column pair per
+ * position, not only the first one. The arrays are expanded with ordinality so
+ * that the position (`k.ord`) pairs `conkey` with `confkey` and the attribute
+ * lookups match exactly one row each (`allM2OandO2ORels` of `SchemaCache.hs`
+ * pairs them the same way).
+ *
+ * Like PostgREST (`allM2OandO2ORels`, `traint.conparentid = 0`): a constraint
+ * cloned onto a partition is not a relationship of its own. The clone lives on
+ * a partition child, which the schema cache leaves out
+ * (`AND not c.relispartition`), and a cloned constraint on the partitioned
+ * parent points at a partition child; either would add a second relation
+ * between the same two tables and make every embed between them ambiguous with
+ * `PGRST201` (`QuerySpec.hs` "partitioned tables embedding").
+ */
 const PG_FK_SQL = `
   SELECT con.conname AS "name",
          src.relname AS "sourceTable",
@@ -1019,10 +1063,10 @@ const PG_FK_SQL = `
   JOIN pg_class dst ON dst.oid = con.confrelid
   -- One row per column of the key: a composite foreign key has a column pair
   -- per position, not only the first one.
-  JOIN LATERAL unnest(con.conkey, con.confkey) AS k(scol, tcol) ON true
+  JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(scol, ord) ON true
   JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.scol
-  JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = k.tcol
-  WHERE con.contype = 'f' AND n.nspname = ${PG_SCOPE}
+  JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = con.confkey[k.ord]
+  WHERE con.contype = 'f' AND con.conparentid = 0 AND n.nspname = ${PG_SCOPE}
   ORDER BY con.conname, sa.attnum
 `;
 
@@ -1336,12 +1380,15 @@ async function readSqliteSchema(db: Knex): Promise<RawSchema> {
       });
     });
 
+    // `PRAGMA foreign_key_list` gives one row per column pair; `id` groups the
+    // pairs of one constraint (two composite keys point at two tables, so the
+    // target table is part of the name too).
     for (const fk of foreignKeyList) {
       const sourceColumn = String(fk.from);
       const targetTable = String(fk.table);
       const targetColumn = fk.to != null ? String(fk.to) : '';
       foreignKeys.push({
-        name: `sqlite_fk_${table}_${sourceColumn}`,
+        name: `sqlite_fk_${table}_${String(fk.id)}_${targetTable}`,
         sourceTable: table,
         sourceColumn,
         targetTable,
