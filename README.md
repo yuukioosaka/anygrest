@@ -1,5 +1,7 @@
 # anygrest
 
+[![CI](https://github.com/yuukioosaka/anygrest/actions/workflows/ci.yml/badge.svg)](https://github.com/yuukioosaka/anygrest/actions/workflows/ci.yml)
+
 **Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
 
 anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Redshift / MSSQL / Oracle schema at startup and serves the exact query syntax PostgREST clients expect, so [`@supabase/postgrest-js`](https://github.com/supabase/postgrest-js) and `fetch` calls written for Supabase keep working against your own database.
@@ -348,9 +350,29 @@ npm run typecheck      # tsc (strict, unused checks)
 npm run build          # emit dist/
 npm run test:examples  # end-to-end checks against the example servers
 npm run test:all       # both of the above
+npm run test:integration # live databases from test/integration/docker-compose.yml
 ```
 
 `npm run dev` also honours `DATABASE_URL` with `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…` or `mariadb://…`. For MSSQL and Oracle, call `connectDatabase({ client: 'mssql' | 'oracle', connection: {…} })` from your own entry point — their connection objects are richer than a URL.
+
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and every pull request:
+
+- **test** — `npm ci`, `npm run build`, `npm run typecheck`, `npm test` on Node 20 and 22.
+- **integration** — brings up all six databases with `docker compose`, seeds them and runs `npm run test:integration`.
+
+The build comes before the typecheck because `test/frameworks.test.ts` and the
+Next.js example import the package through `examples/*/node_modules/anygrest`,
+which resolves to `dist/`; the workflow creates those links with `ln -s`.
+
+`.github/workflows/release.yml` publishes to npm when a `v*` tag is pushed. It
+checks that the tag matches `package.json`, re-runs build, typecheck and the
+unit tests, then `npm publish --provenance`. Publishing needs an `NPM_TOKEN`
+repository secret.
+
+The PostgREST `QuerySpec` suite is deliberately not part of CI: it needs a
+built upstream PostgREST and a database the fixtures are loaded into.
 
 ## Limits and PostgREST differences
 
