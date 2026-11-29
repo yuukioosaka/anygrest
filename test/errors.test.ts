@@ -153,11 +153,32 @@ describe('translateDbError', () => {
     assert.equal(error.message, 'type "fakecolumntype" does not exist');
   });
 
-  it('keeps the 42501/22P02/22001 special cases as fixed text', () => {
+  it('keeps the 42501/22001 special cases as fixed text (22P02 is not one)', () => {
     const rls = translate({ code: '42501', message: 'new row violates row-level security policy for table "posts"' });
     assert.equal(rls.message, 'permission denied for table');
-    assert.equal(translate({ code: '22P02', message: 'invalid input syntax for type integer: "x"' }).message, 'invalid input syntax');
+    // `22P02` keeps PostgreSQL's own message, which names the value
+    // (`Error.hs:504-511`; `QuerySpec.hs:1600`).
+    assert.equal(
+      translate({ code: '22P02', message: 'invalid input syntax for type integer: "x"' }).message,
+      'invalid input syntax for type integer: "x"',
+    );
     assert.equal(translate({ code: '22001', message: 'value too long for type character varying(2)' }).message, 'value too long for type');
+  });
+
+  it('forwards the 22P02 message with the empty element of an in list', () => {
+    // `?int_data=in.( ,3,4)` reaches PostgreSQL as a list holding `''`
+    // (`pListElement`, QueryParams.hs:731; `QuerySpec.hs:1597-1602`).
+    const error = translate({
+      code: '22P02',
+      message: 'select ... where ("int_data" = $1 or "int_data" = $2 or "int_data" = $3) - invalid input syntax for type integer: ""',
+    });
+    assert.equal(error.status, 400);
+    assert.deepEqual(error.toJSON(), {
+      code: '22P02',
+      details: null,
+      hint: null,
+      message: 'invalid input syntax for type integer: ""',
+    });
   });
 
   it('never copies the rendered statement or driver text into the body (E3/E4)', () => {

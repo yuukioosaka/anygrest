@@ -118,6 +118,27 @@ describe('filter keys (F7 / E2)', () => {
     assert.deepEqual(escaped.body, []);
   });
 
+  it('treats a backslash in a quoted in value as an escape of the next char (I-16)', async () => {
+    // `pQuotedValue`'s `pCharsOrSlashed` (QueryParams.hs:733-737) makes
+    // `\<c>` the literal `c` for any `c`, and leaves an unquoted element as
+    // written; the upstream spec asserts both ("passes any escaped char as the
+    // same char", QuerySpec.hs:1537-1549).
+    const encoded = (value: string) => encodeURIComponent(value);
+    const anyChar = await request(`/users?select=name&name=in.(${encoded('"A\\d\\a Lov\\e\\lace"')})`);
+    assert.equal(anyChar.status, 200);
+    assert.deepEqual(anyChar.body, [{ name: 'Ada Lovelace' }]);
+    const unquoted = await request(`/users?select=name&name=in.(${encoded('A\\d\\a Lov\\e\\lace')})`);
+    assert.equal(unquoted.status, 200);
+    assert.deepEqual(unquoted.body, []);
+
+    // A blank list is the empty set, `not.in.()` keeps every row
+    // (`QuerySpec.hs:1552-1594`).
+    const empty = await request('/users?select=id&id=in.()');
+    assert.deepEqual(empty.body, []);
+    const every = await request('/users?select=id&id=not.in.()&order=id.asc');
+    assert.deepEqual(every.body, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+  });
+
   it('keeps embed controls, logic trees and apikey working (F7)', async () => {
     const embedded = await request('/posts?select=id,comments(body)&order=id.asc&comments.body=eq.Great%20read!');
     assert.equal(embedded.status, 200);

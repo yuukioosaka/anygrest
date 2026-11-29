@@ -1008,12 +1008,14 @@ function splitList(input: string): string[] {
 export function unquote(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    // `pQuotedValue` (QueryParams.hs:733-737) only reads `\"` and `\\` back to
-    // one character; any other backslash stays. The two are translated in one
-    // pass so `\\"` is a backslash then a quote, not an escaped quote.
-    return trimmed.slice(1, -1).replace(/\\(.)/g, (_escaped, char: string) =>
-      char === '"' || char === '\\' ? char : `\\${char}`,
-    );
+    // `pQuotedValue` (QueryParams.hs:733-737): inside the quotes, a backslash
+    // makes the next character literal, whatever it is (`pCharsOrSlashed`:
+    // `noneOf "\\\"" <|> (char '\\' *> anyChar)`), so `\"` is a quote, `\\` a
+    // backslash and `\a` a plain `a`. An unquoted element (`many (noneOf ",)")`
+    // is taken as written, backslashes included.
+    return trimmed
+      .slice(1, -1)
+      .replace(/\\([\s\S])/g, (_escaped, char: string) => char);
   }
   return trimmed;
 }
