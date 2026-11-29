@@ -5,6 +5,10 @@ version: "3.9"
 #   wsl -e docker compose -f test/integration/docker-compose.yml up -d
 #   npm run test:integration
 #
+# `container_name` is pinned because `setup.ts` seeds each database with
+# `docker exec <name>` and connects the reference PostgREST to the postgres
+# network, both by these names.
+#
 # Host ports are deliberately non-default so they do not clash with a local
 # install. `postgrest` is the reference implementation used for the parity test
 # (same postgres, `authenticator`/`anon`/`web_user` roles and RLS policies).
@@ -13,6 +17,7 @@ version: "3.9"
 
 services:
   postgres:
+    container_name: anygrest-pg
     image: postgres:16
     environment:
       POSTGRES_PASSWORD: postgres
@@ -21,6 +26,7 @@ services:
     volumes: ["./sql/postgres.sql:/docker-entrypoint-initdb.d/10-fixture.sql:ro"]
 
   postgrest:
+    container_name: anygrest-pgrest
     image: postgrest/postgrest:v12.2.3
     depends_on: [postgres]
     environment:
@@ -31,11 +37,13 @@ services:
     ports: ["53000:3000"]
 
   cockroachdb:
+    container_name: anygrest-crdb
     image: cockroachdb/cockroach:v24.1.0
     command: start-single-node --insecure --store=type=mem,size=0.25
     ports: ["52657:26257"]
 
   mysql:
+    container_name: anygrest-mysql
     image: mysql:8.4
     environment:
       MYSQL_ROOT_PASSWORD: root
@@ -44,6 +52,7 @@ services:
     volumes: ["./sql/mysql.sql:/docker-entrypoint-initdb.d/10-fixture.sql:ro"]
 
   mariadb:
+    container_name: anygrest-mariadb
     image: mariadb:11.4
     environment:
       MARIADB_ROOT_PASSWORD: root
@@ -52,6 +61,7 @@ services:
     volumes: ["./sql/mysql.sql:/docker-entrypoint-initdb.d/10-fixture.sql:ro"]
 
   mssql:
+    container_name: anygrest-mssql
     image: mcr.microsoft.com/mssql/server:2022-latest
     environment:
       ACCEPT_EULA: "Y"
@@ -61,6 +71,7 @@ services:
     ports: ["51433:1433"]
 
   oracle:
+    container_name: anygrest-oracle
     image: gvenzl/oracle-free:23-slim
     environment:
       ORACLE_PASSWORD: oracle

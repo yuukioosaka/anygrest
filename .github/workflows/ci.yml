@@ -62,8 +62,11 @@ jobs:
       - run: npm ci
       - run: npm run build
 
+      # No `--wait`: the file defines no healthchecks. `setup.ts` polls each
+      # database itself and seeds it once it answers, so this just needs to
+      # return before the seeding step starts.
       - name: Start the databases
-        run: docker compose -f test/integration/docker-compose.yml up -d --wait
+        run: docker compose -f test/integration/docker-compose.yml up -d
 
       # `setup.ts` seeds every database through `docker exec` and then runs
       # `test/integration/live.test.ts` in-process, so this step is the whole

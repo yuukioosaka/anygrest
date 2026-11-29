@@ -1,5 +1,6 @@
 import type { Knex as KnexInstance } from 'knex';
 import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
+import { isCaseInsensitive } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type { ColumnNode, JsonPath, SelectNode } from '../query/ast.js';
 
@@ -228,8 +229,8 @@ export function isComputedColumn(table: Pick<TableMeta, 'columns' | 'computedCol
   return !isStoredColumn(table, name) && findComputedColumn(table, name) !== undefined;
 }
 
-export function findColumn(table: TableMeta, name: string): ColumnMeta {
-  const column = storedColumn(table, name);
+export function findColumn(table: TableMeta, name: string, caseInsensitive = false): ColumnMeta {
+  const column = storedColumn(table, name, caseInsensitive);
   if (!column) {
     const written = table.columns.some((candidate) => candidate.name === name) ? name : requestName(name);
     throw new AnygrestError(400, '42703', `column ${table.name}.${written} does not exist`);
@@ -238,14 +239,24 @@ export function findColumn(table: TableMeta, name: string): ColumnMeta {
 }
 
 /** The stored column `name` reads, as written or as the request folds it. */
-function storedColumn(table: Pick<TableMeta, 'columns'>, name: string): ColumnMeta | undefined {
-  return table.columns.find((candidate) => candidate.name === name) ??
+function storedColumn(
+  table: Pick<TableMeta, 'columns'>,
+  name: string,
+  caseInsensitive = false,
+): ColumnMeta | undefined {
+  const exact = table.columns.find((candidate) => candidate.name === name) ??
     table.columns.find((candidate) => candidate.name === requestName(name));
+  if (exact || !caseInsensitive) return exact;
+  // An engine that compares identifiers without regard to case reports an
+  // unquoted name as its catalog spells it: Oracle and SQL Server use upper
+  // case, so a request's `id` has to find `ID`.
+  const folded = requestName(name).toLowerCase();
+  return table.columns.find((candidate) => candidate.name.toLowerCase() === folded);
 }
 
 /** Whether `name` is a stored column of `table`, as the request writes it. */
-function isStoredColumn(table: Pick<TableMeta, 'columns'>, name: string): boolean {
-  return storedColumn(table, name) !== undefined;
+function isStoredColumn(table: Pick<TableMeta, 'columns'>, name: string, caseInsensitive = false): boolean {
+  return storedColumn(table, name, caseInsensitive) !== undefined;
 }
 
 /**
@@ -282,6 +293,11 @@ export function jsonExpression(knex: KnexInstance, source: string, path: JsonPat
 function isSqlite(knex: KnexInstance): boolean {
   const dialect = (knex.client as unknown as { dialect?: string }).dialect ?? '';
   return dialect.startsWith('sqlite');
+}
+
+/** The engine family `knex` is connected to, as `DatabaseClient.dialect` names it. */
+function knexDialect(knex: KnexInstance): string {
+  return (knex.client as unknown as { dialect?: string }).dialect ?? '';
 }
 
 /**
@@ -388,6 +404,7 @@ export function buildSelectList(
 ): Array<string | KnexInstance.Raw> {
   const list: Array<string | KnexInstance.Raw> = [];
   const seen = new Set<string>();
+  const looseCase = isCaseInsensitive(knexDialect(knex));
   const wantsAllColumns =
     select.length === 0 ||
     select.some((node) => node.kind === 'column' && (node.column === '*' || node.aggregate === 'count'));
@@ -416,7 +433,7 @@ export function buildSelectList(
       // computed one; a name found in neither is `42703` (`Plan.hs:352-357`).
       // A name with a `.` is never a stored column, so it goes straight to the
       // row type's functions.
-      const stored = !node.qualifiedName && isStoredColumn(table, node.column);
+      const stored = !node.qualifiedName && isStoredColumn(table, node.column, looseCase);
       const computed = stored ? undefined : findComputedColumn(table, wanted);
       if (!stored && !computed) {
         const written = node.qualifiedName ? node.column : requestName(node.column);
@@ -432,7 +449,7 @@ export function buildSelectList(
         list.push(knex.raw(`?? as ??`, [knex.raw(expression), target]));
         continue;
       }
-      const column = findColumn(table, node.column);
+      const column = findColumn(table, node.column, looseCase);
       const aliased = node.alias && node.alias !== column.name ? { alias: node.alias } : null;
       const target = aliased?.alias ?? column.name;
       // The same item twice (`id,id`) is one column; two aliases of one column
@@ -575,7 +592,9 @@ export function isProjectedColumn(
   return select.some(
     (node) =>
       node.kind === 'column' &&
-      ((node.column === '*' && !node.alias) ||
+      // A star is written with `alias: '*'` by the parser, which is not an
+      // alias: the column keeps the name it was selected under.
+      ((node.column === '*' && (node.alias === undefined || node.alias === '*')) ||
         ((node.alias ?? node.column) === name && !(node.alias === undefined && isComputed(node.column)))),
   );
 }

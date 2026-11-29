@@ -657,7 +657,10 @@ async function readEntity(
     ...requiredJoinKeys(schema, table, select),
     ...requiredFilterKeys(table, filters, [...columns], select),
     ...requiredOrderKeys(table, options.orders, [...columns], select),
-    ...(options.extraColumns ?? []).filter((column) => columns.has(column)),
+    // A column the request already projects is not added again: the select
+    // list would name it twice, and an engine that keys a row by column name
+    // (SQL Server) then reports the value as an array.
+    ...(options.extraColumns ?? []).filter((column) => columns.has(column) && !isProjected(table, select, column)),
   ];
   const hidden = new Set(required);
   const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema)));
@@ -1503,7 +1506,7 @@ async function embedRelation(
   for (const parent of parents) {
     const key = stitchKeys
       ? JSON.stringify(compositeParentColumns!.map((column) => parent[column]))
-      : String(parent[parentKey]);
+      : String(rowValue(parent, parentKey));
     const matches = (grouped.get(key) ?? []).filter(keepsInner).filter(keepsChildren);
     if (isSingle) {
       const match = matches[0];
@@ -1602,9 +1605,10 @@ function nestedInnerExists(
 }
 
 /** The distinct non-null values rows hold for `key`. */
-function parentValuesOf(rows: Record<string, unknown>[], key: string): unknown[] {  const values = new Map<string, unknown>();
+function parentValuesOf(rows: Record<string, unknown>[], key: string): unknown[] {
+  const values = new Map<string, unknown>();
   for (const row of rows) {
-    const value = row[key];
+    const value = rowValue(row, key);
     if (value === null || value === undefined) continue;
     const text = String(value);
     if (!values.has(text)) values.set(text, value);
@@ -1653,7 +1657,7 @@ async function embedCounts(
 
   const counts = new Map<string, number>();
   for (const row of rows) {
-    const value = row[childKey];
+    const value = rowValue(row, childKey);
     if (value === null || value === undefined) continue;
     counts.set(String(value), Number(row.anygrest_count ?? 0));
   }
@@ -1988,7 +1992,7 @@ function resolveLimit(limit: number | undefined, maxRows: number | undefined): n
 function groupBy(rows: Record<string, unknown>[], key: string): Map<string, Record<string, unknown>[]> {
   const grouped = new Map<string, Record<string, unknown>[]>();
   for (const row of rows) {
-    const value = row[key];
+    const value = rowValue(row, key);
     if (value === null || value === undefined) continue;
     const id = String(value);
     const list = grouped.get(id);
@@ -2027,10 +2031,10 @@ function groupByRows(
   const keyFor = rowKey ?? first;
   const grouped = new Map<string, Record<string, unknown>[]>();
   for (const row of rows) {
-    const value = row[keyFor];
+    const value = rowValue(row, keyFor);
     if (value === null || value === undefined) continue;
     // A composite key groups on every one of its columns.
-    const id = keys.length === 1 ? String(value) : JSON.stringify(keys.map((column) => row[column]));
+    const id = keys.length === 1 ? String(value) : JSON.stringify(keys.map((column) => rowValue(row, column)));
     const list = grouped.get(id);
     if (list) list.push(row);
     else grouped.set(id, [row]);
@@ -2041,11 +2045,20 @@ function groupByRows(
 function uniqueValues(rows: Record<string, unknown>[], key: string): Array<string | number | boolean> {
   const values = new Set<string | number | boolean>();
   for (const row of rows) {
-    const value = row[key];
+    const value = rowValue(row, key);
     if (value === null || value === undefined) continue;
     values.add(value as string | number | boolean);
   }
   return [...values];
+}
+
+/**
+ * A fetched row's value for a catalog column name, read literally or folded to
+ * lower case. `foldKeys` lower-cases a row's keys, while the name comes from
+ * the schema cache, which keeps Oracle's and SQL Server's upper case.
+ */
+function rowValue(row: Record<string, unknown>, key: string): unknown {
+  return Object.hasOwn(row, key) ? row[key] : row[key.toLowerCase()];
 }
 
 /**

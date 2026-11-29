@@ -214,6 +214,9 @@ if (url('ANYGREST_IT_MSSQL')) {
       };
     },
     claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
+    // A token that cannot be verified falls back to this role (the legacy
+    // `jwt.required: false` behaviour the suite signs with).
+    anonymousRole: 'web_user',
     roleSwitch: true,
     writes: true,
     read: mssqlReaders(),
@@ -237,6 +240,9 @@ if (url('ANYGREST_IT_ORACLE')) {
       };
     },
     claims: { sub: 'user-1', email: 'ada@example.com', role: 'anon' },
+    // A token that cannot be verified falls back to this role (the legacy
+    // `jwt.required: false` behaviour the suite signs with).
+    anonymousRole: 'anon',
     // The login (`web_user`) does not own the exposed schema, so introspection
     // and queries resolve against `app` explicitly (the PostgREST `search_path`
     // model; Oracle has no `search_path`, so it uses `CURRENT_SCHEMA`).
@@ -344,12 +350,16 @@ for (const target of targets) {
     }
 
     describe('introspection', () => {
+      // Oracle and SQL Server report an unquoted identifier in upper case, and
+      // that spelling is the REST name there, so these compare folded.
+      const fold = (names: string[]): string[] => names.map((name) => name.toLowerCase());
+
       it('finds tables, keys and relations', () => {
         const posts = anygrest.schema.table('posts');
         assert.ok(posts, 'posts discovered');
-        assert.deepEqual(posts.primaryKey, ['id']);
+        assert.deepEqual(fold(posts.primaryKey), ['id']);
         assert.deepEqual(
-          posts.reverse.map((rel) => [rel.sourceTable, rel.sourceColumn]),
+          posts.reverse.map((rel) => [rel.sourceTable, rel.sourceColumn.toLowerCase()]),
           [['comments', 'post_id']],
         );
         assert.deepEqual(
@@ -357,7 +367,7 @@ for (const target of targets) {
           ['posts'],
         );
         assert.deepEqual(
-          posts.columns.map((column) => column.name),
+          fold(posts.columns.map((column) => column.name)),
           ['id', 'owner', 'title', 'body', 'published'],
         );
       });

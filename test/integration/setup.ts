@@ -101,14 +101,27 @@ function dockerNetwork(container: string): string | undefined {
   return names.find((name) => name !== 'host' && name !== 'bridge' && name !== 'none');
 }
 
+/** The containers already on a docker network, by container name. */
+function networkMembers(network: string): string[] {
+  const wsl = process.platform === 'linux' ? 'docker' : 'wsl';
+  const argv = process.platform === 'linux'
+    ? ['network', 'inspect', network, '--format', '{{json .Containers}}']
+    : ['-e', 'docker', 'network', 'inspect', network, '--format', '{{json .Containers}}'];
+  const containers = JSON.parse(execFileSync(wsl, argv, { encoding: 'utf8' })) as Record<string, { Name: string }>;
+  return Object.values(containers).map((entry) => entry.Name);
+}
+
 async function main(): Promise<void> {
   const knex = (await import('knex')).default;
   const oracledb = (await import('oracledb')).default;
 
   // The reference PostgREST must reach `postgres` by its container name, so it
-  // is joined to the database's own network instead of a compose one.
+  // is joined to the database's own network instead of a compose one. When both
+  // come from `docker-compose.yml` compose has already done this.
   const attached = dockerNetwork(CONTAINERS.postgres);
-  if (attached) docker(['network', 'connect', '--alias', 'postgres', attached, CONTAINERS.postgrest]);
+  if (attached && !networkMembers(attached).includes(CONTAINERS.postgrest)) {
+    docker(['network', 'connect', '--alias', 'postgres', attached, CONTAINERS.postgrest]);
+  }
 
   // -------------------------------------------------------------------------
   // PostgreSQL (roles + RLS) and the reference PostgREST
