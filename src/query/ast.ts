@@ -27,6 +27,12 @@ export interface ColumnNode {
    * written, so an unknown type is the engine's own error (`42704`).
    */
   cast?: string;
+  /**
+   * A name that contains a `.` (`text_search_vector.tsearch_to_tsvector`): the
+   * function that takes the row type of a composite return type, looked up by
+   * the whole written name (`Plan.hs:336-344`), never a stored column.
+   */
+  qualifiedName?: string;
 }
 
 export interface RelationNode {

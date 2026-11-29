@@ -212,23 +212,40 @@ export function columnType(table: {
  * The computed column named `name`, if the table has one. PostgREST resolves a
  * selected name to a stored column first and to a computed one otherwise, so
  * a function sharing an ordinary column's name never shadows it.
+ *
+ * `name` is looked up as written first, then as `requestName` folds it: the
+ * engines that fold an unquoted name (SQLite, Oracle, MSSQL) keep the column
+ * under its folded spelling, while PostgreSQL keeps `"Just A Server Model"`.
  */
 export function findComputedColumn(table: Pick<TableMeta, 'computedColumns'>, name: string) {
-  const wanted = requestName(name);
-  return (table.computedColumns ?? []).find((candidate) => candidate.name === wanted);
+  const candidates = table.computedColumns ?? [];
+  return candidates.find((candidate) => candidate.name === name) ??
+    candidates.find((candidate) => candidate.name === requestName(name));
 }
 
 /** Whether a select item names a computed column rather than a stored one. */
 export function isComputedColumn(table: Pick<TableMeta, 'columns' | 'computedColumns'>, name: string): boolean {
-  return !table.columns.some((column) => column.name === requestName(name)) && findComputedColumn(table, name) !== undefined;
+  return !isStoredColumn(table, name) && findComputedColumn(table, name) !== undefined;
 }
 
 export function findColumn(table: TableMeta, name: string): ColumnMeta {
-  const column = table.columns.find((candidate) => candidate.name === name);
+  const column = storedColumn(table, name);
   if (!column) {
-    throw new AnygrestError(400, '42703', `column ${table.name}.${name} does not exist`);
+    const written = table.columns.some((candidate) => candidate.name === name) ? name : requestName(name);
+    throw new AnygrestError(400, '42703', `column ${table.name}.${written} does not exist`);
   }
   return column;
+}
+
+/** The stored column `name` reads, as written or as the request folds it. */
+function storedColumn(table: Pick<TableMeta, 'columns'>, name: string): ColumnMeta | undefined {
+  return table.columns.find((candidate) => candidate.name === name) ??
+    table.columns.find((candidate) => candidate.name === requestName(name));
+}
+
+/** Whether `name` is a stored column of `table`, as the request writes it. */
+function isStoredColumn(table: Pick<TableMeta, 'columns'>, name: string): boolean {
+  return storedColumn(table, name) !== undefined;
 }
 
 /**
@@ -392,12 +409,24 @@ export function buildSelectList(
         list.push(knex.raw('0 as ??', [alias]));
         continue;
       }
-      const computed = isComputedColumn(table, node.column) ? findComputedColumn(table, node.column) : undefined;
+      // A name with a `.` is a computed column looked up by its whole written
+      // name (`Plan.hs:336-344` `resolveTableFieldName`), never a stored one.
+      const wanted = node.qualifiedName ?? node.column;
+      // `resolveOrError`: the stored column is looked up first, then the
+      // computed one; a name found in neither is `42703` (`Plan.hs:352-357`).
+      // A name with a `.` is never a stored column, so it goes straight to the
+      // row type's functions.
+      const stored = !node.qualifiedName && isStoredColumn(table, node.column);
+      const computed = stored ? undefined : findComputedColumn(table, wanted);
+      if (!stored && !computed) {
+        const written = node.qualifiedName ? node.column : requestName(node.column);
+        throw new AnygrestError(400, '42703', `column ${table.name}.${written} does not exist`);
+      }
       if (computed) {
         // A computed column is the function applied to the row
         // (`QueryBuilder.hs:302-316`). Its output name is its alias, which the
         // parser fills with the column name when no alias is written.
-        const name = node.alias || computed.name;
+        const name = node.alias || wanted;
         const expression = computedExpression(knex, prefix, table, computed);
         const target = list.some((item) => projectedAlias(item) === name) ? uniqueAlias(name, list) : name;
         list.push(knex.raw(`?? as ??`, [knex.raw(expression), target]));

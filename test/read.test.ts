@@ -259,6 +259,60 @@ describe('computed columns', () => {
     assert.match(qb.toSQL().toNative().sql, /"is_first"\(posts\)/i);
     void db.destroy();
   });
+
+  it('selects and searches a function named after the whole written name', () => {
+    // The fixtures' `text_search_vector(tsearch_to_tsvector)` is found by the
+    // dotted name PostgREST reports (`resolveTableFieldName`, Plan.hs:336-344)
+    // and its return type decides the serialization.
+    const search = {
+      ...posts,
+      // The row variable is the relation's own name (`computedExpression`).
+      name: 'tsearch_to_tsvector',
+      computedColumns: [
+        ...posts.computedColumns!,
+        { name: 'text_search_vector.tsearch_to_tsvector', functionName: 'text_search_vector', returnType: 'tsvector', dataType: 'tsvector' },
+      ],
+    } as unknown as TableMeta;
+    const db = knex({ client: 'postgres', useNullAsDefault: true });
+    const [node] = parseSelect('text_search_vector.tsearch_to_tsvector');
+    assert.equal(node?.kind === 'column' ? node.qualifiedName : undefined, 'text_search_vector.tsearch_to_tsvector');
+    const projected = db('tsearch_to_tsvector')
+      .select(buildSelectList(search, [node!], db))
+      .toSQL()
+      .toNative().sql;
+    assert.match(projected, /"text_search_vector"\(tsearch_to_tsvector\)/i);
+    assert.match(projected, /as "text_search_vector"(\.|")/i);
+
+    // A text search compares the call, never `to_tsvector(<dotted name>)`.
+    const qb = db('tsearch_to_tsvector').select('*');
+    applyFilters(qb, parseFilters(new URLSearchParams('text_search_vector.tsearch_to_tsvector=fts(simple).of')), {
+      dialect: 'postgres',
+      knex: db,
+      table: search,
+      columnType: columnType(search),
+      computedColumn: (name) => {
+        const computed = findComputedColumn(search, name);
+        return computed ? { ...computed, table: search.name } : undefined;
+      },
+    });
+    const filtered = qb.toSQL().toNative().sql;
+    assert.match(filtered, /"text_search_vector"\(tsearch_to_tsvector\)\)+\s*@@/i);
+    assert.doesNotMatch(filtered, /to_tsvector\(/i);
+    void db.destroy();
+  });
+
+  it('refuses a name that is neither a column nor a function of the row type', () => {
+    const db = knex({ client: 'postgres', useNullAsDefault: true });
+    // `resolveOrError` reports the name the request wrote (`Plan.hs:352-357`).
+    assert.throws(
+      () => {
+        db('posts').select(buildSelectList(posts, parseSelect('nope'), db));
+      },
+      (error: { code?: string; message?: string }) =>
+        error.code === '42703' && error.message === 'column posts.nope does not exist',
+    );
+    void db.destroy();
+  });
 });
 
 describe('ReadResult paging fields (P9)', () => {
