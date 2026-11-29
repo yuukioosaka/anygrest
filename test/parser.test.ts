@@ -303,9 +303,11 @@ describe('parseOrder / parsePrefer', () => {
     // itself cannot read `a.nulls last` (the direction is one word), so the
     // plain form is read here, after `parseOrder` had its say on the shape.
     assert.deepEqual(parseOrderModifier('nulls last'), 'last');
-    // `pNulls` only follows a direction: `a.nullslast` is a term whose
-    // `optionMaybe pNulls` is empty and whose `pEnd` fails at the `.`.
-    assert.throws(() => parseOrder('a.nullslast'), /line 1, column 3/);
+    // `optionMaybe pNulls <* pEnd <|> pEnd $> Nothing` (QueryParams.hs:813-815)
+    // runs after `optionMaybe pOrdDir` whatever it returned, so a nulls keyword
+    // with no direction is a term on the unwritten ascending direction.
+    assert.deepEqual(parseOrder('a.nullslast'), [{ column: 'a', ascending: true, sourceStart: 0 }]);
+    assert.deepEqual(parseOrder('a.nullsfirst'), [{ column: 'a', ascending: true, sourceStart: 0 }]);
   });
 
   it('reports a rejected order value like Megaparsec (400)', () => {
@@ -332,13 +334,12 @@ describe('parseOrder / parsePrefer', () => {
     const trailingDirection = rejected('id.descc');
     assert.equal(trailingDirection.message, '"failed to parse order (id.descc)" (line 1, column 8)');
     assert.equal(trailingDirection.details, 'unexpected \'c\' expecting "," or end of input');
-    // No direction at all leaves `<|>` merging `pEnd` with `pOrdDir`'s report.
+    // `optionMaybe pOrdDir` is followed by `optionMaybe pNulls <* pEnd <|> pEnd`,
+    // whatever the direction was: `id.nulsfist` reaches `pEnd` (a nulls keyword
+    // that matched the prefix `n` is `ordDir`'s middle `try pNulls` consuming
+    // it), so the term fails there.
     const direction = rejected('id.nulsfist');
-    assert.equal(direction.message, '"failed to parse order (id.nulsfist)" (line 1, column 4)');
-    assert.equal(
-      direction.details,
-      'unexpected \'u\' expecting ",", end of input, delimiter (.), "asc", "desc", "nullsfirst" or "nullslast"',
-    );
+    assert.equal(direction.details, 'unexpected \'s\' expecting "nullsfirst" or "nullslast"');
   });
 
   it('parses prefer header', () => {

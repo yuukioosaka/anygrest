@@ -10,7 +10,7 @@ import type {
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
-import { missingRelationHint } from '../sql/read.js';
+import { findFilteredRelation, missingRelationHint } from '../sql/read.js';
 import {
   embeddedParams,
   isControlKey,
@@ -178,6 +178,7 @@ export function parseReadQuery(  table: string,
   });
   const embeddings = parseEmbeddings(search, schema, table);
   applyControls(query.select, embeddings);
+  applyNestedOrderControls(query.select, embeddings, search, schema, table);
   applyNestedControlFilters(query.select, embeddings, schema);
   // After the selects are parsed, so a term is matched against real columns
   // (a logic term naming an embed column is that embed's, not this table's).
@@ -265,18 +266,69 @@ function embeddedNames(nodes: readonly SelectNode[]): string[] {
 }
 
 /**
- * The `<embed>.order` control keys of a request (`comments.order`,
- * `the_tasks.order`), the only keys whose value is an order list. The terms
- * inside the list are not keys; a `comments.name.eq.x` term reaches the
- * planner like any other parameter.
+ * The `order` control keys of a request (`comments.order`, `the_tasks.order`,
+ * and a nested embed's `tasks.users.order`), the only keys whose value is an
+ * order list. The terms inside the list are not keys; a `comments.name.eq.x`
+ * term reaches the planner like any other parameter.
  */
 function sqlOrderControls(search: URLSearchParams): string[] {
   const keys: string[] = [];
   for (const key of search.keys()) {
     const dot = key.lastIndexOf('.');
-    if (dot !== -1 && key.slice(dot + 1) === 'order' && !key.slice(0, dot).includes('.')) keys.push(key);
+    if (dot !== -1 && key.slice(dot + 1) === 'order') keys.push(key);
   }
   return keys;
+}
+
+/**
+ * The embed path of every `<path>.order` parameter (`tasks.users.order` is
+ * `[tasks, users]`), with the fields its order list names.
+ */
+function orderControls(search: URLSearchParams): Array<{ path: string[]; order: string }> {
+  const controls: Array<{ path: string[]; order: string }> = [];
+  for (const [key, value] of search.entries()) {
+    const dot = key.lastIndexOf('.');
+    if (dot === -1 || key.slice(dot + 1) !== 'order') continue;
+    controls.push({ path: key.slice(0, dot).split('.'), order: value });
+  }
+  return controls;
+}
+
+/**
+ * Applies every embedded order at the embed its path names, the way
+ * `updateNode` does (`Plan.hs:1083-1097`): one step of the path at a time, the
+ * innermost matched node receiving the order. `tasks.users.order` orders
+ * `users` within `tasks`, never `tasks` itself.
+ *
+ * `parseEmbeddings` files a nested key under its first step, so
+ * `tasks.users.order` becomes an `order` *filter* of the `tasks` control
+ * (`order=name.desc`, read as `order eq name.desc`); it is removed from there
+ * and applied to the node the path names. A path the select does not embed is
+ * left to `buildEmbeddedFilterMap`, which answers `PGRST108`.
+ */
+function applyNestedOrderControls(
+  select: SelectNode[],
+  embeddings: EmbeddedControl[],
+  search: URLSearchParams,
+  schema?: Pick<SchemaCache, 'table'>,
+  table?: string,
+): void {
+  for (const { path, order } of orderControls(search)) {
+    const [first, ...rest] = path;
+    if (first === undefined || rest.length === 0) continue;
+    const root = findFilteredRelation(schema ?? { table: () => undefined }, table ?? '', select, [first]);
+    if (!root || rest.length === 0) continue;
+    const nested = findFilteredRelation(schema ?? { table: () => undefined }, root.table, root.children, rest);
+    if (!nested) continue;
+    // `order` is the last step, so the misfiled filter's name is `<rest>.order`.
+    const misfiled = [...rest, 'order'].join('.');
+    const outer = embeddings.find((control) => control.table === root.alias);
+    if (outer) {
+      delete outer.filters[misfiled];
+      outer.filterList = outer.filterList?.filter(([key]) => key !== misfiled);
+    }
+    nested.orders = parseOrder(order);
+  }
 }
 
 /**
