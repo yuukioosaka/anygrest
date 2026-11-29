@@ -2,7 +2,8 @@ import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
-import { applyFilters, filterForEntity } from './filters.js';
+import { applyFilters, filterForEntity, tableFilterOptions } from './filters.js';
+import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
 import { assertReplaceRequest } from './write-read.js';
@@ -231,7 +232,15 @@ export async function insertRows(
   }
   // The payload of a multi-row insert names no single row.
   const row = written.length === 1 && rowCovers(written[0]!, keyColumns) ? written[0]! : null;
-  return { rows: row ? [row] : selected.rows, count: selected.count, created };
+  if (!row) return { rows: selected.rows, count: selected.count, created };
+  // The payload was sent as a JS value (`Date`, `Buffer`, …), so its values are
+  // rendered from their text like the columns of a read.
+  const serialized: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(row)) {
+    const column = table.columns.find((candidate) => candidate.name === name);
+    serialized[name] = serializeValue(column, value);
+  }
+  return { rows: [serialized], count: selected.count, created };
 }
 
 /**
@@ -660,7 +669,7 @@ export async function updateRows(
   const filters = filterForEntity(query.filters, filterColumns);
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
-  const selectionOptions = { dialect: database.dialect, knex: database.knex };
+  const selectionOptions = tableFilterOptions(database, table);
 
   try {
     const selection = needsRowSelection(database, table, query)
@@ -677,6 +686,9 @@ export async function updateRows(
       applyFilters(qb, filters, selectionOptions);
       whereSelection(qb, predicate);
       const result = await returningUpdate(database, qb, values, columns.length > 0 ? columns : ['*']);
+      // `RETURNING` reads the columns as text (see `applyPostgresTextParsers`),
+      // so the values are converted like a read's before they are rendered.
+      for (const row of result) serializeWrittenRow(database, table, row);
       // `RETURNING` cannot join the embeds, so relation columns of the select
       // are validated and then dropped (PostgREST reads the row back and can
       // join them; anygrest does not).
@@ -794,7 +806,7 @@ export async function deleteRows(
   const filters = filterForEntity(query.filters, new Set(columns));
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
-  const selectionOptions = { dialect: database.dialect, knex: database.knex };
+  const selectionOptions = tableFilterOptions(database, table);
 
   try {
     const bounded = needsRowSelection(database, table, query);
@@ -893,7 +905,7 @@ async function countMatching(
   predicate: SelectionPredicate | null,
 ): Promise<number> {
   const qb = ctx.database.knex(table.name).count<Array<Record<string, unknown>>>({ c: '*' });
-  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex });
+  applyFilters(qb, filters, tableFilterOptions(ctx.database, table));
   whereSelection(qb, predicate);
   const [row] = await qb;
   const value = row ? (caseInsensitiveKeys(row) as { c?: number | string }).c : 0;
@@ -1329,7 +1341,7 @@ function idFilter(
   const pk = primaryKeys(table)[0];
   if (!pk) return;
   const sub = database.knex(table.name).select(pk);
-  applyFilters(sub, filters, { dialect: database.dialect, knex: database.knex });
+  applyFilters(sub, filters, tableFilterOptions(database, table));
   sub.limit(limit);
   qb.whereIn(pk, sub);
 }
@@ -1344,7 +1356,7 @@ async function selectKeys(
   const pk = primaryKeys(table)[0];
   if (!pk) return [];
   const qb = database.knex(table.name).select(pk);
-  applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex });
+  applyFilters(qb, filters, tableFilterOptions(database, table));
   for (const order of orders) qb.orderBy(order.column, order.ascending ? 'asc' : 'desc');
   if (limit !== undefined) qb.limit(limit);
   const rows = (await qb) as Array<Record<string, unknown>>;
@@ -1373,7 +1385,7 @@ async function awaitWithCount(
   if (deleted.length > 0 || primaryKeys(table).length === 0) return { rows: deleted, count: deleted.length };
   const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
   const qb = ctx.database.knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex });
+  applyFilters(qb, filters, tableFilterOptions(ctx.database, table));
   const [row] = await qb;
   return { rows: deleted, count: Number((row && (caseInsensitiveKeys(row) as { c?: number | string }).c) ?? 0) };
 }
@@ -1423,3 +1435,4 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
 }
 
 export type { FilterNode };
+

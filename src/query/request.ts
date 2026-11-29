@@ -232,7 +232,6 @@ function validateFilterRequest(
     (query.embeddings ?? []).find(
       (control) => control.table === name || (control.requestedName ?? control.table) === name,
     );
-  const seen = new Set<string>();
   for (const [key, value] of search.entries()) {
     // A key already routed to an embed (`comments.body`, or a term of a logic
     // tree) was planned with that embed; planning it as a root filter would
@@ -253,12 +252,6 @@ function validateFilterRequest(
     entityFilters.push({ table: target ?? query.table, filters: root });
   }
   for (const control of query.embeddings ?? []) {
-    for (const key of Object.keys(control.filters)) {
-      if (seen.has(`${control.table}.${key}`)) {
-        throw new QueryParseError(`failed to parse filter (${key}): the '${key}' parameter is repeated`);
-      }
-      seen.add(`${control.table}.${key}`);
-    }
     const filters = parseEmbeddedFilters(control);
     if (filters) entityFilters.push({ table: control.table, filters });
   }
@@ -266,7 +259,9 @@ function validateFilterRequest(
     entityFilters.push({ table, filters });
   }
   for (const entry of entityFilters) {
-    validateFilters(entry.filters ?? null, entry.table, schema as FilterSchema, dialect);
+    // The cache's `table()` reports the computed columns too, which a filter or
+    // an order may name (`QuerySpec.hs:587-600`).
+    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect);
   }
 }
 
@@ -312,8 +307,9 @@ function selectOptions(
         colonSeparated: false,
         // Nested relations may be named by a top-level logic tree
         // (`or=(comments.body.eq.x,...)`); the matcher uses the routed table.
-        isRelation: (name: string) =>
-          relationMatcher(table, schema)(name) || schema.table(name) !== undefined,
+        // A bare table name is not a relation: `fts(<config>).<query>` reads
+        // like `schema.table`, so only names the routed table can embed count.
+        isRelation: relationMatcher(table, schema),
         isRelationDepth: relationDepthMatcher(
           table,
           schema,
@@ -426,7 +422,9 @@ export function parseAmbientFiltersWithLogic(
     if (rest.includes('.')) return;
     const controls = params.get(name) ?? {};
     const shown = negated ? `not.${rest}` : rest;
-    // A repeated key is reported by `buildEmbeddedFilterMap`.
+    // Every occurrence is collected (a repeated key is two AND-ed conditions,
+    // `Plan.hs` addFilterToLogicForest); `params` keeps the first for the
+    // callers that read a single value.
     if (!(shown in controls)) controls[shown] = value;
     params.set(name, controls);
   };
@@ -581,12 +579,15 @@ export interface EmbeddedControl {
   /** Every `or=` / `and=` group, in URL order (a repeated group is not lost). */
   logic: LogicGroup[];
   /**
-   * Filter keys as written. A repeated key keeps its first value here;
-   * `buildEmbeddedFilterMap` reports the repetition (`400 PGRST100`).
+   * Filter keys as written. A repeated key keeps its first value here.
    */
   filters: Record<string, string>;
-  /** Filter keys written more than once (`id=eq.1&id=eq.2`). */
-  duplicateKeys?: string[];
+  /**
+   * Every filter of the embed in URL order; a repeated key appears once per
+   * occurrence and is AND-ed, as PostgREST does (`qsFilters`,
+   * Plan.hs:1248-1249).
+   */
+  filterList?: Array<[string, string]>;
   /**
    * The name the request used for the embed (`the_tasks.order` on an alias
    * `the_tasks:tasks`): `PGRST108` quotes it, not the resolved table.
@@ -655,25 +656,12 @@ export function parseEmbeddings(
     else if (rest === 'offset') control.offset = value;
     else if (LOGIC_PARAMS.has(rest)) {
       control.logic.push({ key: rest as EmbeddedControl['logic'][number]['key'], value });
-    } else if (rest in control.filters) {
-      control.duplicateKeys = [...(control.duplicateKeys ?? []), rest];
-    } else control.filters[rest] = value;
-    controls.set(embed, control);
-  }
-
-  // The ambient pass only keeps the first value of a repeated key, so detect
-  // the repetitions it hid on the whole query string.
-  for (const control of controls.values()) {
-    const counts = new Map<string, number>();
-    for (const [key] of search.entries()) {
-      if (!key.startsWith(`${control.table}.`)) continue;
-      const rest = key.slice(control.table.length + 1);
-      if (CONTROL_PARAMS.has(rest) || LOGIC_PARAMS.has(rest) || rest.includes('.')) continue;
-      counts.set(rest, (counts.get(rest) ?? 0) + 1);
+    } else {
+      const name = rest ?? '';
+      control.filters[name] ??= value;
+      control.filterList = [...(control.filterList ?? []), [name, value]];
     }
-    const repeated = [...counts].filter(([, count]) => count > 1).map(([rest]) => rest);
-    if (repeated.length === 0) continue;
-    control.duplicateKeys = [...new Set([...(control.duplicateKeys ?? []), ...repeated])];
+    controls.set(embed, control);
   }
 
   return [...controls.values()];
@@ -762,7 +750,7 @@ export function relationDepthMatcher(
     }
 
     throw new QueryParseError(
-      `Could not find a relationship between the requested and embedded resource '${name}'`,
+      `Could not find a relationship between '${parent?.name ?? path[path.length - 1] ?? table}' and '${name}' in the schema cache`,
       400,
       'PGRST200',
     );

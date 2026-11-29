@@ -35,14 +35,56 @@ describe('dialect compilation', () => {
   });
 
   it('compiles full-text search to the matching to_tsquery variant', () => {
-    assert.match(build('postgres', 'title=fts.ada'), /"title" @@ to_tsquery\(\$1::text\)/i);
+    // A text column is wrapped in `to_tsvector` the same way (`SqlFragment.hs:281`).
+    assert.match(build('postgres', 'title=fts.ada'), /to_tsvector\("title"\) @@ to_tsquery\(\$1::text\)/i);
     assert.match(build('postgres', 'title=plfts.ada'), /plainto_tsquery\(\$1::text\)/i);
     assert.match(build('postgres', 'title=phfts.ada'), /phraseto_tsquery\(\$1::text\)/i);
     assert.match(build('postgres', 'title=wfts.ada'), /websearch_to_tsquery\(\$1::text\)/i);
     // The search configuration is a string literal: unquoted, PostgreSQL reads it as a column.
     assert.match(build('postgres', 'title=fts(english).ada'), /to_tsquery\('english', \$1::text\)/i);
-    assert.match(build('postgres', 'title=not.fts.ada'), /not \("title" @@ to_tsquery\(\$1::text\)\)/i);
+    assert.match(build('postgres', 'title=not.fts.ada'), /not \(\(to_tsvector\("title"\) @@ to_tsquery\(\$1::text\)\)\)/i);
     assert.throws(() => build('mysql', 'title=fts.ada'), /not supported by mysql/);
+  });
+
+  it('takes the dictionary of every text-search operator, optionally', () => {
+    assert.match(build('postgres', 'title=fts(german).ada'), /to_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=plfts(german).ada'), /plainto_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=phfts(german).ada'), /phraseto_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=wfts(german).ada'), /websearch_to_tsquery\('german', \$1::text\)/i);
+    assert.match(build('postgres', 'title=phfts(german).Art%20Spass'), /phraseto_tsquery\('german', \$1::text\)/i);
+    assert.match(
+      build('postgres', 'title=not.phfts(german).ada'),
+      /not \(\(to_tsvector\('german', "title"\) @@ phraseto_tsquery\('german', \$1::text\)\)\)/i,
+    );
+    // Without a dictionary the default configuration applies.
+    assert.match(build('postgres', 'title=phfts.ada'), /phraseto_tsquery\(\$1::text\)/i);
+  });
+
+  it('refuses a dictionary that is not a bare identifier', () => {
+    // The grammar only reads `[\w$]+` inside the parentheses; a quote, a
+    // parenthesis or a space cannot become SQL text.
+    for (const dictionary of ['bad%27%3B%20drop', 'a%2Cb', 'a%20b', 'a)', 'a%0A']) {
+      assert.throws(() => build('postgres', `title=fts(${dictionary}).x`), /failed to parse filter/);
+    }
+  });
+
+  it('re-checks a dictionary that reaches the renderer by another route', () => {
+    // The parser only lets `[A-Za-z0-9_$]+` through, so the renderer is the
+    // last line of defence; a NUL defeats a `\w` / `^…$` check, so it is here.
+    const db: Knex = knex({ client: 'pg' });
+    const render = (dictionary: string) =>
+      applyFilters(
+        db('posts').select('*'),
+        { kind: 'condition', column: 'title', operator: `fts(${dictionary})`, value: 'a', raw: 'a' },
+        { dialect: 'postgres', knex: db },
+      ).toSQL();
+    for (const dictionary of [`bad\u0000'); drop table x; --`, `bad'); drop table x; --`, 'bad; drop', 'a b', 'a)(b']) {
+      assert.throws(() => render(dictionary), /invalid text search configuration/, dictionary);
+    }
+    // Not even a recognised operator: `\r`/`\n` end the `$`-anchored match.
+    assert.throws(() => render('a\n'), /unsupported operator/);
+    // A valid dictionary with the same shape still renders, quoted.
+    assert.match(render('german').sql, /to_tsquery\('german', \?::text\)/);
   });
 
   it('renders is.null and is.true per dialect', () => {
@@ -85,5 +127,52 @@ describe('dialect compilation', () => {
     const sql = build('sqlite', 'or=(title.eq.a)&or=(title.eq.b)');
     // Two groups, so the trees are AND-ed instead of the second replacing the first.
     assert.match(sql, /where \(\(+`title` = \?\)+\) and \(\(+`title` = \?\)+\)/i);
+  });
+
+  it('ANDs a repeated filter key as two conditions, like qsFilters', () => {
+    const sql = build('postgres', 'id=eq.1&id=lt.5');
+    assert.match(sql, /"id" = \$1/i);
+    assert.match(sql, /"id" < \$2/i);
+    assert.match(sql, /= \$1\)+ and \(+\("id" < \$2\)/i);
+  });
+
+  it('spells every one-literal operator bare, with the operand bound as written', () => {
+    // `simpleOperator` (SqlFragment.hs:131-138): `-|-` is written as is, next
+    // to a bare `?`. `pgFmtFilter` -> `Op op val` binds the operand unchanged
+    // (`pgFmtUnknownLiteralForField`, SqlFragment.hs:424-426/409-412).
+    const expected: Record<string, string> = {
+      cs: '"tags" @>',
+      cd: '"tags" <@',
+      ov: '"tags" &&',
+      sl: '"tags" <<',
+      sr: '"tags" >>',
+      nxr: '"tags" &<',
+      nxl: '"tags" &>',
+      adj: '"tags" -|-',
+    };
+    for (const [operator, prefix] of Object.entries(expected)) {
+      assert.match(build('postgres', `tags=${operator}.{1,2}`), new RegExp(`${prefix.replace(/[|]/g, '\\|')} \\$1`));
+    }
+  });
+});
+
+describe('range operand rendering', () => {
+  const bindings = (query: string): unknown[] => {
+    const db: Knex = knex({ client: 'pg' });
+    const qb = db('posts').select('*');
+    applyFilters(qb, parseFilters(new URLSearchParams(query)), { dialect: 'postgres', knex: db });
+    return qb.toSQL().bindings as unknown[];
+  };
+
+  it('binds the operand exactly as written for every operator', () => {
+    // Upstream expects `/ranges?range=cs.[1,2]` to match `[1,3]`
+    // (test/spec/Feature/Query/AndOrParamsSpec.hs:141) and
+    // `/entities?arr=cs.{1,2}` to match arrays holding both
+    // (AndOrParamsSpec.hs:179), so neither form is rewritten.
+    assert.deepEqual(bindings('tags=cs.[1,2]'), ['[1,2]']);
+    assert.deepEqual(bindings('tags=cd.[1,6]'), ['[1,6]']);
+    assert.deepEqual(bindings('tags=cs.{1,2}'), ['{1,2}']);
+    assert.deepEqual(bindings('tags=ov.{1,2}'), ['{1,2}']);
+    assert.deepEqual(bindings('tags=adj.(3,10]'), ['(3,10]']);
   });
 });

@@ -6,13 +6,13 @@
  * decisions are unit-testable without a database. Everything here mirrors
  * PostgREST v12: the source references point at the Haskell modules.
  */
-import type { FunctionMeta, SchemaCache } from '../db/schema.js';
+import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import { caseInsensitiveKeys, type DbHandle } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
-import { applyFilters } from './filters.js';
-import { assertIdentifier } from './select.js';
+import { applyFilters, columnTypes, type ApplyFiltersOptions } from './filters.js';
+import { assertIdentifier, columnType, computedExpression } from './select.js';
 import { validatedType } from './rpc-types.js';
 
 // ---------------------------------------------------------------------------
@@ -613,7 +613,23 @@ export interface ProjectionItem {
   count: boolean;
   /** A `SETOF <scalar>` call aliased as `pgrst_scalar`: one column already. */
   scalar: boolean;
+  /**
+   * The function behind a computed column of the returned row type
+   * (`/rpc/search?select=id,always_true`, `QuerySpec.hs:888-892`): applied to
+   * the derived table's row (`"always_true"("anygrest_rpc")`).
+   */
+  computed?: ComputedColumnMeta;
+  /**
+   * The relation whose row type the computed column's function takes, which
+   * the derived row is cast to. An overloaded function is ambiguous without
+   * it, so PostgREST casts the same way for `/rpc`
+   * (`QueryBuilder.hs:312-315`).
+   */
+  computedRowType?: string;
 }
+
+/** The derived-table alias the call result is read under (`readCall`). */
+export const RPC_TABLE = 'anygrest_rpc';
 
 /**
  * The columns a result `select` projects over the derived table. Throws the
@@ -621,8 +637,16 @@ export interface ProjectionItem {
  * does not return rows to project from.
  */
 export function rpcProjection(
-  table: { name: string; columns: Array<{ name: string }> } | undefined,
+  table:
+    | {
+        name: string;
+        columns: Array<{ name: string; dataType?: string }>;
+        computedColumns?: ComputedColumnMeta[];
+      }
+    | undefined,
   select: SelectNode[],
+  /** The schema cache, to find the computed columns of the return type. */
+  schema?: Pick<SchemaCache, 'table'>,
 ): ProjectionItem[] {
   const wantsAll = select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*');
   if (wantsAll) return [];
@@ -634,15 +658,31 @@ export function rpcProjection(
     );
   }
   const columns = new Set(table.columns.map((column) => column.name));
+  // The computed columns of the row type: the call returns rows of a relation
+  // whose functions apply to each of them (`QuerySpec.hs:888-896`).
+  const computed = table.computedColumns ?? computedColumnsOf(table.name, schema);
   const items: ProjectionItem[] = [];
   for (const node of select) {
     if (node.kind !== 'column' || node.column === '*') continue;
     if (!columns.has(node.column)) {
-      throw new AnygrestError(
-        400,
-        '42703',
-        `column ${table.name}.${node.column} does not exist`,
-      );
+      const match = computed.find((entry) => entry.name === node.column);
+      if (!match) {
+        throw new AnygrestError(
+          400,
+          '42703',
+          `column ${table.name}.${node.column} does not exist`,
+        );
+      }
+      items.push({
+        column: node.column,
+        as: node.alias || node.column,
+        single: false,
+        count: false,
+        scalar: false,
+        computed: match,
+        computedRowType: `${RPC_TABLE}::${table.name}`,
+      });
+      continue;
     }
     items.push({
       column: node.column,
@@ -653,6 +693,18 @@ export function rpcProjection(
     });
   }
   return items;
+}
+
+/**
+ * The computed columns of the relation a call's rows have the type of. The
+ * scalar table a `SETOF <scalar>` call is read as has no computed columns; an
+ * unexposed relation has no entry either.
+ */
+function computedColumnsOf(
+  name: string,
+  schema: Pick<SchemaCache, 'table'> | undefined,
+): ComputedColumnMeta[] {
+  return schema?.table(name)?.computedColumns ?? [];
 }
 
 // ---------------------------------------------------------------------------
@@ -863,12 +915,48 @@ export interface RpcReadResult {
   count: number | null;
 }
 
+/**
+ * The `columnType` and computed columns of an RPC result, for the `(any)` /
+ * `(all)` quantifiers and for filters written on a computed column.
+ *
+ * The result is read from `(<call>) as anygrest_rpc`, a derived table: its
+ * columns carry no catalogue type, and the row a computed column's function is
+ * called on is the derived table's row, so the function is written as
+ * `func(anygrest_rpc::t)` — the cast PostgREST adds for the same reason
+ * (`QueryBuilder.hs:312-315`).
+ */
+function rpcFilterOptions(
+  table:
+    | {
+        name: string;
+        columns: Array<{ name: string; dataType?: string; baseType?: string }>;
+        computedColumns?: ComputedColumnMeta[];
+      }
+    | undefined,
+  schema?: Pick<SchemaCache, 'table'>,
+): Pick<ApplyFiltersOptions, 'columns' | 'columnType' | 'computedColumn' | 'table'> {
+  if (!table) return {};
+  const computed = table.computedColumns ?? computedColumnsOf(table.name, schema);
+  return {
+    columns: columnTypes(table.columns.map((column) => ({ ...column, dataType: column.dataType ?? '' }))),
+    columnType: columnType(table),
+    table: { name: RPC_TABLE },
+    computedColumn: (column: string) => {
+      if (table.columns.some((stored) => stored.name === column)) return undefined;
+      const match = computed.find((entry) => entry.name === column);
+      return match ? { ...match, table: `${RPC_TABLE}::${table.name}` } : undefined;
+    },
+  };
+}
+
 /** Runs the call wrapped in a derived table and applies the read controls. */
 export async function readCall(
   database: DbHandle,
   call: BuiltCall,
   options: RpcReadOptions,
-  table?: { name: string; columns: Array<{ name: string }> },
+  table?: { name: string; columns: Array<{ name: string; dataType?: string; baseType?: string }> },
+  /** The schema cache, for the computed columns of the return type. */
+  schema?: Pick<SchemaCache, 'table'>,
 ): Promise<RpcReadResult> {
   const { knex } = database;
   const subquery = (): import('knex').Knex.Raw =>
@@ -877,13 +965,13 @@ export async function readCall(
   let count: number | null = null;
   if (options.count) {
     const countQuery = knex.from(subquery()).count<Array<Record<string, unknown>>>({ c: '*' });
-    applyFilters(countQuery, options.filters, { dialect: database.dialect, knex });
+    applyFilters(countQuery, options.filters, { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) });
     const [raw] = await countQuery;
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
     count = Number(row?.c ?? 0);
   }
 
-  const projection = rpcProjection(table, options.select);
+  const projection = rpcProjection(table, options.select, schema);
   const qb = knex.from(subquery());
   if (projection.length === 0) qb.select('*');
   else for (const item of projection) qb.select(selectionOf(knex, item));
@@ -892,7 +980,7 @@ export async function readCall(
   // limit is applied after the filters, like the entity read path does.
   if (options.single && options.limit === undefined) qb.limit(2);
 
-  applyFilters(qb, options.filters, { dialect: database.dialect, knex });
+  applyFilters(qb, options.filters, { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) });
   applyOrders(qb, options.orders);
   if (options.limit !== undefined) qb.limit(options.limit);
   if (options.offset !== undefined) qb.offset(options.offset);
@@ -922,6 +1010,14 @@ export async function readCall(
  * as an object and a `count()` as a number.
  */
 function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('knex').Knex.Raw {
+  if (item.computed) {
+    // The function applied to the derived row (`QueryBuilder.hs:302-316`); it
+    // is the column's value and has no stored counterpart.
+    // `anygrest_rpc::items` names the row type an overloaded function needs.
+    const row = item.computedRowType ?? RPC_TABLE;
+    const expression = computedExpression(knex, undefined, { name: row }, item.computed);
+    return knex.raw('?? as ??', [knex.raw(expression), item.as]);
+  }
   if (item.count) return knex.raw('count(??)::integer as ??', [item.column, item.as]);
   if (!item.single) return knex.raw('?? as ??', [item.column, item.as]);
   if (item.scalar) return knex.raw('?? as "t"', [item.column]);
@@ -942,7 +1038,15 @@ function applyOrders(qb: import('knex').Knex.QueryBuilder, orders: OrderNode[]):
     const key = `${order.column}:${order.ascending}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    qb.orderBy(assertIdentifier(order.column), order.ascending ? 'asc' : 'desc');
+    const column = assertIdentifier(order.column);
+    const direction = order.ascending ? 'asc' : 'desc';
+    // An explicit `nullsfirst` / `nullslast` becomes `NULLS …`; without one the
+    // direction keeps PostgreSQL's own default (`pgFmtOrderTerm`,
+    // SqlFragment.hs:387-403).
+    // The column is the only `??` (direction and `nulls first|last` are fixed
+    // keywords) and it comes first, or Knex renders the binding as a keyword.
+    if (order.nulls) qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [column]);
+    else qb.orderBy(column, direction);
   }
 }
 

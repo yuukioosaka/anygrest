@@ -20,9 +20,12 @@ describe('translateDbError', () => {
   });
 
   it('maps an exclusion constraint to 409 23P01 (E4)', () => {
+    // An exclusion constraint is not special-cased by PostgREST: it keeps the
+    // SQLSTATE and the engine's message, with `mapSQLtoHTTP`'s default 400.
     const error = translate({ code: '23P01', message: 'conflicting key value violates exclusion constraint' });
-    assert.equal(error.status, 409);
+    assert.equal(error.status, 400);
     assert.equal(error.code, '23P01');
+    assert.equal(error.message, 'conflicting key value violates exclusion constraint');
   });
 
   it('maps a check violation to 400 23514', () => {
@@ -88,6 +91,73 @@ describe('translateDbError', () => {
     assert.equal(error.message, 'Internal server error');
     assert.equal(error.details, null);
     assert.equal(error.hint, null);
+  });
+
+  it('forwards the engine text of a SQLSTATE PostgREST does not special-case (Error.hs:490-520)', () => {
+    // Undefined object (`42704`): the driver's message, status 400.
+    const typeError = translate({
+      code: '42704',
+      message: 'type "fakecolumntype" does not exist',
+      detail: undefined,
+      hint: undefined,
+    });
+    assert.equal(typeError.status, 400);
+    assert.equal(typeError.code, '42704');
+    assert.equal(typeError.message, 'type "fakecolumntype" does not exist');
+    assert.deepEqual(typeError.toJSON(), {
+      code: '42704',
+      details: null,
+      hint: null,
+      message: 'type "fakecolumntype" does not exist',
+    });
+
+    // Invalid datetime format (`22007`), details and hint null.
+    const datetime = translate({ code: '22007', message: 'invalid input syntax for type timestamp with time zone: "Z"' });
+    assert.equal(datetime.status, 400);
+    assert.equal(datetime.code, '22007');
+    assert.equal(datetime.message, 'invalid input syntax for type timestamp with time zone: "Z"');
+    assert.equal(datetime.details, null);
+    assert.equal(datetime.hint, null);
+
+    // Undefined function/operator (`42883`): 404 with PostgreSQL's hint.
+    const operator = translate({
+      code: '42883',
+      message: 'operator does not exist: public.color ~~* unknown',
+      hint: 'No operator matches the given name and argument types. You might need to add explicit type casts.',
+    });
+    assert.equal(operator.status, 404);
+    assert.equal(operator.code, '42883');
+    assert.equal(operator.message, 'operator does not exist: public.color ~~* unknown');
+    assert.equal(
+      operator.hint,
+      'No operator matches the given name and argument types. You might need to add explicit type casts.',
+    );
+
+    // Infinite recursion (`42P17`) is a server error.
+    const recursion = translate({
+      code: '42P17',
+      message: 'infinite recursion detected in rules for relation "infinite_recursion"',
+    });
+    assert.equal(recursion.status, 500);
+    assert.equal(recursion.code, '42P17');
+    assert.equal(recursion.message, 'infinite recursion detected in rules for relation "infinite_recursion"');
+    assert.equal(recursion.details, null);
+    assert.equal(recursion.hint, null);
+  });
+
+  it('drops the statement knex renders in front of the engine message', () => {
+    const error = translate({
+      code: '42704',
+      message: 'select "id", "id"::fakecolumntype from "test"."complex_items" - type "fakecolumntype" does not exist',
+    });
+    assert.equal(error.message, 'type "fakecolumntype" does not exist');
+  });
+
+  it('keeps the 42501/22P02/22001 special cases as fixed text', () => {
+    const rls = translate({ code: '42501', message: 'new row violates row-level security policy for table "posts"' });
+    assert.equal(rls.message, 'permission denied for table');
+    assert.equal(translate({ code: '22P02', message: 'invalid input syntax for type integer: "x"' }).message, 'invalid input syntax');
+    assert.equal(translate({ code: '22001', message: 'value too long for type character varying(2)' }).message, 'value too long for type');
   });
 
   it('never copies the rendered statement or driver text into the body (E3/E4)', () => {
@@ -240,6 +310,17 @@ describe('translateDbError', () => {
     }
     // `code` alone (an `errorNum` the driver left unset) is enough.
     assert.equal(translateDbError({ code: 'ORA-02291: integrity constraint (APP.X) violated - parent key not found' }, 'oracle').code, '23503');
+  });
+  it('reports only SQLSTATE and PGRST codes in the body (Error.hs:490)', () => {
+    // A code the response cannot carry (`N`, `NPN`, `PGRSTN`) is PostgREST's
+    // opaque internal error, never a truncated SQLSTATE.
+    for (const code of ['N', 'NPN', 'PGRSTN', 'PGRST12']) {
+      const body = new AnygrestError(500, code, 'x').toJSON();
+      assert.equal(body.code, 'PGRSTX00', code);
+    }
+    for (const code of ['42P17', 'PGRST116', 'PGRST001', 'PGRSTX00']) {
+      assert.equal(new AnygrestError(500, code, 'x').toJSON().code, code);
+    }
   });
 });
 
