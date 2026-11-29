@@ -129,6 +129,12 @@ describe('parseQuery', () => {
       () => parseQuery(new URLSearchParams('id=eq.1&id=eq.2')),
       /failed to parse filter \(id=eq.2\)/,
     );
+    // The message names the value of the repeated key, as PostgREST reports the
+    // failing `pRequestFilter (k, v)`.
+    assert.throws(
+      () => parseQuery(new URLSearchParams('id=eq.1&id=lt.5')),
+      /failed to parse filter \(id=lt\.5\): the 'id' parameter is repeated/,
+    );
   });
 
   it('leaves control, logic, apikey and embed keys alone', () => {
@@ -144,6 +150,47 @@ describe('parseQuery', () => {
 
   it('rejects unknown operators', () => {
     assert.throws(() => parseQuery(new URLSearchParams({ id: 'zz.1' })), /unknown operator/);
+  });
+
+  it('keeps the array / range literal of cs and its siblings whole (F)', () => {
+    // `pSimpleOp` reads one literal with `pSingleVal` (QueryParams.hs:692-695),
+    // so the braces of `cs.{2}` reach SQL as one operand.
+    const parse = (params: Record<string, string>) => {
+      const filters = parseQuery(new URLSearchParams(params)).filters as { operator: string; value: string };
+      return [filters.operator, filters.value];
+    };
+    const operators = ['cs', 'cd', 'ov', 'sl', 'sr', 'nxr', 'nxl', 'adj'];
+    for (const operator of operators) {
+      assert.deepEqual(parse({ arr_data: `${operator}.{1,2}` }), [operator, '{1,2}']);
+      assert.deepEqual(parse({ arr_data: `not.${operator}.{1,2}` }), [`not.${operator}`, '{1,2}']);
+    }
+    // `pIdentifier` accepts spaces, so the literal keeps them too.
+    assert.deepEqual(parse({ arr_data: 'cs.{2, 3}' }), ['cs', '{2, 3}']);
+  });
+
+  it('reads quoted values of an in list, in a filter or a logic tree (I-3)', () => {
+    const inValue = (value: string) => {
+      const filters = parseQuery(new URLSearchParams({ name: value })).filters as { value: unknown };
+      return filters.value;
+    };
+    assert.deepEqual(inValue('in.("Hebdon, John","Williams, Mary")'), ['Hebdon, John', 'Williams, Mary']);
+    assert.deepEqual(inValue('in.("a b","c d")'), ['a b', 'c d']);
+    // `pQuotedValue` (QueryParams.hs:733-737) reads `\"` and `\\` back to one
+    // character and leaves any other backslash alone.
+    assert.deepEqual(inValue('in.("Double\\"Quote\\"McGraw\\"")'), ['Double"Quote"McGraw"']);
+    assert.deepEqual(inValue('in.("\\\\")'), ['\\']);
+    assert.deepEqual(inValue('in.("D\\a\\vid W\\h\\ite")'), ['D\\a\\vid W\\h\\ite']);
+    assert.deepEqual(inValue('not.in.("Hebdon, John")'), ['Hebdon, John']);
+
+    // The quoted value wins over a logic group of the same text
+    // (`pOpExpr pLogicSingleVal`, QueryParams.hs:679-683,870).
+    const group = parseQuery(new URLSearchParams({ or: '(name.in.("a,b",c),id.eq.1)' })).filters as LogicNode;
+    assert.equal(group.children.length, 2);
+    const [first, second] = group.children as Array<{ kind: string; operator?: string; value?: unknown }>;
+    assert.equal(first!.kind, 'condition');
+    assert.equal(first!.operator, 'in');
+    assert.deepEqual(first!.value, ['a,b', 'c']);
+    assert.equal(second!.operator, 'eq');
   });
 
   it('reads a text-search dictionary after any fts operator', () => {
@@ -173,6 +220,22 @@ describe('parseOrder / parsePrefer', () => {
     assert.deepEqual(parseOrder('name.asc.nullsfirst'), [
       { column: 'name', ascending: true, nulls: 'first' },
     ]);
+  });
+
+  it('keeps nulls order on every term of a composed order', () => {
+    // `pOrder` separates terms with `,` and reads `nullsfirst` / `nullslast`
+    // after the direction (QueryParams.hs:807-833).
+    assert.deepEqual(parseOrder('a.asc,b.desc.nullslast'), [
+      { column: 'a', ascending: true },
+      { column: 'b', ascending: false, nulls: 'last' },
+    ]);
+    // `pIdentifier` accepts spaces, so the words may be split.
+    assert.deepEqual(parseOrder('a.nulls last'), [{ column: 'a', ascending: true, nulls: 'last' }]);
+  });
+
+  it('rejects an unknown order modifier (400)', () => {
+    assert.throws(() => parseOrder('id.asc.nullslasttt'), /unknown modifier/);
+    assert.throws(() => parseOrder('id.nulsfist'), /unknown modifier/);
   });
 
   it('parses prefer header', () => {

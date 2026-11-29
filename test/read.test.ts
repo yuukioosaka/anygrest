@@ -10,6 +10,9 @@ import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { executeRead } from '../src/sql/read.ts';
+import { applyFilters } from '../src/sql/filters.ts';
+import { connectDatabase } from '../src/db/knex.ts';
+import { parseFilters, resolvePlaceholder } from '../src/query/parser.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -165,5 +168,110 @@ describe('ReadResult paging fields (P9)', () => {
     );
     assert.equal(result.limit, 2);
     assert.equal(result.offset, 0);
+  });
+});
+
+/**
+ * `order=…nullsfirst|nullslast` reaches SQL as `NULLS FIRST` / `NULLS LAST`
+ * (`pgFmtOrderTerm`, SqlFragment.hs:387-403); without either the bare direction
+ * keeps PostgreSQL's default (`ASC` = nulls last, `DESC` = nulls first).
+ */
+describe('order nulls (G)', () => {
+  const names = async (path: string): Promise<string[]> => {
+    const { status, body } = await request(path);
+    assert.equal(status, 200);
+    return (body as Array<{ name: string }>).map((row) => row.name);
+  };
+
+  // Only an explicit modifier is engine-independent: SQLite's own default is the
+  // opposite of PostgreSQL's (`DESC` puts NULLs last there). Grace has no bio,
+  // and `C` sorts before `Z`, so the direction shows too.
+  it('puts NULLs last after `desc.nullslast`', async () => {
+    assert.deepEqual(await names('/users?select=name&order=bio.desc.nullslast'), ['Grace Hopper', 'Ada Lovelace', 'Alan Turing']);
+  });
+
+  it('puts NULLs first after `desc.nullsfirst`', async () => {
+    assert.deepEqual(await names('/users?select=name&order=bio.desc.nullsfirst'), ['Alan Turing', 'Grace Hopper', 'Ada Lovelace']);
+  });
+
+  it('puts NULLs first after a bare `nullsfirst` (ASC)', async () => {
+    assert.deepEqual(await names('/users?select=name&order=bio.nullsfirst'), ['Alan Turing', 'Ada Lovelace', 'Grace Hopper']);
+  });
+
+  it('keeps a nulls modifier on the second term of a composed order', async () => {
+    // Posts per user, oldest first by default; the second term's modifier is
+    // part of the `order by` even though `user_id` is the leading term.
+    const { status, body } = await request('/posts?select=id&order=user_id.desc,id.asc.nullslast');
+    assert.equal(status, 200);
+    assert.deepEqual((body as Array<{ id: number }>).map((row) => row.id), [3, 1, 2]);
+  });
+});
+
+/**
+ * `cs` / `cd` / `ov` / `sl` / `sr` / `nxr` / `nxl` / `adj` are one SQL operator
+ * each (`simpleOperator`, SqlFragment.hs:131-138) applied to the operand as
+ * written (`pgFmtFilter`, SqlFragment.hs:424-426).
+ */
+describe('range / array operators (F)', () => {
+  // One client per dialect (the strings are never executed), dropped in `after`.
+  const clients = new Map<'postgres' | 'sqlite' | 'mssql', ReturnType<typeof connectDatabase>>();
+  for (const dialect of ['postgres', 'sqlite', 'mssql'] as const) clients.set(dialect, connectDatabase({ client: dialect }));
+  after(async () => {
+    await Promise.all([...clients.values()].map((client) => client.knex.destroy()));
+  });
+
+  const compiled = (value: string, dialect: 'postgres' | 'sqlite' | 'mssql'): string => {
+    const search = new URLSearchParams();
+    search.append('arr_data', value);
+    // `id=eq.1` keeps `eq` on Knex's own builder, so one `?` is the operand.
+    search.append('id', 'eq.1');
+    const filters = resolvePlaceholder(parseFilters(search)!);
+    const { knex } = clients.get(dialect)!;
+    const qb = knex.select('id').from('items').where((builder: import('knex').Knex.QueryBuilder) =>
+      applyFilters(builder, filters, { knex, dialect }),
+    );
+    // `toSQL` keeps the placeholders (and their bindings) apart from the text.
+    return (qb.toSQL() as unknown as { sql: string }).sql;
+  };
+
+  it('renders each operator and binds the literal whole', () => {
+    const expected: Array<[string, string]> = [
+      ['cs', '@>'],
+      ['cd', '<@'],
+      ['ov', '&&'],
+      ['sl', '<<'],
+      ['sr', '>>'],
+      ['nxr', '&<'],
+      ['nxl', '&>'],
+      ['adj', '-|-'],
+    ];
+    // Every dialect gets the same operator text; the operand is one `?` with
+    // `{1,2}` bound whole, never a list of values.
+    // `adj` is written `operator(pg_catalog.-|- )`: `-|-` alone would be read by
+    // PostgreSQL's longest-match rule as the name `-||-`.
+    const operators: Record<string, string> = {
+      cs: '@>',
+      cd: '<@',
+      ov: '&&',
+      sl: '<<',
+      sr: '>>',
+      nxr: '&<',
+      nxl: '&>',
+      adj: 'operator(pg_catalog.-|-)',
+    };
+    for (const dialect of ['postgres', 'sqlite', 'mssql'] as const) {
+      for (const [operator] of expected) {
+        const sql = compiled(`${operator}.{1,2}`, dialect);
+        assert.ok(
+          sql.includes(`${operators[operator]} ?`),
+          `${operator} should bind its operand as ${operators[operator]} ? on ${dialect}: ${sql}`,
+        );
+      }
+    }
+  });
+
+  it('negates a range operator with NOT', () => {
+    const sql = compiled('not.cs.{2}', 'postgres');
+    assert.match(sql, /not \("arr_data" @> \?\)/i);
   });
 });

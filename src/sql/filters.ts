@@ -223,7 +223,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       const list = Array.isArray(value) ? [...value] : [value];
       const nonNull = list.filter((item) => item !== null) as string[];
       const hasNull = list.some((item) => item === null);
-      // `in` is compiled to an OR list (what PostgREST emits) rather than
+      // `in` is compiled to an OR list rather than
       // `IN (...)`, because SQL Server rejects an `IN` statement that sits in a
       // group (`where (a in (?) and b in (?))`), which embeds need.
       const terms = nonNull.map(() => `${cast} = ?`);
@@ -235,6 +235,34 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
       return;
     }
+    case 'cs':
+      compare('@>');
+      return;
+    case 'cd':
+      compare('<@');
+      return;
+    case 'ov':
+      compare('&&');
+      return;
+    case 'sl':
+      compare('<<');
+      return;
+    case 'sr':
+      compare('>>');
+      return;
+    case 'nxr':
+      compare('&<');
+      return;
+    case 'nxl':
+      compare('&>');
+      return;
+    case 'adj':
+      // `-|-` starts with `-`, so without the parentheses PostgreSQL reads the
+      // three characters as a single operator name (`-|-)`); upstream emits
+      // `" -|- "` (simpleOperator, SqlFragment.hs:131-138) and relies on the
+      // spaces around its own operator.
+      qb.whereRaw(`${cast} operator(pg_catalog.-|-) ?`, [value as string]);
+      return;
     case 'match':
       qb.whereRaw(`${cast} ${regexpOperator(options.dialect, false)} ?`, [value as string]);
       return;

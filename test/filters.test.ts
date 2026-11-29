@@ -92,6 +92,28 @@ describe('filter keys (F7 / E2)', () => {
     assert.match(errorOf(body).message, /failed to parse filter \(id=eq\.2\)/);
   });
 
+  it('names the value of the repeated key, like PostgREST (I-4)', async () => {
+    const { status, body } = await request('/users?id=eq.1&id=lt.5');
+    assert.equal(status, 400);
+    assert.equal(errorOf(body).code, 'PGRST100');
+    assert.equal(errorOf(body).message, "failed to parse filter (id=lt.5): the 'id' parameter is repeated");
+  });
+
+  it('reads quoted values of an in list (I-3)', async () => {
+    // `pListVal` / `pQuotedValue` (QueryParams.hs:728-741): a quoted element
+    // keeps its comma, and `\"` / `\\` stand for `"` / `\`.
+    const encoded = (value: string) => encodeURIComponent(value);
+    const { status, body } = await request(
+      `/users?select=name&or=(name.in.(${encoded('"Ada Lovelace"')},${encoded('"Alan Turing"')}),name.eq.nobody)`,
+    );
+    assert.equal(status, 200);
+    assert.deepEqual(body, [{ name: 'Ada Lovelace' }, { name: 'Alan Turing' }]);
+
+    const escaped = await request(`/users?select=name&name=in.(${encoded('"Ada \\"the Countess\\" Lovelace"')})`);
+    assert.equal(escaped.status, 200);
+    assert.deepEqual(escaped.body, []);
+  });
+
   it('keeps embed controls, logic trees and apikey working (F7)', async () => {
     const embedded = await request('/posts?select=id,comments(body)&order=id.asc&comments.body=eq.Great%20read!');
     assert.equal(embedded.status, 200);

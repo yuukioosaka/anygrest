@@ -43,6 +43,26 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.in',
   'not.is',
   /**
+   * Range / array operators (`simpleOperator`, QueryParams.hs:215-225): they
+   * take the rest of the value as one literal, so `cs.{2}` keeps its braces.
+   */
+  'cs',
+  'cd',
+  'ov',
+  'sl',
+  'sr',
+  'nxr',
+  'nxl',
+  'adj',
+  'not.cs',
+  'not.cd',
+  'not.ov',
+  'not.sl',
+  'not.sr',
+  'not.nxr',
+  'not.nxl',
+  'not.adj',
+  /**
    * `like(anyof)` / `like(allof)` and their case-insensitive twins.
    * `(any)` / `(all)` are the quantifier spelling postgrest-js sends
    * (`.likeAnyOf`), parsed into the same operators.
@@ -80,6 +100,58 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
  * what keeps `eq(any)`/`eq(all)` from being read as one.
  */
 const TEXT_SEARCH_OPERATOR = /^(not\.)?(?:fts|plfts|phfts|wfts)(\([A-Za-z0-9_$]+\))?$/;
+
+/**
+ * `cs` / `cd` / `ov` / `sl` / `sr` / `nxr` / `nxl` / `adj`, with or without
+ * `not.` (`simpleOperator` in QueryParams.hs:215-225).
+ */
+const RANGE_OPERATOR = /^(?:not\.)?(?:cs|cd|ov|sl|sr|nxr|nxl|adj)$/;
+
+/**
+ * A quoted operand of `in.("…")` / `in.("a","b")`: the opening quote, the
+ * content (a `"` ends it unless a backslash precedes it) and the closing quote.
+ * It is what tells an `in` list from a logic group of the same text: PostgREST
+ * parses a quoted value *before* a logic tree (`pOpExpr pLogicSingleVal`,
+ * QueryParams.hs:679-683,870), so `or=(name.in.("a,b",c))` is one `in` term,
+ * even though the quoted comma sits at the top level.
+ */
+function quotedOperandAt(input: string, index: number, end: number): number {
+  if (input[index] !== '"') return -1;
+  for (let i = index + 1; i < end; i += 1) {
+    if (input[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (input[i] === '"') return i;
+  }
+  return -1;
+}
+
+/**
+ * Index of the dot that ends a term's key in a logic tree: the key is the
+ * leading quoted run (`"a.b".eq.x` cannot be split) and the first dot after it
+ * (`data->>name.eq.x` keeps its arrow, as `findTopLevel` did). `-1` when there
+ * is none.
+ */
+function keyDot(entry: string): number {
+  let start = 0;
+  if (entry.startsWith('"')) {
+    const close = quotedOperandAt(entry, 0, entry.length);
+    if (close !== -1) start = close + 1;
+  }
+  return entry.indexOf('.', start);
+}
+
+/**
+ * Whether the `,` at `index` sits inside the operand of an `in.(…)` list
+ * (`name.in.` right before the `(`), i.e. a comma that does not separate two
+ * values of the enclosing comma list.
+ */
+function insideInList(input: string, index: number): boolean {
+  if (input[index - 1] !== '(') return false;
+  const match = /(?:^|[,(])\s*(?:not\.)?in\.$/.exec(input.slice(0, index - 1));
+  return match !== null;
+}
 
 const RESERVED_PARAMS = new Set([
   'select',
@@ -139,24 +211,28 @@ export function parseQuery(search: URLSearchParams, options: ParseOptions = {}):
 export function splitTopLevel(input: string, separator = ','): string[] {
   const parts: string[] = [];
   let depth = 0;
-  let quote: string | null = null;
   let current = '';
 
   for (let i = 0; i < input.length; i += 1) {
     const char = input[i]!;
-    if (quote) {
-      current += char;
-      if (char === quote && input[i - 1] !== '\\') quote = null;
-      continue;
+    // PostgREST only quotes inside a filter value (`pQuotedValue`); it never
+    // reads `'` as a quote. A `"…"` is one operand, an `in.(…)` list may hold
+    // any comma (`pListElement` reads up to `,` or `)`), and a range literal
+    // (`cs.{a, b}`, `pIdentifier` accepts spaces) too.
+    if (char === '"') {
+      const close = quotedOperandAt(input, i, input.length);
+      if (close !== -1) {
+        current += input.slice(i, close + 1);
+        i = close;
+        continue;
+      }
     }
-    if (char === '"' || char === "'") {
-      quote = char;
-      current += char;
-      continue;
-    }
+    // An `in.(…)` list is one operand whatever it holds; any other `(` opens a
+    // group, whose commas are already below the top level.
+    const inListStart = char === '(' && insideInList(input, i);
     if (char === '(') depth += 1;
     if (char === ')') depth -= 1;
-    if (char === separator && depth === 0) {
+    if (char === separator && depth === (inListStart ? 1 : 0)) {
       parts.push(current);
       current = '';
       continue;
@@ -527,7 +603,7 @@ function parseLogicNode(operator: string, rawValue: string, negated: boolean, op
 }
 
 function parseLogicChild(entry: string, options: ParseOptions): FilterNode | null {
-  const dot = findTopLevel(entry, '.');
+  const dot = keyDot(entry);
   if (dot === -1) {
     throw new QueryParseError(`failed to parse logic tree element '${entry}'`);
   }
@@ -695,15 +771,22 @@ function parseValue(
     // sends) means the same as the documented `(a,b)` list.
     const braces = rest.startsWith('{') && rest.endsWith('}');
     if (anyof && braces) {
-      const items = splitTopLevel(rest.slice(1, -1)).map((item) => unquote(item));
+      const items = splitList(rest.slice(1, -1));
       return { value: items, raw: rest };
     }
     if (!rest.startsWith('(') || !rest.endsWith(')')) {
       const expected = anyof ? '(...) or {...}' : '(...)';
       throw new QueryParseError(`failed to parse in filter, expected ${expected} but got '${rest}'`);
     }
-    const items = splitTopLevel(rest.slice(1, -1)).map((item) => unquote(item));
+    const items = splitList(rest.slice(1, -1));
     return { value: items, raw: rest };
+  }
+
+  if (RANGE_OPERATOR.test(operator)) {
+    // `pSimpleOp` reads the operand with `pSingleVal` (`many anyChar`), so the
+    // braces of `cs.{2}` / `cd.{1,2,4}` are part of it and one SQL parameter
+    // (`pgFmtUnknownLiteralForField`, SqlFragment.hs:408-412) carries them.
+    return { value: rest, raw: rest };
   }
 
   if (operator === 'is' || operator === 'not.is') {
@@ -724,13 +807,46 @@ function parseValue(
   return { value: unquote(rest), raw: rest };
 }
 
+/**
+ * The elements of an `in.(…)` list, with `pListVal`'s rules (QueryParams.hs:
+ * 728-741): a `,` outside a `"…"` separates two elements, a quoted element is
+ * read whole (`"Hebdon, John"`, `"a""b"` keeps its inner quotes until
+ * `unquote`), and any other element runs to the next `,`. An empty list
+ * (`in.()`) has no element, which renders as the empty set.
+ */
+function splitList(input: string): string[] {
+  const items: string[] = [];
+  let current = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const char = input[i]!;
+    if (char === '"') {
+      const close = quotedOperandAt(input, i, input.length);
+      if (close !== -1) {
+        current += input.slice(i, close + 1);
+        i = close;
+        continue;
+      }
+    }
+    if (char === ',') {
+      items.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (current !== '') items.push(current);
+  return items.map((item) => unquote(item));
+}
+
 export function unquote(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\');
+    // `pQuotedValue` (QueryParams.hs:733-737) only reads `\"` and `\\` back to
+    // one character; any other backslash stays. The two are translated in one
+    // pass so `\\"` is a backslash then a quote, not an escaped quote.
+    return trimmed.slice(1, -1).replace(/\\(.)/g, (_escaped, char: string) =>
+      char === '"' || char === '\\' ? char : `\\${char}`,
+    );
   }
   return trimmed;
 }
@@ -752,18 +868,33 @@ function parseOrderEntry(entry: string, foreignTable: string | undefined): Order
   }
 
   let ascending = true;
-  let nulls: 'first' | 'last' | undefined;
+  let nulls: OrderNulls | undefined;
 
   for (const part of parts.slice(1)) {
-    const token = part.trim().toLowerCase();
+    // `pNulls` / `pOrdDir` (QueryParams.hs:826-833) take one of the four words
+    // after a dot: `nullsfirst` / `nullslast` as one word (`nulls first` would
+    // be split into two modifiers and rejected), an unknown word is a `400`.
+    const token = parseOrderModifier(part);
     if (token === 'asc') ascending = true;
     else if (token === 'desc') ascending = false;
-    else if (token === 'nullsfirst') nulls = 'first';
-    else if (token === 'nullslast') nulls = 'last';
-    else throw new QueryParseError(`failed to parse order parameter, unknown modifier '${part}'`);
+    else nulls = token;
   }
 
   return { column, ascending, ...(nulls ? { nulls } : {}), ...(foreignTable ? { foreignTable } : {}) };
+}
+
+type OrderNulls = 'first' | 'last';
+
+/**
+ * One modifier of an order term. `pIdentifier` accepts spaces, so `nulls last`
+ * written with a space between the words of one segment is the same word.
+ */
+export function parseOrderModifier(part: string): 'asc' | 'desc' | OrderNulls {
+  const token = part.trim().toLowerCase().replace(/ +/g, '');
+  if (token === 'asc' || token === 'desc' || token === 'nullsfirst' || token === 'nullslast') {
+    return token === 'nullsfirst' ? 'first' : token === 'nullslast' ? 'last' : token;
+  }
+  throw new QueryParseError(`failed to parse order parameter, unknown modifier '${part}'`);
 }
 
 // ---------------------------------------------------------------------------

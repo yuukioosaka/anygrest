@@ -767,7 +767,20 @@ function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[], qualifier?: st
     if (seen.has(order.column)) continue;
     seen.add(order.column);
     const column = assertIdentifier(order.column);
-    qb.orderBy(qualifier ? `${qualifier}.${column}` : column, order.ascending ? 'asc' : 'desc');
+    // `pgFmtOrderTerm` (SqlFragment.hs:387-403) always writes the direction and
+    // the nulls order itself, so without an explicit `nullsfirst` / `nullslast`
+    // it is PostgreSQL's default for the direction: `NULLS LAST` for `ASC` and
+    // `NULLS FIRST` for `DESC`. Knex writes the bare direction, which is that
+    // default, so only an explicit modifier becomes SQL.
+    const direction = order.ascending ? 'asc' : 'desc';
+    if (order.nulls) {
+      // The column is the only `??` (the direction / nulls order are fixed
+      // keywords, never request input); it must come first, because Knex renders
+      // a leading identifier binding as a bare keyword.
+      qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [qualifier ? `${qualifier}.${column}` : column]);
+    } else {
+      qb.orderBy(qualifier ? `${qualifier}.${column}` : column, direction);
+    }
   }
 }
 
