@@ -1,6 +1,19 @@
 import { Hono } from 'hono';
 import type { Context } from 'hono';
-import { claimsWithRole, createJwtVerifier, decodeClaims, jwtError, jwtRequired, resolveRole, type Claims, type JwtVerifier } from './auth/jwt.js';
+import {
+  anonymousClaims,
+  claimsWithRole,
+  createJwtVerifier,
+  decodeJwt,
+  JwtAuthError,
+  jwtRejected,
+  jwtSecretMissing,
+  jwtTokenRequired,
+  requestRole,
+  type Claims,
+  type JwtVerifier,
+  type JwtVerifierOptions,
+} from './auth/jwt.js';
 import type { Database as DatabaseClient, DbHandle, Dialect } from './db/knex.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
 import { introspectSchema, type SchemaCache, type TableMeta } from './db/schema.js';
@@ -32,7 +45,12 @@ export interface JwtOptions {
   algorithms?: Array<'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512'>;
   /** Required `aud` claim (`jwt-aud`). */
   audience?: string | string[];
-  /** Role assumed when the token has no role claim (`db-anon-role`). */
+  /**
+   * Role assumed when the request carries no token or the token has no role
+   * claim (`db-anon-role`). Without it such requests are rejected with
+   * 401 PGRST302 "Anonymous access is disabled" (`Auth/Jwt.hs:119-121`); the
+   * connecting role is never used as a fallback.
+   */
   anonymousRole?: string;
   /**
    * Roles the token may ask for (`db-pre-request` / role switch). An entry maps
@@ -42,7 +60,7 @@ export interface JwtOptions {
   roles?: Record<string, string>;
   /** JSON path of the role claim (`jwt-role-claim-key`, default `$.role`). */
   roleClaimKey?: string;
-  /** `true` (default) rejects requests without a token; `false` allows them. */
+  /** `true` (default) keeps PostgREST's rules; `false` lets requests without a usable token run as the connecting role. */
   required?: boolean;
   /** Use a custom verifier instead of `secret` / `publicKey`. */
   verifier?: JwtVerifier;
@@ -116,7 +134,7 @@ export async function createAnygrest(
     c.set('dialect', database.dialect);
     if (options.authenticate) {
       const allowed = await options.authenticate(c.req.raw);
-      if (!allowed) return c.json(jwtRequired().toJSON(), 401);
+      if (!allowed) return c.json(jwtTokenRequired().toJSON(), 401);
     }
 
     // Resolve the token before routing so 401s never touch the database.
@@ -404,7 +422,7 @@ function scalarValue(row: Record<string, unknown> | undefined): unknown {
 function buildRequestContext(c: Context, jwt: JwtOptions | undefined): RequestContext {
   const headers = headerObject(c.req.raw.headers);
   const claims = (c.get('claims') as Claims | undefined) ?? {};
-  const requested = jwt ? resolveRole(claims, jwt.roleClaimKey ?? '$.role', jwt.anonymousRole) : undefined;
+  const requested = typeof claims.role === 'string' ? claims.role : undefined;
   const role = requested ? (jwt?.roles?.[requested] ?? requested) : undefined;
   const url = new URL(c.req.url);
   const timezone = readTimezone(c.req.raw.headers.get('prefer'));
@@ -428,41 +446,66 @@ function createSession(database: DatabaseClient, options: AnygrestOptions): Dial
 function createVerifier(jwt: JwtOptions | undefined): JwtVerifier | null {
   if (!jwt) return null;
   if (jwt.verifier) return jwt.verifier;
+  // Without a secret or public key no token can be verified; requests that
+  // send one get PGRST300 (PostgREST's `JwtSecretMissing`) from
+  // `authenticateRequest`.
   if (!jwt.secret && !jwt.publicKey) return null;
-  return createJwtVerifier({
+  return createJwtVerifier(verifierOptions(jwt));
+}
+
+/** The verifier settings for a `jwt` option (`jwt-aud`, `jwt-secret`, role claim). */
+function verifierOptions(jwt: JwtOptions): JwtVerifierOptions {
+  return {
     ...(jwt.secret ? { secret: jwt.secret } : {}),
     ...(jwt.publicKey ? { publicKey: jwt.publicKey } : {}),
     ...(jwt.algorithms ? { algorithms: jwt.algorithms } : {}),
+    // `aud` is opt-in: enforced only when `jwt-aud` is configured (`Config.hs:79`).
     ...(jwt.audience ? { audience: jwt.audience } : {}),
-  });
+  };
 }
 
 /**
  * Returns the verified claims for the request, throwing the PostgREST errors
- * for a missing (PGRST301) or invalid/expired (PGRST303) token.
+ * for a request that lacks a JWT secret (PGRST300), a token (PGRST302) or a
+ * valid token (PGRST301/PGRST303). The claims always carry the role the request
+ * runs as (`request.jwt.claims.role`, `Auth/Jwt.hs:122-130`).
  */
 function authenticateRequest(request: Request, jwt: JwtOptions | undefined, verifier: JwtVerifier | null): Claims {
   if (!jwt) return {};
 
   const header = request.headers.get('authorization') ?? '';
   const lower = header.toLowerCase();
-  const token = lower.startsWith('bearer ') ? header.slice(7).trim() : '';
-
-  if (!token) {
-    if (jwt.required === false) return {};
-    throw jwtRequired();
+  if (!lower.startsWith('bearer')) {
+    // No bearer token (no header, or a non-Bearer scheme): anonymous request.
+    return anonymousClaims(jwt.anonymousRole, jwt.required);
   }
+  // A bare `Authorization: Bearer` carries an empty token (`Auth/Jwt.hs:90`).
+  const token = header.trim().toLowerCase() === 'bearer' ? '' : header.slice(6).trim();
+  const claims = verifyToken(token, jwt, verifier);
+  const role = requestRole(claims, jwt.roleClaimKey ?? '$.role', jwt.anonymousRole);
+  return claimsWithRole(claims, role);
+}
 
+/**
+ * The verified claims of a token. Without a key no token can be verified, so
+ * any token is PGRST300 (`Auth/JwtCache.hs:62-63`). `jwt.required === false`
+ * is the legacy "do not require a token" switch: a rejected token then yields
+ * no claims (the request runs as the connecting role) instead of a 401.
+ */
+function verifyToken(token: string, jwt: JwtOptions, verifier: JwtVerifier | null): Claims {
   if (!verifier) {
-    // No secret configured: the token is trusted (proxy-authenticated setups).
-    const decoded = decodeClaims(token);
-    if (!decoded) throw jwtError('Failed to parse JWT claims');
-    return decoded;
+    if (jwt.required === false) return {};
+    throw jwtSecretMissing();
   }
 
-  const claims = verifier.verify(token);
-  if (!claims) throw jwtError('JWT not validated');
-  return claims;
+  // The custom verifier checks the signature (PostgREST's decoding and claim
+  // validation still apply); the built-in one verifies against secret/publicKey.
+  const result = decodeJwt(token, verifierOptions(jwt), jwt.verifier);
+  if ('error' in result) {
+    if (jwt.required === false) return {};
+    throw jwtRejected(result.error);
+  }
+  return result.claims;
 }
 
 function headerObject(headers: Headers): Record<string, string> {
@@ -610,12 +653,10 @@ function allowHeaders(): Record<string, string> {
 
 function errorResponse(c: Context, error: unknown, debug: boolean): Response {
   if (error instanceof AnygrestError) {
-    // `Allow` (405) and `Content-Range` (416) travel with the error, as in
-    // PostgREST's `Error.hs` `headers` instance.
-    const extra = Object.entries(error.headers ?? {});
-    if (extra.length === 0) return c.json(error.toJSON(), error.status as 400);
+    // `Allow` (405), `Content-Range` (416) and `WWW-Authenticate` (401) travel
+    // with the error, as in PostgREST's `Error.hs` `headers` instance.
     const response = c.json(error.toJSON(), error.status as 400);
-    for (const [name, value] of extra) response.headers.set(name, value);
+    for (const [name, value] of Object.entries(error.headers ?? {})) response.headers.set(name, value);
     return response;
   }
   if (debug) console.error(error);

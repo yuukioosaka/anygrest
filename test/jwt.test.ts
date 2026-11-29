@@ -90,7 +90,9 @@ describe('claim validation', () => {
   it('matches PostgREST semantics', () => {
     assert.equal(validateClaims({}, undefined), null);
     assert.equal(validateClaims({ exp: 100 }, undefined), 'JWT expired');
-    assert.equal(validateClaims({ aud: 'a' }, 'b'), 'JWT audience is not authorized');
+    // `aud` is opt-in (Config.hs:79): no configured audience, no check.
+    assert.equal(validateClaims({ aud: 'a' }, undefined), null);
+    assert.equal(validateClaims({ aud: 'b' }, 'a'), 'JWT not in audience');
     assert.equal(validateClaims({ aud: ['b', 'a'] }, 'a'), null);
   });
 });

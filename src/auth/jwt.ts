@@ -6,6 +6,7 @@ export type Claims = Record<string, unknown>;
 export type JwtAlgorithm = 'HS256' | 'HS384' | 'HS512' | 'RS256' | 'RS384' | 'RS512' | 'ES256' | 'ES384' | 'ES512';
 
 const HMAC_ALGORITHMS: Record<string, string> = { HS256: 'sha256', HS384: 'sha384', HS512: 'sha512' };
+const ES_HASHES = { ES256: 'sha256', ES384: 'sha384', ES512: 'sha512' } as const;
 
 export interface JwtVerifierOptions {
   /** Shared secret for HS* tokens (PostgREST `jwt-secret`). */
@@ -25,6 +26,176 @@ export interface JwtVerifier {
   verify(token: string): Claims | null;
 }
 
+/** A rejected token: the PostgREST `JwtDecodeError` / `JwtClaimsError` with its message. */
+export interface JwtRejection {
+  /** `PGRST301` (signature / encoding) or `PGRST303` (claims). */
+  code: 'PGRST301' | 'PGRST303';
+  /** `Err` details, e.g. the Jose key error (PostgREST `Error.hs:674-678`). */
+  details: string | null;
+  /** `Err` message (PostgREST `Error.hs:654-672`). */
+  message: string;
+}
+
+/**
+ * PostgREST validates claims with a hard-coded 30 s tolerance
+ * (`Auth/Jwt.hs:69` `allowedSkewSeconds = 30`).
+ */
+export const CLOCK_SKEW_SECONDS = 30;
+
+/**
+ * PostgREST's claim messages (`Error.hs:663-672`). The order of the entries is
+ * the order PostgREST reports them: `checkForErrors` folds exp, nbf, iat, aud
+ * with `mconcat` (`Auth/Jwt.hs:58-64`), and the leftmost error wins.
+ */
+const JWT_EXPIRED = 'JWT expired';
+const JWT_NOT_YET_VALID = 'JWT not yet valid';
+const JWT_ISSUED_AT_FUTURE = 'JWT issued at future';
+const JWT_NOT_IN_AUDIENCE = 'JWT not in audience';
+const CLAIMS_NOT_AN_OBJECT = 'Parsing claims failed';
+const EXP_NOT_NUMBER = "The JWT 'exp' claim must be a number";
+const NBF_NOT_NUMBER = "The JWT 'nbf' claim must be a number";
+const IAT_NOT_NUMBER = "The JWT 'iat' claim must be a number";
+const AUD_NOT_STRING_OR_ARRAY = "The JWT 'aud' claim must be a string or an array of strings";
+
+/** PostgREST's `JwtDecodeError` messages (`Error.hs:654-661`). */
+const EMPTY_TOKEN = 'Empty JWT is sent in Authorization header';
+const NO_SUITABLE_KEY = 'No suitable key or wrong key type';
+const UNSUPPORTED_ALGORITHM = 'Wrong or unsupported encoding algorithm';
+const CRYPTO_FAILED = 'JWT cryptographic operation failed';
+const UNSUPPORTED_TOKEN_TYPE = 'Unsupported token type';
+
+/** Jose's details for a token no key could verify (`Jose/Jwt.hs`; `ErrorSpec.hs:86-98`). */
+const KEY_ERROR_DETAILS = 'None of the keys was able to decode the JWT';
+const NO_SUITABLE_KEY_DETAILS = 'No suitable key was found to decode the JWT';
+
+/** The Jose error when its header `alg` is not an accepted signing algorithm. */
+export const ALG_HEADER_MISMATCH = "The expected 'alg' was not found in the JWT header";
+const ALG_ALGORITHM_NOT_ENABLED = "The JWT algorithm is not enabled";
+
+function decodeRejection(message: string, details: string | null = null): JwtRejection {
+  return { code: 'PGRST301', details, message };
+}
+
+function claimsRejection(message: string): JwtRejection {
+  return { code: 'PGRST303', details: null, message };
+}
+
+/**
+ * Verifies a token the way PostgREST (with its `jose` library) does:
+ *
+ * - an empty token is `EmptyAuthHeader`; not exactly 3 parts is `UnexpectedParts`;
+ * - the `alg` header must be an accepted JWS algorithm and is checked against
+ *   the configured allow-list, never trusted on its own (`alg: none`, missing
+ *   `alg` and unlisted algorithms are `BadAlgorithm`);
+ * - a key of the wrong type cannot verify the algorithm (`KeyError`); a token
+ *   that fails to verify is the single jose `KeyError`
+ *   "None of the keys was able to decode the JWT";
+ * - the payload must be a JSON object, then `exp`/`nbf`/`iat`/`aud` are
+ *   validated with a 30 s skew (`Auth/Jwt.hs:54-85`).
+ *
+ * `signature` replaces the built-in key check for custom verifiers, which
+ * still get PostgREST's decoding and claim validation; `keys` are the loaded
+ * built-in keys (so a PEM is parsed once).
+ */
+export function decodeJwt(
+  token: string,
+  options: JwtVerifierOptions,
+  signature?: JwtVerifier,
+  keys: KeySet = {},
+): { claims: Claims } | { error: JwtRejection } {
+  if (token === '') return { error: decodeRejection(EMPTY_TOKEN) };
+
+  const segments = token.split('.');
+  if (segments.length !== 3) {
+    return { error: decodeRejection(`Expected 3 parts in JWT; got ${segments.length}`) };
+  }
+
+  let header: unknown;
+  try {
+    header = JSON.parse(base64UrlToBuffer(segments[0]!).toString('utf8'));
+  } catch {
+    return { error: { code: 'PGRST303', details: null, message: CLAIMS_NOT_AN_OBJECT } };
+  }
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    return { error: { code: 'PGRST303', details: null, message: CLAIMS_NOT_AN_OBJECT } };
+  }
+  const headerObject = header as { alg?: unknown };
+
+  // Unsecured tokens (`alg: none`, or no `alg` at all) are never accepted
+  // (jose `Jwt.decode`: `BadAlgorithm "JWT is unsecured but expected 'alg' was not 'none'"`).
+  if (headerObject.alg === 'none' || typeof headerObject.alg !== 'string') {
+    return { error: decodeRejection(UNSUPPORTED_ALGORITHM, ALG_HEADER_MISMATCH) };
+  }
+
+  // The algorithm must be on the configured allow-list: never derive it from
+  // the token header alone (algorithm confusion / `alg: none`).
+  const algorithm = headerObject.alg as JwtAlgorithm;
+  if (!acceptedAlgorithms(options).includes(algorithm)) {
+    return { error: decodeRejection(UNSUPPORTED_ALGORITHM, ALG_ALGORITHM_NOT_ENABLED) };
+  }
+
+  // An accepted algorithm with no key of that type (`checkKeys []`) is a KeyError.
+  if (signature) {
+    if (!signature.verify(token)) return { error: decodeRejection(NO_SUITABLE_KEY, KEY_ERROR_DETAILS) };
+  } else {
+    const secret = options.secret ?? keys.secret;
+    const publicKey = options.publicKey ? publicKeyFor(options.publicKey) : keys.publicKey;
+    if (!usableFor(algorithm, secret, publicKey)) {
+      return { error: decodeRejection(NO_SUITABLE_KEY, NO_SUITABLE_KEY_DETAILS) };
+    }
+    if (!verifySignature(algorithm, segments[0]!, segments[1]!, base64UrlToBuffer(segments[2]!), secret, publicKey)) {
+      // Every per-key failure is swallowed and reported as one `KeyError`.
+      return { error: decodeRejection(NO_SUITABLE_KEY, KEY_ERROR_DETAILS) };
+    }
+  }
+
+  let payload: unknown;
+  try {
+    payload = JSON.parse(base64UrlToBuffer(segments[1]!).toString('utf8'));
+  } catch {
+    return { error: claimsRejection(CLAIMS_NOT_AN_OBJECT) };
+  }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { error: claimsRejection(CLAIMS_NOT_AN_OBJECT) };
+  }
+
+  const failure = validateClaims(payload as Claims, options.audience, options.clockTolerance);
+  if (failure) return { error: claimsRejection(failure) };
+  return { claims: payload as Claims };
+}
+
+/** Loaded keys for signature checks. */
+interface KeySet {
+  secret?: string | undefined;
+  publicKey?: KeyObject | undefined;
+}
+
+/**
+ * A PEM that is not a public key makes every verification a Jose `KeyError`
+ * ("No suitable key or wrong key type", `Auth/Jwt.hs:109`), not a crash.
+ */
+const invalidPublicKey = Symbol('invalid public key');
+
+const publicKeyCache = new Map<string, KeyObject | typeof invalidPublicKey>();
+
+function publicKeyFor(pem: string): KeyObject | undefined {
+  let key = publicKeyCache.get(pem);
+  if (key === undefined) {
+    try {
+      key = createPublicKey(pem);
+    } catch {
+      key = invalidPublicKey;
+    }
+    publicKeyCache.set(pem, key);
+  }
+  return key === invalidPublicKey ? undefined : key;
+}
+
+function acceptedAlgorithms(options: JwtVerifierOptions): JwtAlgorithm[] {
+  if (options.algorithms) return options.algorithms;
+  return options.publicKey ? ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'] : ['HS256', 'HS384', 'HS512'];
+}
+
 /**
  * Verifies JWT signatures and claim validity the way PostgREST does: HMAC
  * secrets support `HS*`, a PEM public key supports `RS*`/`ES*`, `aud` must
@@ -34,97 +205,122 @@ export function createJwtVerifier(options: JwtVerifierOptions): JwtVerifier {
   if (!options.secret && !options.publicKey) {
     throw new Error('createJwtVerifier requires a secret or a publicKey');
   }
-  const algorithms =
-    options.algorithms ?? (options.publicKey ? ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'] : ['HS256', 'HS384', 'HS512']);
-  const publicKey = options.publicKey ? createPublicKey(options.publicKey) : undefined;
-  const secret = options.secret;
+    const keys = { secret: options.secret, publicKey: options.publicKey ? publicKeyFor(options.publicKey) : undefined };
 
-  return {
-    verify(token: string): Claims | null {
-      const parts = token.split('.');
-      if (parts.length !== 3) return null;
-      const [headerPart, payloadPart, signaturePart] = parts as [string, string, string];
-
-      let header: { alg?: string };
-      try {
-        header = JSON.parse(base64UrlToBuffer(headerPart).toString('utf8')) as { alg?: string };
-      } catch {
-        return null;
-      }
-      const algorithm = header.alg as JwtAlgorithm | undefined;
-      if (!algorithm || !algorithms.includes(algorithm)) return null;
-
-      const signingInput = Buffer.from(`${headerPart}.${payloadPart}`);
-      if (!verifySignature(algorithm, signingInput, base64UrlToBuffer(signaturePart), secret, publicKey)) return null;
-
-      let claims: Claims;
-      try {
-        claims = JSON.parse(base64UrlToBuffer(payloadPart).toString('utf8')) as Claims;
-      } catch {
-        return null;
-      }
-      if (!claims || typeof claims !== 'object' || Array.isArray(claims)) return null;
-
-      if (validateClaims(claims, options.audience, options.clockTolerance ?? 0) !== null) return null;
-      return claims;
-    },
-  };
+    return {
+      verify(token: string): Claims | null {
+        const result = decodeJwt(token, options, undefined, keys);
+        return 'claims' in result ? result.claims : null;
+      },
+    };
 }
 
+/**
+ * Verifies a JWS signature. `false` is a failed cryptographic check; `'key'`
+ * is a key that cannot verify the algorithm (wrong type or curve).
+ */
 function verifySignature(
   algorithm: JwtAlgorithm,
-  input: Buffer,
+  headerPart: string,
+  payloadPart: string,
   signature: Buffer,
   secret: string | undefined,
   publicKey: KeyObject | undefined,
-): boolean {
+): boolean | 'key' {
   const hmacHash = HMAC_ALGORITHMS[algorithm];
   if (hmacHash) {
     if (secret === undefined) return false;
-    const expected = createHmac(hmacHash, secret).update(input).digest();
+    const expected = createHmac(hmacHash, secret).update(`${headerPart}.${payloadPart}`).digest();
     return expected.length === signature.length && timingSafeEqual(expected, signature);
   }
 
-  if (!publicKey) return false;
-  const nodeAlgorithm = algorithm.startsWith('ES') ? 'sha256' : `sha${algorithm.slice(2)}`;
+  if (!publicKey) return 'key';
+  const input = Buffer.from(`${headerPart}.${payloadPart}`);
+  const nodeAlgorithm = algorithm.startsWith('ES') ? ES_HASHES[algorithm as 'ES256' | 'ES384' | 'ES512'] : `sha${algorithm.slice(2)}`;
   try {
     const key = algorithm.startsWith('ES') ? { key: publicKey, dsaEncoding: 'ieee-p1363' as const } : publicKey;
     return cryptoVerify(nodeAlgorithm, input, key, signature);
   } catch {
-    return false;
+    return 'key';
+  }
+}
+
+/** Whether the configured keys can verify this algorithm (jose filters the key set). */
+function usableFor(algorithm: JwtAlgorithm, secret: string | undefined, publicKey: KeyObject | undefined): boolean {
+  if (HMAC_ALGORITHMS[algorithm]) return secret !== undefined;
+  if (!publicKey) return false;
+  if (publicKey.asymmetricKeyType !== (algorithm.startsWith('ES') ? 'ec' : 'rsa')) return false;
+  const curve = curveFor(algorithm);
+  return curve === undefined || publicKey.asymmetricKeyDetails?.namedCurve === curve;
+}
+
+function curveFor(algorithm: JwtAlgorithm): string | undefined {
+  switch (algorithm) {
+    case 'ES256':
+      return 'prime256v1';
+    case 'ES384':
+      return 'secp384r1';
+    case 'ES512':
+      return 'secp521r1';
+    default:
+      return undefined;
   }
 }
 
 /**
  * PostgREST-compatible claim validation (`jwt-aud` / `exp` / `nbf` / `iat`).
  * Returns a message describing the failure, or `null` when valid.
+ *
+ * Mirrors `checkForErrors` (`Auth/Jwt.hs:54-85`): claims are checked with a
+ * 30 s skew by default; `aud` is only enforced when configured; the first
+ * error in PostgREST's fold order wins (exp &rarr; nbf &rarr; iat &rarr; aud).
  */
-export function validateClaims(claims: Claims, audience: string | string[] | undefined, clockTolerance = 0): string | null {
+export function validateClaims(claims: Claims, audience: string | string[] | undefined, clockTolerance = CLOCK_SKEW_SECONDS): string | null {
   const now = Math.floor(Date.now() / 1000);
-
-  if (audience !== undefined) {
-    const expected = Array.isArray(audience) ? audience : [audience];
-    const aud = claims.aud;
-    const ok = Array.isArray(aud) ? aud.some((value) => expected.includes(String(value))) : expected.includes(String(aud));
-    if (!ok) return 'JWT audience is not authorized';
-  }
+  const skew = clockTolerance;
 
   const exp = numericDate(claims.exp);
-  if (exp !== null && now > exp + clockTolerance) return 'JWT expired';
+  if (exp.kind === 'invalid') return EXP_NOT_NUMBER;
+  if (exp.kind === 'value' && now - skew > exp.seconds) return JWT_EXPIRED;
 
   const nbf = numericDate(claims.nbf);
-  if (nbf !== null && now < nbf - clockTolerance) return 'JWT not yet valid';
+  if (nbf.kind === 'invalid') return NBF_NOT_NUMBER;
+  if (nbf.kind === 'value' && now + skew < nbf.seconds) return JWT_NOT_YET_VALID;
 
   const iat = numericDate(claims.iat);
-  if (iat !== null && now < iat - clockTolerance) return 'JWT issued at a future time';
+  if (iat.kind === 'invalid') return IAT_NOT_NUMBER;
+  if (iat.kind === 'value' && now + skew < iat.seconds) return JWT_ISSUED_AT_FUTURE;
+
+  if (audience !== undefined) {
+    const wanted = Array.isArray(audience) ? audience : [audience];
+    const aud = parseAudience(claims.aud);
+    if (aud === 'invalid') return AUD_NOT_STRING_OR_ARRAY;
+    // An empty `aud` array passes, as PostgREST does (`Auth/Jwt.hs:75`).
+    if (aud !== 'absent' && aud.values.length > 0 && !aud.values.some((value) => wanted.includes(value))) {
+      return JWT_NOT_IN_AUDIENCE;
+    }
+  }
 
   return null;
 }
 
-function numericDate(value: unknown): number | null {
-  if (typeof value === 'number') return Math.floor(value);
-  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Math.floor(Number(value));
-  return null;
+type NumericDate = { kind: 'absent' } | { kind: 'value'; seconds: number } | { kind: 'invalid' };
+
+/** `exp`/`nbf`/`iat` must be a JSON number (`Auth/Jwt.hs:70` `Sci.toBoundedInteger`). */
+function numericDate(value: unknown): NumericDate {
+  if (value === undefined) return { kind: 'absent' };
+  if (typeof value !== 'number' || !Number.isFinite(value)) return { kind: 'invalid' };
+  return { kind: 'value', seconds: Math.floor(value) };
+}
+
+type Audience = 'absent' | 'invalid' | { values: string[] };
+
+/** `aud` must be a string or an array of strings (`Auth/Jwt.hs:43-46,72-75`). */
+function parseAudience(value: unknown): Audience {
+  if (value === undefined) return 'absent';
+  if (typeof value === 'string') return { values: [value] };
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) return { values: value as string[] };
+  return 'invalid';
 }
 
 /** Decodes a token without verifying it (for use behind an authenticating proxy). */
@@ -247,10 +443,53 @@ function findRecursive(value: unknown, key: string): unknown {
  * rendered as JSON text, as PostgREST does.
  */
 export function resolveRole(claims: Claims, roleClaimKey: string, anonymousRole: string | undefined): string | null {
-  const found = evaluateClaimsPath(claims, roleClaimKey);
+  return roleFromClaims(claims, roleClaimKey) ?? anonymousRole ?? null;
+}
+
+/**
+ * The role claim as PostgREST reads it (`Auth/Jwt.hs:118-130`):
+ * `evaluateJSPath` takes the first match, and a selection that finds nothing —
+ * including an empty array — falls back to `db-anon-role`. A present value is
+ * used as is: a string as the role, anything else as its JSON text (so a
+ * `null` claim selects the literal role `null` and fails in the database,
+ * exactly like PostgREST).
+ */
+export function roleFromClaims(claims: Claims, roleClaimKey: string): string | undefined {
+  let found: unknown;
+  try {
+    found = evaluateClaimsPath(claims, roleClaimKey);
+  } catch {
+    return undefined;
+  }
+  return roleValue(found);
+}
+
+/** A JSONPath result is a node list: the role is its first node. */
+function roleValue(found: unknown): string | undefined {
+  if (Array.isArray(found)) return found.length === 0 ? undefined : roleValue(found[0]);
   if (typeof found === 'string') return found;
-  if (found !== undefined && found !== null) return JSON.stringify(found);
-  return anonymousRole ?? null;
+  if (found !== undefined) return JSON.stringify(found);
+  return undefined;
+}
+
+/**
+ * Claims without a usable role: `anonymousRole` when PostgREST has a
+ * `db-anon-role`, otherwise 401 PGRST302 (`Auth/Jwt.hs:115-121`: a role only
+ * comes from the configured claim path or `db-anon-role` — never from the
+ * connecting role). `jwt.required === false` is the legacy escape hatch that
+ * keeps the connecting role.
+ */
+export function anonymousClaims(anonymousRole: string | undefined, required?: boolean): Claims {
+  if (!anonymousRole && required === false) return {};
+  if (!anonymousRole) throw jwtTokenRequired();
+  return claimsWithRole({}, anonymousRole);
+}
+
+/** The role a request runs as: the token's role claim, or `db-anon-role` (`Auth/Jwt.hs:118-121`). */
+export function requestRole(claims: Claims, roleClaimKey: string, anonymousRole: string | undefined): string {
+  const role = roleFromClaims(claims, roleClaimKey) ?? anonymousRole;
+  if (!role) throw jwtTokenRequired();
+  return role;
 }
 
 /** Claims as PostgREST stores them in `request.jwt.claims`: `role` included. */
@@ -258,12 +497,65 @@ export function claimsWithRole(claims: Claims, role: string): Claims {
   return { ...claims, role };
 }
 
-/** 401 PGRST303 — the token is invalid or its claims do not validate. */
-export function jwtError(message: string): AnygrestError {
-  return new AnygrestError(401, 'PGRST303', message, null, null);
+/**
+ * An authentication error with its PostgREST status, code, body and
+ * `WWW-Authenticate` header (`Error.hs:636-697`).
+ */
+export class JwtAuthError extends AnygrestError {
+  override readonly headers: Record<string, string>;
+
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details: string | null,
+    headers: Record<string, string>,
+  ) {
+    super(status, code, message, details, null);
+    this.name = 'JwtAuthError';
+    this.headers = headers;
+  }
 }
 
-/** 401 PGRST301 — a token is required but was not sent. */
-export function jwtRequired(): AnygrestError {
-  return new AnygrestError(401, 'PGRST301', 'JWT required', null, null);
+/** `Bearer error="invalid_token", error_description="<message>"` (`Error.hs:642,644,692-694`). */
+export function invalidTokenHeader(message: string): Record<string, string> {
+  return { 'www-authenticate': `Bearer error="invalid_token", error_description="${message}"` };
+}
+
+/** `WWW-Authenticate: Bearer` (`Error.hs:643,696-697`). */
+const REQUIRED_TOKEN_HEADER: Record<string, string> = { 'www-authenticate': 'Bearer' };
+
+/** 500 PGRST300 — jwt configured without a key (`Error.hs:638,648,653`; no header). */
+export function jwtSecretMissing(): JwtAuthError {
+  return new JwtAuthError(500, 'PGRST300', 'Server lacks JWT secret', null, {});
+}
+
+/** 401 PGRST302 "Anonymous access is disabled" — no token and no `db-anon-role` (`Auth/Jwt.hs:119-121`). */
+export function jwtTokenRequired(): JwtAuthError {
+  return new JwtAuthError(401, 'PGRST302', 'Anonymous access is disabled', null, REQUIRED_TOKEN_HEADER);
+}
+
+/** 401 PGRST301/PGRST303 — the token could not be decoded or its claims are invalid. */
+export function jwtRejected(rejection: JwtRejection): JwtAuthError {
+  return new JwtAuthError(401, rejection.code, rejection.message, rejection.details, invalidTokenHeader(rejection.message));
+}
+
+/** 403 — an authenticated role lacks the privilege; PostgREST sends no `WWW-Authenticate` (`Error.hs:460-463`). */
+export function forbidden(error: AnygrestError): AnygrestError {
+  return new AnygrestError(403, error.code, error.message, error.details, error.hint);
+}
+
+/** 401 — insufficient privilege for an anonymous request (`Error.hs:583`). */
+export function unauthorized(error: AnygrestError): JwtAuthError {
+  return new JwtAuthError(401, error.code, error.message, error.details, REQUIRED_TOKEN_HEADER);
+}
+
+/** 401 PGRST303 — the token's claims do not validate. */
+export function jwtError(message: string): JwtAuthError {
+  return new JwtAuthError(401, 'PGRST303', message, null, invalidTokenHeader(message));
+}
+
+/** 401 PGRST301 — a token is required but was not sent (legacy name of `jwtTokenRequired`). */
+export function jwtRequired(): JwtAuthError {
+  return jwtTokenRequired();
 }
