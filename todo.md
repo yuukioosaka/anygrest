@@ -16,19 +16,27 @@ live 統合テストは green。PostgREST 上流の `Feature.Query.QuerySpec` �
 
 ## P0 — 実装前に「壊れている/誤った結果」になるもの
 
-- [ ] **❌ `like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` が必ず 400**
-  `?name=like(anyof).{Win*,IOS}` は `PGRST100`
-  ("failed to parse filter … expected (...) or {...}") になり、
-  `?name=like.anyof.{...}` は**何にも一致しない空配列**を返す（黙って壊れる）。
-  `src/query/parser.ts` の `LIKE_QUANTIFIED` に演算子名だけ登録され、
-  リストの解析が実装されていない。テストも無い。
-  修正方針: `like(anyof).{a,b}` を `(col LIKE a OR col LIKE b)` に落とす。
+- [x] **✅ `like(anyof)` / `like(allof)` が必ず 400 → 対応済み（2026-11-30）**
+  原因は `splitOperator()` (`src/query/parser.ts:1106`) が最初の `.` で分割していたこと。
+  `like.anyof.{…}` は `base = like`、オペランドが文字列 `anyof.{…}` として
+  リテラルになり **黙って何にも一致しなかった**。`like.anyof|allof` /
+  `ilike.anyof|allof`（`not.` 付きも）をリスト演算子として解釈するよう修正。
+  併せて空リストは `LIKE ANY('{}')` / `LIKE ALL('{}')` に合わせ、
+  `anyof` は `1 = 0`、`allof` は `1 = 1` を発行する
+  （以前は述語ごと落として全件一致していた）。
+  **なお `(anyof)` / `(allof)` は上流 PostgREST に存在しない**。上流は
+  `(any)` / `(all)`（`docs/references/api/tables_views.rst:156,162`）のみ。
+  anygrest は両方を受け付ける（`(any)` / `(all)` が互換な綴り）。
+  テスト: `test/dialect.test.ts`、`test/api.test.ts`。
 
-- [ ] **❌ `Accept: application/vnd.pgrst.object+json` が複数行を拒否しない**
-  0 行は `406 PGRST116`、1 行は object を返すが、**複数行は 200 で先頭行を返す**。
-  PostgREST は `406 PGRST116 "Cannot coerce the result to a single JSON object"`
-  （`details: "The result contains N rows"`）。書き込みと `/rpc` は正しく拒否する。
-  参照: `test/spec/Feature/Query/NullsStripSpec.hs:71-78`。
+- [x] **✅ `Accept: application/vnd.pgrst.object+json` が複数行を拒否しない → 対応済み（2026-11-30）**
+  `readResponse()` (`src/app.ts:887`) が `result.rows[0]` の真偽値しか見ておらず、
+  2 行以上でも 200 で先頭行を返していた。0 行 → 406、2 行以上 → 406
+  （`details: "The result contains N rows"`）、1 行 → 200 に修正。
+  併せて 0 行時のメッセージを上流の `"Cannot coerce the result to a single JSON
+  object"`（`Error.hs:190,211`）に統一（旧メッセージは上流に存在しない独自文言）。
+  書き込み / `/rpc` の経路は変更なし。`?limit=1` で 1 行なら 200。
+  テスト: `test/api.test.ts`、`test/supabase-js.test.ts`。
 
 - [x] **⚠️ 埋め込みの `!inner` が無視される** — 対応済み（2026-11-28）
   親行を子の有無で絞り込む (`matchesInner()` in `src/sql/read.ts`)、
