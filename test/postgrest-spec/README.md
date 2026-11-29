@@ -62,6 +62,10 @@ assert**, so that both implementations are compared on equal terms. The re-seed
 truncates the relations together, which leaves the statistics empty exactly as
 `data.sql`'s own `TRUNCATE` does.
 
+This file is load-bearing for many examples, so when a large number of
+*unrelated* ordering examples fail at once, check that `_heap_order.sql` ran
+before suspecting a server regression.
+
 ## Endpoint
 
 `examples/postgrest-spec/server.ts` configures anygrest the way

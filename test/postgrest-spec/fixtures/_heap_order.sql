@@ -31,6 +31,12 @@
 -- `self_recursive_view` follows `projects`, which it reads.
 --
 --   psql -f /fixtures/data.sql -f /fixtures/_heap_order.sql
+--
+-- Scope: the sixteen tables snapshotted below, and nothing else. It is meant to
+-- follow a full `_load.sql` (which is what `load-fixtures.ps1` does), not to
+-- normalise a partially loaded database: a table outside that list — such as
+-- `datarep_todos` — keeps whatever heap it already had, and on a dirty database
+-- that is whatever another run left in it.
 
 \set ON_ERROR_STOP on
 
