@@ -5,6 +5,7 @@ import { createAnygrest, type Anygrest } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
+import { translateDbError } from '../src/errors.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -183,9 +184,27 @@ describe('GET /:table', () => {
   it('400s for a filter on an unknown column', async () => {
     const { status, body } = await request('/users?select=id&nope=eq.1');
     assert.equal(status, 400);
-    // The engine's own error, like PostgREST: SQLite reports a missing column
-    // as an unparseable statement, the other engines as `42703`.
-    assert.ok(['42703', 'PGRST102'].includes((body as { code: string }).code));
+    // PostgREST resolves the filter against the schema cache; anygrest answers
+    // the column form PostgREST uses for a body column (`PGRST204`) on every
+    // engine instead of the engine's own error (PostgreSQL `42703`, SQLite an
+    // unparseable statement that leaked the SQL text).
+    assert.equal((body as { code: string }).code, 'PGRST204');
+    assert.equal(
+      (body as { message: string }).message,
+      "Could not find the 'nope' column of 'users' in the schema cache",
+    );
+  });
+
+  it('maps a PostgreSQL invalid-datetime error to 22P02 without SQL text', async () => {
+    // PostgreSQL answers `?created_at=eq.notadate` with `22007`, whose driver
+    // message starts with the statement; the client gets the value error only.
+    const error = Object.assign(new Error('select "id" from "users" where created_at = $1 - bad'), {
+      code: '22007',
+    });
+    const translated = translateDbError(error, 'postgres');
+    assert.equal(translated.status, 400);
+    assert.equal(translated.code, '22P02');
+    assert.doesNotMatch(translated.message, /select/i);
   });
 
   it('negates a single operator with not.', async () => {

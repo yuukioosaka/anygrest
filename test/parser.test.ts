@@ -91,10 +91,39 @@ describe('parseQuery', () => {
     assert.equal(node.children.length, 2);
   });
 
-  it('ignores unknown params', () => {
-    const query = parseQuery(new URLSearchParams({ apikey: 'secret', published: 'eq.1' }));
-    const filters = query.filters as { column: string };
-    assert.equal(filters.column, 'published');
+  it('parses repeated or= trees as separate AND-ed groups', () => {
+    const query = parseQuery(new URLSearchParams('or=(id.eq.1)&or=(name.eq.Ada)'));
+    const filters = query.filters as LogicNode;
+    assert.equal(filters.operator, 'and');
+    assert.equal(filters.children.length, 2);
+    assert.ok(filters.children.every((child) => child.kind === 'logic' && child.operator === 'or'));
+  });
+
+  it('rejects a key whose value has no operator, like PostgREST pRequestFilter', () => {
+    // `pRequestFilter False ("id", "val")` is `Left (QPError "failed to parse filter …")`.
+    assert.throws(
+      () => parseQuery(new URLSearchParams({ bio: 'Analytical' })),
+      /failed to parse filter \(bio=Analytical\)/,
+    );
+    assert.throws(() => parseQuery(new URLSearchParams({ id: '' })), /failed to parse filter \(id=\)/);
+  });
+
+  it('rejects a repeated filter key instead of AND-ing the two filters', () => {
+    assert.throws(
+      () => parseQuery(new URLSearchParams('id=eq.1&id=eq.2')),
+      /failed to parse filter \(id=eq.2\)/,
+    );
+  });
+
+  it('leaves control, logic, apikey and embed keys alone', () => {
+    const query = parseQuery(
+      new URLSearchParams('select=id&order=id&limit=1&offset=1&apikey=k&comments.body=eq.x&id=eq.1'),
+    );
+    // `parseQuery` has no relation matcher: any dotted key is a filter (the
+    // request parser, which knows the relations, keeps embed controls apart).
+    const filters = query.filters as { kind: string; children: Array<{ column: string }> };
+    assert.equal(filters.kind, 'logic');
+    assert.deepEqual(filters.children.map((child) => child.column), ['comments.body', 'id']);
   });
 
   it('rejects unknown operators', () => {

@@ -53,10 +53,8 @@ describe('dialect compilation', () => {
   });
 
   it('compiles or() as a single grouped expression', () => {
-    assert.match(
-      build('postgres', 'or=(title.eq.a,title.eq.b)'),
-      /where \(\("title" = \$1\) or \("title" = \$2\)\)/i,
-    );
+    const sql = build('postgres', 'or=(title.eq.a,title.eq.b)');
+    assert.match(sql, /where \(\(+"title" = \$1\)+ or \(+"title" = \$2\)+\)/i);
   });
 
   it('compiles in() lists as an OR list (SQL Server cannot group IN)', () => {
@@ -67,17 +65,25 @@ describe('dialect compilation', () => {
 
   it('compiles not.and into SQL NOT without a De Morgan rewrite', () => {
     const sql = build('sqlite', 'not.and=(published.eq.1,id.eq.2)');
-    assert.match(sql, /where \(not \(\(\(`published` = \?\) and \(`id` = \?\)\)\)\)/i);
+    assert.match(sql, /where \(not \(\(+`published` = \?\)+ and \(+`id` = \?\)+\)\)/i);
+    assert.doesNotMatch(sql, / or /i);
   });
 
   it('compiles not.or into SQL NOT', () => {
     const sql = build('sqlite', 'not.or=(published.eq.1,id.eq.2)');
-    assert.match(sql, /where \(not \(\(\(`published` = \?\) or \(`id` = \?\)\)\)\)/i);
+    assert.match(sql, /where \(not \(\(+`published` = \?\)+ or \(+`id` = \?\)+\)\)/i);
+    assert.doesNotMatch(sql, / and /i);
   });
 
   it('compiles nested and/or trees', () => {
     const sql = build('postgres', 'and=(published.eq.1,or=(title.eq.a,title.eq.b))');
-    assert.match(sql, /"published" = \$1\) and /i);
-    assert.match(sql, /"title" = \$2\) or \("title" = \$3/i);
+    assert.match(sql, /"published" = \$1\)+ and /i);
+    assert.match(sql, /"title" = \$2\)+ or \(+"title" = \$3/i);
+  });
+
+  it('ANDs repeated or= trees as separate groups (H4)', () => {
+    const sql = build('sqlite', 'or=(title.eq.a)&or=(title.eq.b)');
+    // Two groups, so the trees are AND-ed instead of the second replacing the first.
+    assert.match(sql, /where \(\(+`title` = \?\)+\) and \(\(+`title` = \?\)+\)/i);
   });
 });

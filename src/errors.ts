@@ -159,10 +159,16 @@ export function translateDbError(error: unknown, dialect: Dialect): AnygrestErro
     return new AnygrestError(400, '21000', 'cardinality violation', details, null);
   }
 
+  // `22P02` (invalid text representation) and `22007` (invalid datetime format,
+  // what PostgreSQL raises for a filter literal such as `?created_at=eq.x`) are
+  // both invalid values for the column. PostgREST forwards the SQLSTATE of the
+  // server error (`Error.hs:498`): answer `22P02` like the numeric case and keep
+  // the driver text out of the body.
   const isInvalidText =
     (code === 'SQLITE_CONSTRAINT' && /datatype mismatch/i.test(message)) ||
     code === '22P02' ||
-    /22P02/.test(message);
+    code === '22007' ||
+    /22P02|22007/.test(message);
 
   if (isInvalidText) {
     return new AnygrestError(400, '22P02', 'invalid input syntax', details, null);
