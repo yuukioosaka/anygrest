@@ -4,6 +4,7 @@ import type { RelationMeta, RelationReference, SchemaCache, TableMeta } from '..
 import { AnygrestError } from '../errors.js';
 import type {
   ColumnNode,
+  ConditionNode,
   EmbeddedControl,
   FilterNode,
   OrderNode,
@@ -845,6 +846,18 @@ async function embedRelation(
   foldKeys(children);
   const hidden = new Set(childHidden);
   for (const child of children) delete child[WINDOW_RANK];
+  // An embed that filters in memory must compare the domain's text form, as a
+  // SQL filter on the same column does (`Plan.hs` `withTextParse`): formatters
+  // and parsers are not inverses upstream, so `label_color=neq.000100` matches
+  // a NULL label_color (three-valued logic) while its formatted `""` does not.
+  for (const registered of [childFilters, junctionFilter]) {
+    if (!registered) continue;
+    for (const condition of filterConditions(resolve(registered))) {
+      const stored = childTable.columns.find((column) => column.name === condition.column);
+      const parser = stored ? schema.textParser(stored) : null;
+      if (parser) condition.textParsed = true;
+    }
+  }
   if (childFilters && joinFilters === null) {
     const columns = new Set(childTable.columns.map((column) => column.name));
     const filters = filterForEntity(resolve(childFilters), columns) ?? childFilters;
@@ -872,9 +885,23 @@ async function embedRelation(
 
   const nestedAliases = new Set(nested.map((node) => node.alias));
   const grouped = groupBy(children, childKey);
+  // A `(*)` embed is an expanded select of the child table (`Plan.hs`
+  // `expandStars`), so the child's own values become their JSON form under the
+  // same serializer a top-level read uses: `id` is an int8 and stays the JSON
+  // number `3` instead of the driver's `"3"`. It runs before the in-memory
+  // filters above, which compare the domain's text form.
+  // An explicit select decides each output name's type (`id::text` is text); a
+  // `*` there is expanded to the child's columns, which `shapeRow` keeps under
+  // their own names, so `projectedTypes` describes the row it walks.
+  const shapeSerialize = rowSerializer(
+    database.dialect,
+    childTable,
+    projectedTypes(childTable, relation.children),
+  );
   const shaped = new Map<Record<string, unknown>, Record<string, unknown>>();
   for (const child of children) {
     const copy = shapeSelectOrder(shapeRow(child, relation, childKey, hidden), relation.children);
+    shapeSerialize(copy);
     for (const alias of nestedAliases) if (alias in child) copy[alias] = child[alias];
     shaped.set(child, copy);
   }
@@ -1033,6 +1060,14 @@ function shapeRow(
   }
   for (const child of nested) if (!(child.alias in copy)) copy[child.alias] = [];
   return copy;
+}
+
+/** Every condition of a filter tree, negation and logic included. */
+function filterConditions(filters: FilterNode | null): ConditionNode[] {
+  if (!filters) return [];
+  if (filters.kind === 'condition') return [filters];
+  if (filters.kind === 'not') return filterConditions(filters.child);
+  return filters.children.flatMap((child) => filterConditions(child));
 }
 
 function requiredFilterKeys(

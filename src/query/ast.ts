@@ -193,6 +193,12 @@ export interface ConditionNode {
   trilean?: 'unknown';
   /** Raw value as written in the query (kept for diagnostics). */
   raw: string;
+  /**
+   * Set by a read whose filter runs in memory: the domain's `text -> domain`
+   * representation applies to the value, exactly like the SQL route
+   * (`Plan.hs` `withTextParse`). A NULL is never parsed, so `eq` stays false.
+   */
+  textParsed?: boolean;
 }
 
 export interface LogicNode {

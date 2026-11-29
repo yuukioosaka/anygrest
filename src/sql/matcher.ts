@@ -9,27 +9,52 @@ import type { ConditionNode, FilterNode } from '../query/ast.js';
  * engine and are treated as matching.
  */
 export function matchesFilter(row: Record<string, unknown>, filters: FilterNode): boolean {
+  return evalTruth(row, filters) === true;
+}
+
+/** SQL's three truth values, as far as a predicate can produce them. */
+type Truth = boolean | null;
+
+/**
+ * Evaluates a predicate with SQL's NULL semantics.
+ *
+ * A condition on a text-parsed domain value is `fmt(col) <op> parser(value)`,
+ * and a NULL column makes it NULL (`SqlFragment.hs:424-426` `pgFmtFilter`,
+ * `Plan.hs` `withTextParse`), which is neither true nor false. `WHERE` keeps
+ * only true rows, so `false` and `null` both exclude one, but inside `NOT` the
+ * difference matters: `NOT NULL` is still NULL, so a negated condition also
+ * excludes a NULL column.
+ */
+function evalTruth(row: Record<string, unknown>, filters: FilterNode): Truth {
   switch (filters.kind) {
     case 'condition':
-      return matchesCondition(row, filters);
-    case 'not':
-      return !matchesFilter(row, filters.child);
+      return conditionTruth(row, filters);
+    case 'not': {
+      const inner = evalTruth(row, filters.child);
+      return inner === null ? null : !inner;
+    }
     case 'logic': {
-      const results = filters.children.map((child) => matchesFilter(row, child));
-      const all = filters.operator === 'and' ? results.every(Boolean) : results.some(Boolean);
-      return filters.negated ? !all : all;
+      const results = filters.children.map((child) => evalTruth(row, child));
+      // Kleene logic: `AND` with a false is false, with a NULL is NULL;
+      // `OR` with a true is true, with a NULL is NULL.
+      const all: Truth = results.includes(filters.operator === 'and' ? false : true)
+        ? filters.operator === 'and' ? false : true
+        : results.includes(null)
+          ? null
+          : filters.operator === 'and' ? true : false;
+      return filters.negated ? (all === null ? null : !all) : all;
     }
     default:
       return true;
   }
 }
 
-function matchesCondition(row: Record<string, unknown>, condition: ConditionNode): boolean {
+function conditionTruth(row: Record<string, unknown>, condition: ConditionNode): Truth {
   const value = row[condition.column];
+  if (condition.textParsed && isNull(value)) return null;
   const operator = condition.operator;
-  return operator.startsWith('not.')
-    ? !matchesOperator(value, condition.value, operator.slice(4))
-    : matchesOperator(value, condition.value, operator);
+  if (operator.startsWith('not.')) return !matchesOperator(value, condition.value, operator.slice(4));
+  return matchesOperator(value, condition.value, operator);
 }
 
 function matchesOperator(value: unknown, expected: ConditionNode['value'], operator: string): boolean {
