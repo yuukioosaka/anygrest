@@ -679,15 +679,12 @@ function regexpOperator(dialect: Dialect, insensitive: boolean): string {
  * as an invalid configuration rather than as an unknown operator.
  */
 function textSearchVariant(operator: string): boolean {
-  const openParen = operator.indexOf('(');
-  const base = openParen === -1 ? operator : operator.slice(0, openParen);
-  if (base !== 'fts' && base !== 'plfts' && base !== 'phfts' && base !== 'wfts') {
-    return false;
+  if (operator.includes('\n') || operator.includes('\r')) return false;
+  for (const name of ['fts', 'plfts', 'phfts', 'wfts']) {
+    if (operator === name) return true;
+    if (operator.startsWith(`${name}(`) && operator.endsWith(')')) return true;
   }
-  if (operator.includes('\n') || operator.includes('\r')) {
-    return false;
-  }
-  return openParen === -1 || operator.endsWith(')');
+  return false;
 }
 
 /**
@@ -702,9 +699,9 @@ function textSearchConfig(operator: string): string | undefined {
   // Whatever sits between the operator and the final `)` is the dictionary:
   // a value carrying its own parentheses must be checked (and refused), not
   // read as "no dictionary".
-  const openParen = operator.indexOf('(');
-  if (openParen === -1 || !operator.endsWith(')')) return undefined;
-  const config = operator.slice(openParen + 1, -1);
+  const open = operator.indexOf('(');
+  if (open < 0 || !operator.endsWith(')')) return undefined;
+  const config = operator.slice(open + 1, -1);
   // Explicit ranges rather than `\w` / `^…$`: neither a `NUL` nor a trailing
   // newline may slip through (`^[\w$]+$` accepts both).
   if (!/^[A-Za-z0-9_$]+$/.test(config)) {
@@ -819,9 +816,9 @@ function textSearchQuery(dialect: Dialect, operator: string): string {
   }
   const config = textSearchConfig(operator);
   const term = config ? `'${config.replace(/'/g, "''")}', ?::text` : '?::text';
-  const openParen = operator.indexOf('(');
-  const variant = openParen === -1 ? operator : operator.slice(0, openParen);
-  switch (variant) {
+  const open = operator.indexOf('(');
+  const name = open >= 0 ? operator.slice(0, open) : operator;
+  switch (name) {
     case 'fts':
       return `to_tsquery(${term})`;
     case 'plfts':

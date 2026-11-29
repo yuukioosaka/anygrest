@@ -506,7 +506,27 @@ export function matchUnknownColumn(
   const fallback = referenceTable ?? statementTable(text);
   // SQLite reports a function call the parser could not resolve as a missing
   // column (`no such column: count(`); it is not a schema-cache miss.
-  if (/(?:no such column|unknown column|invalid column name)[: ]+['"]?[^'"\s]*\(/i.test(text)) return null;
+  const lower = text.toLowerCase();
+  let missingFunction = false;
+  for (const marker of ['no such column', 'unknown column', 'invalid column name']) {
+    let start = lower.indexOf(marker);
+    while (start >= 0) {
+      let position = start + marker.length;
+      while (text[position] === ':' || text[position] === ' ') position++;
+      if (text[position] === '"' || text[position] === "'" || text[position] === '`') position++;
+      while (position < text.length && text[position] !== '"' &&
+        text[position] !== "'" && text[position] !== '`' &&
+        text[position] !== ' ' && text[position] !== '\t' &&
+        text[position] !== '(') position++;
+      if (text[position] === '(') {
+        missingFunction = true;
+        break;
+      }
+      start = lower.indexOf(marker, start + marker.length);
+    }
+    if (missingFunction) break;
+  }
+  if (missingFunction) return null;
   const unquote = (name: string): string => name.replace(/^([`"])(.*)\1$/, '$2');
   const fromQualified = (qualified: string): { table: string | null; column: string } => {
     const dot = qualified.lastIndexOf('.');
