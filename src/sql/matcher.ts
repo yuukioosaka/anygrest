@@ -112,7 +112,25 @@ function comparesEqual(left: unknown, right: unknown): boolean {
   if (isNull(left) || isNull(right)) return isNull(left) && isNull(right);
   if (typeof left === 'number' && typeof right === 'string') return left === Number(right);
   if (typeof left === 'boolean' && typeof right === 'string') return String(left) === right.toLowerCase();
-  return String(left) === String(right);
+  const a = String(left);
+  const b = String(right);
+  if (a === b) return true;
+  // A temporal value is read in `to_json`'s form (`2025-01-01T10:00:00`) while
+  // the filter literal is written in the engine's (`2025-01-01 10:00:00`).
+  const temporal = temporalForms(a, b);
+  return temporal !== null && temporal[0] === temporal[1];
+}
+
+/**
+ * Both operands in one spelling when they are the text of a temporal value:
+ * the display form's separator is a space and `to_json`'s a `T`. `null` when
+ * neither side looks like a timestamp, so other strings compare as before.
+ */
+function temporalForms(left: string, right: string): [string, string] | null {
+  const TEMPORAL_TEXT = /^\d{4,}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[+-]\d{2}(?::?\d{2})?)?(?:Z)?$/;
+  if (!TEMPORAL_TEXT.test(left) && !TEMPORAL_TEXT.test(right)) return null;
+  const canonical = (text: string): string => text.replace(' ', 'T').replace(/([+-]\d{2})$/, '$1:00');
+  return [canonical(left), canonical(right)];
 }
 
 function compareOrdered(left: unknown, right: unknown): number {
@@ -120,8 +138,8 @@ function compareOrdered(left: unknown, right: unknown): number {
   const a = Number(left);
   const b = Number(right);
   if (!Number.isNaN(a) && !Number.isNaN(b)) return a === b ? 0 : a < b ? -1 : 1;
-  const sa = String(left);
-  const sb = String(right);
+  const temporal = temporalForms(String(left), String(right));
+  const [sa, sb] = temporal ?? [String(left), String(right)];
   return sa === sb ? 0 : sa < sb ? -1 : 1;
 }
 
