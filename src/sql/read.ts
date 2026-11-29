@@ -1484,11 +1484,27 @@ async function embedRelation(
       delete row[nestedRelation.alias];
     }
   }
+  // A nested `!inner` embed that selects columns is a join with this level: the
+  // children it did not match are dropped here, so the parent sees an array
+  // without them (`QueryBuilder.hs:85-129`). An empty one renders no key and is
+  // read from `nestedSurvivors` instead, because there is nothing to inspect.
+  const innerNested = nested.filter((node) => node.joinType === 'inner' && !isEmptyEmbed(node));
+  const emptyInner = new Set<Record<string, unknown>>();
+  for (const [child, row] of shaped) {
+    for (const nestedRelation of innerNested) {
+      const value = row[nestedRelation.alias];
+      if (Array.isArray(value) ? value.length === 0 : value === null || value === undefined) {
+        emptyInner.add(child);
+        break;
+      }
+    }
+  }
+  const keepsInner = (child: Record<string, unknown>): boolean => !emptyInner.has(child);
   for (const parent of parents) {
     const key = stitchKeys
       ? JSON.stringify(compositeParentColumns!.map((column) => parent[column]))
       : String(parent[parentKey]);
-    const matches = (grouped.get(key) ?? []).filter(keepsChildren);
+    const matches = (grouped.get(key) ?? []).filter(keepsInner).filter(keepsChildren);
     if (isSingle) {
       const match = matches[0];
       parent[relation.alias] = match ? shaped.get(match) ?? null : null;
@@ -1526,6 +1542,18 @@ async function innerSurvivors(
   // not keep its parent (`clients!inner()&clients.id=eq.2`).
   if (filters) applyFilters(match, filters, tableFilterOptions(database, table, schema));
   if (notNullKey) match.whereNotNull(key);
+  // An empty embed renders no key, but the `!inner` joins below it are still
+  // part of the same SQL join: a child none of them matched keeps no parent
+  // (`/users?select=*,users_tasks!inner(tasks!inner(projects()))&
+  // users_tasks.tasks.id=eq.3`, `QuerySpec.hs:1691-1694`). Each one becomes a
+  // correlated `EXISTS`, so the whole chain is decided by the engine.
+  const nestedInner = relation.children.filter(
+    (node): node is RelationNode => node.kind === 'relation' && node.joinType === 'inner',
+  );
+  for (const nested of nestedInner) {
+    const exists = nestedInnerExists(database, schema, table, nested);
+    if (exists) match.whereExists(exists);
+  }
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list, pushed value by value (a single row would collapse a `flatMap`).
   const binds: Array<string | number | boolean> = [];
@@ -1536,9 +1564,45 @@ async function innerSurvivors(
   return new Set(rows.map((row) => String(row[key])));
 }
 
+/**
+ * The `EXISTS` subquery for one `!inner` embed below an empty one. It resolves
+ * the relationship the way `embedRelation` does, applies the embed's own
+ * filters, and recurses for the `!inner` embeds below it, so a chain of empty
+ * joins is still decided by the engine (`QueryBuilder.hs:85-129`).
+ */
+function nestedInnerExists(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  relation: RelationNode,
+  seen: ReadonlySet<string> = new Set(),
+): KnexInstance.QueryBuilder | null {
+  const meta =
+    schema.plainReference(parentTable.name, relation.table, relation.hints) ??
+    schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+  const child = meta && (schema.table(relation.table) ?? schema.table(meta.meta.targetTable));
+  if (!meta || !child) return null;
+  // A self-referential chain would recurse forever; one hop per table is enough
+  // to decide the joins a request can express.
+  if (seen.has(child.name)) return null;
+  const isForward = meta.forward;
+  const parentColumn = isForward ? meta.meta.sourceColumn : meta.meta.targetColumn;
+  const childColumn = isForward ? meta.meta.targetColumn : meta.meta.sourceColumn;
+  const nested = database.knex(child.name).select(database.knex.raw('1'));
+  nested.whereRaw('?? = ??', [`${child.name}.${childColumn}`, `${parentTable.name}.${parentColumn}`]);
+  const filters = relation.filters ?? null;
+  if (filters) applyFilters(nested, filters, tableFilterOptions(database, child, schema));
+  const path = new Set([...seen, parentTable.name]);
+  for (const below of relation.children) {
+    if (below.kind !== 'relation' || below.joinType !== 'inner') continue;
+    const exists = nestedInnerExists(database, schema, child, below, path);
+    if (exists) nested.whereExists(exists);
+  }
+  return nested;
+}
+
 /** The distinct non-null values rows hold for `key`. */
-function parentValuesOf(rows: Record<string, unknown>[], key: string): unknown[] {
-  const values = new Map<string, unknown>();
+function parentValuesOf(rows: Record<string, unknown>[], key: string): unknown[] {  const values = new Map<string, unknown>();
   for (const row of rows) {
     const value = row[key];
     if (value === null || value === undefined) continue;
