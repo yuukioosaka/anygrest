@@ -32,18 +32,20 @@ jobs:
             exit 1
           fi
 
-      - run: npm run build
-      - run: npm run typecheck
-
-      # Publishes an artifact that only differs by `dist/`, so the unit suite is
-      # worth re-running before it goes out. The integration and PostgREST spec
-      # suites are deliberately not part of this gate.
+      # The examples import `anygrest` through these links, and the typecheck
+      # resolves it via `dist/`, so both must exist before either runs.
       - name: Link the package into the examples
         run: |
           mkdir -p examples/express/node_modules examples/nextjs/node_modules
           ln -sfn "$PWD" examples/express/node_modules/anygrest
           ln -sfn "$PWD" examples/nextjs/node_modules/anygrest
 
+      - run: npm run build
+      - run: npm run typecheck
+
+      # Publishes an artifact that only differs by `dist/`, so the unit suite is
+      # worth re-running before it goes out. The integration and PostgREST spec
+      # suites are deliberately not part of this gate.
       - run: npm test
 
       # `--provenance` records the commit and workflow that produced the
