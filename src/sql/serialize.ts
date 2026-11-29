@@ -73,7 +73,14 @@ export type RowSerializer = (row: Record<string, unknown>) => void;
 const identity: RowSerializer = () => {};
 
 /** The column name → conversion mapping of a table, built once per response. */
-export function serializerFor(table: TableMeta | undefined): RowSerializer {
+export function serializerFor(
+  table: TableMeta | undefined,
+  /**
+   * Output name → type of the values the select actually renders, which wins
+   * over the column's own type when a select casts it (`id::text`).
+   */
+  projected?: Map<string, string> | null,
+): RowSerializer {
   if (!table) return identity;
   const kinds = new Map<string, Kind>();
   for (const column of table.columns) {
@@ -85,6 +92,11 @@ export function serializerFor(table: TableMeta | undefined): RowSerializer {
   for (const computed of table.computedColumns ?? []) {
     const kind = kindOf(computed.returnType);
     if (kind) kinds.set(computed.name.toLowerCase(), kind);
+  }
+  for (const [name, type] of projected ?? []) {
+    const kind = kindOf(type);
+    if (kind) kinds.set(name, kind);
+    else kinds.delete(name);
   }
   if (kinds.size === 0) return identity;
   return (row) => {
@@ -98,8 +110,12 @@ export function serializerFor(table: TableMeta | undefined): RowSerializer {
 }
 
 /** The serializer of a read: the PostgreSQL family converts, the other engines do not. */
-export function rowSerializer(dialect: DialectInfo, table: TableMeta | undefined): RowSerializer {
-  return table && isPostgresFamily(dialect) ? serializerFor(table) : identity;
+export function rowSerializer(
+  dialect: DialectInfo,
+  table: TableMeta | undefined,
+  projected?: Map<string, string> | null,
+): RowSerializer {
+  return table && isPostgresFamily(dialect) ? serializerFor(table, projected) : identity;
 }
 
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */

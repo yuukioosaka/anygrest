@@ -551,6 +551,29 @@ export function isProjectedColumn(
   );
 }
 
+/**
+ * The type of each value a select puts in the response, keyed by its output
+ * name, so a value read as text is serialized by that type and not by the type
+ * of the column it came from: `id::text` is text, an int8 alias is a number.
+ * A JSON path and a computed column are left to their own handling.
+ */
+export function projectedTypes(
+  table: TableMeta,
+  select: SelectNode[],
+): Map<string, string> | null {
+  const types = new Map<string, string>();
+  for (const node of select) {
+    if (node.kind !== 'column' || node.column === '*' || node.jsonPath) continue;
+    const name = node.alias || node.column;
+    const computed = isComputedColumn(table, node.column);
+    if (computed) continue;
+    const column = table.columns.find((candidate) => candidate.name === requestName(node.column));
+    if (!column) continue;
+    types.set(name.toLowerCase(), node.cast ?? (column.dataType || column.baseType || ''));
+  }
+  return types.size > 0 ? types : null;
+}
+
 /** Columns referenced by a select clause, used for validation and column hints. */
 export function selectedColumnNames(select: SelectNode[]): string[] {
   const names: string[] = [];

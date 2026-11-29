@@ -24,6 +24,7 @@ import {
   findComputedColumn,
   isComputedColumn,
   isProjectedColumn,
+  projectedTypes,
   shapeSelectOrder,
   splitAggregates,
 } from './select.js';
@@ -348,7 +349,7 @@ async function readEntity(
   foldKeys(rows);
   const relations = select.filter((node): node is RelationNode => node.kind === 'relation');
   let result: Record<string, unknown>[] = rows;
-  const serialize = rowSerializer(database.dialect, table);
+  const serialize = rowSerializer(database.dialect, table, projectedTypes(table, select));
 
   // Relations are independent: fetch each batch in parallel.
   await Promise.all(
