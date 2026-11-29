@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import type { Hono } from 'hono';
+import { createAnygrest, type Anygrest } from '../src/app.ts';
+import type { Database } from '../src/db/knex.ts';
+import { createSqliteKnex } from '../src/db/sqlite.ts';
+
+/*
+ * Composite foreign keys and junction tables keyed by more than their two
+ * foreign keys, the shapes the partitioned-table suite exercises: a foreign key
+ * over several column pairs is one relation (`SchemaCache.hs`
+ * `allM2OandO2ORels`), and a junction table is a pairing when its foreign keys
+ * cover a subset of its primary key, not exactly its primary key (`addM2MRels`
+ * `S.isSubsetOf`).
+ */
+let database: Database;
+let anygrest: Anygrest;
+let app: Hono;
+
+async function request(path: string): Promise<{ status: number; body: unknown }> {
+  const response = await app.request(`http://localhost${path}`);
+  const text = await response.text();
+  return { status: response.status, body: text ? JSON.parse(text) : null };
+}
+
+before(async () => {
+  database = { knex: createSqliteKnex(), dialect: 'sqlite' };
+  const knex = database.knex;
+  await knex.raw('PRAGMA foreign_keys = ON');
+  await knex.raw(
+    'CREATE TABLE models (name TEXT NOT NULL, year INTEGER NOT NULL, brand TEXT, PRIMARY KEY (name, year))',
+  );
+  await knex.raw('CREATE TABLE dealers (name TEXT NOT NULL, city TEXT NOT NULL, PRIMARY KEY (name, city))');
+  await knex.raw(
+    'CREATE TABLE sales (' +
+      'id INTEGER PRIMARY KEY, ' +
+      'model_name TEXT NOT NULL, model_year INTEGER NOT NULL, ' +
+      'dealer_name TEXT NOT NULL, dealer_city TEXT NOT NULL, ' +
+      'quantity INTEGER NOT NULL, ' +
+      'FOREIGN KEY (model_name, model_year) REFERENCES models(name, year), ' +
+      'FOREIGN KEY (dealer_name, dealer_city) REFERENCES dealers(name, city))',
+  );
+  /*
+   * The junction's primary key holds its two foreign keys plus the quantity, so
+   * neither foreign key alone identifies a row: the pair is a many-to-many
+   * relation all the same.
+   */
+  await knex.raw(
+    'CREATE TABLE model_dealers (' +
+      'model_name TEXT NOT NULL, model_year INTEGER NOT NULL, ' +
+      'dealer_name TEXT NOT NULL, dealer_city TEXT NOT NULL, ' +
+      'quantity INTEGER NOT NULL DEFAULT 1, ' +
+      'PRIMARY KEY (model_name, model_year, dealer_name, dealer_city, quantity), ' +
+      'FOREIGN KEY (model_name, model_year) REFERENCES models(name, year), ' +
+      'FOREIGN KEY (dealer_name, dealer_city) REFERENCES dealers(name, city))',
+  );
+  await knex('models').insert([
+    { name: 'DeLorean', year: 1982, brand: 'DMC' },
+    { name: 'Murcielago', year: 2001, brand: 'Lamborghini' },
+  ]);
+  await knex('dealers').insert([
+    { name: 'Springfield Cars', city: 'Springfield' },
+    { name: 'Franklin deals', city: 'Franklin' },
+  ]);
+  await knex('sales').insert([
+    {
+      id: 1,
+      model_name: 'DeLorean',
+      model_year: 1982,
+      dealer_name: 'Springfield Cars',
+      dealer_city: 'Springfield',
+      quantity: 3,
+    },
+    {
+      id: 2,
+      model_name: 'Murcielago',
+      model_year: 2001,
+      dealer_name: 'Franklin deals',
+      dealer_city: 'Franklin',
+      quantity: 1,
+    },
+  ]);
+  await knex('model_dealers').insert([
+    { model_name: 'DeLorean', model_year: 1982, dealer_name: 'Springfield Cars', dealer_city: 'Springfield' },
+    { model_name: 'Murcielago', model_year: 2001, dealer_name: 'Franklin deals', dealer_city: 'Franklin' },
+  ]);
+  anygrest = await createAnygrest(database, { maxRows: 100 });
+  app = anygrest.app;
+});
+
+after(async () => {
+  await database.knex.destroy();
+});
+
+describe('composite foreign keys', () => {
+  it('makes one relation of a foreign key over several columns', () => {
+    const models = anygrest.schema.table('models');
+    const relations = models?.reverse.filter((relation) => relation.sourceTable === 'sales') ?? [];
+    // A relation per column pair would make the embed ambiguous (PGRST201) and
+    // would list the embed twice in the hint.
+    assert.equal(relations.length, 1);
+    assert.deepEqual(
+      [...(relations[0]?.columns ?? [])].sort((left, right) => left.column.localeCompare(right.column)),
+      [
+        { column: 'model_name', foreignColumn: 'name' },
+        { column: 'model_year', foreignColumn: 'year' },
+      ],
+    );
+    assert.equal(anygrest.schema.table('dealers')?.reverse.filter((rel) => rel.sourceTable === 'sales').length, 1);
+  });
+
+  it('embeds by every column pair of the foreign key', async () => {
+    const { status, body } = await request('/sales?select=id,models(name,year)&order=id.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { id: 1, models: { name: 'DeLorean', year: 1982 } },
+      { id: 2, models: { name: 'Murcielago', year: 2001 } },
+    ]);
+  });
+
+  it('embeds the composite relation in the reverse direction', async () => {
+    const { status, body } = await request('/dealers?select=name,sales(id,quantity)&order=name.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { name: 'Franklin deals', sales: [{ id: 2, quantity: 1 }] },
+      { name: 'Springfield Cars', sales: [{ id: 1, quantity: 3 }] },
+    ]);
+  });
+});
+
+describe('junction tables keyed by more than their foreign keys', () => {
+  it('infers the pair from a primary key that merely covers the foreign keys', async () => {
+    const { status, body } = await request('/models?select=name,year,dealers(name,city)&order=name.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { name: 'DeLorean', year: 1982, dealers: [{ name: 'Springfield Cars', city: 'Springfield' }] },
+      { name: 'Murcielago', year: 2001, dealers: [{ name: 'Franklin deals', city: 'Franklin' }] },
+    ]);
+  });
+
+  it('embeds the pair in the reverse direction', async () => {
+    const { status, body } = await request('/dealers?select=name,city,models(name)&order=name.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { name: 'Franklin deals', city: 'Franklin', models: [{ name: 'Murcielago' }] },
+      { name: 'Springfield Cars', city: 'Springfield', models: [{ name: 'DeLorean' }] },
+    ]);
+  });
+
+  it('counts the pairings of each parent', async () => {
+    const { status, body } = await request('/models?select=name,dealers(count)&order=name.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { name: 'DeLorean', dealers: [{ count: 1 }] },
+      { name: 'Murcielago', dealers: [{ count: 1 }] },
+    ]);
+  });
+});
+
+describe('missing embeds', () => {
+  it('suggests the relation whose name is closest', async () => {
+    const { status, body } = await request('/models?select=name,dealer(name)');
+    assert.equal(status, 400);
+    const error = body as { code: string; details: string; hint: string };
+    assert.equal(error.code, 'PGRST200');
+    assert.equal(
+      error.details,
+      "Searched for a foreign key relationship between 'models' and 'dealer' in the schema 'public', but no matches were found.",
+    );
+    assert.equal(error.hint, "Perhaps you meant 'dealers' instead of 'dealer'.");
+  });
+
+  it('lists the relations when no name is close', async () => {
+    const { status, body } = await request('/models?select=name,nope(name)');
+    assert.equal(status, 400);
+    const error = body as { code: string; hint: string };
+    assert.equal(error.code, 'PGRST200');
+    assert.match(error.hint, /^Supported relations: /);
+  });
+
+  it('names the partition child a key of its partition parent does not resolve to', async () => {
+    // A partition child is not in the schema cache, so embeds on a partitioned
+    // table resolve to nothing (`Plan.hs` `addRels` answers PGRST200 before the
+    // filters are planned, which would otherwise be PGRST204 for `id`).
+    const { status, body } = await request('/sales?select=id,name,sales_default(id)');
+    assert.equal(status, 400);
+    const error = body as { code: string; details: string };
+    assert.equal(error.code, 'PGRST200');
+    assert.match(error.details, /between 'sales' and 'sales_default'/);
+  });
+});

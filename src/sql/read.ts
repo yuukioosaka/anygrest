@@ -234,21 +234,113 @@ function relationNodes(nodes: SelectNode[]): RelationNode[] {
   return found;
 }
 
-function missingRelation(parent: TableMeta, name: string): AnygrestError {
-  const supported = [
+function missingRelation(parent: TableMeta, name: string, schema?: Pick<SchemaCache, 'table'> & { schema?: string }): AnygrestError {
+  const detail =
+    schema === undefined
+      ? null
+      : `Searched for a foreign key relationship between '${parent.name}' and '${name}' in the schema '${schema.schema ?? ''}', but no matches were found.`;
+  return new AnygrestError(
+    400,
+    'PGRST200',
+    `Could not find a relationship between '${parent.name}' and '${name}' in the schema cache`,
+    detail,
+    missingRelationHint(parent, name, schema),
+  );
+}
+
+/**
+ * The `PGRST200` hint of a missing embed (`Error.hs` `noRelBetweenHint`): the
+ * child is matched against the parent's relations — never a relation the
+ * request could have used — and, only when no relation of that name exists at
+ * all, the parent is matched against the tables of the schema.
+ */
+export function missingRelationHint(
+  parent: TableMeta,
+  name: string,
+  schema?: Pick<SchemaCache, 'table'> & { readonly tables?: ReadonlyMap<string, TableMeta> },
+): string {
+  const related = [
     ...new Set(
       [...parent.forward, ...parent.reverse].map((rel) =>
         rel.sourceTable === parent.name ? rel.targetTable : rel.sourceTable,
       ),
     ),
   ];
-  return new AnygrestError(
-    400,
-    'PGRST200',
-    `Could not find a relationship between '${parent.name}' and '${name}' in the schema cache`,
-    null,
-    `Supported relations: ${supported.join(', ') || 'none'}`,
-  );
+  const child = closestName(related, name);
+  if (child !== undefined) return `Perhaps you meant '${child}' instead of '${name}'.`;
+  const tables = schema?.tables;
+  if (tables && !tables.has(parent.name)) {
+    const suggestion = closestName([...tables.keys()], parent.name);
+    if (suggestion !== undefined) return `Perhaps you meant '${suggestion}' instead of '${parent.name}'.`;
+  }
+  return `Supported relations: ${related.join(', ') || 'none'}`;
+}
+
+/**
+ * The name closest to `name` among `candidates`, when it is close enough to be
+ * a plausible typo: at least half the characters match, in order (the
+ * `Data.FuzzySet` similarity upstream is a ratio, so a name sharing nothing with
+ * a candidate is not suggested). Like `Fuzzy.getOne`, the most similar name
+ * wins; the edit distance and then the name break ties.
+ */
+function closestName(candidates: readonly string[], name: string): string | undefined {
+  let best: string | undefined;
+  let bestScore: [number, number, number, string] | undefined;
+  for (const candidate of candidates) {
+    const similarityScore = similarity(name, candidate);
+    if (similarityScore < 0.5) continue;
+    const score: [number, number, number, string] = [
+      -similarityScore,
+      levenshtein(name, candidate),
+      candidate.length,
+      candidate,
+    ];
+    if (
+      bestScore === undefined ||
+      score[0] < bestScore[0] ||
+      (score[0] === bestScore[0] &&
+        (score[1] < bestScore[1] ||
+          (score[1] === bestScore[1] &&
+            (score[2] < bestScore[2] || (score[2] === bestScore[2] && score[3] < bestScore[3])))))
+    ) {
+      best = candidate;
+      bestScore = score;
+    }
+  }
+  return best;
+}
+
+/** The share of `left` that matches `right` in order (`difflib`-style ratio). */
+function similarity(left: string, right: string): number {
+  if (left === right) return 1;
+  if (left.length === 0 || right.length === 0) return 0;
+  // Longest common subsequence length.
+  let previous = new Array<number>(right.length + 1).fill(0);
+  for (let row = 1; row <= left.length; row++) {
+    const current = new Array<number>(right.length + 1).fill(0);
+    for (let column = 1; column <= right.length; column++) {
+      current[column] =
+        left[row - 1] === right[column - 1]
+          ? previous[column - 1]! + 1
+          : Math.max(previous[column]!, current[column - 1]!);
+    }
+    previous = current;
+  }
+  return (2 * previous[right.length]!) / (left.length + right.length);
+}
+
+/** Insertions, deletions and substitutions between two names. */
+function levenshtein(left: string, right: string): number {
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let row = 1; row <= left.length; row++) {
+    const current = [row];
+    for (let column = 1; column <= right.length; column++) {
+      const substitution = previous[column - 1]! + (left[row - 1] === right[column - 1] ? 0 : 1);
+      current[column] = Math.min(previous[column]! + 1, current[column - 1]! + 1, substitution);
+    }
+    previous = current;
+  }
+  return previous[right.length]!;
 }
 
 /** True when `name` is a table related to `parent` in either direction. */
@@ -274,7 +366,7 @@ function safeReference(
     // relations the parent does have as the hint.
     const parent = schema.table(table);
     if (error instanceof AnygrestError && error.code === 'PGRST200' && parent) {
-      throw missingRelation(parent, alias);
+      throw missingRelation(parent, alias, schema);
     }
     throw error;
   }
@@ -425,7 +517,7 @@ async function embedJunction(
     reference = safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias);
   }
   const junction = reference?.meta.junction;
-  if (!reference || !junction) throw missingRelation(parentTable, relation.table);
+  if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema);
   // From the reverse side of the pair the parent is the junction's target, and
   // the related table is the junction's source table.
   const forward = parentTable.forward.includes(reference.meta);
@@ -439,8 +531,8 @@ async function embedJunction(
   const aggregates = splitAggregates(relation.children);
   if (aggregates.counts.length > 0) {
     const near = forward ? junction.sourceColumns : junction.targetColumns;
-    const parentKey = near[0]?.column ?? reference.meta.sourceColumn;
-    const junctionKey = near[0]?.foreignColumn ?? parentKey;
+    const parentKey = near[0]?.foreignColumn ?? reference.meta.targetColumn;
+    const junctionKey = near[0]?.column ?? parentKey;
     const aggregateItems = [...aggregates.counts, ...relation.children.filter((node) => node.kind === 'relation')];
     await embedCounts(
       database,
@@ -463,8 +555,12 @@ async function embedJunction(
   // From the reverse side the pair is mirrored: the parent is the junction's
   // target (`projects.id` ↔ `users_projects.project_id`).
   const near = forward ? junction.sourceColumns : junction.targetColumns;
-  const parentKey = near[0]?.column ?? reference.meta.sourceColumn;
-  const junctionKey = near[0]?.foreignColumn ?? parentKey;
+  const far = forward ? junction.targetColumns : junction.sourceColumns;
+  const parentColumns = near.map((pair) => pair.foreignColumn);
+  const junctionColumns = near.map((pair) => pair.column);
+  const parentKey = parentColumns[0] ?? reference.meta.targetColumn;
+  const junctionKey = junctionColumns[0] ?? parentKey;
+  const relatedColumn = far[0]?.foreignColumn ?? junctionKey;
   if (parents.length === 0) return;
   const isSingle = relation.cardinality === 'one';
   const values = uniqueValues(parents, parentKey);
@@ -473,20 +569,22 @@ async function embedJunction(
     return;
   }
 
-  const columns = [...new Set([junctionKey, ...junctionTable.columns.map((column) => column.name)])];
+  const columns = [...new Set([...junctionColumns, ...junctionTable.columns.map((column) => column.name)])];
   const childFilters = constraints.embeddedFilters.get(relation.alias) ?? null;
   const query = knex(junctionTable.name).select(columns);
-  const terms: string[] = [];
-  const bindings: Array<string | number | boolean> = [];
-  for (const value of values) {
-    const leaf = Array.isArray(value) ? value[value.length - 1] : value;
-    terms.push('?? = ?');
-    bindings.push(junctionKey, leaf as string | number | boolean);
-  }
-  query.whereRaw(`(${terms.join(' or ')})`, bindings);
+  // A composite key matches on all of its columns: `(a, b) in ((…), (…))`.
+  const tuples = uniqueKeyTuples(parents, parentColumns);
+  if (tuples.length === 0) return;
+  query.whereRaw(
+    `(${junctionColumns.map(() => '??').join(', ')}) in (${tuples
+      .map(() => `(${parentColumns.map(() => '?').join(', ')})`)
+      .join(', ')})`,
+    [...junctionColumns, ...tuples.flat()],
+  );
   // The junction rows are ordered by the related table's key, like PostgREST's
-  // implicit join order.
-  for (const pair of junction.targetColumns ?? []) query.orderBy(pair.foreignColumn, 'asc');
+  // implicit join order. The pairs hold the junction's own columns: their
+  // `foreignColumn` is the related table's column, not one of these rows'.
+  for (const pair of junction.targetColumns ?? []) query.orderBy(pair.column, 'asc');
   const rows = (await query) as Record<string, unknown>[];
   foldKeys(rows);
 
@@ -534,6 +632,9 @@ async function embedJunction(
   // PostgREST projects the related row, not the junction row: the embed is the
   // `users_tasks` → `tasks` join with `tasks.*` on the select list. A junction
   // row whose related row the filters excluded is not part of the result.
+  // `foldKeys` groups a composite key under its joined column names, so the
+  // group key is that name; a single-column key groups by the column itself.
+  const groupKey = relatedColumn;
   for (const [key, matches] of [...grouped]) {
     const kept: Record<string, unknown>[] = [];
     for (const match of matches) {
@@ -699,14 +800,14 @@ async function embedRelation(
   // relation of the parent is `PGRST200` before any SQL is built.
   const viaRelation = childTable === undefined && hasRelation(parentTable, relation.table);
   const targetTable = childTable ?? (viaRelation ? schema.table(relation.table) : undefined);
-  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table);
+  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema);
   // A named embed of a table stays on the table's own foreign keys: the
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
     (childTable ? schema.plainReference(parentTable.name, relation.table, relation.hints) : undefined) ??
     schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
   if (!relationMeta) {
-    throw missingRelation(parentTable, relation.table);
+    throw missingRelation(parentTable, relation.table, schema);
   }
   // The reverse side of a many-to-many pair is the junction table's rows seen
   // one-to-many; the pair keeps its source table in the metadata, so the
@@ -1289,4 +1390,45 @@ function uniqueValues(rows: Record<string, unknown>[], key: string): Array<strin
     values.add(value as string | number | boolean);
   }
   return [...values];
+}
+
+/**
+ * The values of a (possibly composite) key of a row. A single-column key gives
+ * its scalar; a composite key gives the array `foldKeys` built for it (the
+ * driver returns a composite key as a row value, which `foldKeys` unfolds into
+ * `[x, y]`).
+ */
+function keyValue(row: Record<string, unknown>, columns: readonly string[]): Array<string | number | boolean | null> {
+  if (columns.length > 1) {
+    const composite = row[compositeKey(columns)];
+    if (Array.isArray(composite)) return composite as Array<string | number | boolean | null>;
+  }
+  return columns.map((column) => {
+    const value = row[column];
+    return value === null || value === undefined ? null : (value as string | number | boolean);
+  });
+}
+
+/** The name `foldKeys` gives the composite key of these columns. */
+function compositeKey(columns: readonly string[]): string {
+  return columns.join(',');
+}
+
+/** The unique, complete key tuples of a (possibly composite) key. */
+function uniqueKeyTuples(
+  rows: Record<string, unknown>[],
+  columns: readonly string[],
+): Array<Array<string | number | boolean>> {
+  const seen = new Set<string>();
+  const tuples: Array<Array<string | number | boolean>> = [];
+  for (const row of rows) {
+    const values = keyValue(row, columns);
+    if (values.some((value) => value === null)) continue;
+    const tuple = values as Array<string | number | boolean>;
+    const id = JSON.stringify(tuple);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    tuples.push(tuple);
+  }
+  return tuples;
 }
