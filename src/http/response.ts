@@ -20,8 +20,37 @@ export interface CorsOptions {
 
 export interface ProtocolOptions {
   cors?: CorsOptions;
-  /** The schema this instance serves (`Content-Profile` on every response). */
+  /** The schema this instance serves (`Content-Profile`). */
   schemaName: string;
+  /**
+   * `true` when the response should carry `Content-Profile` — PostgREST's
+   * `vNegotiatedByProfile` (`ApiRequest.hs:106`): the request chose the schema
+   * with `Accept-Profile` / `Content-Profile`, or the server exposes more than
+   * one schema so the default one counts as negotiated
+   * (`ApiRequest.hs:210-227`). A single-schema server sends no profile header.
+   */
+  negotiatedByProfile?: boolean;
+}
+
+/**
+ * Whether this request produced a `Content-Profile` (PostgREST `getSchema`,
+ * `ApiRequest.hs:210-227`): a `GET`/`HEAD`/`OPTIONS` reads `Accept-Profile`,
+ * a write reads `Content-Profile`, and only a profile that names an exposed
+ * schema counts. With several exposed schemas an absent header means "the
+ * default was negotiated", which also answers `true`.
+ */
+export function negotiatedByProfile(
+  method: string,
+  headers: Headers,
+  servedSchemas: readonly string[],
+): boolean {
+  const upper = method.toUpperCase();
+  const name = upper === 'POST' || upper === 'PATCH' || upper === 'PUT' || upper === 'DELETE'
+    ? 'content-profile'
+    : 'accept-profile';
+  const profile = headers.get(name)?.trim();
+  if (profile) return servedSchemas.some((schema) => schema === profile);
+  return servedSchemas.length !== 1;
 }
 
 /** PostgREST `corsMethods` (`Cors.hs`). */
@@ -64,6 +93,41 @@ export const SINGULAR_JSON_CONTENT_TYPE = 'application/vnd.pgrst.object+json; ch
 export function jsonResponse(value: unknown, init: { status: number; headers?: HeadersInit }): Response {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   const headers = new Headers(init.headers);
+  headers.set('content-length', String(bytes.byteLength));
+  return new Response(bytes, { status: init.status, headers });
+}
+
+/**
+ * A read rendered as CSV, in the shape PostgREST builds in SQL (`asCsvF`,
+ * `Query/SqlFragment.hs:208-222`): a header line naming the keys of the first
+ * row, then one line per row holding the row's values.
+ *
+ * PostgREST keeps the header, drops the braces of each `row_to_json` text and
+ * lets PostgreSQL's `COPY ... CSV` quoting stand (a string is quoted, an inner
+ * quote doubled), so the fields follow that quoting here. An empty result is
+ * only the header line plus its newline (`string_agg` of no row is empty).
+ */
+export function csvBody(rows: ReadonlyArray<Record<string, unknown>>): string {
+  const header = rows.length === 0 ? '' : Object.keys(rows[0]!).map(csvField).join(',');
+  const lines = rows.map((row) => Object.values(row).map(csvField).join(','));
+  return `${header}\n${lines.join('\n')}`;
+}
+
+/**
+ * One value as PostgreSQL's `COPY ... CSV` writes it: `"` around the text when
+ * it holds a comma, a quote or a line break, and every `"` inside it doubled.
+ */
+function csvField(value: unknown): string {
+  const text = value === undefined || value === null ? '' : typeof value === 'string' ? value : JSON.stringify(value);
+  if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
+  return text;
+}
+
+/** The same body typed `text/csv; charset=utf-8` (`MediaType.toContentType`). */
+export function csvResponse(rows: ReadonlyArray<Record<string, unknown>>, init: { status: number; headers?: HeadersInit }): Response {
+  const bytes = new TextEncoder().encode(csvBody(rows));
+  const headers = new Headers(init.headers);
+  headers.set('content-type', CSV_CONTENT_TYPE);
   headers.set('content-length', String(bytes.byteLength));
   return new Response(bytes, { status: init.status, headers });
 }
@@ -142,8 +206,168 @@ export function finish(
     headers.set(name, value);
   }
   if (!headers.has('vary')) headers.set('vary', VARY);
-  if (!headers.has('content-profile') && options.schemaName) headers.set('content-profile', options.schemaName);
+  if (!headers.has('content-profile') && options.schemaName && options.negotiatedByProfile === true) {
+    headers.set('content-profile', options.schemaName);
+  }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+/** A media type an answer can be rendered in (`MediaType.hs:38-53`). */
+export type MediaType =
+  | 'json'
+  | 'singular-json'
+  | 'singular-json-strip'
+  | 'array-json-strip'
+  | 'csv';
+
+export const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8';
+export const JSON_STRIP_CONTENT_TYPE = 'application/vnd.pgrst.array+json;nulls=stripped; charset=utf-8';
+export const SINGULAR_JSON_STRIP_CONTENT_TYPE = 'application/vnd.pgrst.object+json;nulls=stripped; charset=utf-8';
+
+/** `MediaType.toContentType`: the mime type, then `; charset=utf-8`. */
+export function contentTypeOf(mediaType: MediaType): string {
+  switch (mediaType) {
+    case 'singular-json':
+      return 'application/vnd.pgrst.object+json; charset=utf-8';
+    case 'singular-json-strip':
+      return SINGULAR_JSON_STRIP_CONTENT_TYPE;
+    case 'array-json-strip':
+      return JSON_STRIP_CONTENT_TYPE;
+    case 'csv':
+      return CSV_CONTENT_TYPE;
+    default:
+      return 'application/json; charset=utf-8';
+  }
+}
+
+/**
+ * The media type a request asks for, chosen from `Accept` the way PostgREST's
+ * content negotiation does it (`Plan/Negotiate.hs` `negotiateContent`,
+ * `ApiRequest.hs:138`).
+ *
+ * - The header is split with WAI's `parseHttpAccept` rules: the entries are
+ *   ranked by their `q` value (default 1), and a tie keeps the header order, so
+ *   the first acceptable entry in that order wins.
+ * - Each entry is read with `MediaType.decodeMediaType` (`MediaType.hs:151-186`):
+ *   `application/json` and `application/vnd.pgrst.array[+json]` (also the
+ *   any-type) are the array document, `application/vnd.pgrst.object[+json]` the
+ *   single one, and `text/csv` CSV; the `nulls=stripped` parameter is a type of
+ *   its own for both PGRST vendor types.
+ * - A type this endpoint cannot produce is skipped, and no acceptable entry is
+ *   `406 PGRST107` (`Error.hs:104,184`), listing the entries as they were sent.
+ *
+ * An absent `Accept` header asks for the any-type.
+ */
+export function negotiateMediaType(
+  accept: string | null,
+  available: readonly MediaType[] = JSON_MEDIA_TYPES,
+): MediaType {
+  const entries = parseHttpAccept(accept);
+  for (const entry of entries) {
+    const type = decodeMediaType(entry);
+    if (type !== null && available.includes(type)) return type;
+  }
+  throw unsupportedAccept(entries);
+}
+
+/** The media types a table endpoint produces: JSON in both shapes, and CSV. */
+export const JSON_MEDIA_TYPES: readonly MediaType[] = [
+  'json',
+  'singular-json',
+  'singular-json-strip',
+  'array-json-strip',
+  'csv',
+];
+
+/** The media types an `/rpc` call produces: its body is a JSON document. */
+export const SCALAR_MEDIA_TYPES: readonly MediaType[] = [
+  'json',
+  'singular-json',
+  'singular-json-strip',
+  'array-json-strip',
+];
+
+/** The `406 PGRST107` of an `Accept` nothing matches (`Error.hs:104,184`). */
+function unsupportedAccept(entries: string[]): AnygrestError {
+  const listed = entries.length === 0 ? ['*/*'] : entries;
+  return new AnygrestError(406, 'PGRST107', `None of these media types are available: ${listed.join(', ')}`);
+}
+
+/** `Accept` values in rank order, highest `q` first, ties in header order. */
+function parseHttpAccept(accept: string | null): string[] {
+  if (accept === null || accept.trim() === '') return ['*/*'];
+  const entries = accept
+    .split(',')
+    .map((raw) => raw.trim())
+    .filter((raw) => raw !== '')
+    .map((raw, index) => ({ raw, index, q: qualityOf(raw) }));
+  entries.sort((left, right) => right.q - left.q || left.index - right.index);
+  return entries.map((entry) => entry.raw);
+}
+
+function qualityOf(entry: string): number {
+  const match = /;\s*q\s*=\s*([0-9.]+)\s*(?:;|$)/i.exec(entry);
+  if (!match) return 1;
+  const q = Number(match[1]);
+  return Number.isFinite(q) ? q : 1;
+}
+
+/**
+ * `MediaType.decodeMediaType` (`MediaType.hs:151-186`), `null` when the request
+ * names a type anygrest never produces.
+ */
+function decodeMediaType(entry: string): MediaType | null {
+  const [type] = entry.split(';');
+  const [mainType, subType] = (type ?? '').trim().toLowerCase().split('/');
+  if (subType === undefined) return null;
+  const stripped = isStripped(entry);
+  switch (`${mainType}/${subType}`) {
+    case 'application/json':
+    case 'application/vnd.pgrst.array+json':
+    case 'application/vnd.pgrst.array':
+    case '*/*':
+      return stripped && mainType === 'application' ? 'array-json-strip' : 'json';
+    case 'application/vnd.pgrst.object+json':
+    case 'application/vnd.pgrst.object':
+      return stripped ? 'singular-json-strip' : 'singular-json';
+    case 'text/csv':
+      return 'csv';
+    default:
+      return null;
+  }
+}
+
+function isStripped(entry: string): boolean {
+  return /;\s*nulls\s*=\s*"?stripped"?/i.test(entry);
+}
+
+/**
+ * The same document with every `null` field removed (`nulls=stripped`,
+ * `NullsStripSpec.hs`). PostgREST does it while building the row
+ * (`NullsStripped`, `Json.hs`), recursively, so an embedded object loses its
+ * own `null` fields too.
+ */
+export function stripNulls(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripNulls);
+  if (value === null || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+    if (inner !== null) out[key] = stripNulls(inner);
+  }
+  return out;
+}
+/**
+ * The canonical `Content-Location` of a read (`Response.hs:71-77`): the path,
+ * then `?` plus the query string rebuilt from `searchParams` with the keys
+ * sorted alphabetically — no `?` at all when there is no parameter
+ * (`qsCanonical`, `ApiRequest/QueryParams.hs:181-186`). Only a read (or the
+ * INFO answer of a table) carries it; a mutation answers `Location` instead
+ * (`Response.hs:99-107`).
+ */
+export function contentLocation(pathname: string, search: URLSearchParams): string {
+  const pairs = [...search.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  if (pairs.length === 0) return pathname;
+  return `${pathname}?${pairs.map((key) => `${key}=${search.get(key) ?? ''}`).join('&')}`;
 }
 
 /** PostgREST's INFO answer for `OPTIONS` on a path it knows (`Response.hs:238`). */

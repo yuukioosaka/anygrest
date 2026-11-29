@@ -35,6 +35,12 @@ const PG_NUMBER_TEXT = /^(numeric|decimal|real|double precision|float4|float8)$/
 /** Temporal types (and `interval`), which keep the text PostgreSQL produced. */
 const PG_TEMPORAL = /^(timestamp|time)(\s+(with|without)\s+time\s+zone)?$|^date$|^interval$/;
 const PG_BYTEA = /^bytea$/;
+/**
+ * `tsvector` / `tsquery` columns (including a computed column returning one,
+ * the fixture's `text_search_vector`): PostgreSQL writes them as their text
+ * form (`'bar':2 'foo':1`), which is what the driver returns.
+ */
+const PG_TEXTUAL = /^(tsvector|tsquery)$/;
 /** A PostgreSQL array type name ends in `[]`. */
 const PG_ARRAY = /\[\]$/;
 
@@ -42,7 +48,7 @@ const PG_ARRAY = /\[\]$/;
 const PLAIN_DECIMAL = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
 
 /** How one column's text value becomes the JSON value of the response. */
-type Kind = 'integer' | 'number' | 'temporal' | 'bytea' | 'array';
+type Kind = 'integer' | 'number' | 'temporal' | 'bytea' | 'array' | 'text';
 
 /** The conversion a column's type calls for, or `null` when the driver's value is already right. */
 function kindOf(dataType: string | undefined): Kind | null {
@@ -56,6 +62,7 @@ function kindOf(dataType: string | undefined): Kind | null {
   // (`{"2025-01-01 10:00:00+00"}`); its text is handed back as it is.
   if (PG_TEMPORAL.test(base)) return isArray ? 'array' : 'temporal';
   if (PG_BYTEA.test(base)) return isArray ? 'array' : 'bytea';
+  if (PG_TEXTUAL.test(base)) return 'text';
   return null;
 }
 
@@ -72,6 +79,12 @@ export function serializerFor(table: TableMeta | undefined): RowSerializer {
   for (const column of table.columns) {
     const kind = kindOf(column.dataType);
     if (kind) kinds.set(column.name.toLowerCase(), kind);
+  }
+  // A computed column's value comes straight from the function, so its output
+  // is formatted by the function's return type, like a stored column's.
+  for (const computed of table.computedColumns ?? []) {
+    const kind = kindOf(computed.returnType);
+    if (kind) kinds.set(computed.name.toLowerCase(), kind);
   }
   if (kinds.size === 0) return identity;
   return (row) => {
@@ -121,6 +134,9 @@ function convert(kind: Kind, value: unknown): unknown {
     case 'array':
       // PostgreSQL's text form: `2025-01-01 10:00:00+00`, `06:00:00+00`, `{}`.
       return value;
+    case 'text':
+      // `tsvector` / `tsquery` text; `null` stays `null`.
+      return value === null || value === undefined ? value : String(value);
     case 'bytea':
       return byteaHex(value);
   }

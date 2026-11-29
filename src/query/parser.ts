@@ -15,6 +15,15 @@ import {
   type SelectNode,
 } from './ast.js';
 
+/**
+ * Operators that take an `(any)` / `(all)` quantifier, in the order PostgREST
+ * tries them (`QueryParams.hs:227-238`, `quantOperator`).
+ */
+const QUANTIFIED_OPERATORS = ['eq', 'gte', 'gt', 'lte', 'lt', 'like', 'ilike', 'match', 'imatch'] as const;
+
+/** `eq(any)` / `gt(all)` / `not.like(all)`: a quantified single-value operator. */
+const QUANTIFIED_OPERATOR = /^(not\.)?(?:eq|gte|gt|lte|lt|like|ilike|match|imatch)\((?:any|all)\)$/;
+
 const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'eq',
   'neq',
@@ -43,6 +52,26 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.in',
   'not.is',
   /**
+   * Range / array operators (`simpleOperator`, QueryParams.hs:215-225): they
+   * take the rest of the value as one literal, so `cs.{2}` keeps its braces.
+   */
+  'cs',
+  'cd',
+  'ov',
+  'sl',
+  'sr',
+  'nxr',
+  'nxl',
+  'adj',
+  'not.cs',
+  'not.cd',
+  'not.ov',
+  'not.sl',
+  'not.sr',
+  'not.nxr',
+  'not.nxl',
+  'not.adj',
+  /**
    * `like(anyof)` / `like(allof)` and their case-insensitive twins.
    * `(any)` / `(all)` are the quantifier spelling postgrest-js sends
    * (`.likeAnyOf`), parsed into the same operators.
@@ -55,14 +84,12 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.like(allof)',
   'not.ilike(anyof)',
   'not.ilike(allof)',
-  'like(any)',
-  'like(all)',
-  'ilike(any)',
-  'ilike(all)',
-  'not.like(any)',
-  'not.like(all)',
-  'not.ilike(any)',
-  'not.ilike(all)',
+  /**
+   * PostgREST's `(any)` / `(all)` quantifiers on a single-value operator
+   * (`QueryParams.hs:227-238,696-699`): `id=eq(any).{1,2}` is
+   * `id = ANY(ARRAY[1,2])` (`SqlFragment.hs:427-458`), not a list of ORs.
+   */
+  ...QUANTIFIED_OPERATORS.flatMap((op) => [`${op}(any)`, `${op}(all)`, `not.${op}(any)`, `not.${op}(all)`] as FilterOperator[]),
   /** Full-text search (`fts` / `plfts` / `phfts` / `wfts`, optional `(config)`). */
   'fts',
   'plfts',
@@ -80,6 +107,58 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
  * what keeps `eq(any)`/`eq(all)` from being read as one.
  */
 const TEXT_SEARCH_OPERATOR = /^(not\.)?(?:fts|plfts|phfts|wfts)(\([A-Za-z0-9_$]+\))?$/;
+
+/**
+ * `cs` / `cd` / `ov` / `sl` / `sr` / `nxr` / `nxl` / `adj`, with or without
+ * `not.` (`simpleOperator` in QueryParams.hs:215-225).
+ */
+const RANGE_OPERATOR = /^(?:not\.)?(?:cs|cd|ov|sl|sr|nxr|nxl|adj)$/;
+
+/**
+ * A quoted operand of `in.("…")` / `in.("a","b")`: the opening quote, the
+ * content (a `"` ends it unless a backslash precedes it) and the closing quote.
+ * It is what tells an `in` list from a logic group of the same text: PostgREST
+ * parses a quoted value *before* a logic tree (`pOpExpr pLogicSingleVal`,
+ * QueryParams.hs:679-683,870), so `or=(name.in.("a,b",c))` is one `in` term,
+ * even though the quoted comma sits at the top level.
+ */
+function quotedOperandAt(input: string, index: number, end: number): number {
+  if (input[index] !== '"') return -1;
+  for (let i = index + 1; i < end; i += 1) {
+    if (input[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (input[i] === '"') return i;
+  }
+  return -1;
+}
+
+/**
+ * Index of the dot that ends a term's key in a logic tree: the key is the
+ * leading quoted run (`"a.b".eq.x` cannot be split) and the first dot after it
+ * (`data->>name.eq.x` keeps its arrow, as `findTopLevel` did). `-1` when there
+ * is none.
+ */
+function keyDot(entry: string): number {
+  let start = 0;
+  if (entry.startsWith('"')) {
+    const close = quotedOperandAt(entry, 0, entry.length);
+    if (close !== -1) start = close + 1;
+  }
+  return entry.indexOf('.', start);
+}
+
+/**
+ * Whether the `,` at `index` sits inside the operand of an `in.(…)` list
+ * (`name.in.` right before the `(`), i.e. a comma that does not separate two
+ * values of the enclosing comma list.
+ */
+function insideInList(input: string, index: number): boolean {
+  if (input[index - 1] !== '(') return false;
+  const match = /(?:^|[,(])\s*(?:not\.)?in\.$/.exec(input.slice(0, index - 1));
+  return match !== null;
+}
 
 const RESERVED_PARAMS = new Set([
   'select',
@@ -139,24 +218,28 @@ export function parseQuery(search: URLSearchParams, options: ParseOptions = {}):
 export function splitTopLevel(input: string, separator = ','): string[] {
   const parts: string[] = [];
   let depth = 0;
-  let quote: string | null = null;
   let current = '';
 
   for (let i = 0; i < input.length; i += 1) {
     const char = input[i]!;
-    if (quote) {
-      current += char;
-      if (char === quote && input[i - 1] !== '\\') quote = null;
-      continue;
+    // PostgREST only quotes inside a filter value (`pQuotedValue`); it never
+    // reads `'` as a quote. A `"…"` is one operand, an `in.(…)` list may hold
+    // any comma (`pListElement` reads up to `,` or `)`), and a range literal
+    // (`cs.{a, b}`, `pIdentifier` accepts spaces) too.
+    if (char === '"') {
+      const close = quotedOperandAt(input, i, input.length);
+      if (close !== -1) {
+        current += input.slice(i, close + 1);
+        i = close;
+        continue;
+      }
     }
-    if (char === '"' || char === "'") {
-      quote = char;
-      current += char;
-      continue;
-    }
+    // An `in.(…)` list is one operand whatever it holds; any other `(` opens a
+    // group, whose commas are already below the top level.
+    const inListStart = char === '(' && insideInList(input, i);
     if (char === '(') depth += 1;
     if (char === ')') depth -= 1;
-    if (char === separator && depth === 0) {
+    if (char === separator && depth === (inListStart ? 1 : 0)) {
       parts.push(current);
       current = '';
       continue;
@@ -167,42 +250,6 @@ export function splitTopLevel(input: string, separator = ','): string[] {
   return parts.map((part) => part.trim()).filter((part) => part.length > 0);
 }
 
-/**
- * Splits a list body (`a,b` of `in.(a,b)`) on its top-level commas, keeping a
- * blank element: `in.( ,3,4)` has three, the first of them `''`.
- *
- * Unlike `splitTopLevel`, nothing is dropped — the empty element is a value the
- * engine is expected to refuse (`22P02`, `QuerySpec.hs`).
- */
-function splitListElements(input: string): string[] {
-  const parts: string[] = [];
-  let depth = 0;
-  let quote: string | null = null;
-  let current = '';
-  for (let i = 0; i < input.length; i += 1) {
-    const char = input[i]!;
-    if (quote) {
-      current += char;
-      if (char === quote && input[i - 1] !== '\\') quote = null;
-      continue;
-    }
-    if (char === '"' || char === "'") {
-      quote = char;
-      current += char;
-      continue;
-    }
-    if (char === '(') depth += 1;
-    if (char === ')') depth -= 1;
-    if (char === ',' && depth === 0) {
-      parts.push(current);
-      current = '';
-      continue;
-    }
-    current += char;
-  }
-  parts.push(current);
-  return parts.map((part) => part.trim());
-}
 
 // ---------------------------------------------------------------------------
 // select
@@ -529,25 +576,16 @@ export function isControlKey(key: string, isRelation?: (name: string) => boolean
   return isRelation ? isRelation(head) : false;
 }
 
-/** Rejects the second occurrence of a key PostgREST parses only once. */
-function assertNotRepeated(key: string, seen: Set<string>, shown = key): void {
-  if (seen.has(key)) {
-    throw new QueryParseError(
-      `failed to parse filter (${shown}): the '${key}' parameter is repeated`,
-    );
-  }
-  seen.add(key);
-}
-
 export function parseFilters(search: URLSearchParams, options: ParseOptions = {}): FilterNode | null {
   const conditions: FilterNode[] = [];
   const isRelation = options.isRelation;
-  // PostgREST answers `PGRST100` when the same key is sent twice (the query
-  // string parser keeps a list, the plan builder a single filter per key),
-  // instead of AND-ing both filters. Repeated reserved parameters are ignored
-  // the same way PostgREST does (`order=` keeps the last value).
-  const seen = new Set<string>();
 
+  // PostgREST parses every `(key, value)` pair on its own (`pRequestFilter`,
+  // QueryParams.hs:247-259) and the plan builder prepends each filter as a
+  // statement of the `WHERE` forest (`addFilterToLogicForest`, Plan.hs:1248-1249),
+  // so a repeated key (`id=eq.1&id=lt.5`) is two AND-ed conditions. A repeated
+  // `not.and` / `not.or` is the same: `pRequestLogicTree` is applied to every
+  // `logic` entry (QueryParams.hs:152-166, `filter`, not `lookup`).
   for (const [key, rawValue] of search.entries()) {
     if (RESERVED_PARAMS.has(key)) {
       // A logic term over an embedded column (`or=(comments.body.eq.x)`) belongs
@@ -559,7 +597,6 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
         const node = parseLogicNode(key, rawValue, false, options);
         if (node) conditions.push(node);
       } else if (key === 'not.and' || key === 'not.or') {
-        assertNotRepeated(key, seen);
         const node = parseLogicNode(key.slice(4), rawValue, true, options);
         if (node) conditions.push(node);
       }
@@ -577,7 +614,6 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
     if (rawValue === '' || (!rawValue.toLowerCase().startsWith('not.') && !splitOperator(rawValue))) {
       throw new QueryParseError(`failed to parse filter (${key}=${rawValue})`);
     }
-    assertNotRepeated(key, seen, `${key}=${rawValue}`);
     const { column: source, jsonPath } = splitJsonPath(key);
     const { column, cast } = splitCast(source);
     const condition = parseCondition(column, rawValue);
@@ -625,7 +661,7 @@ function parseLogicNode(operator: string, rawValue: string, negated: boolean, op
 }
 
 function parseLogicChild(entry: string, options: ParseOptions): FilterNode | null {
-  const dot = findTopLevel(entry, '.');
+  const dot = keyDot(entry);
   if (dot === -1) {
     throw new QueryParseError(`failed to parse logic tree element '${entry}'`);
   }
@@ -732,7 +768,7 @@ export function parseCondition(writtenColumn: string, rawValue: string, operator
     );
   }
 
-  if (isPatternList(operator) && !/^[({].*[)}]$/.test(rest)) {
+  if (isListOperator(operator) && !/^[({].*[)}]$/.test(rest)) {
     throw new QueryParseError(
       `failed to parse filter (${column}=${rawValue}): expected (...) or {...} but got '${rest}'`,
     );
@@ -751,12 +787,18 @@ export function parseCondition(writtenColumn: string, rawValue: string, operator
   };
 }
 
-function isPatternList(operator: FilterOperator): boolean {
-  return operator.endsWith('(anyof)') || operator.endsWith('(allof)');
+/** A list of values: the `in` filter and the `(anyof)` / `(allof)` pattern lists. */
+function isListOperator(operator: FilterOperator): boolean {
+  return (
+    operator === 'in' ||
+    operator === 'not.in' ||
+    operator.endsWith('(anyof)') ||
+    operator.endsWith('(allof)')
+  );
 }
 
 /** PostgREST maps `*` to `%` in every `like` / `ilike` operand. */
-const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:anyof|allof|any)\))?$/;
+const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:anyof|allof|(?:not\.)?(?:any|all))\))?$/;
 
 function applyStarWildcard(
   operator: FilterOperator,
@@ -774,17 +816,34 @@ function applyStarWildcard(
  * contain parentheses, which end the operator).
  */
 function splitOperator(input: string): { operator: FilterOperator; rest: string } | null {
-  // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix.
-  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|any|all|[A-Za-z_][\w ]*)\))?\./i.exec(input);
+  // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix,
+  // and `eq(not.any)` a negated quantifier (`QueryParams.hs:227-238`).
+  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|(?:not\.)?(?:any|all)|[A-Za-z_][\w ]*)\))?\./i.exec(input);
   if (!match) return null;
   return { operator: normalizeOperator(match[0].slice(0, -1)), rest: input.slice(match[0].length) };
 }
 
-/** `like(any)` / `ilike(all)` are the quantifier spelling of `(anyof)` / `(allof)`. */
+/**
+ * The operator as written. `(anyof)` / `(allof)` keep their spelling (a list of
+ * `LIKE`s) and `(any)` / `(all)` theirs (`ANY(…)` / `ALL(…)`, see
+ * `QueryParams.hs:696-699`); only the quantifier's case is normalised.
+ *
+ * `not.eq(any)` and `eq(not.any)` both mean `NOT (x = ANY (…))`: `pQuantOp`
+ * parses the negations `pSingleVal` allows on either side of the operator
+ * (`QueryParams.hs:200-240`) and `pgFmtFilter` renders a single `NOT` in front
+ * (`SqlFragment.hs:427-458`). They differ only in spelling, so one canonical
+ * form reaches the SQL layer.
+ */
 function normalizeOperator(operator: string): FilterOperator {
-  return operator.replace(/\((any|all)\)$/, (_all, quantifier: string) =>
-    quantifier.toLowerCase() === 'any' ? '(anyof)' : '(allof)',
-  ) as FilterOperator;
+  // `pQuantOp` (`QueryParams.hs:227-238`) accepts the negation on either side:
+  // `not.eq(any)`, `eq(not.any)` and even both.
+  const quantified = /^(not\.)?([a-z_]+)\(((?:not\.)?)(any|all)\)$/i.exec(operator);
+  if (quantified) {
+    const [, before = '', name = '', inner = '', quantifier = ''] = quantified;
+    const negated = before !== '' || inner !== '';
+    return `${negated ? 'not.' : ''}${name.toLowerCase()}(${quantifier.toLowerCase()})` as FilterOperator;
+  }
+  return operator.replace(/\((any|all|ANY|ALL)\)$/, (_all, quantifier: string) => `(${quantifier.toLowerCase()})`) as FilterOperator;
 }
 
 function parseValue(
@@ -792,25 +851,30 @@ function parseValue(
   rest: string,
 ): { value: ConditionNode['value']; trilean?: ConditionNode['trilean']; raw: string } {
   const anyof = operator.endsWith('(anyof)') || operator.endsWith('(allof)');
-  if (operator === 'in' || operator === 'not.in' || anyof) {
+  if (operator === 'in' || operator === 'not.in' || anyof || QUANTIFIED_OPERATOR.test(operator)) {
     // PostgREST's `pSingleVal` takes the rest of the value as is; for the
     // pattern lists a PostgreSQL array literal (`{a,b}`, what postgrest-js
-    // sends) means the same as the documented `(a,b)` list.
+    // sends) means the same as the documented `(a,b)` list. The quantified
+    // operators are written `{…}` in the specs (`QuerySpec.hs:1725-1774`) and
+    // read `(…)` as the same list.
     const braces = rest.startsWith('{') && rest.endsWith('}');
-    if (anyof && braces) {
-      const items = splitTopLevel(rest.slice(1, -1)).map((item) => unquote(item));
+    if (braces) {
+      const items = splitList(rest.slice(1, -1));
       return { value: items, raw: rest };
     }
     if (!rest.startsWith('(') || !rest.endsWith(')')) {
-      const expected = anyof ? '(...) or {...}' : '(...)';
+      const expected = anyof || QUANTIFIED_OPERATOR.test(operator) ? '(...) or {...}' : '(...)';
       throw new QueryParseError(`failed to parse in filter, expected ${expected} but got '${rest}'`);
     }
-    // An entirely blank list is the empty set (`in.()`, `in.(    )`), but a
-    // blank *element* of a non-blank list is a value of its own: `in.( ,3,4)`
-    // asks the engine to compare with `''` (`QuerySpec.hs`).
-    const body = rest.slice(1, -1);
-    if (body.trim() === '') return { value: [], raw: rest };
-    return { value: splitListElements(body).map((item) => unquote(item)), raw: rest };
+    const items = splitList(rest.slice(1, -1));
+    return { value: items, raw: rest };
+  }
+
+  if (RANGE_OPERATOR.test(operator)) {
+    // `pSimpleOp` reads the operand with `pSingleVal` (`many anyChar`), so the
+    // braces of `cs.{2}` / `cd.{1,2,4}` are part of it and one SQL parameter
+    // (`pgFmtUnknownLiteralForField`, SqlFragment.hs:408-412) carries them.
+    return { value: rest, raw: rest };
   }
 
   if (operator === 'is' || operator === 'not.is') {
@@ -831,13 +895,51 @@ function parseValue(
   return { value: unquote(rest), raw: rest };
 }
 
+/**
+ * The elements of an `in.(…)` list, with `pListVal`'s rules (QueryParams.hs:
+ * 728-741): a `,` outside a `"…"` separates two elements, a quoted element is
+ * read whole (`"Hebdon, John"`, `"a""b"` keeps its inner quotes until
+ * `unquote`), and any other element runs to the next `,`.
+ *
+ * An entirely blank body (`in.()`, `in.(    )`) has no element — it is the
+ * empty set — while a blank element of a non-blank list (`in.( ,3,4)`) is a
+ * value of its own, the empty string, which the engine refuses
+ * (`QuerySpec.hs` "only returns an empty result set if the in value is empty").
+ */
+function splitList(input: string): string[] {
+  if (input.trim() === '') return [];
+  const items: string[] = [];
+  let current = '';
+  for (let i = 0; i < input.length; i += 1) {
+    const char = input[i]!;
+    if (char === '"') {
+      const close = quotedOperandAt(input, i, input.length);
+      if (close !== -1) {
+        current += input.slice(i, close + 1);
+        i = close;
+        continue;
+      }
+    }
+    if (char === ',') {
+      items.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (current !== '') items.push(current);
+  return items.map((item) => unquote(item));
+}
+
 export function unquote(value: string): string {
   const trimmed = value.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    return trimmed
-      .slice(1, -1)
-      .replace(/\\"/g, '"')
-      .replace(/\\\\/g, '\\');
+    // `pQuotedValue` (QueryParams.hs:733-737) only reads `\"` and `\\` back to
+    // one character; any other backslash stays. The two are translated in one
+    // pass so `\\"` is a backslash then a quote, not an escaped quote.
+    return trimmed.slice(1, -1).replace(/\\(.)/g, (_escaped, char: string) =>
+      char === '"' || char === '\\' ? char : `\\${char}`,
+    );
   }
   return trimmed;
 }
@@ -859,18 +961,33 @@ function parseOrderEntry(entry: string, foreignTable: string | undefined): Order
   }
 
   let ascending = true;
-  let nulls: 'first' | 'last' | undefined;
+  let nulls: OrderNulls | undefined;
 
   for (const part of parts.slice(1)) {
-    const token = part.trim().toLowerCase();
+    // `pNulls` / `pOrdDir` (QueryParams.hs:826-833) take one of the four words
+    // after a dot: `nullsfirst` / `nullslast` as one word (`nulls first` would
+    // be split into two modifiers and rejected), an unknown word is a `400`.
+    const token = parseOrderModifier(part);
     if (token === 'asc') ascending = true;
     else if (token === 'desc') ascending = false;
-    else if (token === 'nullsfirst') nulls = 'first';
-    else if (token === 'nullslast') nulls = 'last';
-    else throw new QueryParseError(`failed to parse order parameter, unknown modifier '${part}'`);
+    else nulls = token;
   }
 
   return { column, ascending, ...(nulls ? { nulls } : {}), ...(foreignTable ? { foreignTable } : {}) };
+}
+
+type OrderNulls = 'first' | 'last';
+
+/**
+ * One modifier of an order term. `pIdentifier` accepts spaces, so `nulls last`
+ * written with a space between the words of one segment is the same word.
+ */
+export function parseOrderModifier(part: string): 'asc' | 'desc' | OrderNulls {
+  const token = part.trim().toLowerCase().replace(/ +/g, '');
+  if (token === 'asc' || token === 'desc' || token === 'nullsfirst' || token === 'nullslast') {
+    return token === 'nullsfirst' ? 'first' : token === 'nullslast' ? 'last' : token;
+  }
+  throw new QueryParseError(`failed to parse order parameter, unknown modifier '${part}'`);
 }
 
 // ---------------------------------------------------------------------------
@@ -895,7 +1012,10 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
     // A repeated `or=` group is kept, not overwritten (`H4`).
     else if (LOGIC_PARAMS.has(rest)) {
       control.logic = [...(control.logic ?? []), { key: rest as LogicGroup['key'], value }];
-    } else control.filters[rest] = value;
+    } else {
+      control.filters[rest] ??= value;
+      control.filterList = [...(control.filterList ?? []), [rest, value]];
+    }
     controls.set(table, control);
   }
 
@@ -921,7 +1041,8 @@ export function applyEmbeddings(nodes: SelectNode[], controls: EmbeddedControl[]
 
 export function parseEmbeddedFilters(control: EmbeddedControl): FilterNode | null {
   const params = new URLSearchParams();
-  for (const [key, value] of Object.entries(control.filters)) params.append(key, value);
+  // `filterList` keeps a repeated key twice; the logic groups follow.
+  for (const [key, value] of control.filterList ?? Object.entries(control.filters)) params.append(key, value);
   for (const { key, value } of control.logic ?? []) params.append(key, value);
   params.delete('select');
   params.delete('order');
@@ -975,9 +1096,18 @@ interface FilterColumn {
 
 /** The schema cache, as far as filter validation needs it. */
 export interface FilterSchema {
-  table(name: string): { columns: ReadonlyArray<{ name: string; dataType: string }> } | undefined;
+  table(name: string): {
+    columns: ReadonlyArray<{ name: string; dataType: string }>;
+    computedColumns?: ReadonlyArray<{ name: string; returnType: string }>;
+  } | undefined;
 }
 
+/**
+ * The columns of an entity a filter may name. A computed column is one of
+ * them: PostgREST filters and orders by it (`/items?always_true=eq.true`,
+ * `QuerySpec.hs:587-600`), the function's return type standing in for a
+ * stored column's type.
+ */
 function columnsOf(entity: string, schema: FilterSchema): Map<string, FilterColumn> | undefined {
   const meta = schema.table(entity);
   if (!meta) return undefined;
@@ -985,6 +1115,13 @@ function columnsOf(entity: string, schema: FilterSchema): Map<string, FilterColu
   for (const column of meta.columns) {
     const dataType = String(column.dataType ?? '').toLowerCase();
     columns.set(column.name.toLowerCase(), { dataType, json: /^(json|jsonb)$/.test(dataType) });
+  }
+  // A stored column wins over a function of the same name.
+  for (const computed of meta.computedColumns ?? []) {
+    const name = computed.name.toLowerCase();
+    if (columns.has(name)) continue;
+    const dataType = String(computed.returnType ?? '').toLowerCase();
+    columns.set(name, { dataType, json: /^(json|jsonb)$/.test(dataType) });
   }
   return columns;
 }

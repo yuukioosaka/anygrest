@@ -22,10 +22,14 @@ function client(dialect: Dialect): Knex {
   return knex({ client: CLIENTS[dialect] as string, useNullAsDefault: true } as Knex.Config);
 }
 
-function build(dialect: Dialect, query: string): string {
+function build(
+  dialect: Dialect,
+  query: string,
+  options: { columnType?: (column: string) => string | undefined } = {},
+): string {
   const db = client(dialect);
   const qb = db('posts').select('*');
-  applyFilters(qb, parseFilters(new URLSearchParams(query)), { dialect, knex: db });
+  applyFilters(qb, parseFilters(new URLSearchParams(query)), { dialect, knex: db, ...options });
   return qb.toSQL().toNative().sql;
 }
 
@@ -109,6 +113,53 @@ describe('filters on MySQL / MSSQL / Oracle', () => {
     assert.match(build('mssql', 'id=eq.1'), /@p0|@1|\$1/);
     assert.match(build('oracle', 'id=eq.1'), /:1/);
     assert.match(build('mysql', 'id=eq.1'), /\?/);
+  });
+});
+
+describe('`any` / `all` quantifiers', () => {
+  /** `columnType` as `read.ts` supplies it: the catalogue type of the column. */
+  const types = { columnType: (column: string): string | undefined => (column === 'id' ? 'bigint' : 'text') };
+
+  it('renders ANY / ALL over an array of the column type (SqlFragment.hs:427-458)', () => {
+    // `id=eq(any).{3,4,5}` is `id = ANY (ARRAY['3','4','5'])` upstream; the
+    // elements are cast to the column type so a bigint column does not compare
+    // against `text`.
+    assert.match(
+      build('postgres', 'id=eq(any).{3,4,5}', types),
+      /"id"\) = ANY\(ARRAY\[.*\]::bigint\[\]\)/i,
+    );
+    assert.match(build('postgres', 'id=gt(any).{3}'), /"id"\) > ANY\(ARRAY\[/i);
+    assert.match(build('postgres', 'id=gte(any).{3}'), /"id"\) >= ANY\(ARRAY\[/i);
+    assert.match(build('postgres', 'id=lt(all).{4,3}'), /"id"\) < ALL\(ARRAY\[/i);
+    assert.match(build('postgres', 'id=lte(all).{4}'), /"id"\) <= ALL\(ARRAY\[/i);
+    assert.match(build('postgres', 'id=eq(all).{4}'), /"id"\) = ALL\(ARRAY\[/i);
+  });
+
+  it('accepts the parenthesised list form and a `not.` on either side', () => {
+    assert.match(build('postgres', 'id=gte(any).(1,2)'), /"id"\) >= ANY\(ARRAY\[/i);
+    // `pQuantOp` reads a negation before the operator or before the quantifier
+    // (`QueryParams.hs:227-238`); either spelling renders one `NOT`.
+    assert.match(build('postgres', 'id=eq(not.any).{3,4}'), /not \(\("id"\) = ANY\(ARRAY\[/i);
+    assert.match(build('postgres', 'id=not.eq(any).{3,4}'), /not \(\("id"\) = ANY\(ARRAY\[/i);
+  });
+
+  it('renders LIKE / ILIKE / regex ANY on PostgreSQL', () => {
+    assert.match(build('postgres', 'name=like(any).{a%,b%}'), /"name"\) LIKE ANY\(ARRAY\[/i);
+    assert.match(build('postgres', 'name=ilike(any).{a%}'), /"name"\) ilike ANY\(ARRAY\[/i);
+    assert.match(build('postgres', 'name=match(any).{a,b}'), /"name"\) ~ ANY\(ARRAY\[/i);
+    assert.match(build('postgres', 'name=imatch(any).{a}'), /"name"\) ~\* ANY\(ARRAY\[/i);
+  });
+
+  it('falls back to per-element LIKE where there is no array operator', () => {
+    assert.match(build('sqlite', 'name=like(any).{a,b}'), /`name` LIKE \? or `name` LIKE \?/i);
+    assert.match(build('mssql', 'name=like(any).{a}'), /\[name\] LIKE @p0/i);
+  });
+
+  it('rejects comparison quantifiers on engines without ANY / ALL', () => {
+    for (const dialect of ['sqlite', 'mysql', 'mssql', 'oracle'] as Dialect[]) {
+      assert.throws(() => build(dialect, 'id=eq(any).{3}'), /not supported by/);
+      assert.throws(() => build(dialect, 'name=match(any).{a}'), /not supported by/);
+    }
   });
 });
 

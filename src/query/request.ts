@@ -158,7 +158,6 @@ function validateFilterRequest(
   ];
   // An ambient filter (`comments.body=eq.x` applied to the embed) fails on the
   // table it lands on; without an embed it is the routed table that answers.
-  const seen = new Set<string>();
   for (const [key, value] of search.entries()) {
     if (!isRootFilterKey(key, isRelation)) continue;
     const root = filtersFromParams({ [key]: value }, new Set<string>());
@@ -166,12 +165,6 @@ function validateFilterRequest(
     entityFilters.push({ table: target ?? query.table, filters: root });
   }
   for (const control of query.embeddings ?? []) {
-    for (const key of Object.keys(control.filters)) {
-      if (seen.has(`${control.table}.${key}`)) {
-        throw new QueryParseError(`failed to parse filter (${key}): the '${key}' parameter is repeated`);
-      }
-      seen.add(`${control.table}.${key}`);
-    }
     const filters = parseEmbeddedFilters(control);
     if (filters) entityFilters.push({ table: control.table, filters });
   }
@@ -179,7 +172,9 @@ function validateFilterRequest(
     entityFilters.push({ table, filters });
   }
   for (const entry of entityFilters) {
-    validateFilters(entry.filters ?? null, entry.table, schema as FilterSchema, dialect);
+    // The cache's `table()` reports the computed columns too, which a filter or
+    // an order may name (`QuerySpec.hs:587-600`).
+    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect);
   }
 }
 
@@ -307,7 +302,8 @@ export function parseAmbientFiltersWithLogic(
         if (!meta || meta.name === root.name || !reachable.has(meta.name)) continue;
         const controls = params.get(term.table) ?? {};
         const negated = negateKey !== term.negated;
-        // A repeated key keeps its first value; `parseEmbeddings` reports it.
+        // A repeated key is kept once here; `parseEmbeddings` keeps the full
+        // list (`filterList`) and ANDs the occurrences.
         if (!(term.key in controls)) controls[term.key] = `${negated ? 'not.' : ''}${term.value}`;
         params.set(term.table, controls);
       }
@@ -357,12 +353,15 @@ export interface EmbeddedControl {
   /** Every `or=` / `and=` group, in URL order (a repeated group is not lost). */
   logic: LogicGroup[];
   /**
-   * Filter keys as written. A repeated key keeps its first value here;
-   * `buildEmbeddedFilterMap` reports the repetition (`400 PGRST100`).
+   * Filter keys as written. A repeated key keeps its first value here.
    */
   filters: Record<string, string>;
-  /** Filter keys written more than once (`id=eq.1&id=eq.2`). */
-  duplicateKeys?: string[];
+  /**
+   * Every filter of the embed in URL order; a repeated key appears once per
+   * occurrence and is AND-ed, as PostgREST does (`qsFilters`,
+   * Plan.hs:1248-1249).
+   */
+  filterList?: Array<[string, string]>;
 }
 
 export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
@@ -382,25 +381,11 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
     else if (rest === 'offset') control.offset = value;
     else if (LOGIC_PARAMS.has(rest)) {
       control.logic.push({ key: rest as EmbeddedControl['logic'][number]['key'], value });
-    } else if (rest in control.filters) {
-      control.duplicateKeys = [...(control.duplicateKeys ?? []), rest];
-    } else control.filters[rest] = value;
-    controls.set(table, control);
-  }
-
-  // The ambient pass only keeps the first value of a repeated key, so detect
-  // the repetitions it hid on the whole query string.
-  for (const control of controls.values()) {
-    const counts = new Map<string, number>();
-    for (const [key] of search.entries()) {
-      if (!key.startsWith(`${control.table}.`)) continue;
-      const rest = key.slice(control.table.length + 1);
-      if (CONTROL_PARAMS.has(rest) || LOGIC_PARAMS.has(rest) || rest.includes('.')) continue;
-      counts.set(rest, (counts.get(rest) ?? 0) + 1);
+    } else {
+      control.filters[rest] ??= value;
+      control.filterList = [...(control.filterList ?? []), [rest, value]];
     }
-    const repeated = [...counts].filter(([, count]) => count > 1).map(([rest]) => rest);
-    if (repeated.length === 0) continue;
-    control.duplicateKeys = [...new Set([...(control.duplicateKeys ?? []), ...repeated])];
+    controls.set(table, control);
   }
 
   return [...controls.values()];

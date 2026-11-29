@@ -16,16 +16,12 @@ import {
 
 export interface ColumnMeta {
   name: string;
-  /** The column's type: the domain's base type for a domain column (see `baseDataType`). */
-  dataType: string;
   /**
-   * PostgreSQL only: the underlying type of a domain column (`color` → `integer`),
-   * with the domain's typmod. PostgREST calls this `nominal_data_type` and uses it
-   * where the domain itself is the point: `CAST(col AS <nominal>)` leaves a domain
-   * as it is (`CAST(x AS public.color)` applies no cast), so a filter or an
-   * implicit `to_json` input cast would bypass the domain's own text/json casts.
+   * The column's type as `format_type` reports it — the domain name for a column
+   * declared with one (`public.color`). PostgREST's `colNominalType`
+   * (`Catalog/Table.hs`); a data representation is looked up by this name.
    */
-  baseDataType?: string;
+  dataType: string;
   nullable: boolean;
   defaultValue: unknown;
   /** Generated / auto-increment columns must not be written on insert. */
@@ -34,6 +30,13 @@ export interface ColumnMeta {
   isUnique: boolean;
   /** Referenced single-column foreign key, if any. */
   foreignKey: { table: string; column: string } | null;
+  /**
+   * Base type of a column declared with a domain (recursively), e.g. `tsvector`
+   * for `test.tsvector_not_empty`; unset for a column of a plain type. It is
+   * PostgREST's `colType` (`Catalog/Table.hs:50`), resolved by `baseTypesCte`
+   * (`Catalog/Query.hs:18`).
+   */
+  baseType?: string;
 }
 
 export interface RelationMeta {
@@ -71,6 +74,29 @@ export interface TableMeta extends TableCapabilities {
   forward: RelationMeta[];
   /** Relations inferred from other tables' foreign keys pointing at this table. */
   reverse: RelationMeta[];
+  /**
+   * Functions of the exposed schema taking this table's row type and returning
+   * a scalar, selected as `<function>(<table>)` and named after the function
+   * (PostgREST's computed columns, `SchemaCache.hs:752-795`, `Query.hs:...`).
+   */
+  computedColumns?: ComputedColumnMeta[];
+}
+
+/**
+ * A function serving as a computed column of a relation (PostgREST reads them
+ * from `pg_proc`; `SchemaCache.hs:752-795` with `p.proargtypes[0]` the row type
+ * and `p.prorettype` a relation type is the *computed relationship* query, while
+ * the computed-column query is `Query.hs:130-175` / `Routines.hs`).
+ */
+export interface ComputedColumnMeta {
+  /** The column name: the function name, lower-case like every REST name. */
+  name: string;
+  /** The function name as the engine spells it (the name in the SQL call). */
+  functionName: string;
+  /** `format_type` of the return type: the column's type in the response. */
+  returnType: string;
+  /** The scalar type of the result used to format it (`boolean`, `int8`, …). */
+  dataType: string;
 }
 
 export interface RelationReference {
@@ -127,7 +153,7 @@ export class SchemaCache {
    * `label_color` is rendered `"#000100"` rather than `256`
    * (`Plan.hs` `withOutputFormat`, `SqlFragment.hs` `pgFmtTableCoerce`).
    */
-  outputFormatter(column: Pick<ColumnMeta, 'baseDataType'>): string | null {
+  outputFormatter(column: Pick<ColumnMeta, 'dataType'>): string | null {
     return this.representation(column, 'json')?.castFunction ?? null;
   }
 
@@ -140,7 +166,7 @@ export class SchemaCache {
    * the domain's own function, so `select=id&label_color=eq.000100` and
    * `label_color=in.(000100,01E240)` work on the domain's text form.
    */
-  textParser(column: Pick<ColumnMeta, 'baseDataType'>): string | null {
+  textParser(column: Pick<ColumnMeta, 'dataType'>): string | null {
     return this.representation(column, 'text', true)?.castFunction ?? null;
   }
 
@@ -152,16 +178,16 @@ export class SchemaCache {
    * is then parsed into the domain by its own function, so it accepts the form
    * the response shows.
    */
-  jsonParser(column: Pick<ColumnMeta, 'baseDataType'>): string | null {
+  jsonParser(column: Pick<ColumnMeta, 'dataType'>): string | null {
     return this.representation(column, 'json', true)?.castFunction ?? null;
   }
 
   private representation(
-    column: Pick<ColumnMeta, 'baseDataType'>,
+    column: Pick<ColumnMeta, 'dataType'>,
     targetType: 'json' | 'text',
     reverse = false,
   ): DataRepresentation | null {
-    const type = column.baseDataType?.toLowerCase();
+    const type = column.dataType?.toLowerCase();
     if (!type || this.representations.size === 0) return null;
     // `"color json"` is `color -> json`; reversed asks for `json -> color`.
     return this.representations.get(`${reverse ? targetType : type} ${reverse ? type : targetType}`) ?? null;
@@ -344,6 +370,24 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     });
   }
 
+  // The base type of a domain (recursively), so a column whose nominal type is
+  // a domain can behave like the type it is built on — PostgREST reads the
+  // same chain (`Catalog/Query.hs` `baseTypesCte`) into `Column.colType` while
+  // `colNominalType` keeps the domain name (`SchemaCache.hs:587-599`).
+  for (const columns of raw.columns.values()) {
+    for (const column of columns) {
+      const base = raw.baseTypes?.get(column.dataType);
+      if (base) column.baseType = base;
+    }
+  }
+
+  // A computed column is a function named after the table's row type
+  // (`SchemaCache.hs:752-795` reads the same `pg_proc`/`pg_type` join).
+  for (const [name, computed] of raw.computedColumns ?? []) {
+    const table = tables.get(name);
+    if (table) table.computedColumns = computed;
+  }
+
   for (const fk of raw.foreignKeys) {
     const sourceTable = String(fk.sourceTable ?? '');
     const targetTable = String(fk.targetTable ?? '');
@@ -506,6 +550,10 @@ interface RawSchema {
   relations: Map<string, RawRelation>;
   /** The data representations of the schema, keyed by lower-case `<source> <target>`. */
   representations?: Map<string, DataRepresentation>;
+  /** Domain (nominal type name) -> its base type name; only domains with a base. */
+  baseTypes?: Map<string, string>;
+  /** Computed columns of each relation, keyed by lower-case relation name. */
+  computedColumns?: Map<string, ComputedColumnMeta[]>;
 }
 
 async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
@@ -532,8 +580,6 @@ interface ColumnInfoRow {
   table: string;
   name: string;
   dataType: string;
-  /** PostgreSQL: `format_type` of the type itself (a domain by name); other engines never set it. */
-  nominalDataType?: string;
   nullable: boolean;
   defaultValue: unknown;
   isGenerated: boolean;
@@ -562,16 +608,7 @@ function makeColumn(row: ColumnInfoRow): ColumnMeta {
 const PG_COLUMNS_SQL = `
   SELECT c.relname AS "table",
          a.attname AS "name",
-         format_type(a.atttypid, a.atttypmod) AS "nominalDataType",
-         CASE
-           WHEN t.typtype = 'd' AND b.typnamespace = 'pg_catalog'::regnamespace
-             THEN format_type(b.oid, a.atttypmod)
-           WHEN t.typtype = 'd'
-             THEN format_type(a.atttypid, a.atttypmod)
-           WHEN t.typnamespace = 'pg_catalog'::regnamespace
-             THEN format_type(a.atttypid, NULL::integer)
-           ELSE format_type(a.atttypid, a.atttypmod)
-         END AS "dataType",
+         format_type(a.atttypid, a.atttypmod) AS "dataType",
          NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS "nullable",
          pg_get_expr(d.adbin, d.adrelid) AS "defaultValue",
          (a.attidentity <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval%') AS "isGenerated",
@@ -581,7 +618,6 @@ const PG_COLUMNS_SQL = `
   JOIN pg_namespace n ON n.oid = c.relnamespace
   JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
   JOIN pg_type t ON t.oid = a.atttypid
-  LEFT JOIN pg_type b ON b.oid = NULLIF(t.typbasetype, 0)
   LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
   LEFT JOIN (
     SELECT i.indrelid, a2.attname, true AS is_primary
@@ -622,6 +658,34 @@ const PG_RELATIONS_SQL = `
     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
     AND NOT c.relispartition
   ORDER BY c.relname
+`;
+
+/*
+ * The base type of every domain, resolved recursively. PostgREST asks the same
+ * question in `baseTypesCte` (`Catalog/Query.hs:18-58`): on PostgreSQL 17+ with
+ * `pg_basetype()`, below that with a `WITH RECURSIVE` walk of `typbasetype`.
+ * `format_type` is used so the names read like `dataType` does (`text`,
+ * `tsvector`, `character varying(10)`).
+ */
+const PG_BASE_TYPES_SQL = `
+  WITH RECURSIVE domains AS (
+    SELECT t.oid,
+           t.typbasetype,
+           format_type(COALESCE(NULLIF(t.typbasetype, 0), t.oid), NULL) AS base_type
+    FROM pg_type t
+    WHERE t.typtype = 'd'
+    UNION
+    SELECT d.oid,
+           b.typbasetype,
+           format_type(COALESCE(NULLIF(b.typbasetype, 0), b.oid), NULL) AS base_type
+    FROM domains d
+    JOIN pg_type b ON b.oid = d.typbasetype
+    WHERE d.typbasetype <> 0
+  )
+  SELECT format_type(d.oid, NULL) AS "name",
+         d.base_type AS "baseType"
+  FROM domains d
+  WHERE d.typbasetype = 0
 `;
 
 function pgKind(relkind: unknown): RelationKind {
@@ -719,12 +783,84 @@ async function readPostgresSchema(
       castFunction: String(row.castFunction),
     };
     representations.set(`${representation.sourceType} ${representation.targetType}`.toLowerCase(), representation);
-  }  return buildRawSchema(
+  }
+  // The domain -> base type map, consulted for `ColumnMeta.baseType`
+  // (`baseTypesCte` in PostgREST, `Catalog/Query.hs:18`).
+  const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
+  const baseTypes = new Map(baseTypeRows.map((row) => [String(row.name), String(row.baseType)] as const));
+  const computedColumns = await readComputedColumns(db, schema, options.cockroach === true);
+  return buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
     relations,
     representations,
+    baseTypes,
+    computedColumns,
   );
+}
+
+/*
+ * Computed columns: a function of the exposed schema whose single argument is
+ * a table's row type and whose result is one scalar, selected as
+ * `"<function>"("table")`.
+ *
+ * PostgREST's own `pg_proc` query (`SchemaCache.hs:752-795`) is the computed
+ * *relationship* one (row type in, row type out). The computed-column rule is
+ * the one PostgREST documents and `QuerySpec.hs` exercises: no `SETOF`, not
+ * `VOLATILE` (those are the same functions `/rpc` serves with `POST`,
+ * `Routines.hs:109-130`), a scalar return type, and no ordinary column of the
+ * relation of the same name. An `OUT`/`INOUT` parameter also makes the result
+ * composite (`SchemaCache.hs:409-411`), so it is excluded the same way.
+ *
+ * `?` is the schema (empty = `current_schema()`).
+ */
+const PG_COMPUTED_COLUMNS_SQL = `
+  SELECT c.relname AS "table",
+         p.proname AS "functionName",
+         format_type(p.prorettype, NULL) AS "returnType"
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_type arg ON arg.oid = p.proargtypes[0]
+  JOIN pg_class c ON c.oid = arg.typrelid
+  JOIN pg_namespace cn ON cn.oid = c.relnamespace
+  WHERE n.nspname = ${PG_SCOPE}
+    AND p.pronargs = 1
+    AND p.prokind = 'f'
+    AND NOT (p.proretset)
+    AND p.provolatile <> 'v'
+    AND NOT (COALESCE(p.proargmodes::text[], ARRAY[]::text[]) && ARRAY['o', 'b', 't']::text[])
+    AND NOT EXISTS (SELECT 1 FROM pg_type WHERE oid = p.prorettype AND typtype IN ('c', 'p'))
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_attribute a
+      WHERE a.attrelid = c.oid AND a.attname = p.proname AND a.attnum > 0 AND NOT a.attisdropped
+    )
+  ORDER BY c.relname, p.proname
+`;
+
+async function readComputedColumns(
+  db: Knex,
+  schema: string,
+  cockroach: boolean,
+): Promise<Map<string, ComputedColumnMeta[]>> {
+  const computed = new Map<string, ComputedColumnMeta[]>();
+  if (cockroach) return computed;
+  const rows = await queryRows<{ table: string; functionName: string; returnType: string }>(
+    db,
+    PG_COMPUTED_COLUMNS_SQL,
+    [schema],
+  );
+  for (const row of rows) {
+    const table = String(row.table).toLowerCase();
+    const list = computed.get(table) ?? [];
+    list.push({
+      name: String(row.functionName).toLowerCase(),
+      functionName: String(row.functionName),
+      returnType: String(row.returnType),
+      dataType: String(row.returnType),
+    });
+    computed.set(table, list);
+  }
+  return computed;
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,6 +1186,8 @@ function buildRawSchema(
   foreignKeys: ForeignKeyRow[],
   relations: Map<string, RawRelation> = new Map(),
   representations?: Map<string, DataRepresentation>,
+  baseTypes: Map<string, string> = new Map(),
+  computedColumns: Map<string, ComputedColumnMeta[]> = new Map(),
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -1059,7 +1197,6 @@ function buildRawSchema(
     const table = row.table.toLowerCase();
     const list = columns.get(table) ?? [];
     const column = makeColumn(row);
-    if (row.nominalDataType !== undefined) column.baseDataType = row.nominalDataType;
     list.push(column);
     columns.set(table, list);
     if (row.isPrimaryKey) {
@@ -1069,7 +1206,15 @@ function buildRawSchema(
     }
   }
 
-  return { columns, primaryKeys, foreignKeys, relations, ...(representations ? { representations } : {}) };
+  return {
+    columns,
+    primaryKeys,
+    foreignKeys,
+    relations,
+    baseTypes,
+    computedColumns,
+    ...(representations ? { representations } : {}),
+  };
 }
 
 async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {
