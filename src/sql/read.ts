@@ -677,6 +677,26 @@ async function embedJunction(
     hint !== undefined && schema.table(hint) !== undefined
       ? safeReference(schema, parentTable.name, hint, [hint], relation.alias)
       : undefined;
+  // A plain table named in the request may itself be the junction: the junction
+  // table embeds the related one (`users_tasks?select=*,files(*)`), and one of
+  // its two keys reaches this parent. PostgREST replaces those keys with the
+  // pair (`addM2MRels`), so the pair wins over an embed that names the junction.
+  const namedTable = schema.table(relation.table);
+  const junctionPair = namedTable
+    ? [...namedTable.forward, ...namedTable.reverse].find(
+        (rel) =>
+          rel.junction?.table === namedTable.name &&
+          (rel.sourceTable === parentTable.name || rel.targetTable === parentTable.name),
+      )
+    : undefined;
+  if (
+    junctionPair?.junction !== undefined &&
+    (relation.hints === undefined || relation.hints.length === 0) &&
+    ![...parentTable.forward, ...parentTable.reverse].includes(junctionPair)
+  ) {
+    await embedJunction(database, schema, parentTable, parents, relation, constraints);
+    return;
+  }
   if (!reference?.meta.junction) {
     reference = safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias);
   }
@@ -790,9 +810,9 @@ async function embedJunction(
       }
     : constraints;
   await embedRelation(database, schema, junctionTable, rows, relatedNode, nestedConstraints);
-  // The junction rows are grouped by the parent's foreign key before the
-  // junction columns are dropped; the group key is what stitches the parents.
-  const grouped = groupByRows(rows, junctionKey);
+  // The junction rows are grouped by the parent's key columns before the
+  // junction columns are dropped. A composite key groups on all of them.
+  const grouped = groupByRows(rows, junctionColumns);
   // PostgREST projects the related row, not the junction row: the embed is the
   // `users_tasks` → `tasks` join with `tasks.*` on the select list. A junction
   // row whose related row the filters excluded is not part of the result.
@@ -825,7 +845,12 @@ async function embedJunction(
     }
   }
   for (const parent of parents) {
-    const matches = grouped.get(String(parent[parentKey])) ?? [];
+    const matches =
+      grouped.get(
+        junctionColumns.length === 1
+          ? String(parent[parentKey])
+          : JSON.stringify(parentColumns.map((column) => parent[column])),
+      ) ?? [];
     parent[relation.alias] = isSingle ? matches[0] ?? null : matches;
   }
 }
@@ -965,10 +990,24 @@ async function embedRelation(
   const viaRelation = childTable === undefined && hasRelation(parentTable, relation.table);
   const targetTable = childTable ?? (viaRelation ? schema.table(relation.table) : undefined);
   if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema);
+  // A many-to-many embed is the pair itself, junction table or not: its rows
+  // are the junction's (`addM2MRels` replaces the two plain keys with the pair,
+  // `SchemaCache.hs:515`), so it is resolved before the plain relations and is
+  // embedded by `embedJunction` further down.
+  const m2mReference = schema.reference(
+    parentTable.name,
+    relation.table,
+    relation.hints,
+    relation.alias,
+    relation.cardinality,
+  );
   // A named embed of a table stays on the table's own foreign keys: the
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
-    (childTable ? schema.plainReference(parentTable.name, relation.table, relation.hints) : undefined) ??
+    (childTable && m2mReference?.meta.junction === undefined
+      ? schema.plainReference(parentTable.name, relation.table, relation.hints)
+      : undefined) ??
+    m2mReference ??
     schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
   if (!relationMeta) {
     throw missingRelation(parentTable, relation.table, schema);
@@ -1047,11 +1086,22 @@ async function embedRelation(
   // Child filters and orders are applied to the same builder the select list is
   // built from, so columns they reference (e.g. `comments.body=eq.x` or
   // `order=created_at`) stay available when shaping rows.
+  // A composite junction key joins on every one of its columns (`Plan.hs`
+  // `getJoinConditions`). The pairs are the relation's whole join condition,
+  // source side first, so each direction joins on the side its parent table
+  // stands on.
+  const junctionPairs = meta.junction
+    ? isForward
+      ? meta.junction.sourcePairs
+      : meta.junction.targetPairs
+    : [];
+  const compositeKeys = junctionPairs.length > 0 ? junctionPairs : null;
   const childHidden = [
     ...childSelectKeys,
     ...requiredJoinKeys(schema, childTable, relation.children),
     ...requiredFilterKeys(childTable, childFilters, keys, relation.children),
     ...requiredOrderKeys(childTable, relation.orders, keys, relation.children),
+    ...(compositeKeys ? compositeKeys.map((pair) => pair.foreignColumn) : []),
   ];
   // The window's partition key is the child's foreign key: it must be in this
   // level's output (hidden again by `hidden`), and it is the only column added.
@@ -1073,8 +1123,17 @@ async function embedRelation(
   // Knex bindings collapses a single row into a bare value.
   const joinBindings: Array<string | number | boolean> = [];
   const joinTerms: string[] = [];
-  for (const value of parentValues) {
-    const leaf = Array.isArray(value) ? value[value.length - 1] : value;
+  for (const parent of compositeKeys ? parents : parentValues) {
+    if (compositeKeys) {
+      const row = parent as Record<string, unknown>;
+      const terms = compositeKeys.map(
+        (pair) => ['?? = ?', pair.foreignColumn, row[pair.column] as string | number | boolean] as const,
+      );
+      joinTerms.push(`(${terms.map((term) => term[0]).join(' and ')})`);
+      for (const term of terms) joinBindings.push(term[1], term[2]);
+      continue;
+    }
+    const leaf = Array.isArray(parent) ? parent[parent.length - 1] : parent;
     joinTerms.push('?? = ?');
     joinBindings.push(childKey, leaf as string | number | boolean);
   }
@@ -1148,7 +1207,11 @@ async function embedRelation(
   }
 
   const nestedAliases = new Set(nested.map((node) => node.alias));
-  const grouped = groupBy(children, childKey);
+  // A composite junction key stitches the parent on every column of the pair;
+  // a plain relation groups by its single key. The parent's own side of the pair
+  // is fetched only for the join, so it stays hidden unless it was requested.
+  const stitchKeys = compositeKeys ? compositeKeys.map((pair) => pair.foreignColumn) : null;
+  const grouped = compositeKeys ? groupByRows(children, stitchKeys!) : groupBy(children, childKey);
   // A `(*)` embed is an expanded select of the child table (`Plan.hs`
   // `expandStars`), so the child's own values become their JSON form under the
   // same serializer a top-level read uses: `id` is an int8 and stays the JSON
@@ -1170,7 +1233,9 @@ async function embedRelation(
     shaped.set(child, copy);
   }
   for (const parent of parents) {
-    const key = String(parent[parentKey]);
+    const key = stitchKeys
+      ? JSON.stringify(stitchKeys.map((column) => parent[column]))
+      : String(parent[parentKey]);
     const matches = grouped.get(key) ?? [];
     if (isSingle) {
       const match = matches[0];
@@ -1565,14 +1630,18 @@ function groupBy(rows: Record<string, unknown>[], key: string): Map<string, Reco
  */
 function groupByRows(
   rows: Record<string, unknown>[],
-  key: string,
-  rowKey = key,
+  key: string | readonly string[],
+  rowKey?: string,
 ): Map<string, Record<string, unknown>[]> {
+  const keys = Array.isArray(key) ? key : [key];
+  const first = keys[0]!;
+  const keyFor = rowKey ?? first;
   const grouped = new Map<string, Record<string, unknown>[]>();
   for (const row of rows) {
-    const value = row[rowKey];
+    const value = row[keyFor];
     if (value === null || value === undefined) continue;
-    const id = String(value);
+    // A composite key groups on every one of its columns.
+    const id = keys.length === 1 ? String(value) : JSON.stringify(keys.map((column) => row[column]));
     const list = grouped.get(id);
     if (list) list.push(row);
     else grouped.set(id, [row]);

@@ -73,6 +73,14 @@ export interface JunctionMeta {
   sourceColumns: Array<{ column: string; foreignColumn: string }>;
   /** Junction column -> target column, in key order. */
   targetColumns: Array<{ column: string; foreignColumn: string }>;
+  /**
+   * Every column pair of the relation, source side first: the join condition of
+   * the embed (`Plan.hs` `getJoinConditions`) covers the pair's two foreign keys,
+   * and each direction joins on the side its parent table stands on.
+   */
+  sourcePairs: Array<{ column: string; foreignColumn: string }>;
+  /** The same list, target side first. */
+  targetPairs: Array<{ column: string; foreignColumn: string }>;
 }
 
 /** Relation kinds PostgREST exposes (`pg_class.relkind` `r`/`p`/`v`/`m`/`f`). */
@@ -389,10 +397,13 @@ export class SchemaCache {
     // resolves the embed to the junction itself rather than to the related
     // table (`users?select=*,users_tasks(...)`).
     if (alias !== table.name && hints.every((hint) => hint === alias)) {
-      const toJunction = table.forward.find(
-        (rel) => rel.junction !== undefined && rel.junction.table === alias,
-      );
+      const toJunction = table.forward.find((rel) => rel.junction !== undefined && rel.junction.table === alias);
       if (toJunction) return { meta: toJunction, forward: true };
+      // The pair's metadata is built from the junction's columns, so its source
+      // side is the junction's first key whichever way this table is related to
+      // it: a reverse pair joins on its target side instead.
+      const fromJunction = table.reverse.find((rel) => rel.junction !== undefined && rel.junction.table === alias);
+      if (fromJunction) return { meta: fromJunction, forward: false };
     }
     // The junction table's own name addresses the many-to-many relation when it
     // is the only such relation between the tables (`many<->many relation
@@ -416,22 +427,14 @@ export class SchemaCache {
       // (`files!touched_files`, the junction between the two tables).
       const relationTarget = viaTable !== undefined && viaTable !== alias ? viaTable : alias;
       // A junction table names the many-to-many relation it joins through
-      // (`tasks!users_tasks`, Query.hs `matchJunction`). PostgREST pairs every
-      // key foreign key of a junction with every other one, so several
-      // relations can carry the name; all of them match and the embed is then
-      // reported as ambiguous.
+      // (`tasks!users_tasks`, `Plan.hs:667` `matchJunction` matches the hint
+      // against `qiName junTable` only, not against the junction's foreign keys).
       const junction = [
         ...table.forward.filter(
-          (rel) =>
-            rel.junction !== undefined &&
-            (rel.junction.table === hint || rel.junction.sourceName === hint || rel.junction.targetName === hint) &&
-            rel.targetTable === alias,
+          (rel) => rel.junction !== undefined && rel.junction.table === hint && rel.targetTable === alias,
         ),
         ...table.reverse.filter(
-          (rel) =>
-            rel.junction !== undefined &&
-            (rel.junction.table === hint || rel.junction.sourceName === hint || rel.junction.targetName === hint) &&
-            rel.sourceTable === alias,
+          (rel) => rel.junction !== undefined && rel.junction.table === hint && rel.sourceTable === alias,
         ),
       ];
       // The many-to-one and one-to-many views of a foreign key are the same
@@ -831,6 +834,8 @@ function addManyToManyRelations(tables: Map<string, TableMeta>): void {
             targetName: first.name,
             sourceColumns: relationPairs(second),
             targetColumns: relationPairs(first),
+            sourcePairs: relationPairs(second),
+            targetPairs: relationPairs(first),
           },
         },
       });
