@@ -309,8 +309,12 @@ describe('order nulls (G)', () => {
     assert.deepEqual(await names('/users?select=name&order=bio.desc.nullsfirst'), ['Alan Turing', 'Grace Hopper', 'Ada Lovelace']);
   });
 
-  it('puts NULLs first after a bare `nullsfirst` (ASC)', async () => {
-    assert.deepEqual(await names('/users?select=name&order=bio.nullsfirst'), ['Alan Turing', 'Ada Lovelace', 'Grace Hopper']);
+  it('rejects a bare `nullsfirst` without a direction, like pOrder (G)', async () => {
+    // `pNulls` only follows `optionMaybe pOrdDir` (QueryParams.hs:810-816), so
+    // `bio.nullsfirst` stops at the `.` and is a PGRST100.
+    const { status, body } = await request('/users?select=name&order=bio.nullsfirst');
+    assert.equal(status, 400);
+    assert.equal((body as { code: string }).code, 'PGRST100');
   });
 
   it('keeps a nulls modifier on the second term of a composed order', async () => {

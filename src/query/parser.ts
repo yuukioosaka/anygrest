@@ -1038,39 +1038,578 @@ export function unquote(value: string): string {
 // order
 // ---------------------------------------------------------------------------
 
+/**
+ * `pOrder` (`QueryParams.hs:807-835`), with Megaparsec's error rendering: a
+ * rejected value answers `400 PGRST100` whose `message` is the parse error
+ * position and whose `details` is Megaparsec's `showErrorMessages` text
+ * (`mapError`, QueryParams.hs:910-921), e.g. `order=id.asc.nullslasttt` is
+ * `unexpected 't' expecting "," or end of input` at column 17.
+ */
 export function parseOrder(input: string | null | undefined): OrderNode[] {
   if (!input) return [];
-  return splitTopLevel(input).map((entry) => parseOrderEntry(entry, undefined));
-}
-
-function parseOrderEntry(entry: string, foreignTable: string | undefined): OrderNode {
-  const parts = entry.split('.');
-  const column = parts[0]?.trim() ?? '';
-  if (column === '') {
-    throw new QueryParseError(`failed to parse order parameter: '${entry}'`);
-  }
-
-  let ascending = true;
-  let nulls: OrderNulls | undefined;
-
-  for (const part of parts.slice(1)) {
-    // `pNulls` / `pOrdDir` (QueryParams.hs:826-833) take one of the four words
-    // after a dot: `nullsfirst` / `nullslast` as one word (`nulls first` would
-    // be split into two modifiers and rejected), an unknown word is a `400`.
-    const token = parseOrderModifier(part);
-    if (token === 'asc') ascending = true;
-    else if (token === 'desc') ascending = false;
-    else nulls = token;
-  }
-
-  return { column, ascending, ...(nulls ? { nulls } : {}), ...(foreignTable ? { foreignTable } : {}) };
+  return new OrderOrderParser(input).parse();
 }
 
 type OrderNulls = 'first' | 'last';
 
+/** One rejected token run: Megaparsec's `unexpected` item, or one of `expecting`. */
+type ParseItem = { kind: 'unexpected' | 'expecting'; text: string };
+
 /**
- * One modifier of an order term. `pIdentifier` accepts spaces, so `nulls last`
- * written with a space between the words of one segment is the same word.
+ * Internal signal for a rejected order value, rendered by `orderParseError`.
+ *
+ * `kind` mirrors Megaparsec's two failure kinds. A *consumed* failure is one an
+ * alternative rejected after reading input (`.asc` against `.ascx` consumed the
+ * `.`, then `string "asc"` failed); `<|>` reports that one, because a `try`ed
+ * alternative is only retried when it failed *without* consuming.
+ */
+class OrderParseFailure extends Error {
+  constructor(
+    readonly position: number,
+    readonly items: ParseItem[],
+    readonly kind: 'empty' | 'consumed' = 'empty',
+  ) {
+    super('order parse failure');
+  }
+}
+
+const ORDER_IDENTIFIER_CHAR = /[A-Za-z0-9_ $]/;
+
+/**
+ * A hand-written Megaparsec over `pOrder`. Each combinator mirrors its Haskell
+ * counterpart, including `try`: a failure only commits the input position when
+ * it consumed something (`pDelimiter`, `pEnd` and the literal keywords), so a
+ * backtracked alternative cannot move the reported error past the prefix it
+ * shared with the one that failed.
+ */
+class OrderOrderParser {
+  private pos = 0;
+
+  constructor(private readonly input: string) {}
+
+  parse(): OrderNode[] {
+    try {
+      const terms = this.sepBy();
+      // `P.parse` requires the whole input to be consumed.
+      if (this.pos < this.input.length) {
+        this.fail([{ kind: 'unexpected', text: this.charAt(this.pos) }, { kind: 'expecting', text: 'end of input' }]);
+      }
+      return terms;
+    } catch (failure) {
+      if (!(failure instanceof OrderParseFailure)) throw failure;
+      throw orderParseError(this.input, this.atEndOfInput(failure));
+    }
+  }
+
+  /**
+   * A failure at the real end of the input is `eof`'s: `string "end of input"`
+   * there fails through `substring`, which counts the partial match as
+   * consumed, so `<|>` keeps it and Megaparsec's `mergeError` adds `pEnd`'s
+   * `char ','` expectation (`unexpected end of input expecting "," or end of input`).
+   */
+  private atEndOfInput(failure: OrderParseFailure): OrderParseFailure {
+    if (failure.position < this.input.length) return failure;
+    const items = [...failure.items];
+    for (const item of items) {
+      if (item.kind === 'unexpected') item.text = 'end of input';
+    }
+    if (!items.some((item) => item.kind === 'unexpected')) {
+      items.unshift({ kind: 'unexpected', text: 'end of input' });
+    }
+    if (!items.some((item) => item.kind === 'expecting' && item.text === '","')) {
+      items.push({ kind: 'expecting', text: '","' });
+    }
+    return new OrderParseFailure(failure.position, items, failure.kind);
+  }
+
+  /** `pOrder = lexeme (try pOrderRelationTerm <|> pOrderTerm) \`sepBy1\` char ','`. */
+  private sepBy(): OrderNode[] {
+    const terms = [this.orderTerm()];
+    for (;;) {
+      const saved = this.pos;
+      this.space();
+      if (this.input[this.pos] !== ',') {
+        this.pos = saved;
+        return terms;
+      }
+      this.pos += 1;
+      this.space();
+      terms.push(this.orderTerm());
+    }
+  }
+
+  /** The `try` of `try pOrderRelationTerm <|> pOrderTerm`. */
+  private orderTerm(): OrderNode {
+    const saved = this.pos;
+    const relation = this.orderRelationTerm();
+    if (relation) {
+      this.space();
+      return relation;
+    }
+    this.pos = saved;
+    const term = this.orderFieldTerm();
+    this.space();
+    return term;
+  }
+
+  /** `pOrderTerm`: `fld <- pField; dir <- optionMaybe pOrdDir; nls <- optionMaybe pNulls <* pEnd <|> pEnd $> Nothing`. */
+  private orderFieldTerm(): OrderNode {
+    const start = this.pos;
+    const column = this.field();
+    const direction = this.ordDir();
+    const nulls = this.nullsWhenEnd();
+    return {
+      column,
+      ascending: direction !== 'desc',
+      ...(nulls ? { nulls } : {}),
+      sourceStart: start,
+    };
+  }
+
+  /**
+   * `pOrderRelationTerm`: `nam <- pFieldName; fld <- between (char '(') (char ')') pField`.
+   * Returns `null` when the name is not followed by `(`: nothing was consumed
+   * after the name, so `try` backtracks.
+   */
+  private orderRelationTerm(): OrderNode | null {
+    const name = this.fieldName();
+    // `between (char '(') (char ')') pField` has no `try` of its own: once the
+    // parenthesis opens, a bad field inside is the error `pOrder` reports.
+    if (!this.openParenthesis()) return null;
+    const column = this.field();
+    this.space();
+    this.expect(')');
+    const direction = this.ordDir();
+    const nulls = this.nullsWhenEnd();
+    return {
+      column,
+      ascending: direction !== 'desc',
+      foreignTable: name,
+      ...(nulls ? { nulls } : {}),
+    };
+  }
+
+  /** `char '('` of `between`, read as `try`: `(` is backtracks, anything else is not. */
+  private openParenthesis(): boolean {
+    const afterName = this.pos;
+    this.space();
+    if (this.input[this.pos] === '(') {
+      this.pos += 1;
+      this.space();
+      return true;
+    }
+    this.pos = afterName;
+    return false;
+  }
+
+  /**
+   * `optionMaybe pNulls <* pEnd <|> pEnd $> Nothing`. `pNulls`' alternatives
+   * are `try`, so a `nulls` keyword that parses is the left alternative's, and
+   * the error of the whole expression is `pEnd`'s wherever it stopped: the term
+   * fails at the first character the keyword left over.
+   */
+  private nullsWhenEnd(): OrderNulls | undefined {
+    const saved = this.pos;
+    const nulls = this.tryNulls();
+    this.end();
+    return this.pos > saved ? nulls : undefined;
+  }
+
+  private tryNulls(): OrderNulls | undefined {
+    const saved = this.pos;
+    try {
+      return this.nulls();
+    } catch (failure) {
+      if (!(failure instanceof OrderParseFailure)) throw failure;
+      this.pos = saved;
+      return undefined;
+    }
+  }
+
+  /** `pNulls = try (pDelimiter *> string "nullsfirst") <|> try (pDelimiter *> string "nullslast")`. */
+  private nulls(): OrderNulls {
+    const saved = this.pos;
+    try {
+      this.delimiter();
+      this.keyword('nullsfirst');
+      return 'first';
+    } catch (failure) {
+      if (!(failure instanceof OrderParseFailure)) throw failure;
+      this.pos = saved;
+    }
+    try {
+      this.delimiter();
+      this.keyword('nullslast');
+      return 'last';
+    } catch (failure) {
+      if (!(failure instanceof OrderParseFailure)) throw failure;
+      this.pos = saved;
+    }
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'expecting', text: '"nullsfirst"' },
+      { kind: 'expecting', text: '"nullslast"' },
+    ]);
+  }
+
+  /**
+   * `optionMaybe pOrdDir`. A `.` followed by a keyword that starts `asc`,
+   * `desc`, `nullsfirst` or `nullslast` is what `try (pDelimiter *> string …)`
+   * consumed before it failed, so the cursor stops after the delimiter:
+   * `.ac` fails at the value's column 3, and a parsed `.nullslast` leaves the
+   * end of the term for `pNulls` (`id.asc.nullslasttt` fails at column 17).
+   * Anything else is "no direction", reported at `asc` or `desc`.
+   */
+  private ordDir(): 'asc' | 'desc' | undefined {
+    const saved = this.pos;
+    try {
+      return this.ordDirKeyword();
+    } catch (failure) {
+      if (!(failure instanceof OrderParseFailure)) throw failure;
+      // A `.` and a prefix of `asc` / `desc` is what `try (pDelimiter *> string …)`
+      // consumed before it failed; `<|>` reports that failure, not "no
+      // direction", so `.ac` fails at the value's `.` (column 3).
+      if (failure.kind === 'consumed') {
+        this.pos = saved + 1;
+        return undefined;
+      }
+      // A `nulls` keyword is not `pOrdDir`'s, and `pNulls` runs after
+      // `optionMaybe pOrdDir` whatever it returned: `id.nullsfirst` is a term.
+      if (this.input[saved] !== '.') {
+        this.pos = saved;
+        return undefined;
+      }
+      try {
+        this.nulls();
+        this.pEndFailure();
+      } catch (inner) {
+        if (!(inner instanceof OrderParseFailure)) throw inner;
+      }
+      // `optionMaybe pNulls <* pEnd` consumed the delimiter, so `<|>` keeps its
+      // failure and merges it with `pEnd`'s; `pNulls`' left alternative did
+      // not consume, so its sibling's expectation of `nullsfirst` survives.
+      this.pos = saved + 1;
+      this.pEndFailure(1, true);
+    }
+  }
+
+  /**
+   * `ordDir`'s `try (pDelimiter *> string "asc") <|> try (pDelimiter *> string "desc")`:
+   * both `try`, so the two failures merge and report the character after the
+   * consumed `.`, not the `.` itself (`unexpected "c" expecting "asc" or "desc"`).
+   */
+  private ordDirKeyword(): 'asc' | 'desc' | undefined {
+    const saved = this.pos;
+    try {
+      this.delimiter();
+      const direction = this.keywordAt('asc') ?? this.keywordAt('desc');
+      if (direction) return direction;
+      this.pos = saved + 1;
+      this.ordDirKeywordFailure(this.charAt(this.pos));
+    } catch (failure) {
+      if (!(failure instanceof OrderParseFailure)) throw failure;
+      this.pos = saved;
+    }
+    this.ordDirKeywordFailure(this.charAt(this.pos));
+  }
+
+  /** `string s` as a lookahead: the direction it spells, or `undefined` leaving the position alone. */
+  private keywordAt(word: 'asc' | 'desc'): 'asc' | 'desc' | undefined {
+    if (!this.input.startsWith(word, this.pos)) return undefined;
+    this.pos += word.length;
+    return word;
+  }
+
+  /**
+   * The merged report of `pOrdDir`: the character after the `.` when the
+   * alternatives' prefixes were eaten, or the given token when the delimiter
+   * itself was missing (`delimiter (.)` is the shared prefix's expectation).
+   */
+  private ordDirKeywordFailure(afterDelimiter: string): never {
+    this.fail([
+      { kind: 'unexpected', text: afterDelimiter },
+      { kind: 'expecting', text: '"asc"' },
+      { kind: 'expecting', text: '"desc"' },
+    ]);
+  }
+  /**
+   * `pEnd = try (void $ lookAhead (char ',')) <|> try eof`. Both alternatives
+   * `try`, so the failure is an *empty* one and `<|>` reports both expectation
+   * sets, `,` and the end of input.
+   */
+  private pEndFailure(offset = 0, withNullsFirst = false): void {
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos + offset) },
+      { kind: 'expecting', text: '","' },
+      { kind: 'expecting', text: 'end of input' },
+      { kind: 'expecting', text: 'delimiter (.)' },
+      { kind: 'expecting', text: '"asc"' },
+      { kind: 'expecting', text: '"desc"' },
+      ...(withNullsFirst ? [{ kind: 'expecting' as const, text: '"nullsfirst"' }] : []),
+      { kind: 'expecting', text: '"nullslast"' },
+    ]);
+  }
+
+  private end(): void {
+    if (this.pos >= this.input.length) return;
+    if (this.input[this.pos] === ',') return;
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'expecting', text: '","' },
+      { kind: 'expecting', text: 'end of input' },
+    ]);
+  }
+
+  /** `lexeme p = ws *> p <* ws` with `pField = lexeme $ (,) <$> pFieldName <*> option [] pJsonPath`. */
+  private field(): string {
+    this.space();
+    const name = this.fieldName();
+    this.jsonPath();
+    this.space();
+    return name;
+  }
+
+  /** `pFieldName = pQuotedValue <|> sepByDash pIdentifier <?> "field name (* or [a..z0..9_$])"`. */
+  private fieldName(): string {
+    const start = this.pos;
+    const quoted = this.quotedValue();
+    if (quoted !== null) return quoted;
+    const name = this.sepByDash();
+    if (name !== null) return name;
+    this.pos = start;
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'expecting', text: 'field name (* or [a..z0..9_$])' },
+    ]);
+  }
+
+  /** `pIdentifier = T.strip . toS <$> many1 (letter <|> digit <|> oneOf "_ $")`. */
+  private identifier(): string | null {
+    const start = this.pos;
+    while (this.pos < this.input.length && ORDER_IDENTIFIER_CHAR.test(this.input[this.pos]!)) this.pos += 1;
+    return this.pos > start ? this.input.slice(start, this.pos).trim() : null;
+  }
+
+  /** `sepByDash pIdentifier`: identifiers joined by a `-` that does not start `->`. */
+  private sepByDash(): string | null {
+    const first = this.identifier();
+    if (first === null) return null;
+    const parts = [first];
+    for (;;) {
+      const saved = this.pos;
+      if (this.input[this.pos] === '-' && this.input[this.pos + 1] !== '>') {
+        this.pos += 1;
+        const part = this.identifier();
+        if (part !== null) {
+          parts.push(part);
+          continue;
+        }
+      }
+      this.pos = saved;
+      return parts.join('-');
+    }
+  }
+
+  /** `pQuotedValue`: a `"…"` name, read like `unquote` in `parseFilters`. */
+  private quotedValue(): string | null {
+    if (this.input[this.pos] !== '"') return null;
+    const end = quotedEnd(this.input, this.pos);
+    if (end >= this.input.length) return null;
+    const text = this.input.slice(this.pos, end + 1);
+    this.pos = end + 1;
+    return text.slice(1, -1).replace(/\\(.)/g, (_escaped, char: string) =>
+      char === '"' || char === '\\' ? char : `\\${char}`,
+    );
+  }
+
+  /** `pJsonPath = many pJsonOperation`; its operand names never include `.,()`. */
+  private jsonPath(): void {
+    for (;;) {
+      if (this.input.startsWith('->>', this.pos)) this.pos += 3;
+      else if (this.input.startsWith('->', this.pos)) this.pos += 2;
+      else return;
+      const start = this.pos;
+      const quoted = this.quotedValue();
+      if (quoted !== null) continue;
+      // The next key starts with one of the characters pJsonKeyIdentifier refuses.
+      if (this.pos < this.input.length && !'(-:.,>)'.includes(this.input[this.pos]!)) {
+        while (this.pos < this.input.length && !'(-:.,>)'.includes(this.input[this.pos]!)) this.pos += 1;
+        continue;
+      }
+      const sign = this.input[this.pos] === '+' || this.input[this.pos] === '-' ? 1 : 0;
+      let digits = this.pos + sign;
+      while (digits < this.input.length && /[0-9]/.test(this.input[digits]!)) digits += 1;
+      if (digits > this.pos + sign) {
+        this.pos = digits;
+        continue;
+      }
+      this.pos = start;
+      this.fail([
+        { kind: 'unexpected', text: this.charAt(this.pos) },
+        { kind: 'expecting', text: 'digit' },
+      ]);
+    }
+  }
+
+  /** `pDelimiter = char '.' <?> "delimiter (.)"`. */
+  private delimiter(): void {
+    if (this.input[this.pos] === '.') {
+      this.pos += 1;
+      return;
+    }
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'expecting', text: 'delimiter (.)' },
+    ]);
+  }
+
+  /**
+   * `string s`: the whole literal must follow, `unexpected` naming what did
+   * not. A literal that matched part of its word consumed that part, which is
+   * what makes `.ascx` a *consumed* failure of `string "asc"`.
+   */
+  private keyword(word: string, failureKind: 'empty' | 'consumed' = 'empty'): void {
+    if (this.input.startsWith(word, this.pos)) {
+      this.pos += word.length;
+      return;
+    }
+    const rest = this.input.slice(this.pos);
+    let matched = 0;
+    while (matched < Math.min(rest.length, word.length) && rest[matched] === word[matched]) matched += 1;
+    this.pos += matched;
+    this.fail(
+      [
+        { kind: 'unexpected', text: rest.slice(matched, matched + 1) },
+        { kind: 'expecting', text: `"${word}"` },
+      ],
+      matched > 0 ? 'consumed' : failureKind,
+    );
+  }
+
+  /** `char expected`, naming the character it wanted. */
+  private expect(wanted: string): void {
+    if (this.input[this.pos] === wanted) {
+      this.pos += 1;
+      return;
+    }
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'expecting', text: `"${wanted}"` },
+    ]);
+  }
+
+  private space(): void {
+    while (this.input[this.pos] === ' ' || this.input[this.pos] === '\t') this.pos += 1;
+  }
+
+  private charAt(index: number): string {
+    return index < this.input.length ? this.input[index]! : 'end of input';
+  }
+
+  private fail(items: ParseItem[], kind: 'empty' | 'consumed' = 'empty'): never {
+    throw new OrderParseFailure(this.pos, items, kind);
+  }
+}
+
+/**
+ * The `PGRST100` of a rejected order value: `message` is the position
+ * Megaparsec reports (`show $ errorPos e`) and `details` its merged
+ * `showErrorMessages` text, anchored at `pOrder`'s source name
+ * `"failed to parse order (<value>)"` (`QueryParams.hs:910-921`).
+ *
+ * PostgREST hands the details to the client single-line, as its own error
+ * responses show: `unexpected 't' expecting "," or end of input` for
+ * `order=id.asc.nullslasttt`. The `at line L, column C:` suffix Megaparsec
+ * prints is dropped (the message already carries the position), and so is the
+ * newline that `strip` collapses into a space (`Error.hs` `toJSON`).
+ */
+function orderParseError(value: string, failure: OrderParseFailure): QueryParseError {
+  const line = 1 + countNewlines(value.slice(0, failure.position));
+  const lineStart = value.lastIndexOf('\n', failure.position - 1) + 1;
+  const column = failure.position - lineStart + 1;
+  const unexpected = failure.items.filter((item) => item.kind === 'unexpected');
+  const expecting = mergeExpectations(
+    failure.items.filter((item) => item.kind === 'expecting').map((item) => item.text),
+    // `unexpected 'c' expecting … or "nullslast"` stops saying `end of input`
+    // once `eof`'s expectation is merely redundant, and resumes at `,`.
+    wantsEndOfInputOnly(failure.items),
+  );
+  const details = [
+    unexpected.length > 0 ? unexpectedDescription(unexpected.map((item) => item.text)) : '',
+    expecting,
+  ]
+    .filter((part) => part !== '')
+    .join(' ');
+  return new QueryParseError(
+    `"failed to parse order (${value})" (line ${line}, column ${column})`,
+    400,
+    'PGRST100',
+    details === '' ? null : details,
+  );
+}
+
+/**
+ * `mergeErrorSets` over one error set: expectations in insertion order, the
+ * last joined with `or`. An expectation that another one contains is dropped
+ * (`end of input` next to `end of input expecting …`), except that a set which
+ * ended up with only the end of the input keeps it. Expectation tokens are
+ * printed without surrounding whitespace.
+ */
+function mergeExpectations(expectations: string[], endOfInputOnly: boolean): string {
+  if (expectations.length === 0) return '';
+  const labels = expectations.map((expectation) => expectation.trim());
+  const kept: string[] = [];
+  for (const label of labels) {
+    const redundant = labels.some(
+      (other) =>
+        other !== label &&
+        (other.includes(label) || label.includes(other)) &&
+        other.length !== label.length,
+    );
+    const containing = labels.some(
+      (other) => other !== label && other.includes(label) && other.length !== label.length,
+    );
+    if (containing) continue;
+    if (redundant && label === 'end of input' && endOfInputOnly) continue;
+    if (!kept.includes(label)) kept.push(label);
+  }
+  if (kept.length === 1) return `expecting ${kept[0]}`;
+  if (kept.length === 2) return `expecting ${kept[0]} or ${kept[1]}`;
+  return `expecting ${kept.slice(0, -1).join(', ')} or ${kept[kept.length - 1]}`;
+}
+
+/** Whether the only alternative that failed is `eof`'s `end of input`. */
+function wantsEndOfInputOnly(items: ParseItem[]): boolean {
+  const expectations = items.filter((item) => item.kind === 'expecting').map((item) => item.text.trim());
+  return expectations.some((label) => label === 'end of input') &&
+    expectations.every((label) => label === 'end of input');
+}
+
+/**
+ * One unexpected token, as PostgREST renders it: one character in single
+ * quotes (`unexpected 't'`), a longer run in double quotes (`unexpected "ab"`),
+ * and the end of the input as the word `end of input` (Megaparsec's `tokens`
+ * `showTokens` through `colourise`).
+ */
+function unexpectedDescription(tokens: string[]): string {
+  if (tokens.length === 1) return `unexpected ${quoteToken(tokens[0]!)}`;
+  return `unexpected ${tokens.map(quoteToken).join(',')}`;
+}
+
+function quoteToken(token: string): string {
+  if (token.length === 0 || token === 'end of input') return 'end of input';
+  if ([...token].length === 1) return `'${token}'`;
+  return `"${token}"`;
+}
+
+function countNewlines(text: string): number {
+  return text.split('\n').length - 1;
+}
+
+/**
+ * One modifier of an order term, `asc` / `desc` / `nullsfirst` / `nullslast`.
+ * The words may be split by the spaces `pIdentifier` strips (`a.nulls last`),
+ * which is not an order term the grammar rejects.
  */
 export function parseOrderModifier(part: string): 'asc' | 'desc' | OrderNulls {
   const token = part.trim().toLowerCase().replace(/ +/g, '');

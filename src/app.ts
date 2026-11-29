@@ -247,14 +247,16 @@ export async function createAnygrest(
 
   // Hono's `c.json` sends a bare `application/json`; every JSON body here is the
   // PostgREST one, with the charset and an explicit byte length.
+  //
+  // The root, `/<table>` and `/rpc/<name>` all have routes, so a request that
+  // reaches this handler has a path `getResource` cannot serve. The root is one
+  // of PostgREST's resources (`ApiRequest.hs:177-184`), but anygrest's router
+  // matches it itself, so what lands here is a depth-2-or-greater path — the
+  // `_ -> Left InvalidResourcePath` case — and it answers `PGRST125`
+  // (`Error.hs:124,171,198`).
   app.notFound((c) =>
     jsonResponse(
-      {
-        code: 'PGRST116',
-        details: 'Only the root path and /:table routes are exposed.',
-        hint: null,
-        message: `Cannot ${c.req.method} ${new URL(c.req.url).pathname}`,
-      },
+      { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
       { status: 404, headers: { 'content-type': JSON_CONTENT_TYPE } },
     ),
   );
@@ -468,6 +470,7 @@ async function handleRequest(
         offset: window.offset,
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
+        ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
       });
       return readResponse(c, result, window.offset, paged, method === 'HEAD', {
         legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
@@ -560,7 +563,7 @@ async function handleRequest(
     // `PGRST200`); anything else is a driver failure.
     if (error instanceof AnygrestError) throw error;
     if (error instanceof QueryParseError) {
-      throw new AnygrestError(error.status, error.code, error.message);
+      throw new AnygrestError(error.status, error.code, error.message, error.details);
     }
     throw translateDbError(error, database.dialect, tableName);
   }

@@ -200,4 +200,50 @@ describe('embedding controls', () => {
     assert.equal(status, 400);
     assert.equal((body as { code: string }).code, 'PGRST108');
   });
+
+  it('still validates the other filters of a request with an embedded order', async () => {
+    // An `<embed>.order` control must not exempt the rest of the request from
+    // planning: the embed's own order column and every sibling filter are
+    // still checked against the schema cache.
+    const ordered = await request('/users?select=id,projects(id,name)&projects.order=name.desc&order=id.asc');
+    assert.equal(ordered.status, 200);
+
+    const unknownColumn = await request('/users?select=id,projects(id,name)&projects.order=name.desc&nickname=eq.x');
+    assert.equal(unknownColumn.status, 400);
+    assert.equal((unknownColumn.body as { code: string }).code, 'PGRST204');
+
+    const unknownOrder = await request('/users?select=id,projects(id,name)&projects.order=nickname.desc');
+    assert.equal(unknownOrder.status, 400);
+    assert.equal((unknownOrder.body as { code: string }).code, 'PGRST204');
+  });
+
+  it('rejects a filter naming a nested resource that is not embedded', async () => {
+    // `not_a_relation` is not embedded, and PostgREST refuses the request
+    // rather than dropping the condition (QuerySpec.hs:630-638).
+    const { status, body } = await request(
+      '/users?select=id,projects(id,users(name))&projects.not_a_relation.name=like.Design*',
+    );
+    assert.equal(status, 400);
+    const error = body as { code: string; message: string; hint: string };
+    assert.equal(error.code, 'PGRST108');
+    assert.equal(error.message, "'projects' is not an embedded resource in this request");
+    assert.equal(error.hint, "Verify that 'projects' is included in the 'select' query parameter.");
+
+    // A path two levels deep that the select does not embed is refused too,
+    // and the error names the embed the path starts from.
+    const deeper = await request(
+      '/users?select=id,projects(id,users(name))&projects.users.not_a_relation.id=eq.1',
+    );
+    assert.equal(deeper.status, 400);
+    assert.equal((deeper.body as { message: string }).message, "'projects' is not an embedded resource in this request");
+
+    // A nested resource the select does embed keeps its filter.
+    const embedded = await request('/users?select=id,projects(id,name)&projects.name=eq.Engines&order=id.asc');
+    assert.equal(embedded.status, 200);
+    assert.deepEqual(embedded.body, [
+      { id: 1, projects: [{ id: 1, name: 'Engines' }] },
+      { id: 2, projects: [] },
+      { id: 3, projects: [] },
+    ]);
+  });
 });

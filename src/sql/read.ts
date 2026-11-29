@@ -13,6 +13,7 @@ import type {
   SelectNode,
 } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
+import { relationNameResolution } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
 import { matchesFilter } from './matcher.js';
 import { rowSerializer } from './serialize.js';
@@ -51,6 +52,13 @@ export interface ReadOptions {
    * keyed by embed name.
    */
   ambientFilters?: Map<string, FilterNode>;
+  /**
+   * The filter parameter each embed's ambient filter came from
+   * (`projects.tasks2.name` is the path `['projects', 'tasks2']`), so a path
+   * that names no embed can be refused (`PGRST108`) even when its column is
+   * one the embedded entity has.
+   */
+  ambientFilterPaths?: Map<string, readonly string[]>;
   /** Hard cap applied on top of `limit` (PostgREST `db-max-rows`). */
   maxRows?: number;
   /** Overrides the select tree to fetch. */
@@ -121,7 +129,14 @@ export async function executeRead(
   const constraints: Constraints = {
     embeddedFilters:
       options.embeddedFilters ??
-      buildEmbeddedFilterMap(schema, query.select, query.embeddings, options.ambientFilters, query.ambientLogic),
+      buildEmbeddedFilterMap(
+        schema,
+        query.select,
+        query.embeddings,
+        options.ambientFilters,
+        query.ambientLogic,
+        options.ambientFilterPaths,
+      ),
     maxRows: options.maxRows,
   };
 
@@ -155,6 +170,7 @@ function buildEmbeddedFilterMap(
   controls: EmbeddedControl[] | undefined,
   ambient: Map<string, FilterNode> | undefined,
   ambientLogic?: Map<string, FilterNode[]>,
+  ambientPaths?: Map<string, readonly string[]>,
 ): Map<string, FilterNode> {
   const map = new Map<string, FilterNode>();
 
@@ -162,7 +178,7 @@ function buildEmbeddedFilterMap(
     const relation = findRelationNode(select, control.table);
     // PostgREST refuses a control that names no embedded resource (`PGRST108`),
     // quoting the name the request used (`the_tasks.order` on an alias).
-    if (!relation) throw notAnEmbeddedResource(control.requestedName ?? control.table, select);
+    if (!relation) throw notAnEmbeddedResource(control.requestedName ?? control.table);
     const target = schema.table(relation.table);
     if (!target) continue;
     const columns = new Set(target.columns.map((column) => column.name));
@@ -173,6 +189,18 @@ function buildEmbeddedFilterMap(
     // `?comments.id=eq.1&comments.id=eq.2` is two conditions, not one.
     const filters = filtersFromParams(control.filters, columns, control.filterList);
     if (filters) map.set(key, andAll([map.get(key) ?? null, filters]));
+    // A name with a dot is an embed of this embed (`projects.tasks.name`); when
+    // the select does not have it, PostgREST refuses the request instead of
+    // dropping the condition (`PGRST108`, QuerySpec.hs:630-638). The name may be
+    // a relation name rather than a table (`tasks!users_tasks`), so each
+    // segment is resolved from the table its parent can reach.
+    for (const [name] of control.filterList ?? []) {
+      if (!name.includes('.')) continue;
+      const segments = name.split('.');
+      if (!findFilteredRelation(schema, relation.table, relation.children, segments.slice(0, -1))) {
+        throw notAnEmbeddedResource(control.requestedName ?? control.table);
+      }
+    }
     // The control's `or=` / `and=` groups are the embed's filter tree, read
     // here (as PostgREST reads the embedded resource's own logic tree) and not
     // only from the select node, so a tree this map cannot resolve (a `not.`
@@ -188,6 +216,20 @@ function buildEmbeddedFilterMap(
     if (map.has(relation.alias) || relation.alias !== relation.table) continue;
     const filters = ambient?.get(relation.alias);
     if (filters) map.set(relation.alias, filters);
+  }
+
+  // A filter path the select does not embed is a mistake PostgREST refuses
+  // before any column is read (`PGRST108`, QuerySpec.hs:630-638). The path
+  // starts at the routed table, which is the only parent this map knows.
+  for (const [key, path] of ambientPaths ?? []) {
+    if (map.has(key)) continue;
+    const [first, ...rest] = path;
+    if (first === undefined) continue;
+    const root = findFilteredRelation(schema, '', select, [first]);
+    // An empty rest means the whole path was the embed itself, which `root`
+    // already resolved; only a deeper path needs walking.
+    const nested = root === undefined ? undefined : rest.length === 0 ? root : findFilteredRelation(schema, root.table, root.children, rest);
+    if (!nested) throw notAnEmbeddedResource(key);
   }
 
   // Ambient logic groups (`comments.or=(...)`, one entry per repeated
@@ -465,18 +507,19 @@ function safeReference(
   }
 }
 
-function notAnEmbeddedResource(name: string, select: SelectNode[]): AnygrestError {
-
-  const embedded = select
-    .filter((node): node is RelationNode => node.kind === 'relation')
-    .map((node) => node.alias)
-    .join(', ');
+/**
+ * `PGRST108` for a control that names no embedded resource. The hint is the
+ * one text `NotEmbedded resource Nothing` has (`Error.hs:222-223`); the
+ * `Change '<name>' to '<alias>'` hint belongs to a target name naming an alias
+ * (`NotEmbedded _ (Just (name, alias))`), which is a different plan.
+ */
+function notAnEmbeddedResource(name: string): AnygrestError {
   return new AnygrestError(
     400,
     'PGRST108',
     `'${name}' is not an embedded resource in this request`,
     null,
-    `Verify that '${name}' is included in the 'select' query parameter.${embedded ? ` Embedded resources: ${embedded}` : ''}`,
+    `Verify that '${name}' is included in the 'select' query parameter.`,
   );
 }
 
@@ -485,6 +528,34 @@ function findRelationNode(nodes: SelectNode[], aliasOrTable: string): RelationNo
     if (node.kind !== 'relation') continue;
     if (node.alias === aliasOrTable || node.table === aliasOrTable) return node;
     const nested = findRelationNode(node.children, aliasOrTable);
+    if (nested) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * The relation a filter parameter path addresses, read the way PostgREST reads
+ * a tree path (`pTreePath` + `Tree.read`, Plan.hs:1248-1249,
+ * `QueryParams.hs:1060-1075`): the first segment names an embed of the routed
+ * entity, each further one an embed of it (`projects.tasks.name` is `tasks`
+ * within `projects`). `undefined` means the select embeds no such path, which
+ * PostgREST refuses with `PGRST108` before it reads any column
+ * (QuerySpec.hs:630-638).
+ */
+export function findFilteredRelation(
+  schema: Pick<SchemaCache, 'table'>,
+  parentTable: string,
+  nodes: SelectNode[],
+  path: readonly string[],
+): RelationNode | undefined {
+  const [head, ...rest] = path;
+  if (head === undefined) return undefined;
+  const resolved = relationNameResolution(schema, schema.table(parentTable), head)?.table ?? head;
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    if (node.alias !== head && node.alias !== resolved && node.table !== resolved) continue;
+    if (rest.length === 0) return node;
+    const nested = findFilteredRelation(schema, node.table, node.children, rest);
     if (nested) return nested;
   }
   return undefined;

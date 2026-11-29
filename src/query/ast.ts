@@ -226,6 +226,8 @@ export interface OrderNode {
   nulls?: 'first' | 'last';
   /** Applies to embedded relations: `posts.order=...`. */
   foreignTable?: string;
+  /** Where the term starts in the parsed `order` value (a byte offset), for its column. */
+  sourceStart?: number;
 }
 
 /** One `?<embed>.or=(…)` / `.and=` / `.not.or=` / `.not.and=` parameter. */
@@ -325,6 +327,11 @@ export interface QueryAST {
   /** Filters that every embed of the named table receives (`comments.body=eq.x`). */
   ambientFilters?: Map<string, FilterNode>;
   /**
+   * The parameter path each ambient filter came from (`projects.tasks2.name` is
+   * `['projects', 'tasks2']`), for the `PGRST108` of a path no select embeds.
+   */
+  ambientFilterPaths?: Map<string, string[]>;
+  /**
    * Logic groups (`comments.or=(...)`) that target an embed, one entry per
    * repeated parameter, so `comments.or=(a)&comments.or=(b)` keeps both trees.
    */
@@ -358,11 +365,14 @@ export interface MutationAST {
 export class QueryParseError extends Error {
   readonly status: number;
   readonly code: string;
+  /** The `details` of the error body (`PGRST100` carries the parse error). */
+  readonly details: string | null;
 
-  constructor(message: string, status = 400, code = 'PGRST100') {
+  constructor(message: string, status = 400, code = 'PGRST100', details: string | null = null) {
     super(message);
     this.name = 'QueryParseError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }

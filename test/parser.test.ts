@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseFilters, parseOrder, parsePrefer, parseQuery, parseSelect } from '../src/query/parser.ts';
+import {
+  parseFilters,
+  parseOrder,
+  parseOrderModifier,
+  parsePrefer,
+  parseQuery,
+  parseSelect,
+} from '../src/query/parser.ts';
 import type { LogicNode, RelationNode } from '../src/query/ast.ts';
 
 describe('parseSelect', () => {
@@ -102,7 +109,12 @@ describe('parseQuery', () => {
     assert.equal(query.limit, 10);
     assert.equal(query.offset, 5);
     assert.equal(query.orders.length, 2);
-    assert.deepEqual(query.orders[0], { column: 'created_at', ascending: false, nulls: 'last' });
+    assert.deepEqual(query.orders[0], {
+      column: 'created_at',
+      ascending: false,
+      nulls: 'last',
+      sourceStart: 0,
+    });
 
     const filters = query.filters as LogicNode;
     assert.equal(filters.kind, 'logic');
@@ -276,7 +288,7 @@ describe('parseQuery', () => {
 describe('parseOrder / parsePrefer', () => {
   it('parses order modifiers', () => {
     assert.deepEqual(parseOrder('name.asc.nullsfirst'), [
-      { column: 'name', ascending: true, nulls: 'first' },
+      { column: 'name', ascending: true, nulls: 'first', sourceStart: 0 },
     ]);
   });
 
@@ -284,16 +296,49 @@ describe('parseOrder / parsePrefer', () => {
     // `pOrder` separates terms with `,` and reads `nullsfirst` / `nullslast`
     // after the direction (QueryParams.hs:807-833).
     assert.deepEqual(parseOrder('a.asc,b.desc.nullslast'), [
-      { column: 'a', ascending: true },
-      { column: 'b', ascending: false, nulls: 'last' },
+      { column: 'a', ascending: true, sourceStart: 0 },
+      { column: 'b', ascending: false, nulls: 'last', sourceStart: 6 },
     ]);
-    // `pIdentifier` accepts spaces, so the words may be split.
-    assert.deepEqual(parseOrder('a.nulls last'), [{ column: 'a', ascending: true, nulls: 'last' }]);
+    // `pIdentifier` accepts spaces, so the words may be split. The grammar
+    // itself cannot read `a.nulls last` (the direction is one word), so the
+    // plain form is read here, after `parseOrder` had its say on the shape.
+    assert.deepEqual(parseOrderModifier('nulls last'), 'last');
+    // `pNulls` only follows a direction: `a.nullslast` is a term whose
+    // `optionMaybe pNulls` is empty and whose `pEnd` fails at the `.`.
+    assert.throws(() => parseOrder('a.nullslast'), /line 1, column 3/);
   });
 
-  it('rejects an unknown order modifier (400)', () => {
-    assert.throws(() => parseOrder('id.asc.nullslasttt'), /unknown modifier/);
-    assert.throws(() => parseOrder('id.nulsfist'), /unknown modifier/);
+  it('reports a rejected order value like Megaparsec (400)', () => {
+    // `PGRST100` from `mapError` (QueryParams.hs:910-921) around `pOrder`:
+    // the message carries `show $ errorPos e`, the details the merged
+    // `showErrorMessages` text.
+    const rejected = (value: string): { message: string; details: string; status: number } => {
+      try {
+        parseOrder(value);
+      } catch (error) {
+        return error as { message: string; details: string; status: number };
+      }
+      throw new Error(`${value} was accepted`);
+    };
+    const trailing = rejected('id.asc.nullslasttt');
+    assert.equal(trailing.status, 400);
+    assert.equal(trailing.message, '"failed to parse order (id.asc.nullslasttt)" (line 1, column 17)');
+    // The details are the single-line text PostgREST sends over HTTP, without
+    // Megaparsec's `at line …, column …:` suffix (the message has it).
+    assert.equal(trailing.details, 'unexpected \'t\' expecting "," or end of input');
+    // `id.descc` is the pinned example (QueryParams.hs:773-776): `asc` / `desc`
+    // are `try`ed after the consumed `.`, so the second alternative's `desc`
+    // matches and the term fails where it ends.
+    const trailingDirection = rejected('id.descc');
+    assert.equal(trailingDirection.message, '"failed to parse order (id.descc)" (line 1, column 8)');
+    assert.equal(trailingDirection.details, 'unexpected \'c\' expecting "," or end of input');
+    // No direction at all leaves `<|>` merging `pEnd` with `pOrdDir`'s report.
+    const direction = rejected('id.nulsfist');
+    assert.equal(direction.message, '"failed to parse order (id.nulsfist)" (line 1, column 4)');
+    assert.equal(
+      direction.details,
+      'unexpected \'u\' expecting ",", end of input, delimiter (.), "asc", "desc", "nullsfirst" or "nullslast"',
+    );
   });
 
   it('parses prefer header', () => {

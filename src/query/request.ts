@@ -162,10 +162,19 @@ export function parseReadQuery(  table: string,
   // still a control: `parseEmbeddings` plans it, and reading it as a filter
   // here would fail parsing before the embed could refuse it (`PGRST108`).
   const plannedControls = new Set(controlKeys(search, table, schema));
+  // An embedded `order` is a control (`parseEmbeddings`): `pRequestOrder`'s
+  // value is planned as an order list only (QueryParams.hs:169,273-278), so
+  // `comments.order` is not a filter key. The column names inside the list are
+  // filters of that embed like any other key, so they are validated there.
+  const orderKeys = new Set(sqlOrderControls(search));
   const query = parseQuery(search, {
     ...options,
     ...(aliases.size > 0 ? { isControlName: (name: string) => aliases.has(name) } : {}),
-    ...(plannedControls.size > 0 ? { isControlKey: (key: string) => plannedControls.has(key) } : {}),
+    ...(plannedControls.size > 0 || orderKeys.size > 0
+      ? {
+          isControlKey: (key: string) => plannedControls.has(key) || orderKeys.has(key),
+        }
+      : {}),
   });
   const embeddings = parseEmbeddings(search, schema, table);
   applyControls(query.select, embeddings);
@@ -175,7 +184,11 @@ export function parseReadQuery(  table: string,
   applyLogicGroups(query.select, embeddings, schema, search);
   const prefer = parsePrefer(preferHeaderValue(headers));
   const withCount = prefer.count ? { ...query, count: prefer.count } : query;
-  const { filters: ambient, logic: ambientLogic } = parseAmbientFiltersWithLogic(search, table, schema);
+  const { filters: ambient, logic: ambientLogic, paths: ambientPaths } = parseAmbientFiltersWithLogic(
+    search,
+    table,
+    schema,
+  );
   const ast: QueryAST = {
     ...withCount,
     ...(prefer.handling ? { handling: prefer.handling } : {}),
@@ -183,6 +196,7 @@ export function parseReadQuery(  table: string,
     table,
     embeddings,
     ...(ambient.size > 0 ? { ambientFilters: ambient } : {}),
+    ...(ambientPaths.size > 0 ? { ambientFilterPaths: ambientPaths } : {}),
     ...(ambientLogic.size > 0 ? { ambientLogic } : {}),
   };
   // PostgREST plans every filter (root and embedded) before building SQL, so an
@@ -248,6 +262,21 @@ function embeddedNames(nodes: readonly SelectNode[]): string[] {
     names.push(node.table, ...embeddedNames(node.children));
   }
   return names;
+}
+
+/**
+ * The `<embed>.order` control keys of a request (`comments.order`,
+ * `the_tasks.order`), the only keys whose value is an order list. The terms
+ * inside the list are not keys; a `comments.name.eq.x` term reaches the
+ * planner like any other parameter.
+ */
+function sqlOrderControls(search: URLSearchParams): string[] {
+  const keys: string[] = [];
+  for (const key of search.keys()) {
+    const dot = key.lastIndexOf('.');
+    if (dot !== -1 && key.slice(dot + 1) === 'order' && !key.slice(0, dot).includes('.')) keys.push(key);
+  }
+  return keys;
 }
 
 /**
@@ -372,6 +401,15 @@ function validateFilterRequest(
     // embed; here it would read the embed name as a prefixed column.
     const filters = parseEmbeddedFilters(control);
     if (filters) entityFilters.push({ table: control.table, filters });
+    // `comments.order=name.desc` names a column of `comments` that must exist
+    // even though its parameter is planned as an order list (QueryParams.hs:169,
+    // 273-278); `pRequestOrder` reads the same field grammar as a filter key.
+    // An alias (`a:tasks`) has no columns to check: the planner resolves the
+    // embed's name first and the request fails there if it does not.
+    const ordered = aliasNames.has(control.requestedName ?? control.table)
+      ? null
+      : embedOrderFilters(control);
+    if (ordered) entityFilters.push({ table: control.requestedName ?? control.table, filters: ordered });
   }
   for (const [table, filters] of query.ambientFilters ?? []) {
     entityFilters.push({ table, filters });
@@ -386,6 +424,23 @@ function validateFilterRequest(
 /** The relation a `<embed>.not.or` control names: `comments.not` -> `comments`. */
 function logicHead(head: string): string {
   return head.endsWith('.not') ? head.slice(0, head.length - '.not'.length) : head;
+}
+
+/**
+ * The columns an embedded `order` control names, planned as conditions so an
+ * unknown one is refused rather than read as a filter or dropped. Only the
+ * columns are kept; a direction or nulls part is not a key of its own.
+ */
+function embedOrderFilters(control: { order?: string }): FilterNode | null {
+  const params = new URLSearchParams();
+  for (const term of (control.order ?? '').split(',')) {
+    const trimmed = term.trim();
+    if (trimmed === '') continue;
+    // `comments.order=name.desc`: the column is the first field of the term.
+    params.append(trimmed.split('.')[0] ?? '', 'eq.');
+  }
+  if ([...params.keys()].length === 0) return null;
+  return parseFilters(params);
 }
 
 /** Whether a parameter was already planned with an embedded table. */
@@ -518,18 +573,25 @@ export function parseAmbientFilters(
 /**
  * Same split as `parseAmbientFilters`, keeping the logic groups
  * (`comments.or=(...)`) apart, one `FilterNode` per repeated parameter, so
- * none of them is overwritten.
+ * none of them is overwritten. `paths` keeps the embed path of each one so a
+ * path the select does not embed can be refused (`PGRST108`).
  */
 export function parseAmbientFiltersWithLogic(
   search: URLSearchParams,
   table: string,
   schema?: Pick<SchemaCache, 'table'>,
-): { filters: Map<string, FilterNode>; logic: Map<string, FilterNode[]> } {
+): {
+  filters: Map<string, FilterNode>;
+  logic: Map<string, FilterNode[]>;
+  paths: Map<string, string[]>;
+} {
   const ambient = new Map<string, FilterNode>();
   const ambientLogic = new Map<string, FilterNode[]>();
-  if (!schema) return { filters: ambient, logic: ambientLogic };
+  // The filter path each embed was addressed by (`projects.tasks2.name`).
+  const paths = new Map<string, string[]>();
+  if (!schema) return { filters: ambient, logic: ambientLogic, paths };
   const root = schema.table(table);
-  if (!root) return { filters: ambient, logic: ambientLogic };
+  if (!root) return { filters: ambient, logic: ambientLogic, paths };
 
   const reachable = reachableTables(root, schema);
   const isRelation = relationMatcher(table, schema);
@@ -559,7 +621,15 @@ export function parseAmbientFiltersWithLogic(
       return;
     }
     // A two-segment key (`posts.comments.id`) names an embed of this embed.
-    if (rest.includes('.')) return;
+    if (rest.includes('.')) {
+      const embedPath = segments.slice(0, -1);
+      const leaf = embedTarget(embedPath, schema, root.name);
+      const known = paths.get(leaf);
+      if (!known || embedPath.length > known.length) paths.set(leaf, embedPath);
+      return;
+    }
+    const controlPath = paths.get(name);
+    if (!controlPath) paths.set(name, [segments[0]!]);
     const controls = params.get(name) ?? {};
     const shown = negated ? `not.${rest}` : rest;
     // Every occurrence is collected (a repeated key is two AND-ed conditions,
@@ -594,7 +664,7 @@ export function parseAmbientFiltersWithLogic(
     const filters = filtersFromParams(controls, columns);
     if (filters) ambient.set(name, filters);
   }
-  return { filters: ambient, logic: ambientLogic };
+  return { filters: ambient, logic: ambientLogic, paths };
 }
 
 const CONTROL_PARAMS = new Set(['select', 'order', 'limit', 'offset']);
@@ -633,7 +703,7 @@ function namespaceParam(
  * fk column and the junction table that define the only relation between the
  * parent and some table.
  */
-function relationNameResolution(
+export function relationNameResolution(
   schema: Pick<SchemaCache, 'table'>,
   parent: TableMeta | undefined,
   item: string,
