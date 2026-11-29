@@ -49,6 +49,15 @@ rows. `_reset.sql` reports `cache lookup failed for function` when it drops a
 schema that a previous run already replaced — that message is expected and the
 load that follows it is complete.
 
+It then runs `fixtures/_heap_order.sql`, which fills every fixture table again
+in primary-key order. That is not cosmetic: upstream emits no `ORDER BY` for a
+read without `?order=` (`orderF _ [] = mempty`,
+`Query/SqlFragment.hs:571-573`), so the examples that expect `1, 2, 3, 4, 5`
+see whatever order the loader's heap and empty statistics produce. On
+PostgreSQL 16 that is `2, 3, 4, 5, 1`, and the examples fail on order alone. The
+re-seed truncates the relations together, which leaves the statistics empty
+exactly as `data.sql`'s own `TRUNCATE` does.
+
 ## Endpoint
 
 `examples/postgrest-spec/server.ts` configures anygrest the way
