@@ -109,9 +109,11 @@ export async function createAnygrest(
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
 
-  const app = new Hono<{ Variables: { claims: Claims; schemaName: string } }>();
+  const app = new Hono<{ Variables: { claims: Claims; schemaName: string; dialect?: Dialect } }>();
 
   app.use('*', async (c, next) => {
+    // `errorResponse` needs the dialect to read `mssql`/`oracle` error numbers.
+    c.set('dialect', database.dialect);
     if (options.authenticate) {
       const allowed = await options.authenticate(c.req.raw);
       if (!allowed) return c.json(jwtRequired().toJSON(), 401);
@@ -366,7 +368,7 @@ async function handleRequest(
     if (error instanceof QueryParseError) {
       throw new AnygrestError(error.status, error.code, error.message);
     }
-    throw translateDbError(error, database.dialect);
+    throw translateDbError(error, database.dialect, tableName);
   }
 }
 
@@ -608,11 +610,38 @@ function allowHeaders(): Record<string, string> {
 
 function errorResponse(c: Context, error: unknown, debug: boolean): Response {
   if (error instanceof AnygrestError) {
-    return c.json(error.toJSON(), error.status as 400);
+    // `Allow` (405) and `Content-Range` (416) travel with the error, as in
+    // PostgREST's `Error.hs` `headers` instance.
+    const extra = Object.entries(error.headers ?? {});
+    if (extra.length === 0) return c.json(error.toJSON(), error.status as 400);
+    const response = c.json(error.toJSON(), error.status as 400);
+    for (const [name, value] of extra) response.headers.set(name, value);
+    return response;
   }
   if (debug) console.error(error);
-  const message = error instanceof Error ? error.message : 'Internal server error';
-  return c.json({ code: 'PGRST500', details: null, hint: null, message }, 500);
+  // A driver failure that escaped a handler is translated like any other, so a
+  // known SQLSTATE keeps its code and the statement is never echoed. Anything
+  // else is PostgREST's opaque 500 (`Error.hs:490-500`).
+  const translated = isDbError(error) ? translateDbError(error, dialectOf(c)) : null;
+  if (translated) return c.json(translated.toJSON(), translated.status as 400);
+  return c.json({ code: 'PGRST500', details: null, hint: null, message: 'Internal server error' }, 500);
+}
+
+/** True for an error that came from a driver/knex, not from anygrest itself. */
+function isDbError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { code?: unknown; errno?: unknown; number?: unknown; errorNum?: unknown };
+  return (
+    typeof err.code === 'string' ||
+    typeof err.errno === 'number' ||
+    typeof err.number === 'number' ||
+    typeof err.errorNum === 'number'
+  );
+}
+
+/** The dialect stashed on the context by the routing middleware. */
+function dialectOf(c: Context): Dialect {
+  return ((c.get as (key: string) => unknown)('dialect') as Dialect | undefined) ?? 'postgres';
 }
 
 function buildOpenApi(schema: SchemaCache): Record<string, unknown> {

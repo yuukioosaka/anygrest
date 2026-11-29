@@ -184,10 +184,9 @@ describe('GET /:table', () => {
   it('400s for a filter on an unknown column', async () => {
     const { status, body } = await request('/users?select=id&nope=eq.1');
     assert.equal(status, 400);
-    // PostgREST resolves the filter against the schema cache; anygrest answers
-    // the column form PostgREST uses for a body column (`PGRST204`) on every
-    // engine instead of the engine's own error (PostgreSQL `42703`, SQLite an
-    // unparseable statement that leaked the SQL text).
+    // PostgREST answers a column the schema cache does not know with
+    // `PGRST204`; SQLite reports a missing column as an unparseable statement,
+    // the other engines as `42703` — both are translated (E4).
     assert.equal((body as { code: string }).code, 'PGRST204');
     assert.equal(
       (body as { message: string }).message,
@@ -203,7 +202,8 @@ describe('GET /:table', () => {
     });
     const translated = translateDbError(error, 'postgres');
     assert.equal(translated.status, 400);
-    assert.equal(translated.code, '22P02');
+    // The server's own SQLSTATE is forwarded (`Error.hs:498`).
+    assert.equal(translated.code, '22007');
     assert.doesNotMatch(translated.message, /select/i);
   });
 

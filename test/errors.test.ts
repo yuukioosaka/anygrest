@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { translateDbError } from '../src/errors.ts';
+import { AnygrestError, isConnectionError, translateDbError } from '../src/errors.ts';
 
 const translate = (error: unknown) => translateDbError(error, 'postgres');
 
@@ -19,7 +19,7 @@ describe('translateDbError', () => {
     assert.equal(translate({ code: '23502' }).code, '23502');
   });
 
-  it('maps an exclusion constraint to 409 23P01', () => {
+  it('maps an exclusion constraint to 409 23P01 (E4)', () => {
     const error = translate({ code: '23P01', message: 'conflicting key value violates exclusion constraint' });
     assert.equal(error.status, 409);
     assert.equal(error.code, '23P01');
@@ -31,8 +31,14 @@ describe('translateDbError', () => {
     assert.equal(error.code, '23514');
   });
 
-  it('maps a cardinality violation to 400 21000', () => {
-    assert.equal(translate({ code: '21000' }).code, '21000');
+  it('maps a cardinality violation to 500 21000 (PostgREST Error.hs:549-553)', () => {
+    // PostgREST only answers 400 when pg-safeupdate refused a WHERE-less
+    // statement; any other 21000 is a server-side error.
+    const error = translate({ code: '21000', message: 'more than one row returned by a subquery used as an expression' });
+    assert.equal(error.status, 500);
+    assert.equal(error.code, '21000');
+    assert.equal(error.message, 'cardinality violation');
+    assert.equal(translate({ code: '21000', message: 'UPDATE requires a WHERE clause' }).status, 400);
   });
 
   it('maps an invalid input syntax to 400 22P02', () => {
@@ -58,43 +64,199 @@ describe('translateDbError', () => {
     assert.equal(error.code, '42501');
   });
 
-  it('keeps an unknown failure as 400 PGRST102', () => {
-    const error = translate({ message: 'something odd' });
-    assert.equal(error.status, 400);
-    assert.equal(error.code, 'PGRST102');
-    assert.equal(error.message, 'something odd');
+  it('keeps the PostgreSQL status table of PostgREST (Error.hs mapSQLtoHTTP)', () => {
+    // Serialization failure / deadlock / read-only / statement timeout.
+    assert.equal(translate({ code: '40001' }).status, 500);
+    assert.equal(translate({ code: '40P01' }).status, 500);
+    assert.equal(translate({ code: '25006' }).status, 405);
+    assert.equal(translate({ code: '57014' }).status, 500);
+    assert.equal(translate({ code: '57P01' }).status, 503);
+    assert.equal(translate({ code: '08006' }).status, 503);
+    assert.equal(translate({ code: 'P0001', message: 'comments are protected' }).status, 400);
+    assert.equal(translate({ code: 'P0001', message: 'comments are protected' }).code, 'P0001');
+    // `42P01` is 404 and `42883` 404, as in PostgREST.
+    assert.equal(translate({ code: '42P01' }).status, 404);
+    assert.equal(translate({ code: '42883' }).status, 404);
   });
 
-  it('fills `details` from the driver text when no detail property exists', () => {
-    // The `sqlite3` driver reports the constraint in `message` only.
-    const sqlite = translateDbError(
-      { code: 'SQLITE_CONSTRAINT', message: 'SQLITE_CONSTRAINT: UNIQUE constraint failed: users.email' },
-      'sqlite',
-    );
-    assert.equal(sqlite.code, '23505');
-    assert.equal(sqlite.details, 'SQLITE_CONSTRAINT: UNIQUE constraint failed: users.email');
-    const notNull = translateDbError(
-      { code: 'SQLITE_CONSTRAINT', message: 'SQLITE_CONSTRAINT: NOT NULL constraint failed: users.email' },
-      'sqlite',
-    );
-    assert.equal(notNull.code, '23502');
-    assert.equal(notNull.details, 'SQLITE_CONSTRAINT: NOT NULL constraint failed: users.email');
+  it('answers an unknown failure with 500 PGRST500 and no engine text (E3)', () => {
+    const error = translate({
+      message: 'select "id" from "posts" where ("nope" = \'1\') - SQLITE_ERROR: something odd',
+    });
+    assert.equal(error.status, 500);
+    assert.equal(error.code, 'PGRST500');
+    assert.equal(error.message, 'Internal server error');
+    assert.equal(error.details, null);
+    assert.equal(error.hint, null);
+  });
 
-    // Engines that do provide a detail keep it (and it must never be an object).
-    assert.equal(translate({ code: '23505', message: 'failed', detail: 'Key (email)=(a) already exists.' }).details, 'Key (email)=(a) already exists.');
-    assert.equal(
-      translateDbError({ code: 'ER_DUP_ENTRY', message: 'failed', sqlMessage: "Duplicate entry 'a' for key 'users.email'" }, 'mysql').details,
-      "Duplicate entry 'a' for key 'users.email'",
-    );
-    assert.equal(translate({ code: '23505', message: 'failed', details: { hint: 'x' }, detail: '' }).details, 'failed');
+  it('never copies the rendered statement or driver text into the body (E3/E4)', () => {
+    const samples: Array<[unknown, 'postgres' | 'sqlite' | 'mysql' | 'mssql' | 'oracle']> = [
+      [{ code: 'SQLITE_CONSTRAINT', message: 'insert into `posts` (`title`) values (\'x\') - SQLITE_CONSTRAINT: NOT NULL constraint failed: posts.user_id' }, 'sqlite'],
+      [{ code: 'SQLITE_CONSTRAINT_UNIQUE', message: 'update `users` set `email` = \'a\' - SQLITE_CONSTRAINT_UNIQUE: UNIQUE constraint failed: users.email' }, 'sqlite'],
+      [{ code: 'ER_DUP_ENTRY', message: 'insert into `users` (`email`) values (\'a\')', sqlMessage: "Duplicate entry 'a' for key 'users.email'" }, 'mysql'],
+      [{ code: '23505', message: 'insert into "users" ...', detail: 'Key (email)=(a) already exists.' }, 'postgres'],
+      [{ number: 2627, message: "Violation of UNIQUE KEY constraint 'UQ_users_email'." }, 'mssql'],
+      [{ errorNum: 1, code: 'ORA-00001: unique constraint (APP.UQ_USERS_EMAIL) violated' }, 'oracle'],
+      [{ message: 'select * from `nope` - no such column: nope' }, 'sqlite'],
+      [{ message: 'select * from `nope` - SQLITE_ERROR: no such table: nope' }, 'sqlite'],
+      [{ message: 'connect ECONNREFUSED 127.0.0.1:5432 postgres://u:p@h/db' }, 'postgres'],
+    ];
+    for (const [error, dialect] of samples) {
+      const translated = translateDbError(error, dialect);
+      const body = translated.toJSON();
+      const text = `${body.message} ${body.details ?? ''} ${body.hint ?? ''}`;
+      for (const leaked of ['select', 'insert', 'update', 'delete', '`', '"', 'postgres://', '127.0.0.1']) {
+        assert.ok(!text.toLowerCase().includes(leaked), `${dialect} ${body.code} leaks ${leaked}: ${text}`);
+      }
+    }
+  });
 
-    // A thrown `Error` (no message property of its own shape) still yields text.
-    assert.equal(translateDbError(new Error('SQLITE_CONSTRAINT: CHECK constraint failed: x'), 'sqlite').details, 'SQLITE_CONSTRAINT: CHECK constraint failed: x');
+  it('treats a database that is down as 503 PGRST000, not a client error (O3)', () => {
+    const refused = translateDbError(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432'), { code: 'ECONNREFUSED' }), 'postgres');
+    assert.equal(refused.status, 503);
+    assert.equal(refused.code, 'PGRST000');
+    assert.equal(refused.message, 'Database connection error.');
+
+    const pool = translateDbError(new Error('Knex: Timeout acquiring a connection. The pool is probably full.'), 'postgres');
+    assert.equal(pool.status, 503);
+    assert.equal(pool.code, 'PGRST000');
+
+    // `mssql` nests the driver error.
+    const mssql = translateDbError(
+      Object.assign(new Error('Failed to connect to localhost:1433 in 15000ms'), {
+        code: 'ESOCKET',
+        errors: [{ code: 'ESOCKET' }],
+      }),
+      'mssql',
+    );
+    assert.equal(mssql.status, 503);
+    assert.equal(mssql.code, 'PGRST000');
+
+    const oracle = translateDbError(Object.assign(new Error('ORA-12541: TNS:no listener'), { errorNum: 12541 }), 'oracle');
+    assert.equal(oracle.status, 503);
+    assert.equal(oracle.code, 'PGRST000');
+
+    assert.equal(isConnectionError({ code: 'ECONNREFUSED' }), true);
+    assert.equal(isConnectionError({ code: '23505' }), false);
   });
 
   it('translates driver messages without a code', () => {
     assert.equal(translate({ message: 'SQLITE_CONSTRAINT: CHECK constraint failed: x' }).code, '23514');
     assert.equal(translate({ errno: 1062 }).code, '23505');
     assert.equal(translate({ message: 'Cannot add or update a child row: a foreign key constraint fails' }).code, '23503');
+  });
+
+  it('maps an unknown column to 400 PGRST204, naming the relation (E4)', () => {
+    // SQLite only names the column; the failed statement's table fills the gap.
+    const sqlite = translateDbError(
+      { code: 'SQLITE_ERROR', message: 'select `id` from `users` where (`nope` = ?) - SQLITE_ERROR: no such column: nope' },
+      'sqlite',
+      'users',
+    );
+    assert.equal(sqlite.status, 400);
+    assert.equal(sqlite.code, 'PGRST204');
+    assert.equal(sqlite.message, "Could not find the 'nope' column of 'users' in the schema cache");
+    assert.equal(sqlite.details, null);
+    assert.equal(sqlite.hint, null);
+
+    // PostgreSQL already names `table.column`.
+    const pg = translate({ code: '42703', message: 'column posts.nope does not exist' });
+    assert.equal(pg.code, 'PGRST204');
+    assert.equal(pg.message, "Could not find the 'nope' column of 'posts' in the schema cache");
+
+    // MySQL / Oracle / SQL Server only name the column.
+    const mysql = translateDbError({ code: 'ER_BAD_FIELD_ERROR', message: "Unknown column 'nope' in 'where clause'" }, 'mysql', 'users');
+    assert.equal(mysql.message, "Could not find the 'nope' column of 'users' in the schema cache");
+    const oracle = translateDbError({ errorNum: 904, code: 'ORA-00904: "NOPE": invalid identifier' }, 'oracle', 'users');
+    assert.equal(oracle.code, 'PGRST204');
+    const mssql = translateDbError({ number: 207, message: "Invalid column name 'nope'." }, 'mssql', 'users');
+    assert.equal(mssql.code, 'PGRST204');
+    // A quoted column with no relation keeps the generic translation: the
+    // relation the request targets is not known to the translator.
+    assert.equal(
+      translateDbError({ code: '42703', message: 'column "NOPE" does not exist' }, 'postgres').code,
+      '42703',
+    );
+  });
+
+  it('keeps a missing function call out of PGRST204', () => {
+    const error = translateDbError({ code: 'SQLITE_ERROR', message: 'select count() from `posts` - SQLITE_ERROR: no such column: count(' }, 'sqlite', 'posts');
+    assert.equal(error.code, 'PGRST500');
+  });
+
+  it('never re-words an AnygrestError raised by anygrest itself', () => {
+    // `sql/select.ts` raises a plain `42703` with its own message; the
+    // translator must not turn it into an engine-text `PGRST204`.
+    const own = new AnygrestError(400, '42703', 'column users.nope does not exist');
+    const translated = translateDbError(own, 'sqlite', 'users');
+    assert.equal(translated.code, '42703');
+    assert.equal(translated.message, 'column users.nope does not exist');
+  });
+
+  it('maps every SQL Server number a client can trigger (E5, live)', () => {
+    // Shapes captured from `tedious` against SQL Server 2022.
+    const cases: Array<[number, number, string]> = [
+      [2627, 409, '23505'], // Violation of PRIMARY KEY constraint
+      [2601, 409, '23505'], // Cannot insert duplicate key row (unique index)
+      [515, 400, '23502'], // Cannot insert the value NULL into column
+      [547, 409, '23503'], // conflicted with REFERENCE constraint
+      [8152, 400, '22001'], // String or binary data would be truncated
+      [2628, 400, '22001'], // …in table
+      [8115, 400, '22003'], // Arithmetic overflow
+      [8114, 400, '22P02'], // Error converting data type
+      [229, 403, '42501'], // permission was denied
+      [1205, 500, '40P01'], // deadlock victim
+      [3960, 500, '40001'], // snapshot isolation conflict
+    ];
+    for (const [number, status, code] of cases) {
+      const translated = translateDbError({ number, message: 'request failed' }, 'mssql');
+      assert.equal(translated.status, status, String(number));
+      assert.equal(translated.code, code, String(number));
+    }
+    // A 208 (invalid object name) is PostgREST's `42P01`, 404 — the schema
+    // cache usually answers `PGRST205` before the statement runs.
+    assert.equal(translateDbError({ number: 208, message: "Invalid object name 'dbo.nope'." }, 'mssql').code, '42P01');
+  });
+
+  it('maps every Oracle error number a client can trigger (E6, live)', () => {
+    // Shapes captured from `oracledb` against Oracle 23ai Free.
+    const cases: Array<[number, number, string]> = [
+      [1, 409, '23505'], // ORA-00001 unique constraint violated
+      [2291, 409, '23503'], // ORA-02291 parent key not found
+      [2292, 409, '23503'], // ORA-02292 child record found
+      [1400, 400, '23502'], // ORA-01400 cannot insert NULL
+      [2290, 400, '23514'], // ORA-02290 check constraint violated
+      [12899, 400, '22001'], // ORA-12899 value too large for column
+      [1722, 400, '22P02'], // ORA-01722 invalid number
+      [1031, 403, '42501'], // ORA-01031 insufficient privileges
+      [8177, 500, '40001'], // ORA-08177 can't serialize access
+      [942, 404, '42P01'], // ORA-00942 table or view does not exist
+    ];
+    for (const [errorNum, status, code] of cases) {
+      const translated = translateDbError({ errorNum, code: `ORA-${String(errorNum).padStart(5, '0')}: x` }, 'oracle');
+      assert.equal(translated.status, status, String(errorNum));
+      assert.equal(translated.code, code, String(errorNum));
+    }
+    // `code` alone (an `errorNum` the driver left unset) is enough.
+    assert.equal(translateDbError({ code: 'ORA-02291: integrity constraint (APP.X) violated - parent key not found' }, 'oracle').code, '23503');
+  });
+});
+
+describe('AnygrestError factories', () => {
+  it('rangeNotSatisfiable is 416 PGRST103 (E19)', () => {
+    const error = AnygrestError.rangeNotSatisfiable(3, { lower: 5 });
+    assert.equal(error.status, 416);
+    assert.equal(error.code, 'PGRST103');
+    assert.equal(error.message, 'Requested range not satisfiable');
+    assert.equal(error.details, 'An offset of 5 was requested, but there are only 3 rows.');
+    assert.equal(AnygrestError.rangeNotSatisfiable(0, { negativeLimit: true }).details, 'Limit should be greater than or equal to zero.');
+  });
+
+  it('unsupportedMediaType is 406 PGRST107 (E20)', () => {
+    const error = AnygrestError.unsupportedMediaType(['application/json', 'text/csv']);
+    assert.equal(error.status, 406);
+    assert.equal(error.code, 'PGRST107');
+    assert.equal(error.message, 'None of these media types are available: application/json, text/csv');
   });
 });
