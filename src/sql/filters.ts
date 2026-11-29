@@ -1,9 +1,31 @@
 import type { Knex as KnexInstance } from 'knex';
+import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
 import type { Dialect } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { ConditionNode, FilterNode } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { castExpression, jsonExpression } from './select.js';
+import { castExpression, computedExpression, columnType as selectColumnType, findComputedColumn, jsonExpression } from './select.js';
+
+/**
+ * The filter options of a table: its columns' types (for the `(any)` / `(all)`
+ * arrays) and its computed columns (a filter key naming one compares the
+ * function's value).
+ */
+export function tableFilterOptions(
+  database: { dialect: Dialect; knex: KnexInstance },
+  table: TableMeta,
+): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columnType' | 'computedColumn'> {
+  return {
+    dialect: database.dialect,
+    knex: database.knex,
+    columnType: selectColumnType(table),
+    computedColumn: (column: string) => {
+      if (table.columns.some((stored) => stored.name === column)) return undefined;
+      const computed = findComputedColumn(table, column);
+      return computed ? { ...computed, table: table.name } : undefined;
+    },
+  };
+}
 
 const MAX_FILTER_DEPTH = 10;
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
@@ -89,8 +111,30 @@ export interface ApplyFiltersOptions {
    * type of its column: `json`/`jsonb` are searched through their text form,
    * and a `tsvector` column is never wrapped in `to_tsvector()` (PostgREST
    * `Plan.hs:394-401` / `Query/SqlFragment.hs:281-284`).
+   *
+   * A `(any)` / `(all)` quantifier also reads it, so its `ARRAY[…]` elements
+   * carry the column's type; without it the elements are `text`, which still
+   * compares with every type that reads text.
    */
   columns?: ReadonlyMap<string, FilterColumnType>;
+  /**
+   * The catalogue type of a bare column, used by the `(any)` / `(all)`
+   * quantifiers so their `ARRAY[…]` elements carry the column's type. Without
+   * it the elements are `text`, which still compares with every type that
+   * reads text. A text search falls back to it when `columns` has no entry.
+   */
+  columnType?: (column: string) => string | undefined;
+  /**
+   * The computed column behind a filter key, when the entity has one: a filter
+   * on a computed column compares the function's value.
+   */
+  computedColumn?: (column: string) => (ComputedColumnMeta & { table: string }) | undefined;
+  /**
+   * The relation being filtered, which a computed column's function is called
+   * on: the row argument is `table.name` (`QueryBuilder.hs:302-316`). Without
+   * it the name the computed column carries is used.
+   */
+  table?: { name: string };
 }
 
 /**
@@ -202,14 +246,21 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
 
   const column = qualify(options, condition.column);
   const { value } = condition;
-  // A JSON access (`data->>name`) is part of the expression, so it goes through
-  // the same compare path as a cast. PostgREST applies a cast written on the
-  // key (`data->>name::int`) to the accessed value.
-  const expression = condition.jsonPath
-    ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath)
-    : placeholder(options, column);
+  // A computed column is not a stored one: PostgREST compares the function's
+  // value (`select * from items where always_true(items)`, `QuerySpec.hs:587-600`),
+  // so the qualified name is replaced by the call. A JSON access
+  // (`data->>name`) is part of the expression too; a cast written on the key
+  // (`data->>name::int`) applies to the accessed value either way.
+  const computed = options.computedColumn?.(condition.column);
+  const expression = computed
+    ? `(${computedExpression(options.knex, undefined, options.table ?? { name: computed.table }, computed)})`
+    : condition.jsonPath
+      ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath)
+      : placeholder(options, column);
   const cast = condition.cast ? castExpression(options.knex, expression, condition.cast) : expression;
-  const forced = condition.cast !== undefined || condition.jsonPath !== undefined;
+  // A computed column has no stored form, so every comparison goes through the
+  // raw expression; the plain builders would name a column that does not exist.
+  const forced = condition.cast !== undefined || condition.jsonPath !== undefined || computed !== undefined;
 
   // `?id::text=eq.1` compares the cast expression, so the plain builders are
   // used only when the filter does not ask for one.
@@ -302,6 +353,67 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     case 'isdistinct':
       qb.whereRaw(`${cast} IS DISTINCT FROM ?`, [value as string]);
       return;
+    case 'eq(any)':
+    case 'eq(all)':
+    case 'gt(any)':
+    case 'gt(all)':
+    case 'gte(any)':
+    case 'gte(all)':
+    case 'lt(any)':
+    case 'lt(all)':
+    case 'lte(any)':
+    case 'lte(all)':
+    case 'match(any)':
+    case 'match(all)':
+    case 'imatch(any)':
+    case 'imatch(all)':
+    case 'like(any)':
+    case 'like(all)':
+    case 'ilike(any)':
+    case 'ilike(all)': {
+      // The comparison operators need an array, which the engines without one
+      // do not have; the pattern operators have a portable fallback below.
+      if (!nativeIlike(options.dialect) && !isPatternQuantifier(operator)) {
+        throw AnygrestError.badRequest(
+          `the '${operator}' operator is not supported by ${options.dialect}`,
+          'The any/all quantifiers need array types (PostgreSQL)',
+        );
+      }
+      // An engine without `ARRAY` (SQLite, MySQL, SQL Server, Oracle) evaluates
+      // a `like` / `ilike` quantifier as one comparison per element, which is
+      // the same predicate there.
+      if (!nativeIlike(options.dialect)) {
+        const patterns = (Array.isArray(value) ? value : [value]).filter((item): item is string => item !== null);
+        const every = operator.endsWith('(all)');
+        const insensitive = operator.replace(/^not\./, '').startsWith('ilike');
+        qb.where((sub: KnexInstance.QueryBuilder) => {
+          patterns.forEach((pattern, index) => {
+            const method = every || index === 0 ? 'whereRaw' : 'orWhereRaw';
+            if (insensitive) sub[method](`LOWER(${cast}) LIKE LOWER(?)`, [pattern]);
+            else sub[method](`${cast} LIKE ?`, [pattern]);
+          });
+          if (patterns.length === 0) sub.whereRaw(every ? '1 = 1' : '1 = 0');
+        });
+        return;
+      }
+      // A NULL element never satisfies ANY/ALL and would leave the array's type
+      // unresolved; the `{…}` list holds textual values (PostgREST's `SingleVal`)
+      // and SQL cannot hold `NULL` there, so it is dropped.
+      const items = (Array.isArray(value) ? value : [value]).filter(
+        (item): item is string => item !== null && typeof item === 'string',
+      );
+      // One element type for the array: `ARRAY[…]::<type>[]`, as PostgreSQL
+      // infers for an array literal; a cast on the filter key wins over the
+      // column's own type, and `text` covers an expression the catalogue does
+      // not know.
+      const type = escapeCastTarget(condition.cast ?? options.columnType?.(condition.column) ?? 'text');
+      const array =
+        items.length > 0
+          ? `ARRAY[${items.map(() => '?::text').join(', ')}]::${type}[]`
+          : `ARRAY[]::${type}[]`;
+      qb.whereRaw(`(${expression}) ${quantifierOperator(operator)} ${quantifier(operator)}(${array})`, items);
+      return;
+    }
     case 'like(anyof)':
     case 'like(allof)':
     case 'ilike(anyof)':
@@ -361,6 +473,52 @@ const SIMPLE_SQL_OPERATOR: Record<'cs' | 'cd' | 'ov' | 'sl' | 'sr' | 'nxr' | 'nx
   nxl: '&>',
   adj: '-|-',
 };
+
+/** `like(any)` / `ilike(all)`: the pattern quantifiers, which have a portable form. */
+function isPatternQuantifier(operator: string): boolean {
+  return /^(?:not\.)?i?like\((?:any|all)\)$/.test(operator);
+}
+
+/** The `ANY` / `ALL` keyword behind a quantified operator. */
+function quantifier(operator: string): 'ANY' | 'ALL' {
+  return operator.endsWith('(all)') ? 'ALL' : 'ANY';
+}
+
+/**
+ * The type of a `CAST` target as SQL text, checked like `castExpression` does:
+ * a modifier list (`numeric(8,2)`) is allowed after a plain type name, and
+ * anything else (`type; drop …`) is refused before it reaches the SQL.
+ */
+function escapeCastTarget(type: string): string {
+  if (!/^[A-Za-z_][\w ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?(?:\[\])?$/.test(type)) {
+    throw AnygrestError.badRequest(`invalid cast type "${type}"`, 'Use a plain PostgreSQL type name');
+  }
+  return type;
+}
+
+/** The SQL operator behind a quantified operator (`eq(any)` -> `=`). */
+function quantifierOperator(operator: string): string {
+  switch (operator.replace(/^not\./, '').replace(/\((?:any|all)\)$/, '')) {
+    case 'eq':
+      return '=';
+    case 'gt':
+      return '>';
+    case 'gte':
+      return '>=';
+    case 'lt':
+      return '<';
+    case 'lte':
+      return '<=';
+    case 'like':
+      return 'LIKE';
+    case 'ilike':
+      return 'ILIKE';
+    case 'match':
+      return '~';
+    default:
+      return '~*';
+  }
+}
 
 function placeholder(options: ApplyFiltersOptions, column: string): string {
   if (column.includes('.')) {
@@ -474,9 +632,8 @@ function textSearchField(
 /** Lower-cased base type of a column, or the declared type without a domain. */
 function columnType(options: ApplyFiltersOptions, column: string): string {
   const meta = options.columns?.get(column);
-  if (!meta) return '';
-  const type = meta.baseType ?? meta.dataType;
-  return type.trim().toLowerCase();
+  if (meta) return (meta.baseType ?? meta.dataType).trim().toLowerCase();
+  return (options.columnType?.(column) ?? '').trim().toLowerCase();
 }
 
 /**

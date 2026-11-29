@@ -172,7 +172,9 @@ function validateFilterRequest(
     entityFilters.push({ table, filters });
   }
   for (const entry of entityFilters) {
-    validateFilters(entry.filters ?? null, entry.table, schema as FilterSchema, dialect);
+    // The cache's `table()` reports the computed columns too, which a filter or
+    // an order may name (`QuerySpec.hs:587-600`).
+    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect);
   }
 }
 

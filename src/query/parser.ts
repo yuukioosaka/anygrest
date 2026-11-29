@@ -15,6 +15,15 @@ import {
   type SelectNode,
 } from './ast.js';
 
+/**
+ * Operators that take an `(any)` / `(all)` quantifier, in the order PostgREST
+ * tries them (`QueryParams.hs:227-238`, `quantOperator`).
+ */
+const QUANTIFIED_OPERATORS = ['eq', 'gte', 'gt', 'lte', 'lt', 'like', 'ilike', 'match', 'imatch'] as const;
+
+/** `eq(any)` / `gt(all)` / `not.like(all)`: a quantified single-value operator. */
+const QUANTIFIED_OPERATOR = /^(not\.)?(?:eq|gte|gt|lte|lt|like|ilike|match|imatch)\((?:any|all)\)$/;
+
 const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'eq',
   'neq',
@@ -75,14 +84,12 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.like(allof)',
   'not.ilike(anyof)',
   'not.ilike(allof)',
-  'like(any)',
-  'like(all)',
-  'ilike(any)',
-  'ilike(all)',
-  'not.like(any)',
-  'not.like(all)',
-  'not.ilike(any)',
-  'not.ilike(all)',
+  /**
+   * PostgREST's `(any)` / `(all)` quantifiers on a single-value operator
+   * (`QueryParams.hs:227-238,696-699`): `id=eq(any).{1,2}` is
+   * `id = ANY(ARRAY[1,2])` (`SqlFragment.hs:427-458`), not a list of ORs.
+   */
+  ...QUANTIFIED_OPERATORS.flatMap((op) => [`${op}(any)`, `${op}(all)`, `not.${op}(any)`, `not.${op}(all)`] as FilterOperator[]),
   /** Full-text search (`fts` / `plfts` / `phfts` / `wfts`, optional `(config)`). */
   'fts',
   'plfts',
@@ -694,7 +701,7 @@ export function parseCondition(column: string, rawValue: string, operatorOverrid
     );
   }
 
-  if (isPatternList(operator) && !/^[({].*[)}]$/.test(rest)) {
+  if (isListOperator(operator) && !/^[({].*[)}]$/.test(rest)) {
     throw new QueryParseError(
       `failed to parse filter (${column}=${rawValue}): expected (...) or {...} but got '${rest}'`,
     );
@@ -713,12 +720,18 @@ export function parseCondition(column: string, rawValue: string, operatorOverrid
   };
 }
 
-function isPatternList(operator: FilterOperator): boolean {
-  return operator.endsWith('(anyof)') || operator.endsWith('(allof)');
+/** A list of values: the `in` filter and the `(anyof)` / `(allof)` pattern lists. */
+function isListOperator(operator: FilterOperator): boolean {
+  return (
+    operator === 'in' ||
+    operator === 'not.in' ||
+    operator.endsWith('(anyof)') ||
+    operator.endsWith('(allof)')
+  );
 }
 
 /** PostgREST maps `*` to `%` in every `like` / `ilike` operand. */
-const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:anyof|allof|any)\))?$/;
+const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:anyof|allof|(?:not\.)?(?:any|all))\))?$/;
 
 function applyStarWildcard(
   operator: FilterOperator,
@@ -736,17 +749,34 @@ function applyStarWildcard(
  * contain parentheses, which end the operator).
  */
 function splitOperator(input: string): { operator: FilterOperator; rest: string } | null {
-  // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix.
-  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|any|all|[A-Za-z_][\w ]*)\))?\./i.exec(input);
+  // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix,
+  // and `eq(not.any)` a negated quantifier (`QueryParams.hs:227-238`).
+  const match = /^(not\.)?[a-z_]+(?:\((?:anyof|allof|(?:not\.)?(?:any|all)|[A-Za-z_][\w ]*)\))?\./i.exec(input);
   if (!match) return null;
   return { operator: normalizeOperator(match[0].slice(0, -1)), rest: input.slice(match[0].length) };
 }
 
-/** `like(any)` / `ilike(all)` are the quantifier spelling of `(anyof)` / `(allof)`. */
+/**
+ * The operator as written. `(anyof)` / `(allof)` keep their spelling (a list of
+ * `LIKE`s) and `(any)` / `(all)` theirs (`ANY(…)` / `ALL(…)`, see
+ * `QueryParams.hs:696-699`); only the quantifier's case is normalised.
+ *
+ * `not.eq(any)` and `eq(not.any)` both mean `NOT (x = ANY (…))`: `pQuantOp`
+ * parses the negations `pSingleVal` allows on either side of the operator
+ * (`QueryParams.hs:200-240`) and `pgFmtFilter` renders a single `NOT` in front
+ * (`SqlFragment.hs:427-458`). They differ only in spelling, so one canonical
+ * form reaches the SQL layer.
+ */
 function normalizeOperator(operator: string): FilterOperator {
-  return operator.replace(/\((any|all)\)$/, (_all, quantifier: string) =>
-    quantifier.toLowerCase() === 'any' ? '(anyof)' : '(allof)',
-  ) as FilterOperator;
+  // `pQuantOp` (`QueryParams.hs:227-238`) accepts the negation on either side:
+  // `not.eq(any)`, `eq(not.any)` and even both.
+  const quantified = /^(not\.)?([a-z_]+)\(((?:not\.)?)(any|all)\)$/i.exec(operator);
+  if (quantified) {
+    const [, before = '', name = '', inner = '', quantifier = ''] = quantified;
+    const negated = before !== '' || inner !== '';
+    return `${negated ? 'not.' : ''}${name.toLowerCase()}(${quantifier.toLowerCase()})` as FilterOperator;
+  }
+  return operator.replace(/\((any|all|ANY|ALL)\)$/, (_all, quantifier: string) => `(${quantifier.toLowerCase()})`) as FilterOperator;
 }
 
 function parseValue(
@@ -754,17 +784,19 @@ function parseValue(
   rest: string,
 ): { value: ConditionNode['value']; trilean?: ConditionNode['trilean']; raw: string } {
   const anyof = operator.endsWith('(anyof)') || operator.endsWith('(allof)');
-  if (operator === 'in' || operator === 'not.in' || anyof) {
+  if (operator === 'in' || operator === 'not.in' || anyof || QUANTIFIED_OPERATOR.test(operator)) {
     // PostgREST's `pSingleVal` takes the rest of the value as is; for the
     // pattern lists a PostgreSQL array literal (`{a,b}`, what postgrest-js
-    // sends) means the same as the documented `(a,b)` list.
+    // sends) means the same as the documented `(a,b)` list. The quantified
+    // operators are written `{…}` in the specs (`QuerySpec.hs:1725-1774`) and
+    // read `(…)` as the same list.
     const braces = rest.startsWith('{') && rest.endsWith('}');
-    if (anyof && braces) {
+    if (braces) {
       const items = splitList(rest.slice(1, -1));
       return { value: items, raw: rest };
     }
     if (!rest.startsWith('(') || !rest.endsWith(')')) {
-      const expected = anyof ? '(...) or {...}' : '(...)';
+      const expected = anyof || QUANTIFIED_OPERATOR.test(operator) ? '(...) or {...}' : '(...)';
       throw new QueryParseError(`failed to parse in filter, expected ${expected} but got '${rest}'`);
     }
     const items = splitList(rest.slice(1, -1));
@@ -992,9 +1024,18 @@ interface FilterColumn {
 
 /** The schema cache, as far as filter validation needs it. */
 export interface FilterSchema {
-  table(name: string): { columns: ReadonlyArray<{ name: string; dataType: string }> } | undefined;
+  table(name: string): {
+    columns: ReadonlyArray<{ name: string; dataType: string }>;
+    computedColumns?: ReadonlyArray<{ name: string; returnType: string }>;
+  } | undefined;
 }
 
+/**
+ * The columns of an entity a filter may name. A computed column is one of
+ * them: PostgREST filters and orders by it (`/items?always_true=eq.true`,
+ * `QuerySpec.hs:587-600`), the function's return type standing in for a
+ * stored column's type.
+ */
 function columnsOf(entity: string, schema: FilterSchema): Map<string, FilterColumn> | undefined {
   const meta = schema.table(entity);
   if (!meta) return undefined;
@@ -1002,6 +1043,13 @@ function columnsOf(entity: string, schema: FilterSchema): Map<string, FilterColu
   for (const column of meta.columns) {
     const dataType = String(column.dataType ?? '').toLowerCase();
     columns.set(column.name.toLowerCase(), { dataType, json: /^(json|jsonb)$/.test(dataType) });
+  }
+  // A stored column wins over a function of the same name.
+  for (const computed of meta.computedColumns ?? []) {
+    const name = computed.name.toLowerCase();
+    if (columns.has(name)) continue;
+    const dataType = String(computed.returnType ?? '').toLowerCase();
+    columns.set(name, { dataType, json: /^(json|jsonb)$/.test(dataType) });
   }
   return columns;
 }

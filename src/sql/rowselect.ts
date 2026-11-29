@@ -2,7 +2,7 @@ import type { Knex } from 'knex';
 import type { DbHandle } from '../db/knex.js';
 import type { FilterNode, QueryAST } from '../query/ast.js';
 import type { TableMeta } from '../db/schema.js';
-import { applyFilters, columnTypes } from './filters.js';
+import { applyFilters, tableFilterOptions } from './filters.js';
 
 /**
  * The rows a bounded mutation may touch.
@@ -93,7 +93,7 @@ export async function selectMutationRows(
 
   const columns = addressColumns(address);
   const qb = database.knex(table.name);
-  applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex, columns: columnTypes(table.columns) });
+  applyFilters(qb, filters, tableFilterOptions(database, table));
   qb.select(columns);
   for (const order of query.orders) qb.orderBy(order.column, order.ascending ? 'asc' : 'desc');
   if (query.offset !== undefined) qb.offset(query.offset);

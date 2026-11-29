@@ -12,9 +12,9 @@ import type {
   SelectNode,
 } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { applyFilters, columnTypes, filterForEntity, filtersFromParams } from './filters.js';
+import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
 import { rowSerializer } from './serialize.js';
-import { assertIdentifier, buildSelectList, shapeSelectOrder, splitAggregates } from './select.js';
+import { assertIdentifier, buildSelectList, columnType, computedExpression, findComputedColumn, isComputedColumn, isProjectedColumn, shapeSelectOrder, splitAggregates } from './select.js';
 
 const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? resolvePlaceholder(filters) : null);
 
@@ -246,7 +246,7 @@ async function readEntity(
   // `Preferences.hs:240-250`; only the value differs, never its absence).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, { dialect: database.dialect, knex });
+    applyFilters(countQuery, filters, tableFilterOptions(database, table));
     const [raw] = await countQuery;
     // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
@@ -255,14 +255,14 @@ async function readEntity(
 
   const required = [
     ...requiredJoinKeys(schema, table, select),
-    ...requiredFilterKeys(filters, [...columns], select),
-    ...requiredOrderKeys(options.orders, [...columns], select),
+    ...requiredFilterKeys(table, filters, [...columns], select),
+    ...requiredOrderKeys(table, options.orders, [...columns], select),
     ...(options.extraColumns ?? []).filter((column) => columns.has(column)),
   ];
   const hidden = new Set(required);
   const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required));
-  applyFilters(qb, filters, { dialect: database.dialect, knex, columns: columnTypes(table.columns) });
-  applyOrders(qb, options.orders);
+  applyFilters(qb, filters, tableFilterOptions(database, table));
+  applyOrders(database, table, qb, options.orders);
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
   if (options.offset !== undefined) qb.offset(options.offset);
@@ -447,8 +447,8 @@ async function embedRelation(
   const childHidden = [
     ...childSelectKeys,
     ...requiredJoinKeys(schema, childTable, relation.children),
-    ...requiredFilterKeys(childFilters, keys, relation.children),
-    ...requiredOrderKeys(relation.orders, keys, relation.children),
+    ...requiredFilterKeys(childTable, childFilters, keys, relation.children),
+    ...requiredOrderKeys(childTable, relation.orders, keys, relation.children),
   ];
   // The window's partition key is the child's foreign key: it must be in this
   // level's output (hidden again by `hidden`), and it is the only column added.
@@ -460,11 +460,7 @@ async function embedRelation(
   const childQuery = knex(childTable.name).select(
     buildSelectList(childTable, relation.children, knex, undefined, childRequired),
   );
-  applyFilters(childQuery, childFilters, {
-    dialect: database.dialect,
-    knex,
-    columns: columnTypes(childTable.columns),
-  });
+  applyFilters(childQuery, childFilters, tableFilterOptions(database, childTable));
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
   // Knex bindings collapses a single row into a bare value.
@@ -497,6 +493,7 @@ async function embedRelation(
   if (relation.limit !== 0) {
     children = (await fetchChildren(
       database,
+      childTable,
       childQuery,
       rank,
       wins ? { limit: fetchLimit, offset } : null,
@@ -573,7 +570,7 @@ async function embedCounts(
     .select(knex.raw('count(*) as ??', ['anygrest_count']))
     .select(key)
     .groupBy(knex.raw('??', [key]));
-  applyFilters(countQuery, filters, { dialect: database.dialect, knex, columns: columnTypes(childTable.columns) });
+  applyFilters(countQuery, filters, tableFilterOptions(database, childTable));
   const rows = (await countQuery) as Record<string, unknown>[];
   foldKeys(rows);
 
@@ -593,7 +590,7 @@ async function embedCounts(
     const nestedQuery = knex(childTable.name).select(
       buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true),
     );
-    applyFilters(nestedQuery, filters, { dialect: database.dialect, knex, columns: columnTypes(childTable.columns) });
+    applyFilters(nestedQuery, filters, tableFilterOptions(database, childTable));
     const nestedRows = (await nestedQuery) as Record<string, unknown>[];
     foldKeys(nestedRows);
     for (const [value, list] of groupBy(nestedRows, childKey)) groupedChildren.set(value, list);
@@ -675,12 +672,17 @@ function shapeRow(
   return copy;
 }
 
-function requiredFilterKeys(filters: FilterNode | null, columns: string[], select: SelectNode[]): string[] {
+function requiredFilterKeys(
+  table: TableMeta,
+  filters: FilterNode | null,
+  columns: string[],
+  select: SelectNode[],
+): string[] {
   const keys: string[] = [];
   const visit = (node: FilterNode | null): void => {
     if (!node) return;
     if (node.kind === 'condition') {
-      if (columns.includes(node.column) && !keys.includes(node.column) && !isProjected(select, node.column)) {
+      if (columns.includes(node.column) && !keys.includes(node.column) && !isProjected(table, select, node.column)) {
         keys.push(node.column);
       }
       return;
@@ -695,10 +697,15 @@ function requiredFilterKeys(filters: FilterNode | null, columns: string[], selec
   return keys;
 }
 
-function requiredOrderKeys(orders: OrderNode[], columns: string[], select: SelectNode[]): string[] {
+function requiredOrderKeys(
+  table: TableMeta,
+  orders: OrderNode[],
+  columns: string[],
+  select: SelectNode[],
+): string[] {
   return orders
     .filter(
-      (order) => !order.foreignTable && columns.includes(order.column) && !isProjected(select, order.column),
+      (order) => !order.foreignTable && columns.includes(order.column) && !isProjected(table, select, order.column),
     )
     .map((order) => order.column);
 }
@@ -716,18 +723,15 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
     // the same name) serves as the join key, and a duplicate column name becomes
     // an array on SQL Server.
     if (!columns.has(key) || keys.includes(key)) continue;
-    if (isProjected(select, key)) continue;
+    if (isProjected(table, select, key)) continue;
     keys.push(key);
   }
   return keys;
 }
 
-function isProjected(select: SelectNode[], name: string): boolean {
-  return select.some(
-    (node) =>
-      node.kind === 'column' &&
-      ((node.alias ?? node.column) === name || (node.column === '*' && !node.alias)),
-  );
+/** `isProjectedColumn`, with the names of `table`'s computed columns resolved. */
+function isProjected(table: TableMeta, select: SelectNode[], name: string): boolean {
+  return isProjectedColumn(select, name, (column) => isComputedColumn(table, column));
 }
 
 /** Drops the accumulated `order by` of a builder (`clear` keeps its shape). */
@@ -740,7 +744,13 @@ function clearOrders(qb: FilterQueryBuilder): void {
  * Applies the request's order. `qualifier` names the sub-query an outer select
  * reads from, so its `order by` is not ambiguous with the inner one.
  */
-function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[], qualifier?: string): void {
+function applyOrders(
+  database: DatabaseClient,
+  table: TableMeta,
+  qb: FilterQueryBuilder,
+  orders: OrderNode[],
+  qualifier?: string,
+): void {
   // One term per column: SQL Server refuses a column repeated in `order by`, and
   // a column that merely names the window's partition key adds nothing.
   const seen = new Set<string>();
@@ -748,6 +758,18 @@ function applyOrders(qb: FilterQueryBuilder, orders: OrderNode[], qualifier?: st
     if (order.foreignTable) continue;
     if (seen.has(order.column)) continue;
     seen.add(order.column);
+    const computed = isComputedColumn(table, order.column) ? findComputedColumn(table, order.column) : undefined;
+    if (computed) {
+      // `order=<computed column>` sorts by the function's value
+      // (`QuerySpec.hs:593-597`). An unqualified name inside the derived tables
+      // an embed's window reads (`from (<query>) as …`) is already ambiguous, so
+      // there the order-by uses the projection's own output name instead.
+      const term = qualifier
+        ? database.knex.raw('??', [computed.name])
+        : database.knex.raw(computedExpression(database.knex, undefined, table, computed));
+      qb.orderBy(term, order.ascending ? 'asc' : 'desc');
+      continue;
+    }
     const column = assertIdentifier(order.column);
     // `pgFmtOrderTerm` (SqlFragment.hs:387-403) always writes the direction and
     // the nulls order itself, so without an explicit `nullsfirst` / `nullslast`
@@ -814,13 +836,14 @@ interface EmbedWindow {
  */
 async function fetchChildren(
   database: DatabaseClient,
+  childTable: TableMeta,
   childQuery: FilterQueryBuilder,
   rank: RawSql,
   window: EmbedWindow | null,
   orders: OrderNode[],
 ): Promise<unknown[]> {
   if (!window) {
-    applyOrders(childQuery, orders);
+    applyOrders(database, childTable, childQuery, orders);
     return childQuery as unknown as Promise<unknown[]>;
   }
   // The outer `order by` names the columns through the sub-query's alias: the
@@ -836,10 +859,10 @@ async function fetchChildren(
     '<=',
     window.limit === undefined ? MAX_ROW : window.limit + window.offset,
   );
-  applyOrders(bounded, orders, WINDOW_SOURCE);
+  applyOrders(database, childTable, bounded, orders, WINDOW_SOURCE);
   if (window.offset === 0) return bounded as unknown as Promise<unknown[]>;
   const paged = from(bounded, WINDOW_PAGE).where(WINDOW_RANK, '>', window.offset);
-  applyOrders(paged, orders, WINDOW_PAGE);
+  applyOrders(database, childTable, paged, orders, WINDOW_PAGE);
   return paged as unknown as Promise<unknown[]>;
 }
 
