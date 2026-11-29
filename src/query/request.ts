@@ -144,8 +144,7 @@ export function parseRequest(
   return { query: null, mutation: null, prefer };
 }
 
-export function parseReadQuery(
-  table: string,
+export function parseReadQuery(  table: string,
   search: URLSearchParams,
   headers?: Headers,
   schema?: Pick<SchemaCache, "table">,
@@ -170,6 +169,7 @@ export function parseReadQuery(
   });
   const embeddings = parseEmbeddings(search, schema, table);
   applyControls(query.select, embeddings);
+  applyNestedControlFilters(query.select, embeddings, schema);
   // After the selects are parsed, so a term is matched against real columns
   // (a logic term naming an embed column is that embed's, not this table's).
   applyLogicGroups(query.select, embeddings, schema, search);
@@ -344,6 +344,7 @@ function validateFilterRequest(
     (query.embeddings ?? []).find(
       (control) => control.table === name || (control.requestedName ?? control.table) === name,
     );
+  const plannedByRequest = new Set(controlKeys(search, query.table, schema));
   for (const [key, value] of search.entries()) {
     // A key already routed to an embed (`comments.body`, or a term of a logic
     // tree) was planned with that embed; planning it as a root filter would
@@ -358,12 +359,17 @@ function validateFilterRequest(
         continue;
       }
     }
+    // A group of an embed's own select (`children.gChildren.or=`) was planned
+    // with the nested embed (`applyLogicGroups`), not with this table.
+    if (plannedByRequest.has(key) && LOGIC_PARAMS.has(key.slice(key.lastIndexOf('.') + 1))) continue;
     if (!isRootFilterKey(key, isRelation, query.table, planned, aliasNames)) continue;
     const root = filtersFromParams({ [key]: value }, new Set<string>());
     const target = relationForFilterKey(key, query.table, schema, isRelation);
     entityFilters.push({ table: target ?? query.table, filters: root });
   }
   for (const control of query.embeddings ?? []) {
+    // A group of a nested embed (`children.gChildren.or=`) was planned with that
+    // embed; here it would read the embed name as a prefixed column.
     const filters = parseEmbeddedFilters(control);
     if (filters) entityFilters.push({ table: control.table, filters });
   }
@@ -464,13 +470,35 @@ function controlKeys(
   schema?: Pick<SchemaCache, 'table'>,
 ): string[] {
   const keys: string[] = [];
+  const aliases = selectAliases(search);
   for (const key of search.keys()) {
+    // A group of an embed's own select (`children.gChildren.or`) is the nested
+    // embed's, planned with it: `QueryParams.hs` selects a logic parameter by
+    // the last step of its key, so its first step never has to resolve here.
+    const dot = key.lastIndexOf('.');
+    if (dot !== -1 && LOGIC_PARAMS.has(key.slice(dot + 1))) {
+      keys.push(key);
+      continue;
+    }
     const segments = schema ? splitSegments(key, schema) : key.split('.');
     if (segments.length < 2) continue;
+    if (segments.some((segment) => aliases.has(segment))) {
+      keys.push(key);
+      continue;
+    }
     if (controlEmbed(segments, schema, table) === 'not') continue;
     keys.push(key);
   }
   return keys;
+}
+
+/**
+ * The names a select aliases (`my_projects:projects(...)`), at any depth.
+ */
+function selectAliases(search: URLSearchParams): Set<string> {
+  return new Set(
+    [...(search.get('select') ?? '').matchAll(/(?:^|[(,])\s*([A-Za-z_][A-Za-z0-9_]*)\s*:/g)].map((match) => match[1]!),
+  );
 }
 
 /**
@@ -756,18 +784,26 @@ export function parseEmbeddings(
     // `comments.c.*` is a spread, not a control of this level.
     if (segments.length > MAX_RELATION_NAME_SEGMENTS) continue;
     const rest =
-      schema && segments.length > 1 && schema.table(segments[0]!) === undefined
+      schema && segments.length > 1 && schema.table(segments[0]!) === undefined && !selectAliases(search).has(segments[0]!)
         ? namespaceParam(segments, schema).rest
         : segments.slice(1).join('.');
 
     const requested = segments[0] ?? embed;
     const control = controls.get(embed) ?? { table: embed, filters: {}, logic: [], requestedName: requested };
+    // A group is named by the last step of its key, like a filter key: a group
+    // of this embed's own select (`children.gChildren.or=`) ends in `or` but
+    // carries a path, so it is not a column filter of this control
+    // (`QueryParams.hs:165` `endingIn ["and","or"] . fst`).
+    const tail = rest.slice(rest.lastIndexOf('.') + 1);
     if (rest === 'select') control.select = value;
     else if (rest === 'order') control.order = value;
     else if (rest === 'limit') control.limit = value;
     else if (rest === 'offset') control.offset = value;
     else if (LOGIC_PARAMS.has(rest)) {
       control.logic.push({ key: rest as EmbeddedControl['logic'][number]['key'], value });
+    } else if (LOGIC_PARAMS.has(tail) && rest !== tail) {
+      // Left to `applyLogicGroups`, which resolves the path to the embed the
+      // group belongs to.
     } else {
       const name = rest ?? '';
       control.filters[name] ??= value;
@@ -819,6 +855,85 @@ export function applyEmbeddings(
       if (offset !== undefined) node.offset = offset;
     }
   }
+}
+
+/**
+ * Applies a control key that names a nested embed (`projects.tasks.name=…`) to
+ * that embed. `Plan.hs:1083-1089` `updateNode` walks an embed path one step at a
+ * time and applies the parameter to the node it ends on, so a key that starts
+ * with an embed of the controlled node belongs there, not on the outer one.
+ */
+export function applyNestedControlFilters(
+  nodes: SelectNode[],
+  controls: EmbeddedControl[],
+  schema?: Pick<SchemaCache, 'table'>,
+): void {
+  for (const control of controls) {
+    const entries = control.filterList ?? Object.entries(control.filters);
+    for (const [name, value] of entries) {
+      const dot = name.indexOf('.');
+      if (dot === -1) continue;
+      const step = name.slice(0, dot);
+      const rest = name.slice(dot + 1);
+      // An operator written as the second segment is a term of this embed
+      // (`tasks.is.null`), not a nested path.
+      if (FILTER_STEPS.has(rest.split('.')[0]!)) continue;
+      let node = findRelation(nodes, control.table);
+      let tail = rest;
+      // Every step is matched like `matchTarget`: the alias, or the table of an
+      // embed the select did not alias.
+      for (;;) {
+        if (!node) break;
+        const next = node.children.find(
+          (child): child is RelationNode =>
+            child.kind === 'relation' &&
+            (child.alias === step || (child.alias === child.table && child.table === step)),
+        );
+        if (!next) break;
+        const nestedDot = tail.indexOf('.');
+        const nestedStep = nestedDot === -1 ? tail : tail.slice(0, nestedDot);
+        if (nestedDot === -1) {
+          const columns = embedColumns(schema, next.table);
+          const filter = nestedColumnsFilter(nestedStep, value, columns);
+          if (filter) {
+            next.filters = next.filters
+              ? { kind: 'logic', operator: 'and', negated: false, children: [next.filters, filter] }
+              : filter;
+            // The key was applied to the nested embed; leaving it on the outer
+            // control would read `name` as a column of `projects`.
+            delete control.filters[name];
+            control.filterList = control.filterList?.filter(([key]) => key !== name);
+          }
+          node = undefined;
+          break;
+        }
+        if (FILTER_STEPS.has(nestedStep)) break;
+        node = next;
+        tail = tail.slice(nestedDot + 1);
+      }
+    }
+  }
+}
+
+/** The operators a nested control key can carry (`tasks.is.null`). */
+const FILTER_STEPS = new Set([
+  'eq', 'neq', 'gt', 'gte', 'lt', 'lte', 'like', 'ilike', 'match', 'imatch',
+  'in', 'is', 'isdistinct', 'fts', 'plfts', 'phfts', 'wfts', 'cs', 'cd', 'ov',
+  'sl', 'sr', 'nxr', 'nxl', 'adj', 'not',
+]);
+
+function nestedColumnsFilter(
+  name: string,
+  value: string,
+  columns: Set<string> | undefined,
+): FilterNode | null {
+  if (columns !== undefined && !columns.has(name.replace(/^.*->>?/, '').split('::')[0]!.toLowerCase())) {
+    // Not a column of the embed: it names something else (a further embed).
+    return null;
+  }
+  return parseFilters(new URLSearchParams([[name, value]]), {
+    isRelation: () => false,
+  });
 }
 
 
@@ -946,6 +1061,7 @@ function parseMutationBase(
   const { options, applyControls } = selectOptions(table, schema);
   const select = parseSelect(search.get('select') ?? '*', options);
   applyControls(select, embeddings);
+  applyNestedControlFilters(select, embeddings, schema);
   applyLogicGroups(select, embeddings, schema);
   // An update returns the written rows; a joined embed cannot be read back with
   // `RETURNING`, so the select is restricted to plain columns (PostgREST reads
@@ -1084,72 +1200,106 @@ export function applyLogicGroups(
   // resource's own `or=` (`Plan.hs` `findLogicForest`): it becomes a group of
   // the embed, combined with its other groups as one AND-ed tree. A term over
   // the routed table's own columns stays in its tree.
-  const rows = allRelations(nodes);
   const grouped = new Map<string, LogicGroup[]>();
+  const paths = relationPaths(nodes);
   for (const [key, value] of search?.entries() ?? []) {
-    if (!LOGIC_PARAMS.has(key)) continue;
-    // A term names an embed only when its name is a table or a relation of the
-    // served schema; otherwise it is a column of the routed table
-    // (`or=(id.eq.1,title.eq.x)` stays the routed table's logic tree).
-    const terms = embeddedParams(value).filter(
-      (term) =>
-        schema?.table(term.table) !== undefined ||
-        rows.some((relation) => relation.alias === term.table || relation.table === term.table),
-    );
-    // One group per tree and embed: the terms of `or=(a.eq.1,b.eq.2)` are an OR
-    // of each other, not one OR group per term (a `not.` tree is negated whole).
+    // A group is named by the last step of its path (`children.and`,
+    // `children.gChildren.or`), unlike a filter key which reserves the whole
+    // key (`QueryParams.hs:165` `logic = filter (endingIn ["and","or"] . fst)`,
+    // `:188-191` `endingIn xx = L.last . T.split (== '.')`).
+    const groupTail = key.slice(key.lastIndexOf('.') + 1);
+    if (!LOGIC_PARAMS.has(groupTail)) continue;
+    // `slice`'s second argument is an index, so a bare group (`or=`) has to be
+    // clamped: `2 - 2 - 1` is `-1` and would mean "all but the last character".
+    let ownerPath = key.slice(0, Math.max(0, key.length - groupTail.length - 1));
+    // `not.` is the group's negation, not a step of its path
+    // (`QueryParams.hs:893-899` `pLogicPath`: `filter (/= "not") (init path)`;
+    // the operator it returns there is `not.or` / `not.and`).
+    const negated = ownerPath === 'not' || ownerPath.endsWith('.not');
+    if (negated) ownerPath = ownerPath === 'not' ? '' : ownerPath.slice(0, -4);
+    const groupKey = (negated ? `not.${groupTail}` : groupTail) as LogicGroup['key'];
+    // The node the group attaches to is the one `EmbedPath` reaches
+    // (`QueryParams.hs:893-899` `pLogicPath`: `EmbedPath = init`, operator =
+    // `last`), which `Plan.hs:1081` `updateNode` applies the tree to only when
+    // the whole path has been walked — the innermost embed, never its parents.
+    const owner = ownerPath === '' ? undefined : resolveEmbedPath(nodes, ownerPath.split('.'), paths);
+    // No step of the path is an embed of this request: `PGRST108`
+    // (`Plan.hs:1086` `Left $ ApiRequestErr $ NotEmbedded`).
+    if (owner === NOT_EMBEDDED) throw notAnEmbeddedResource(ownerPath, nodes);
+    const terms = embeddedParams(value).map((term) => {
+      if (term.table === '') return owner === undefined ? term : { ...term, table: ownerPath };
+      if (resolveEmbedPath(nodes, term.table.split('.'), paths) === NOT_EMBEDDED && owner !== undefined) {
+        // A term naming a nested embed of the group's own embed
+        // (`children.and=(gChildren.id.eq.1)`) is reached from it.
+        return { ...term, table: `${ownerPath}.${term.table}` };
+      }
+      return term;
+    });
     for (const table of new Set(terms.map((term) => term.table))) {
       const inner = terms
         .filter((term) => term.table === table)
-        .map((term) => (term.negated ? `not.${term.key}.${term.value}` : `${term.key}.${term.value}`))
+        .map((term) => {
+          // A term carries the operator it writes (`id.eq.1`); one written
+          // without a value is its column name alone, so it is skipped.
+          const field = `${term.key}.${term.value}`;
+          return term.negated ? `not.${field}` : field;
+        })
         .join(',');
-      grouped.set(table, [...(grouped.get(table) ?? []), { key: key as LogicGroup['key'], value: `(${inner})` }]);
+      grouped.set(table, [...(grouped.get(table) ?? []), { key: groupKey, value: `(${inner})` }]);
     }
   }
   for (const [table, groups] of grouped) {
-    let control = controls.find((other) => other.table === table);
+    // A term with no path (`or=(id.eq.1)`) is the routed table's own column;
+    // that tree stays the request's (`parseFilters`), not an embed's.
+    if (table === '') continue;
+    const entry = resolveEmbedPath(nodes, table.split('.'), paths);
+    if (entry === NOT_EMBEDDED) throw notAnEmbeddedResource(table, nodes);
+    const relation = entry?.node ?? findRelation(nodes, table);
+    // A control names the embed by the step the request wrote (`gChildren`,
+    // or the table of an unaliased embed); `applyLogicGroups` must reuse it
+    // rather than plan a second control for the same embed.
+    const embedName = entry?.label ?? table.slice(table.lastIndexOf('.') + 1);
+    let control = controls.find(
+      (other) => other.table === table || other.table === embedName || other.requestedName === embedName,
+    );
     if (!control) {
-      control = { table, filters: {}, logic: [], requestedName: table };
+      control = { table: embedName, filters: {}, logic: [], requestedName: embedName };
       controls.push(control);
     }
-    control.logic = [...(control.logic ?? []), ...groups];
-  }
-  for (const control of controls) {
-    let groups = control.logic ?? [];
-    const foreign = moved.get(control.table);
-    if (foreign && foreign.length > 0) {
-      // The terms belong to the embeds they name, not to this embed's logic.
-      groups = groups.filter((group) => !foreignTerms(group.value).some((table) => table === control.table));
-      for (const term of foreign) {
-        const embed = term.slice(0, term.indexOf('.'));
-        if (embed === control.table) continue;
-        let target = controls.find((other) => other.table === embed);
-        if (!target) {
-          target = { table: embed, filters: {}, logic: [] };
-          controls.push(target);
-        }
-        target.logic.push({ key: 'or', value: `(${term.slice(embed.length + 1)})` });
-      }
-    }
-    // A planned embed whose only parameter is a top-level logic term
-    // (`or=(projects.name.eq.x,...)`) is one this function would not have
-    // created; its groups are already the embed's (`parseEmbeddedFilters`).
-    if (groups.length === 0) continue;
-    const relation = findRelation(nodes, control.table);
-    // A control naming no embed of a select is not this function's error
-    // (`PGRST108` comes from `buildEmbeddedFilterMap` for reads).
+    // This function derives every group from the query string, so the groups
+    // `parseEmbeddings` collected for this embed are replaced, not appended
+    // (`?comments.not.or=…` would otherwise be applied twice, once unnegated).
+    control.logic = [...groups];
     if (!relation) continue;
     const columns = embedColumns(schema, relation.table);
     for (const group of groups) {
       // A term naming another embed (`posts.or=(comments.id.eq.2)`) cannot be
       // parsed as a filter of this one; without a schema to tell them apart it
       // is left to the embed it names.
-      if (!columns && foreignTerms(group.value).some((table) => table !== control.table)) continue;
+      if (!columns && foreignTerms(group.value).some((name) => name !== control.table)) continue;
       const filter = localFilter(group, columns, relation.table, schema);
       if (!filter) continue;
       relation.filters = relation.filters
         ? { kind: 'logic', operator: 'and', negated: false, children: [relation.filters, filter] }
         : filter;
+    }
+  }
+  for (const control of controls) {
+    const foreign = moved.get(control.table);
+    if (!foreign || foreign.length === 0) continue;
+    // The terms belong to the embeds they name, not to this embed's logic.
+    control.logic = control.logic.filter(
+      (group) => !foreignTerms(group.value).some((table) => table === control.table),
+    );
+    for (const term of foreign) {
+      const embed = term.slice(0, term.indexOf('.'));
+      if (embed === control.table) continue;
+      let target = controls.find((other) => other.table === embed);
+      if (!target) {
+        target = { table: embed, filters: {}, logic: [] };
+        controls.push(target);
+      }
+      target.logic.push({ key: 'or', value: `(${term.slice(embed.length + 1)})` });
     }
   }
 }
@@ -1181,11 +1331,17 @@ function localFilter(
   // (`or=(comments.id.eq.2,id.eq.1)`) from this embed's tree. A term naming this
   // embed under its alias (`my_projects.name.eq.x`) is this embed's own column,
   // so the outer name is stripped before the term is planned.
-  const filter = parseFilters(new URLSearchParams([[group.key, stripEmbedName(group.value, table)]]), {
+  // The embed's own name in the group's key (`children.and=(…)`) is not a
+  // column of the embed; a group of a nested embed (`gChildren.or=(…)`) was
+  // planned with that embed.
+  // Any embed path on the group's key (`children.and`) was already resolved to
+  // this embed by `applyLogicGroups`, so the tree is read under the group's own
+  // name: `and=(…)`, `not.and=(…)`.
+  const tail = group.key;
+  const nestedFilter = parseFilters(new URLSearchParams([[tail, stripEmbedName(group.value, table)]]), {
     isRelation: (name) => name !== table && schema?.table(name) !== undefined,
   });
-  if (!filter || !columns) return filter;
-  return filterForEntity(filter, columns);
+  return nestedFilter || !columns ? nestedFilter : filterForEntity(nestedFilter, columns);
 }
 
 /** Rewrites the terms of a logic group that name the embed itself (`ok.name.eq.x`). */
@@ -1198,6 +1354,120 @@ function stripEmbedName(value: string, name: string): string {
 function embedColumns(schema: Pick<SchemaCache, 'table'> | undefined, table: string): Set<string> | undefined {
   const meta = schema?.table(table);
   return meta ? new Set(meta.columns.map((column) => column.name)) : undefined;
+}
+
+/** An embed of the select tree and the path the request addresses it by. */
+interface RelationPath {
+  node: RelationNode;
+  /** The path steps as written (`children`, `children.gChildren`). */
+  path: string[];
+  /** The step that reaches the embed: its alias, or its table when unaliased. */
+  label: string;
+}
+
+/** Every embed of a select tree, with the path of names that reaches it. */
+function relationPaths(nodes: SelectNode[], prefix: string[] = []): RelationPath[] {
+  const found: RelationPath[] = [];
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    const path = [...prefix, node.alias];
+    found.push({ node, path, label: node.alias }, ...relationPaths(node.children, path));
+  }
+  return found;
+}
+
+/** A step of an embed path that names no embed of the select. */
+const NOT_EMBEDDED = Symbol('not-embedded');
+
+/**
+ * The embed a dotted path names (`children.gChildren`), each step matched the
+ * way PostgREST's `updateNode` finds it: by the alias the select gave it, or by
+ * its table when the select did not alias it (`Plan.hs:1094-1097`
+ * `matchTarget`). The last step wins (`Plan.hs:1081` `updateNode` applies the
+ * tree to `a` only once `remainingPath` is `[]`), so a path naming an embed
+ * attaches to that embed and never to one of its parents.
+ */
+function resolveEmbedPath(
+  nodes: SelectNode[],
+  steps: string[],
+  paths: RelationPath[],
+): RelationPath | typeof NOT_EMBEDDED | undefined {
+  let parent = '';
+  for (let depth = 1; depth <= steps.length; depth += 1) {
+    const step = steps[depth - 1]!;
+    const next = paths.find(
+      (entry) =>
+        entry.path.length === depth &&
+        entry.path.slice(0, -1).join('.') === parent &&
+        (entry.node.alias === step ||
+          // A step that is a table name reaches an embed the select did not
+          // alias; on an aliased embed that is the legacy name
+          // (`Plan.hs:1099-1103` `updateLegacyAttrs`, see `legacyTargetNames`).
+          entry.node.table === step),
+    );
+    if (!next) return NOT_EMBEDDED;
+    parent = next.path.join('.');
+  }
+  return steps.length === 0 ? undefined : paths.find((entry) => entry.path.join('.') === parent);
+}
+
+/**
+ * The legacy target names a request used (`tasks.order` on `the_tasks:tasks`),
+ * as pairs of the name written and the alias that should replace it.
+ * `Plan.hs:1099-1103` `updateLegacyAttrs` marks such a node
+ * (`relName == targetNodeName && isJust relAlias && relAlias /= Just targetNodeName`)
+ * and `readPlanWarning` turns the mark into `Warning: 299`.
+ */
+export function legacyTargetNames(
+  select: SelectNode[],
+  controls: ReadonlyArray<{ table: string; requestedName?: string }>,
+): Array<{ written: string; alias: string }> {
+  const found: Array<{ written: string; alias: string }> = [];
+  for (const control of controls) {
+    const relation = findRelation(select, control.table);
+    if (!relation || relation.alias === relation.table) continue;
+    // The control named the embed by its table while the select aliased it.
+    const written = control.requestedName ?? control.table;
+    if (written === relation.alias || written !== relation.table) continue;
+    if (found.some((entry) => entry.written === written && entry.alias === relation.alias)) continue;
+    found.push({ written, alias: relation.alias });
+  }
+  return found;
+}
+
+/**
+ * The `Warning` header value for legacy target names (`Response.hs`
+ * `readPlanWarning`): `299 PostgRESTvX.Y "…Update \`tasks\` to \`the_tasks\`…"`.
+ */
+export function legacyTargetNameWarning(
+  names: Array<{ written: string; alias: string }>,
+  version: string,
+): string | undefined {
+  if (names.length === 0) return undefined;
+  const message = names
+    .map(
+      ({ written, alias }) =>
+        `Embedded resource was referenced by relation name even though it has an alias. ` +
+        `This is deprecated and will stop working in a future release. ` +
+        `Update \`${written}\` to \`${alias}\` in query string filters, orders or limits.`,
+    )
+    .join(' ');
+  return `299 PostgRESTv${version} "${message}"`;
+}
+
+/** `PGRST108`: the request named an embedded resource it does not embed. */
+function notAnEmbeddedResource(name: string, select: SelectNode[]): AnygrestError {
+  const embedded = select
+    .filter((node): node is RelationNode => node.kind === 'relation')
+    .map((node) => node.alias)
+    .join(', ');
+  return new AnygrestError(
+    400,
+    'PGRST108',
+    `'${name}' is not an embedded resource in this request`,
+    null,
+    `Verify that '${name}' is included in the 'select' query parameter.${embedded ? ` Embedded resources: ${embedded}` : ''}`,
+  );
 }
 
 /** Every embed of a select tree, depth first. */

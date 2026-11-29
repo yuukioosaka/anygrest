@@ -58,7 +58,14 @@ import {
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parsePrefer } from './query/parser.js';
-import { parseReadQuery, parseRequest, rawRequestPath, searchParamsOf } from './query/request.js';
+import {
+  legacyTargetNameWarning,
+  legacyTargetNames,
+  parseReadQuery,
+  parseRequest,
+  rawRequestPath,
+  searchParamsOf,
+} from './query/request.js';
 import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
@@ -124,6 +131,14 @@ export interface AnygrestOptions {
   preRequest?: string;
   /** Emit `console.error` for unexpected failures. */
   debug?: boolean;
+  /**
+   * PostgREST `url-use-legacy-target-names` (default `true`): an embedded
+   * resource may be named by its relation name in a control even when the
+   * `select` aliased it (`tasks.order` on `the_tasks:tasks`). Allowed, the
+   * request answers with `Warning: 299`; disabled, it is `400 PGRST108`
+   * (`Plan.hs:1094-1108` `matchTarget` / `findLegacyUsage`).
+   */
+  urlUseLegacyTargetNames?: boolean;
   /**
    * CORS policy (PostgREST `server-cors-allowed-origins`, `Cors.hs`). Applied
    * to every response that carries an `Origin` request header. The default,
@@ -437,6 +452,12 @@ async function handleRequest(
       assertProfile(c.req.raw.headers, schema.schema, 'accept-profile');
       const query = parseReadQuery(tableName, search, c.req.raw.headers, schema);
       rejectInvalidPreferences(query);
+      // With `url-use-legacy-target-names` off, naming an aliased embed by its
+      // relation name is `PGRST108` (`Plan.hs:1105-1108` `findLegacyUsage`).
+      if (options.urlUseLegacyTargetNames === false) {
+        const legacy = legacyTargetNames(query.select, query.embeddings ?? []);
+        if (legacy[0]) throw legacyTargetNameDisabled(legacy[0]);
+      }
       // `Range` restricts the requested page exactly like `limit`/`offset`
       // (PostgREST `ApiRequest.hs:230-246`), only for `GET`.
       const range = parseRangeHeader(c.req.raw);
@@ -448,7 +469,10 @@ async function handleRequest(
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
       });
-      return readResponse(c, result, window.offset, paged, method === 'HEAD');
+      return readResponse(c, result, window.offset, paged, method === 'HEAD', {
+        legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
+        useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
+      });
     }
 
     assertProfile(c.req.raw.headers, schema.schema, 'content-profile');
@@ -635,6 +659,23 @@ async function handleRpc(
 /** The `Allow` methods of a table route; any other method is a `PGRST117`. */
 const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
+/** The `Warning: 299` agent string, `PostgRESTvX.Y` (`QuerySpec.hs:1340`). */
+const VERSION = '17.0';
+
+/**
+ * `PGRST108` for a legacy target name when `url-use-legacy-target-names` is
+ * off (`Plan.hs:1105-1108` `findLegacyUsage`, `QuerySpec.hs:1960-1970`).
+ */
+function legacyTargetNameDisabled(name: { written: string; alias: string }): AnygrestError {
+  return new AnygrestError(
+    400,
+    'PGRST108',
+    `'${name.written}' is not an embedded resource in this request`,
+    'Target names are not allowed in filters if they have an alias',
+    `Change '${name.written}' to '${name.alias}' in filters, orders or limits.`,
+  );
+}
+
 /**
  * `OPTIONS /:table` — PostgREST's INFO answer (`Response.hs:238`): `200` with
  * `Allow` and `Access-Control-Allow-Origin: *`, for any table name. An unknown
@@ -792,7 +833,14 @@ function assertProfile(headers: Headers, served: string, name: 'accept-profile' 
   throw AnygrestError.unknownProfile([served]);
 }
 
-function readResponse(c: Context, result: ReadResult, offset: number, partial: boolean, head: boolean): Response {
+function readResponse(
+  c: Context,
+  result: ReadResult,
+  offset: number,
+  partial: boolean,
+  head: boolean,
+  legacy?: { legacyNames: Array<{ written: string; alias: string }>; useLegacyTargetNames: boolean },
+): Response {
   // `Accept` decides the shape of a read (`Plan/Negotiate.hs`): JSON or one
   // object, and a table read may also be `text/csv` (`Query/SqlFragment.hs:208`,
   // the CSV handler `SchemaCache.hs:1005-1013` adds to every relation). No
@@ -801,6 +849,10 @@ function readResponse(c: Context, result: ReadResult, offset: number, partial: b
   const single = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const csv = mediaType === 'csv';
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
+  // A legacy target name (`tasks.order` on `the_tasks:tasks`) is allowed with a
+  // `Warning: 299` (`Plan.hs:1099-1108`, `Response.hs`); the config disables it.
+  const warning = legacy ? legacyTargetNameWarning(legacy.legacyNames, VERSION) : undefined;
+  if (warning !== undefined) headers.set('warning', warning);
   // Every read carries `Content-Range`; it is only fully known with a count.
   const { status, contentRange } = rangeStatus(offset, result.rows.length, result.count, partial);
   headers.set('content-range', contentRange);

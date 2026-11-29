@@ -216,6 +216,11 @@ export interface ParseOptions {
    * top-level `or=` term): `the_tasks.order` is not a column condition there.
    */
   isRequestControl?: (key: string) => boolean;
+  /**
+   * The embed path of a logic-group key, dropped before the group's tree is
+   * read: `children.and=(…)` is read as `and=(…)` (`pLogicPath`).
+   */
+  stripControlPath?: (key: string) => string;
 }
 
 export function parseQuery(search: URLSearchParams, options: ParseOptions = {}): QueryAST {
@@ -642,7 +647,11 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
   // so a repeated key (`id=eq.1&id=lt.5`) is two AND-ed conditions. A repeated
   // `not.and` / `not.or` is the same: `pRequestLogicTree` is applied to every
   // `logic` entry (QueryParams.hs:152-166, `filter`, not `lookup`).
-  for (const [key, rawValue] of search.entries()) {
+  const stripControlPath = options.stripControlPath;
+  for (const [writtenKey, rawValue] of search.entries()) {
+    // `children.and=(…)` is the group `and=(…)` of the embed the path names
+    // (`pLogicPath`: the group's own name is the last step).
+    const key = stripControlPath === undefined ? writtenKey : stripControlPath(writtenKey);
     if (RESERVED_PARAMS.has(key)) {
       // A logic term over an embedded column (`or=(comments.body.eq.x)`) belongs
       // to the embedded resource, not to the routed table.
@@ -760,7 +769,9 @@ function parseLogicChild(entry: string, options: ParseOptions): FilterNode | nul
  * routed table's filter tree.
  */
 function parseLogicTerm(key: string, value: string, options: ParseOptions): FilterNode | null {
-  const name = key.slice(0, key.indexOf('.'));
+  // A bare column has no embed path; an empty name is not an embed name.
+  const name = key.includes('.') ? key.slice(0, key.indexOf('.')) : '';
+  if (name === '') return parseConditionWithPath(key, value);
   // `key` is `embed.column` here, so the name counts when it is an embed or an
   // embed the request planned under an alias (`my_projects:projects(...)`).
   if (options.isRelation?.(name) || options.isControlName?.(name)) return null;
@@ -1155,7 +1166,27 @@ export function parseEmbeddedFilters(control: EmbeddedControl): FilterNode | nul
   params.delete('order');
   params.delete('limit');
   params.delete('offset');
-  return parseFilters(params);
+  // A group of another embed (`children.gChildren.or=`) belongs to that embed,
+  // planned with it; read here, `gChildren.or` is an embed name with a control.
+  // A group of this embed's own select (`children.and=(gChildren.id.eq.1)`) is
+  // kept: its terms name the nested embed.
+  for (const key of [...params.keys()]) {
+    const dot = key.lastIndexOf('.');
+    if (dot === -1 || !LOGIC_PARAMS.has(key.slice(dot + 1))) continue;
+    const head = key.slice(0, dot);
+    if (head === `not.${control.table}` || head === control.table) continue;
+    params.delete(key);
+  }
+  // A group of an embed's own select (`children.and=(gChildren.id.eq.1)`) is
+  // kept: its terms name the nested embed.
+  return parseFilters(params, {
+    stripControlPath: (key) => {
+      const dot = key.lastIndexOf('.');
+      if (dot === -1 || !LOGIC_PARAMS.has(key.slice(dot + 1))) return key;
+      const head = key.slice(0, dot);
+      return head === `not.${control.table}` || head === control.table ? key : key.slice(dot + 1);
+    },
+  });
 }
 
 const LOGIC_PARAMS = new Set(['or', 'and', 'not.or', 'not.and']);
@@ -1186,16 +1217,24 @@ export function referencesEmbedded(value: string, isRelation: ((name: string) =>
  * it to the embed instead of dropping it.
  */
 export function embeddedTermParam(entry: string): { table: string; key: string; value: string } | null {
-  const dot = findTopLevel(entry, '.');
-  if (dot === -1) return null;
-  const head = entry.slice(0, dot);
-  const next = findTopLevel(entry.slice(dot + 1), '.');
-  // Only `table.column.op.value` names an embed column.
-  if (next === -1) return null;
+  const segments = entry.split('.');
+  // `path.column.op.value`: the field is the segment before the operator and
+  // the embed is every segment before it (`pTreePath`: `init p` / `last p`).
+  // An operator written with its group value (`or=(…)`, `not.and=(…)`) is a
+  // nested group, not a field of an embed (`embeddedGroupParam` reads it).
+  const operator = segments.findIndex(
+    (segment, index) => index >= 1 && isFilterOperatorToken(segment) && !/^\(.*\)$/s.test(segment) && segment !== '',
+  );
+  if (operator === -1) return null;
+  const values = splitTopLevel(segments.slice(operator + 1).join('.'), '.');
+  // `id.eq` names no value: it is not a term.
+  if (values.length === 0 || values.join('.') === '') return null;
   return {
-    table: head,
-    key: entry.slice(dot + 1, dot + 1 + next),
-    value: entry.slice(dot + 1 + next + 1).trim(),
+    // `id.eq.1` is a column of the table the group belongs to, with no path.
+    table: operator === 1 ? '' : segments.slice(0, operator - 1).join('.'),
+    key: segments[operator - 1]!,
+    // The operator travels with the value: the group is rebuilt from these.
+    value: segments.slice(operator).join('.'),
   };
 }
 
@@ -1434,21 +1473,56 @@ export function validateFilters(
   });
 }
 
-/** `comments.body.eq.x` -> `comments.body` + `eq.x` (`not.or` trees included). */
+/**
+ * A logic group written inside a tree (`not.or=(id.eq.1,id.eq.2)`, as
+ * `?or=(not.or=(…))`): the group's own value, whose terms belong to the embed
+ * the tree names.
+ */
+function embeddedGroupParam(term: string): { value: string } | null {
+  const match = /^(?:[^.]+\.)*(?:or|and)=/.exec(term);
+  if (!match) return null;
+  return { value: term.slice(match[0].length) };
+}
+
+/** A dotted segment that is an operator (`eq`, `not.in`, `fts(english)`). */
+function isFilterOperatorToken(token: string): boolean {
+  if (FILTER_OPERATORS.has(token) || TEXT_SEARCH_OPERATOR.test(token)) return true;
+  // `eq(any)`, `in(not.all)`: a quantifier the specs write on the operator.
+  const quantified = /^(not\.)?[a-z_]+\(((?:not\.)?)(any|all)\)$/i.exec(token);
+  return quantified !== null;
+}
+
+/**
+ * `comments.body.eq.x` -> `comments.body` + `eq.x`, and
+ * `projects.tasks.name.eq.x` -> `projects.tasks` + `name.eq.x` (`not.or` trees
+ * included). The embed is the whole path before the field: a block of segments
+ * ending in a filter operator (`QueryParams.hs:312-314` `pTreePath` splits
+ * `key` into the path and the last field).
+ */
 export function embeddedParams(
   value: string,
 ): Array<{ table: string; key: string; value: string; negated: boolean }> {
   const found: Array<{ table: string; key: string; value: string; negated: boolean }> = [];
   const visit = (inner: string, negated: boolean): void => {
-    for (const piece of inner.split(',')) {
+    // An `in.(…)` list is one operand: its commas do not separate terms.
+    for (const piece of splitTopLevel(inner)) {
       const term = piece.trim();
       if (term === '') continue;
+      // `not.or=(…)` / `comments.not.or=(…)` is a group written inside the
+      // tree: its terms are embedded under the path, negated when `not` is on
+      // the path (`pLogicPath`: a `not` segment makes the operator `not.or`).
+      const nested = embeddedGroupParam(term);
+      if (nested) {
+        const group = nested.value.trim();
+        visit(group.startsWith('(') && group.endsWith(')') ? group.slice(1, -1) : group, !negated);
+        continue;
+      }
       if (term.startsWith('not.')) {
         visit(term.slice(4), !negated);
         continue;
       }
       const param = embeddedTermParam(term);
-      if (param) {
+      if (param && param.key !== '' && param.value !== '') {
         found.push({ ...param, negated });
         continue;
       }
