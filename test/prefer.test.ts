@@ -169,10 +169,8 @@ describe('Prefer: count=planned|estimated produces a real count (P2)', () => {
  * (`test/spec/Feature/Query/Preferences/HandlingSpec.hs`); flip these two
  * `skip`s when the request layer raises the error.
  */
-const STRICT_ENFORCEMENT = { skip: 'REQUEST: src/app.ts must raise 400 PGRST122 when handling is not lenient and invalidPreferences is set' };
-
 describe('Prefer: handling=strict (P5)', () => {
-  it('rejects an invalid preference with 400 PGRST122 on a read', STRICT_ENFORCEMENT, async () => {
+  it('rejects an invalid preference with 400 PGRST122 on a read', async () => {
     // HandlingSpec.hs: `Prefer: handling=strict, anything` ->
     // {"details":"Invalid preferences: anything","message":"Invalid preferences given with handling=strict","code":"PGRST122","hint":null}
     const { status, body } = await request('/posts', { headers: { prefer: 'handling=strict, anything' } });
@@ -182,7 +180,7 @@ describe('Prefer: handling=strict (P5)', () => {
     assert.equal((body as { message: string }).message, 'Invalid preferences given with handling=strict');
   });
 
-  it('rejects the invalid tokens of several headers in one details line', STRICT_ENFORCEMENT, async () => {
+  it('rejects the invalid tokens of several headers in one details line', async () => {
     const response = await app.request('http://localhost/posts', {
       headers: [
         ['prefer', 'handling=strict'],
@@ -193,10 +191,10 @@ describe('Prefer: handling=strict (P5)', () => {
     assert.equal(((await response.json()) as { details: string }).details, 'Invalid preferences: something, else');
   });
 
-  it('is strict by default, like PostgREST v12', STRICT_ENFORCEMENT, async () => {
-    const { status, body } = await request('/posts?select=id&limit=1', { headers: { prefer: 'count=bogus' } });
-    assert.equal(status, 400);
-    assert.equal((body as { details: string }).details, 'Invalid preferences: count=bogus');
+  it('ignores an invalid preference when handling is not strict', async () => {
+    // PostgREST only rejects them under handling=strict (ApiRequest.hs:122).
+    const { status } = await request('/posts?select=id', { headers: { prefer: 'count=bogus' } });
+    assert.equal(status, 200);
   });
 
   it('accepts an invalid preference under handling=lenient', async () => {

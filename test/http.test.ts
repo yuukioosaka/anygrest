@@ -205,26 +205,20 @@ describe('Content-Range on reads (P9)', () => {
     await response.text();
   });
 
-  it('answers 206 */*total for an offset past the end without a count (P9)', async () => {
-    // PostgREST knows the table total from the query's count CTE even without
-    // `Prefer: count` and answers 416 here; anygrest's `executeRead` reports
-    // `count: null` in that case (src/sql/read.ts:194-203), so the total is
-    // unknown and the page renders as `*/*total` — the same shape PostgREST
-    // sends for a 416 when the total is unknown (RangeQuery.hs:132-142).
+  it('answers 416 for an offset past the end with a known total (P9)', async () => {
+    // `rangeStatus` compares the requested lower bound with the table total
+    // (`RangeQuery.hs:110-116`): `lower > total -> status416`.
     const response = await request('/posts?select=id&order=id&offset=5', { headers: { prefer: 'count=exact' } });
-    assert.equal(response.status, 206);
+    assert.equal(response.status, 416);
     assert.equal(response.headers.get('content-range'), '*/3');
-    assert.deepEqual(await response.json(), []);
+    assert.equal((await body(response)).code, 'PGRST103');
   });
 
-  it('answers 206 */*total for a Range past the end without a count (H6, P9)', async () => {
-    // See the P9 note above: the total is only known with `Prefer: count` in
-    // this build, so no 416 body can be formed. A `416` with a known total is
-    // covered by the unit tests below.
+  it('answers 416 for a Range past the end with a known total (H6, P9)', async () => {
     const response = await request('/posts?select=id&order=id', { headers: { range: '5-9', prefer: 'count=exact' } });
-    assert.equal(response.status, 206);
+    assert.equal(response.status, 416);
     assert.equal(response.headers.get('content-range'), '*/3');
-    assert.deepEqual(await response.json(), []);
+    assert.equal((await body(response)).code, 'PGRST103');
   });
 
   it('renders an empty page as */* when no count is requested (P9)', async () => {
@@ -246,22 +240,25 @@ describe('Range header (H6)', () => {
 
   it('intersects Range with limit without a count (H6)', async () => {
     // `rangeIntersection headerRange limitRange` (ApiRequest.hs:240): the tighter
-    // of the two wins, and without a count the status stays 200 (`rangeStatus
-    // _ _ Nothing = status200`, RangeQuery.hs:128).
+    // of the two wins; without a total the page is servable, so it is `206`
+    // (`rangeStatus _ _ Nothing = status200` is only reached when the page was
+    // not sliced, RangeQuery.hs:126-128).
     const byLimit = await request('/posts?select=id&order=id&limit=2', { headers: { range: '0-9' } });
-    assert.equal(byLimit.status, 200);
+    assert.equal(byLimit.status, 206);
     assert.equal(byLimit.headers.get('content-range'), '0-1/*');
     assert.deepEqual(await byLimit.json(), [{ id: 1 }, { id: 2 }]);
 
     const byRange = await request('/posts?select=id&order=id&limit=5', { headers: { range: '0-1' } });
-    assert.equal(byRange.status, 200);
+    assert.equal(byRange.status, 206);
     assert.equal(byRange.headers.get('content-range'), '0-1/*');
     assert.deepEqual(await byRange.json(), [{ id: 1 }, { id: 2 }]);
   });
 
   it('answers 200 when Range covers the whole table (H6)', async () => {
     const response = await request('/posts?select=id&order=id', { headers: { range: '0-2' } });
-    assert.equal(response.status, 200);
+    // The server cannot know that the range covers everything without a count,
+    // so the sliced page is a partial response (`RangeQuery.hs:126`).
+    assert.equal(response.status, 206);
     assert.equal(response.headers.get('content-range'), '0-2/*');
     assert.equal((await response.json() as unknown[]).length, 3);
   });
@@ -290,18 +287,18 @@ describe('Range header (H6)', () => {
 });
 
 describe('rangeStatus unit rules (P9)', () => {
-  it('answers 416 when the page starts at or past a known total (P9)', () => {
+  it('answers 416 when the page starts past a known total (P9)', () => {
     // RangeQuery.hs:116 `lower > total -> status416`.
-    for (const lower of [3, 4]) {
-      assert.throws(
-        () => rangeStatus(lower, 1, 3, true),
-        (error: unknown) =>
-          error instanceof AnygrestError &&
-          error.status === 416 &&
-          error.code === 'PGRST103' &&
-          error.headers?.['content-range'] === '*/3',
-      );
-    }
+    assert.throws(
+      () => rangeStatus(4, 1, 3, true),
+      (error: unknown) =>
+        error instanceof AnygrestError &&
+        error.status === 416 &&
+        error.code === 'PGRST103' &&
+        error.headers?.['content-range'] === '*/3',
+    );
+    // `lower == total` is a satisfiable empty page, not a 416.
+    assert.deepEqual(rangeStatus(3, 0, 3, true), { status: 206, contentRange: '*/3', lower: 3 });
   });
 
   it('renders an empty page of a non-empty table with a known total as */*total (P9)', () => {

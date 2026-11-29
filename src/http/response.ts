@@ -240,13 +240,15 @@ export interface ReadStatus {
  * `rangeStatusHeader` (`RangeQuery.hs:105-130`): `206` when the returned page
  * is shorter than the table total, `416` when the page starts past the end,
  * `200` otherwise. `partial` marks a request whose page can legitimately be a
- * slice of the table (a `limit`/`offset`/`Range` was asked for).
+ * slice of the table (a `limit`/`offset`/`Range` was asked for). A page of
+ * unknown total (no `count=`) is `206`: PostgREST's `queryTotal` is the page
+ * itself, so `0 + rows - 1 < tableTotal` when the total is not known.
  */
 export function rangeStatus(lower: number, rows: number, total: number | null, partial: boolean): ReadStatus {
   const upper = lower + rows - 1;
-  if (total !== null && rows > 0 && lower >= total) throw invalidRange(lower, total);
+  if (total !== null && lower > total) throw invalidRange(lower, total);
   const contentRange = contentRangeH(lower, upper, total);
-  if (total === null) return { status: 200, contentRange, lower };
+  if (total === null) return { status: partial ? 206 : 200, contentRange, lower };
   const status = rows < total && partial ? 206 : 200;
   return { status, contentRange, lower };
 }

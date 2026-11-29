@@ -178,7 +178,7 @@ describe('alias and key collisions keep every column (R9 / R10)', () => {
     await anygrest.reload();
 
     const { status, body } = await request('/posts?select=id,note,data->>note&order=id.asc&limit=1');
-    assert.equal(status, 200);
+    assert.equal(status, 206);
     assert.deepEqual(body, [{ id: 1, note: 'column note', note_2: 'json note' }]);
   });
 

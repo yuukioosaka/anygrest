@@ -41,7 +41,7 @@ import {
   type CorsOptions,
   type ProtocolOptions,
 } from './http/response.js';
-import type { QueryAST } from './query/ast.js';
+import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parseReadQuery, parseRequest } from './query/request.js';
 import { executeRead, type ReadResult } from './sql/read.js';
@@ -347,6 +347,7 @@ async function handleRequest(
     if (method === 'GET' || method === 'HEAD') {
       assertProfile(c.req.raw.headers, schema.schema, 'accept-profile');
       const query = parseReadQuery(tableName, search, c.req.raw.headers, schema);
+      rejectInvalidPreferences(query);
       // `Range` restricts the requested page exactly like `limit`/`offset`
       // (PostgREST `ApiRequest.hs:230-246`), only for `GET`.
       const range = parseRangeHeader(c.req.raw);
@@ -367,6 +368,7 @@ async function handleRequest(
     if (!mutation) {
       throw methodNotAllowed(c.req.raw, tableAllow(schema, tableName));
     }
+    rejectInvalidPreferences(mutation.base.prefer);
 
     const query: QueryAST = {
       table: tableName,
@@ -428,6 +430,22 @@ async function handleRequest(
     }
     throw translateDbError(error, database.dialect, tableName);
   }
+}
+
+/**
+ * `handling=strict` refuses the tokens of `Prefer` PostgREST does not know:
+ * `400 PGRST122` with the invalid tokens joined in `details`
+ * (`ApiRequest.hs:122-125`, `Error.hs` `InvalidPreferences`). Without
+ * `handling=strict` they are ignored, which is the default.
+ */
+function rejectInvalidPreferences(prefer: { handling?: 'strict' | 'lenient'; invalidPreferences?: string[] }): void {
+  if (prefer.handling !== 'strict' || !prefer.invalidPreferences?.length) return;
+  throw new AnygrestError(
+    400,
+    'PGRST122',
+    'Invalid preferences given with handling=strict',
+    `Invalid preferences: ${prefer.invalidPreferences.join(', ')}`,
+  );
 }
 
 /**

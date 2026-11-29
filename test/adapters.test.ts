@@ -53,7 +53,7 @@ describe('AWS Lambda adapter (hono/aws-lambda)', () => {
       handler: LambdaHandler;
     };
     const result = await handler(apiGatewayEvent('/posts', 'select=id,title&order=id&limit=1'));
-    assert.equal(result.statusCode, 200);
+    assert.equal(result.statusCode, 206);
     assert.equal(JSON.parse(result.body)[0]?.title, 'Intro to PostgREST');
   });
 
@@ -104,7 +104,7 @@ describe('Express 5 adapter', () => {
       await new Promise<void>((resolve) => httpServer.once('listening', () => resolve()));
       const { port } = httpServer.address() as AddressInfo;
       const response = await fetch(`http://127.0.0.1:${port}${MOUNT}/posts?select=id,title&order=id&limit=1`);
-      assert.equal(response.status, 200);
+      assert.equal(response.status, 206);
       assert.equal(((await response.json()) as { title: string }[])[0]?.title, 'Intro to PostgREST');
     } finally {
       await new Promise<void>((resolve) => httpServer.close(() => resolve()));
@@ -120,7 +120,7 @@ describe('Fastify 5 adapter', () => {
       const response = await (server as unknown as {
         inject: (opts: { method: string; url: string }) => Promise<{ statusCode: number; json: () => any }>;
       }).inject({ method: 'GET', url: '/api/posts?select=id,title&order=id&limit=1' });
-      assert.equal(response.statusCode, 200);
+      assert.equal(response.statusCode, 206);
       assert.equal(response.json()[0]?.title, 'Intro to PostgREST');
     } finally {
       await dispose();
@@ -137,7 +137,7 @@ describe('fetch-handler mount semantics (Bun / Deno / Workers)', () => {
     const response = await mountAt(app.fetch, { prefix: '/api' })(
       new Request('http://localhost/api/posts?select=id&order=id&limit=1'),
     );
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 206);
     assert.equal(((await response.json()) as { id: number }[])[0]?.id, 1);
 
     const rebased = rebaseRequest(new Request('http://localhost/api/?select=id', { method: 'POST' }), {

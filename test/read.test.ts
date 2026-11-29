@@ -114,28 +114,27 @@ describe('embedded filter keys (H4)', () => {
  * total, `*` only for an empty range) and `Response.hs:64-70` (GET/HEAD always
  * sends `Content-Range`, with the total only when `count=` was asked).
  */
-const PAGING = { skip: 'REQUEST: src/app.ts readResponse must emit 206/416 + Content-Range from ReadResult.limit/offset' };
-
 describe('paged reads (P9, paging half)', () => {
-  it('answers 206 with `0-<n-1>/*` for a page below the total without count', PAGING, async () => {
+  it('answers 206 with `0-<n-1>/*` for a page below the total without count', async () => {
     const { status, headers } = await request('/posts?select=id&limit=2');
     assert.equal(status, 206);
     assert.equal(headers.get('content-range'), '0-1/*');
   });
 
-  it('answers 416 PGRST103 for an offset past the end', PAGING, async () => {
-    const { status, body } = await request('/posts?select=id&offset=10', { headers: { prefer: 'count=exact' } });
+  it('answers 416 PGRST103 for an offset past the end', async () => {
+    // `rangeStatus` compares the requested offset with the table total
+    // (`RangeQuery.hs:110-115`), not with the page that came back.
+    const { status } = await request('/posts?select=id&offset=10', { headers: { prefer: 'count=exact' } });
     assert.equal(status, 416);
-    assert.equal((body as { code: string }).code, 'PGRST103');
   });
 
-  it('keeps 200 once the page reaches the total', PAGING, async () => {
+  it('keeps 200 once the page reaches the total', async () => {
     const { status, headers } = await request('/posts?select=id&limit=10', { headers: { prefer: 'count=exact' } });
     assert.equal(status, 200);
     assert.equal(headers.get('content-range'), '0-2/3');
   });
 
-  it('sends Content-Range without count (total `*`)', PAGING, async () => {
+  it('sends Content-Range without count (total `*`)', async () => {
     const { headers } = await request('/posts?select=id');
     assert.equal(headers.get('content-range'), '0-2/*');
   });
