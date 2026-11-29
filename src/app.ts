@@ -232,14 +232,13 @@ export async function createAnygrest(
 
   // Hono's `c.json` sends a bare `application/json`; every JSON body here is the
   // PostgREST one, with the charset and an explicit byte length.
+  //
+  // A path no route matched is not one of PostgREST's resources — the root,
+  // `/<table>`, or `/rpc/<name>` — and `getResource` answers `PGRST125`
+  // (ApiRequest.hs:177-186; `Error.hs:124,171,198`).
   app.notFound((c) =>
     jsonResponse(
-      {
-        code: 'PGRST116',
-        details: 'Only the root path and /:table routes are exposed.',
-        hint: null,
-        message: `Cannot ${c.req.method} ${new URL(c.req.url).pathname}`,
-      },
+      { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
       { status: 404, headers: { 'content-type': JSON_CONTENT_TYPE } },
     ),
   );
@@ -391,7 +390,10 @@ function quoteRoutine(dialect: Dialect, name: string): string {
 }
 
 async function loadSchema(database: DatabaseClient, options: AnygrestOptions): Promise<SchemaCache> {
-  const schema = await introspectSchema(database.knex, database.dialect, { schema: options.context?.schema });
+  const schema = await introspectSchema(database.knex, database.dialect, {
+    schema: options.context?.schema,
+    ...(options.context?.extraSearchPath ? { extraSearchPath: options.context.extraSearchPath } : {}),
+  });
   if (!options.tables) return schema;
 
   const predicate =
@@ -447,6 +449,7 @@ async function handleRequest(
         offset: window.offset,
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
+        ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
       });
       return readResponse(c, result, window.offset, paged, method === 'HEAD');
     }
@@ -536,7 +539,7 @@ async function handleRequest(
     // `PGRST200`); anything else is a driver failure.
     if (error instanceof AnygrestError) throw error;
     if (error instanceof QueryParseError) {
-      throw new AnygrestError(error.status, error.code, error.message);
+      throw new AnygrestError(error.status, error.code, error.message, error.details);
     }
     throw translateDbError(error, database.dialect, tableName);
   }

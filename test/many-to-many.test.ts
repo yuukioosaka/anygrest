@@ -198,4 +198,26 @@ describe('embedding controls', () => {
     assert.equal(status, 400);
     assert.equal((body as { code: string }).code, 'PGRST108');
   });
+
+  it('rejects a filter naming a nested resource that is not embedded', async () => {
+    // `not_a_relation` is not embedded, and PostgREST refuses the request
+    // rather than dropping the condition (QuerySpec.hs:630-638).
+    const { status, body } = await request(
+      '/users?select=id,projects(id,users(name))&projects.not_a_relation.name=like.Design*',
+    );
+    assert.equal(status, 400);
+    const error = body as { code: string; message: string; hint: string };
+    assert.equal(error.code, 'PGRST108');
+    assert.equal(error.message, "'projects' is not an embedded resource in this request");
+    assert.equal(error.hint, "Verify that 'projects' is included in the 'select' query parameter.");
+
+    // A nested resource the select does embed keeps its filter.
+    const embedded = await request('/users?select=id,projects(id,name)&projects.name=eq.Engines&order=id.asc');
+    assert.equal(embedded.status, 200);
+    assert.deepEqual(embedded.body, [
+      { id: 1, projects: [{ id: 1, name: 'Engines' }] },
+      { id: 2, projects: [] },
+      { id: 3, projects: [] },
+    ]);
+  });
 });
