@@ -429,6 +429,18 @@ for (const target of targets) {
             assert.deepEqual(await match('/users?select=name&name=wfts.ada&order=id.asc'), ['Ada Lovelace']);
             assert.deepEqual(await match('/users?select=name&name=phfts.Ada%20Lovelace'), ['Ada Lovelace']);
             assert.deepEqual(await match('/users?select=name&name=fts(english).ada'), ['Ada Lovelace']);
+            assert.deepEqual(await match('/users?select=name&name=phfts(english).Ada%20Lovelace'), ['Ada Lovelace']);
+            assert.deepEqual(await match('/users?select=name&name=wfts(english).ada'), ['Ada Lovelace']);
+            assert.deepEqual(await match('/users?select=name&name=not.phfts(english).Lovelace%20Ada'), [
+              'Ada Lovelace',
+              'Alan Turing',
+              'Grace Hopper',
+            ]);
+            // The dictionary is a bare identifier; anything else is refused
+            // rather than reaching the SQL text.
+            const injected = await request('/users?select=name&name=fts(bad%27%3B%20drop).ada');
+            assert.equal(injected.status, 400);
+            assert.equal((injected.body as { code: string }).code, 'PGRST100');
           }
           assert.deepEqual(await match('/users?select=name&name=plfts.Ada%20Lovelace&id=gt.1'), []);
 

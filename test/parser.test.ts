@@ -146,6 +146,23 @@ describe('parseQuery', () => {
     assert.throws(() => parseQuery(new URLSearchParams({ id: 'zz.1' })), /unknown operator/);
   });
 
+  it('reads a text-search dictionary after any fts operator', () => {
+    const operator = (params: Record<string, string>) => {
+      const filters = parseQuery(new URLSearchParams(params)).filters as { operator: string; value: string };
+      return [filters.operator, filters.value];
+    };
+
+    assert.deepEqual(operator({ text_search: 'phfts(german).Art Spass' }), ['phfts(german)', 'Art Spass']);
+    assert.deepEqual(operator({ text_search: 'fts(german).Art & Spass' }), ['fts(german)', 'Art & Spass']);
+    assert.deepEqual(operator({ text_search: 'plfts(english).Art' }), ['plfts(english)', 'Art']);
+    assert.deepEqual(operator({ text_search: 'wfts(simple).Art' }), ['wfts(simple)', 'Art']);
+    assert.deepEqual(operator({ text_search: 'not.phfts(german).Art' }), ['not.phfts(german)', 'Art']);
+    assert.deepEqual(operator({ text_search: 'fts.Art' }), ['fts', 'Art']);
+    // A dictionary is only read where the grammar reads one, and never empty.
+    assert.throws(() => parseQuery(new URLSearchParams({ id: 'cs(german).{1}' })), /unknown operator/);
+    assert.throws(() => parseQuery(new URLSearchParams({ id: 'fts().1' })), /failed to parse filter/);
+  });
+
   it('rejects negative limits', () => {
     assert.throws(() => parseQuery(new URLSearchParams({ limit: '-1' })), /limit/);
   });

@@ -68,19 +68,18 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'plfts',
   'phfts',
   'wfts',
-  'fts(english)',
-  'plfts(english)',
-  'phfts(english)',
-  'wfts(english)',
   'not.fts',
   'not.plfts',
   'not.phfts',
   'not.wfts',
-  'not.fts(english)',
-  'not.plfts(english)',
-  'not.phfts(english)',
-  'not.wfts(english)',
 ]);
+
+/**
+ * A text-search operator and its dictionary: `phfts(german)`,
+ * `not.wfts(english)`. Nothing else may carry a `(config)` suffix, which is
+ * what keeps `eq(any)`/`eq(all)` from being read as one.
+ */
+const TEXT_SEARCH_OPERATOR = /^(not\.)?(?:fts|plfts|phfts|wfts)(\([A-Za-z0-9_$]+\))?$/;
 
 const RESERVED_PARAMS = new Set([
   'select',
@@ -622,7 +621,7 @@ export function parseCondition(column: string, rawValue: string, operatorOverrid
     rest = parsed.rest;
   }
 
-  if (!FILTER_OPERATORS.has(operator)) {
+  if (!FILTER_OPERATORS.has(operator) && !TEXT_SEARCH_OPERATOR.test(operator)) {
     throw new QueryParseError(
       `failed to parse filter (${column}=${rawValue}): unknown operator '${operator}'`,
       400,
