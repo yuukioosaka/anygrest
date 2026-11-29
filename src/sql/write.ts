@@ -6,6 +6,14 @@ import { applyFilters, filterForEntity } from './filters.js';
 import { executeRead } from './read.js';
 import { assertReplaceRequest } from './write-read.js';
 import { tuplesOf } from './values.js';
+import {
+  needsRowSelection,
+  type RowSelection,
+  type SelectionPredicate,
+  selectMutationRows,
+  selectionPredicate,
+  whereSelection,
+} from './rowselect.js';
 import { assertIdentifier } from './select.js';
 
 export type Missing = 'default' | 'null' | 'ignore';
@@ -594,8 +602,12 @@ async function runPerRow(
 
 
 /**
- * Updates all rows matching the filter. `RETURNING` is used on PostgreSQL and
- * SQLite; otherwise the matching keys are fetched first and re-read afterwards.
+ * Updates the rows matching the filter. `RETURNING` is used on PostgreSQL and
+ * SQLite; otherwise the matching rows are re-read afterwards.
+ *
+ * `limit`/`offset`/`order` bound the statement to an explicit row set (see
+ * `rowselect.ts`), so a bounded `PATCH` touches exactly the rows a read of the
+ * same query would return.
  */
 export async function updateRows(
   ctx: WriteContext,
@@ -603,6 +615,9 @@ export async function updateRows(
   patch: Record<string, unknown>,
   query: QueryAST,
   prefer: PreferOptions,
+  // `Prefer: handling`/`max-affected` are delivered by g6 on `PreferOptions`;
+  // the raw header is read here until app.ts passes them.
+  preferHeader: string | null = null,
 ): Promise<MutationResult> {
   const { database } = ctx;
   const columns = table.columns.map((column) => column.name);
@@ -615,14 +630,22 @@ export async function updateRows(
   const filters = filterForEntity(query.filters, filterColumns);
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
+  const selectionOptions = { dialect: database.dialect, knex: database.knex };
 
   try {
+    const selection = needsRowSelection(database, table, query)
+      ? await selectMutationRows(database, table, filters, query)
+      : null;
+    if (needsRowSelection(database, table, query) && selection === null) {
+      throw unsupportedBound();
+    }
+    const predicate = selection ? selectionPredicate(database, selection) : null;
+    assertMaxAffected(affectedLimit(prefer, preferHeader), selection ? selection.rows.length : await countMatching(ctx, table, filters, predicate));
+
     if (wantsRepresentation && supportsReturning(database)) {
       const qb = database.knex(table.name);
-      applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex });
-      if (query.limit !== undefined) {
-        idFilter(qb, database, table, filters, query.limit);
-      }
+      applyFilters(qb, filters, selectionOptions);
+      whereSelection(qb, predicate);
       const result = await returningUpdate(database, qb, values, columns.length > 0 ? columns : ['*']);
       // `RETURNING` cannot join the embeds, so relation columns of the select
       // are validated and then dropped (PostgREST reads the row back and can
@@ -639,29 +662,32 @@ export async function updateRows(
       if (!keyColumn || complete) {
         return { rows: selected, count: prefer.count === 'exact' ? result.length : null };
       }
-      const keys = result
+      const updated = result
         .map((row) => row[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
-      const read = await readReturnedRows(ctx, table, { ...query, filters: null }, keys);
+      const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
       return { rows: read.rows, count: prefer.count === 'exact' ? read.count ?? result.length : null };
     }
 
+    // Engines without `RETURNING` re-read the updated rows by the keys that
+    // were selected before the statement (the columns may change, the keys not).
     let affectedKeys: Array<string | number> = [];
-    if (keys.length > 0) affectedKeys = await selectKeys(database, table, filters, query.limit, query.orders);
+    if (keys.length > 0) {
+      affectedKeys = selection ? selectedKeys(selection) : await selectKeys(database, table, filters, query.limit, query.orders);
+    }
 
     const qb = database.knex(table.name).update(values);
-    applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex });
+    applyFilters(qb, filters, selectionOptions);
+    whereSelection(qb, predicate);
     if (keys.length > 0 && affectedKeys.length > 0) {
       qb.whereIn(keys[0]!, affectedKeys);
-    } else if (query.limit !== undefined) {
-      idFilter(qb, database, table, filters, query.limit);
     }
     await qb;
 
     if (!wantsRepresentation) return { rows: [], count: prefer.count === 'exact' ? affectedKeys.length : null };
     return readReturnedRows(ctx, table, query, affectedKeys);
   } catch (error) {
-    throw translateDbError(error, database.dialect);
+    throw translateWriteError(error, database.dialect);
   }
 }
 
@@ -719,76 +745,154 @@ async function rowExists(
   return Number(count?.c ?? 0) > 0;
 }
 
+/**
+ * Deletes the rows matching the filter. `limit`/`offset`/`order` bound the
+ * statement to an explicit row set (see `rowselect.ts`), so a bounded `DELETE`
+ * removes exactly the rows a read of the same query would return.
+ */
 export async function deleteRows(
   ctx: WriteContext,
   table: TableMeta,
   query: QueryAST,
   prefer: PreferOptions,
+  // See `updateRows`: the raw header stands in for g6's parsed preference.
+  preferHeader: string | null = null,
 ): Promise<MutationResult> {
   const { database } = ctx;
   const columns = table.columns.map((column) => column.name);
   const filters = filterForEntity(query.filters, new Set(columns));
   const keys = primaryKeys(table);
   const wantsRepresentation = prefer.returnRepresentation;
+  const selectionOptions = { dialect: database.dialect, knex: database.knex };
 
   try {
-    if (wantsRepresentation && supportsReturning(database)) {
-      const pk = primaryKeys(table)[0];
-      const qb = database.knex(table.name).delete();
-      applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex });
-      if (query.limit !== undefined) {
-        idFilter(qb, database, table, filters, query.limit);
-      }
-      const result = await deleteReturning(database, qb, columns.length > 0 ? columns : ['*'], table);
-      // A `DELETE` cannot embed relations; PostgREST validates (and drops) the
-      // relation columns of the select rather than returning them.
-      assertSelectedEmbeds(ctx.schema, table, query.select);
-      if (!pk || result.length === 0) {
-        return {
-          rows: pk ? result.map((row) => shapeSelected(row, query.select, new Set())) : result,
-          count: prefer.count === 'exact' ? result.length : null,
-        };
-      }
-      // `DELETE` cannot embed relations; re-read after deletion would return
-      // nothing, so the returned columns are shaped in memory instead.
-      return {
-        rows: result.map((row) => shapeSelected(row, query.select, new Set())),
-        count: prefer.count === 'exact' ? result.length : null,
-      };
+    const bounded = needsRowSelection(database, table, query);
+    const selection = bounded ? await selectMutationRows(database, table, filters, query) : null;
+    if (bounded && selection === null) throw unsupportedBound();
+    // The rows are read before the statement: `RETURNING` reports them on the
+    // engines that have it, and the re-read below needs the keys otherwise.
+    // PostgREST validates (and drops) embedded relation columns of the select.
+    if (wantsRepresentation) assertSelectedEmbeds(ctx.schema, table, query.select);
+    let deleted: Record<string, unknown>[] = [];
+    if (wantsRepresentation && selection === null && keys.length > 0) {
+      deleted = await readSelectedRows(ctx, table, query, filters);
     }
 
-    let deleted: Record<string, unknown>[] = [];
-    let deletedKeys: Array<string | number> = [];
-    if (wantsRepresentation && keys.length > 0) {
-      const select = query.select && query.select.length > 0 ? query.select : [{ kind: 'column' as const, column: '*', alias: '*' }];
-      const selected = await executeRead(
-        database,
-        ctx.schema,
-        table.name,
-        { ...query, filters: null, select },
-        { filters, orders: query.orders, ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}) },
-      );
-      deleted = selected.rows;
-      deletedKeys = deleted
-        .map((row) => row[keys[0]!])
-        .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
-    }
+    // `max-affected` is a count of the rows the statement is about to touch.
+    const predicate = selection ? selectionPredicate(database, selection) : null;
+    assertMaxAffected(affectedLimit(prefer, preferHeader), selection ? selection.rows.length : await countMatching(ctx, table, filters, predicate));
 
     const qb = database.knex(table.name).delete();
-    applyFilters(qb, filters, { dialect: database.dialect, knex: database.knex });
-    if (keys.length > 0 && deletedKeys.length > 0) {
-      qb.whereIn(keys[0]!, deletedKeys);
-    } else if (query.limit !== undefined) {
-      idFilter(qb, database, table, filters, query.limit);
+    applyFilters(qb, filters, selectionOptions);
+    whereSelection(qb, predicate);
+    if (selection === null && keys.length > 0 && wantsRepresentation) {
+      const deletedKeys = deleted
+        .map((row) => row[keys[0]!])
+        .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+      if (deletedKeys.length > 0) qb.whereIn(keys[0]!, deletedKeys);
     }
     // The driver's affected-row count (`RETURNING` is not usable here without a
     // result set), used when every row of the table was deleted.
     const taskCount = Math.max(0, Number(await qb) || 0);
 
-    return awaitWithCount(ctx, table, query, deleted, prefer, wantsRepresentation, taskCount);
+    return awaitWithCount(ctx, table, query, deleted, prefer, wantsRepresentation, taskCount, selection);
   } catch (error) {
-    throw translateDbError(error, database.dialect);
+    throw translateWriteError(error, database.dialect);
   }
+}
+
+// ---------------------------------------------------------------------------
+
+/** A bounded mutation of a table whose rows cannot be addressed. */
+function unsupportedBound(): AnygrestError {
+  return new AnygrestError(400, 'PGRST102', 'limit, offset and order on a table without a primary key are not supported by this engine');
+}
+
+/**
+ * `Prefer: max-affected=N` is enforced only when the handling is `strict`,
+ * which is PostgREST's default (`MainTx.hs:147-152`: the check runs for
+ * `(Just (PreferMaxAffected n), Just Strict)`); the `PGRST124` text and details
+ * are `Error.hs:197/216`.
+ *
+ * `handling`/`maxRows` are delivered by g6 on `PreferOptions`; they are read
+ * through a cast so this file type-checks before that lands.
+ */
+function assertMaxAffected(limit: number | null, affected: number): void {
+  if (limit === null || affected <= limit) return;
+  // The transaction around the request rolls back when this throws, as
+  // PostgREST's own failed check aborts its request transaction.
+  throw new AnygrestError(
+    400,
+    'PGRST124',
+    'Query result exceeds max-affected preference constraint',
+    `The query affects ${affected} rows`,
+  );
+}
+
+/**
+ * The rows a request may affect under `Prefer: max-affected`; `null` when the
+ * preference is absent or not strict. g6's parsed fields win; the raw header is
+ * the fallback until app.ts passes them.
+ */
+function affectedLimit(prefer: PreferOptions, header: string | null): number | null {
+  const { handling, maxRows } = prefer as PreferOptions & { handling?: 'strict' | 'lenient' };
+  if (handling !== undefined) return handling === 'strict' && maxRows !== undefined ? maxRows : null;
+  if (!header) return null;
+  const parts = header.split(',').map((part) => part.trim().toLowerCase());
+  if (!parts.includes('handling=strict')) return null;
+  for (const part of parts) {
+    if (!part.startsWith('max-affected=')) continue;
+    const value = Number(part.slice('max-affected='.length));
+    if (Number.isInteger(value) && value >= 0) return value;
+  }
+  return null;
+}
+
+/** The statement's own errors keep their code; only a driver failure is translated. */
+function translateWriteError(error: unknown, dialect: DatabaseClient['dialect']): unknown {
+  if (error instanceof AnygrestError) return error;
+  return translateDbError(error, dialect);
+}
+
+/** Counts the rows a statement would touch (the filters plus the row set). */
+async function countMatching(
+  ctx: WriteContext,
+  table: TableMeta,
+  filters: FilterNode | null,
+  predicate: SelectionPredicate | null,
+): Promise<number> {
+  const qb = ctx.database.knex(table.name).count<Array<Record<string, unknown>>>({ c: '*' });
+  applyFilters(qb, filters, { dialect: ctx.database.dialect, knex: ctx.database.knex });
+  whereSelection(qb, predicate);
+  const [row] = await qb;
+  const value = row ? (caseInsensitiveKeys(row) as { c?: number | string }).c : 0;
+  return Number(value ?? 0);
+}
+
+/** The selected primary-key values, in key order. */
+function selectedKeys(selection: RowSelection | null): Array<string | number> {
+  if (!selection || selection.address.kind !== 'keys' || selection.address.columns.length !== 1) return [];
+  return selection.rows
+    .map((row) => row[0])
+    .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+}
+
+/** The rows a filter matches, read with the request's select (used before a delete). */
+async function readSelectedRows(
+  ctx: WriteContext,
+  table: TableMeta,
+  query: QueryAST,
+  filters: FilterNode | null,
+): Promise<Record<string, unknown>[]> {
+  const select = query.select && query.select.length > 0 ? query.select : [{ kind: 'column' as const, column: '*', alias: '*' }];
+  const selected = await executeRead(
+    ctx.database,
+    ctx.schema,
+    table.name,
+    { ...query, filters: null, select },
+    { filters, orders: query.orders, ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}) },
+  );
+  return selected.rows;
 }
 
 // ---------------------------------------------------------------------------
@@ -1227,8 +1331,11 @@ async function awaitWithCount(
   prefer: PreferOptions,
   wantsRepresentation: boolean,
   taskCount: number,
+  selection: RowSelection | null = null,
 ): Promise<MutationResult> {
   if (prefer.count !== 'exact') return { rows: deleted, count: null };
+  // A bounded deletion affects exactly the rows of its selection.
+  if (selection) return { rows: deleted, count: selection.rows.length };
   // Without a representation no rows are read back, and the driver's
   // affected-row count is the total.
   if (!wantsRepresentation) return { rows: deleted, count: taskCount };

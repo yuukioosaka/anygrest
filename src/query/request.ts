@@ -504,6 +504,8 @@ export interface MutationBase {
   select: SelectNode[];
   orders: ReturnType<typeof parseOrder>;
   limit?: number;
+  /** `&offset=n`: rows of the bounded mutation to skip, parsed like a read's. */
+  offset?: number;
   onConflict?: string[];
   columns?: string[];
   embeddings: EmbeddedControl[];
@@ -537,6 +539,7 @@ function parseMutationBase(
   if (!embeds) restrictToColumns(select);
 
   const limit = search.get('limit');
+  const offset = search.get('offset');
   const onConflict = search.get('on_conflict');
   const filters = parseFilters(search, {
     isRelation: schema === undefined ? undefined : relationMatcher(table, schema),
@@ -556,8 +559,18 @@ function parseMutationBase(
     embeddings,
     prefer,
     ...(limit !== null && limit !== '' ? { limit: Number(limit) } : {}),
+    // PostgREST holds `offset` as a range parameter and applies a mutation's
+    // range to the key selection, not to the statement (`Plan.hs` `addRanges`
+    // skips `ActRelationMut`), so it bounds the rows the write may touch.
+    ...mutationOffset(offset),
     ...(onConflict ? { onConflict: splitList(onConflict) } : {}),
   };
+}
+
+/** `&offset=n` of a mutation, parsed like a read's (`parseNonNegativeInt`). */
+function mutationOffset(input: string | null): { offset?: number } {
+  const value = parseNonNegativeInt(input, 'offset');
+  return value === undefined ? {} : { offset: value };
 }
 
 /** Keeps the column nodes of a select, in place (relations and aggregates go). */
