@@ -1,4 +1,5 @@
 import knex, { type Knex } from 'knex';
+import { createRequire } from 'node:module';
 import { Pool } from 'pg';
 
 /**
@@ -149,9 +150,136 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
           ...(config.options ?? {}),
         };
 
+  const poolConnections = dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift'
+    ? applyPostgresTextParsers(base)
+    : false;
   const instance = knex(base as Knex.Config);
+  if (poolConnections) patchPoolConnections(instance);
   if (dialect === 'cockroachdb') neutralizeVersionCheck(instance);
   return { knex: instance, dialect };
+}
+
+/**
+ * OIDs of the PostgreSQL-family types whose raw text is handed to
+ * `src/sql/serialize.ts` instead of being parsed by the `pg` driver.
+ * `json`/`jsonb` (114/380), `bool` (16) and everything else keep the driver's
+ * parser: they already arrive as the value PostgREST sends.
+ *
+ * - `int8` + `int8[]` (20, 1016) — the driver returns a string;
+ * - `numeric` + `numeric[]` (1700, 1231) — a string, from which the exact value
+ *   cannot be told apart from a rounded one;
+ * - `timestamptz` + `_timestamptz` (1184, 1185), `timestamp` + `_timestamp`
+ *   (1114, 1115), `date` + `_date` (1082, 1182), `time` + `_time` (1083,
+ *   1183), `timetz` + `_timetz` (1266, 1270) — a `Date` would be re-written as
+ *   `…Z`;
+ * - `bytea` + `_bytea` (17, 1001) — a `Buffer`, which is not JSON.
+ *
+ * The raw text is what PostgreSQL produced, which is what PostgREST sends
+ * (`Query/QueryBuilder.hs` lets the database render the row with `to_json`).
+ */
+const PG_TEXT_TYPE_OIDS: readonly number[] = [
+  20, 1016, // int8, _int8
+  1700, 1231, // numeric, _numeric
+  1184, 1185, // timestamptz, _timestamptz
+  1114, 1115, // timestamp, _timestamp
+  1082, 1182, // date, _date
+  1083, 1183, // time, _time
+  1266, 1270, // timetz, _timetz
+  17, 1001, // bytea, _bytea
+];
+
+/**
+ * A `pg` client class whose connections read `PG_TEXT_TYPE_OIDS` as their raw
+ * text.
+ *
+ * `connection.client` is the only way to give Knex's `pg` configuration a
+ * driver class (`Client_PG._acquireOnlyConnection` → `new
+ * this.driver.Client(connectionSettings)`), and `Client#setTypeParser` cascades
+ * into per-client `TypeOverrides`, so the shared `pg-types` registry an
+ * application uses for its own `pg` queries is left untouched.
+ *
+ * Why an instance patch and not only the subclass: Knex copies the
+ * `connection` object with `cloneDeepWith` for its `connectionSettings`, and a
+ * `function` value is not preserved (lodash keeps class *instances*, not class
+ * *constructors*), so the `client` key is silently dropped. The configuration
+ * object handed to `knex()` keeps it, which is what the patch below reads.
+ */
+function textParsingClient(pg: typeof import('pg')): typeof import('pg').Client {
+  class AnygrestClient extends pg.Client {
+    constructor(config?: string | import('pg').ClientConfig) {
+      super(config);
+      readTypesAsText(this);
+    }
+  }
+  return AnygrestClient;
+}
+
+/** `true` when `setTypeParser` exists on the connection (a `pg` client). */
+function readTypesAsText(connection: unknown): void {
+  const client = connection as { setTypeParser?: (oid: number, parse: (text: string) => string) => void };
+  if (typeof client.setTypeParser !== 'function') return;
+  for (const oid of PG_TEXT_TYPE_OIDS) client.setTypeParser(oid, (text) => text);
+}
+
+/**
+ * Makes every connection Knex opens under `instance` read `PG_TEXT_TYPE_OIDS`
+ * as their raw text (see `textParsingClient`).
+ *
+ * - an external `connectionPool` (`pg.Pool`, used by CockroachDB) is replaced
+ *   by a pool of `textParsingClient`;
+ * - otherwise `connection.client` is the connection's driver class (Knex drops
+ *   it from its own copy of the object, but `pg` reads it from the same object
+ *   `knex()` was given) and the Knex pool is wrapped so that every connection it
+ *   creates also gets the parsers, whatever class it was built with.
+ *
+ * Returns `true` when the pool connections need the wrap.
+ */
+function applyPostgresTextParsers(base: Record<string, unknown>): boolean {
+  let pg: typeof import('pg');
+  try {
+    pg = require('pg') as typeof import('pg');
+  } catch {
+    // `pg` is an optional dependency; Knex reports a missing driver itself.
+    return false;
+  }
+  const client = textParsingClient(pg);
+  const connection = base.connection as Record<string, unknown> | string | undefined;
+  if (typeof connection !== 'string' && connection) connection.client = client;
+
+  const pool = base.connectionPool as Pool | undefined;
+  if (pool) {
+    base.connectionPool = new Pool({ ...(pool.options as object), ...({ client } as object) });
+    return false;
+  }
+  return true;
+}
+
+/** Wraps the Knex pool so each new `pg` connection reads the raw-text types. */
+function patchPoolConnections(instance: Knex): void {
+  const knexClient = instance.client as unknown as {
+    acquireRawConnection?: () => Promise<unknown>;
+    _acquireOnlyConnection?: () => Promise<unknown> | unknown;
+  };
+  // Knex opens a connection through `acquireRawConnection` (the pool's
+  // `create`), or through `_acquireOnlyConnection` directly (query
+  // cancellation); both end in the driver's `Client`.
+  const wrap = <T>(acquire: (() => Promise<T>) | undefined): (() => Promise<T>) | undefined => {
+    if (typeof acquire !== 'function') return undefined;
+    return async () => {
+      const connection = await acquire.call(knexClient);
+      readTypesAsText(connection);
+      return connection;
+    };
+  };
+  const raw = knexClient.acquireRawConnection;
+  if (raw) knexClient.acquireRawConnection = wrap(raw)!;
+  const only = knexClient._acquireOnlyConnection as (() => Promise<unknown>) | undefined;
+  if (only) knexClient._acquireOnlyConnection = wrap(only)!;
+}
+
+/** `require` of an optional CommonJS dependency (Knex loads `pg` the same way). */
+function require(id: string): unknown {
+  return createRequire(import.meta.url)(id);
 }
 
 /**
