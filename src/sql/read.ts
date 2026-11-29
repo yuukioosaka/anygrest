@@ -196,9 +196,17 @@ function buildEmbeddedFilterMap(
     // segment is resolved from the table its parent can reach.
     for (const [name] of control.filterList ?? []) {
       if (!name.includes('.')) continue;
-      const segments = name.split('.');
-      if (!findFilteredRelation(schema, relation.table, relation.children, segments.slice(0, -1))) {
-        throw notAnEmbeddedResource(control.requestedName ?? control.table);
+      const segments = name.split('.').slice(0, -1);
+      // `<embed>.not.order` negates an operator, not an embed: skip the marker
+      // when the part before it is non-empty.
+      if (segments.at(-1) === 'not' && segments.length > 1) segments.pop();
+      if (segments.length === 0) continue;
+      // Every step up to the filtered column must be an embed of this request;
+      // the first the select lacks is the resource PostgREST names.
+      for (let index = 0; index < segments.length; index += 1) {
+        if (!findFilteredRelation(schema, relation.table, relation.children, segments.slice(0, index + 1))) {
+          throw notAnEmbeddedResource(segments[index]!);
+        }
       }
     }
     // The control's `or=` / `and=` groups are the embed's filter tree, read
@@ -220,16 +228,25 @@ function buildEmbeddedFilterMap(
 
   // A filter path the select does not embed is a mistake PostgREST refuses
   // before any column is read (`PGRST108`, QuerySpec.hs:630-638). The path
-  // starts at the routed table, which is the only parent this map knows.
+  // starts at the routed table, which is the only parent this map knows, and
+  // the first segment the select does not embed is the resource PostgREST
+  // names (`NotEmbedded resource Nothing`, `Error.hs:222-223`): the key is not
+  // it, since `projects.tasks2.name` is keyed by `tasks2` but the request embeds
+  // projects — it is the *next* segment that is missing.
   for (const [key, path] of ambientPaths ?? []) {
     if (map.has(key)) continue;
-    const [first, ...rest] = path;
-    if (first === undefined) continue;
-    const root = findFilteredRelation(schema, '', select, [first]);
-    // An empty rest means the whole path was the embed itself, which `root`
-    // already resolved; only a deeper path needs walking.
-    const nested = root === undefined ? undefined : rest.length === 0 ? root : findFilteredRelation(schema, root.table, root.children, rest);
-    if (!nested) throw notAnEmbeddedResource(key);
+    if (path.length === 0) continue;
+    let missing: string | undefined = path[0];
+    let parent = '';
+    let children = select;
+    for (const segment of path) {
+      const found = findFilteredRelation(schema, parent, children, [segment]);
+      if (!found) break;
+      missing = undefined;
+      parent = found.table;
+      children = found.children;
+    }
+    if (missing !== undefined) throw notAnEmbeddedResource(missing);
   }
 
   // Ambient logic groups (`comments.or=(...)`, one entry per repeated

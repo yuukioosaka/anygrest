@@ -56,7 +56,10 @@ describe('filter keys (F7 / E2)', () => {
     const { status, body } = await request('/users?bio=Analytical');
     assert.equal(status, 400);
     assert.equal(errorOf(body).code, 'PGRST100');
-    assert.match(errorOf(body).message, /failed to parse filter \(bio=Analytical\)/);
+    assert.match(errorOf(body).message, /"failed to parse filter \(Analytical\)" \(line 1, column 1\)/);
+    // Only the value is parsed, so the details quote the character it starts
+    // with — not the whole `key=value` pair (`QueryParams.hs:259-271`).
+    assert.match(errorOf(body).details ?? '', /^unexpected "A" expecting "not" or operator \(eq, gt, \.\.\.\)$/);
   });
 
   it('rejects an operator-less value on a valid column (E2)', async () => {

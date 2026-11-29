@@ -8,7 +8,7 @@ import {
   parseQuery,
   parseSelect,
 } from '../src/query/parser.ts';
-import type { LogicNode, RelationNode } from '../src/query/ast.ts';
+import type { LogicNode, QueryParseError, RelationNode } from '../src/query/ast.ts';
 
 describe('parseSelect', () => {
   it('defaults to *', () => {
@@ -168,12 +168,22 @@ describe('parseQuery', () => {
   });
 
   it('rejects a key whose value has no operator, like PostgREST pRequestFilter', () => {
-    // `pRequestFilter False ("id", "val")` is `Left (QPError "failed to parse filter …")`.
+    // `pRequestFilter False ("id", "val")` is
+    // `Left (QPError "\"failed to parse filter (val)\" (line 1, column 1)"
+    // "unexpected \"v\" expecting \"not\" or operator (eq, gt, ...)")`
+    // (`QueryParams.hs:254-255`): only the value is parsed, and the error
+    // carries Parsec's own position and message.
     assert.throws(
       () => parseQuery(new URLSearchParams({ bio: 'Analytical' })),
-      /failed to parse filter \(bio=Analytical\)/,
+      /"failed to parse filter \(Analytical\)" \(line 1, column 1\)/,
     );
-    assert.throws(() => parseQuery(new URLSearchParams({ id: '' })), /failed to parse filter \(id=\)/);
+    assert.throws(() => parseQuery(new URLSearchParams({ id: '' })), /"failed to parse filter \(\)"/);
+    try {
+      parseQuery(new URLSearchParams({ id: '0' }));
+      assert.fail('expected a parse error');
+    } catch (error) {
+      assert.equal((error as QueryParseError).details, 'unexpected "0" expecting "not" or operator (eq, gt, ...)');
+    }
   });
 
   it('ANDs a repeated filter key, like PostgREST qsFilters', () => {
@@ -218,7 +228,9 @@ describe('parseQuery', () => {
   });
 
   it('rejects unknown operators', () => {
-    assert.throws(() => parseQuery(new URLSearchParams({ id: 'zz.1' })), /unknown operator/);
+    // `pOperation` has no such alternative, so the whole negative lookahead
+    // fails and Parsec reports the first character (`QueryParams.hs:153`).
+    assert.throws(() => parseQuery(new URLSearchParams({ id: 'zz.1' })), /"failed to parse filter \(zz\.1\)"/);
   });
 
   it('keeps the array / range literal of cs and its siblings whole (F)', () => {
@@ -276,7 +288,7 @@ describe('parseQuery', () => {
     assert.deepEqual(operator({ text_search: 'not.phfts(german).Art' }), ['not.phfts(german)', 'Art']);
     assert.deepEqual(operator({ text_search: 'fts.Art' }), ['fts', 'Art']);
     // A dictionary is only read where the grammar reads one, and never empty.
-    assert.throws(() => parseQuery(new URLSearchParams({ id: 'cs(german).{1}' })), /unknown operator/);
+    assert.throws(() => parseQuery(new URLSearchParams({ id: 'cs(german).{1}' })), /failed to parse filter \(cs\(german\)/);
     assert.throws(() => parseQuery(new URLSearchParams({ id: 'fts().1' })), /failed to parse filter/);
   });
 

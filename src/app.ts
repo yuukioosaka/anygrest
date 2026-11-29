@@ -998,6 +998,14 @@ function errorResponse(c: Context, error: unknown, debug: boolean): Response {
     const response = jsonResponse(error.toJSON(), { status: error.status, headers });
     return c.req.method.toUpperCase() === 'HEAD' ? headResponse(response) : response;
   }
+  // A query-string parse error carries PostgREST's own code and status
+  // (`PGRST100` and friends); the parser throws it before a handler wraps it
+  // (`/rpc/:name` parses its parameters in `callFunction`).
+  if (error instanceof QueryParseError || (error instanceof Error && error.name === 'QueryParseError')) {
+    const parseError = error as QueryParseError;
+    const body = { code: parseError.code, details: parseError.details, hint: null, message: parseError.message };
+    return jsonResponse(body, { status: parseError.status, headers: { 'content-type': JSON_CONTENT_TYPE } });
+  }
   if (debug) console.error(error);
   // A driver failure that escaped a handler is translated like any other, so a
   // known SQLSTATE keeps its code and the statement is never echoed. Anything

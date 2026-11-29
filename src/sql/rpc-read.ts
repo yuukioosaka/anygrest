@@ -68,11 +68,13 @@ export interface RpcQuery {
 
 /**
  * Splits `/rpc/f?a=1&id=gt.2&select=id` into function arguments and result
- * controls. On `GET`/`HEAD` a filter-looking value is a filter on the result
- * (`pRequestFilter isRpcRead`); on `POST` it stays an argument, except for the
- * text-search operators.
+ * controls. Every non-control parameter is an argument key, filter-shaped
+ * value or not (`paramKeys = S.fromList $ fst <$> qsParams'`, `Plan.hs:238-241`);
+ * a filter-shaped value is also planned as a filter of the result, which is
+ * `pRequestFilter isRpcRead` on `GET`/`HEAD` and stays an argument on `POST`,
+ * except for the text-search operators (`QueryParams.hs:158-160`).
  */
-export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean): RpcQuery {
+export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, schema: SchemaCache, name: string): RpcQuery {
   const args = new Map<string, string>();
   const variadic = new Map<string, string[]>();
   const ftsArgs = new Set<string>();
@@ -248,9 +250,9 @@ export interface RpcArguments {
 }
 
 /** The argument set of a plain `GET` (no body). */
-export function matchQueryString(search: URLSearchParams): RpcArguments {
+export function matchQueryString(search: URLSearchParams, schema: SchemaCache, name: string): RpcArguments {
   return {
-    query: rpcQueryParameters(search, true),
+    query: rpcQueryParameters(search, true, schema, name),
     body: { named: new Map(), raw: null, isJsonObject: false },
     media: 'json',
     method: 'GET',
