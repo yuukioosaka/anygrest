@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import type { Hono } from 'hono';
+import { createAnygrest, type Anygrest } from '../src/app.ts';
+import type { Database } from '../src/db/knex.ts';
+import { createSqliteKnex } from '../src/db/sqlite.ts';
+
+/*
+ * A junction table whose key is exactly the columns of two foreign keys is a
+ * many-to-many relation in PostgREST (`SchemaCache.hs` `addM2MRels`): the two
+ * tables embed each other through the intermediate table, and every row of it
+ * is a pairing.
+ */
+let database: Database;
+let anygrest: Anygrest;
+let app: Hono;
+
+async function request(path: string): Promise<{ status: number; body: unknown }> {
+  const response = await app.request(`http://localhost${path}`);
+  const text = await response.text();
+  return { status: response.status, body: text ? JSON.parse(text) : null };
+}
+
+before(async () => {
+  database = { knex: createSqliteKnex(), dialect: 'sqlite' };
+  const knex = database.knex;
+  await knex.raw('PRAGMA foreign_keys = ON');
+  await knex.raw('CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+  await knex.raw('CREATE TABLE projects (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL)');
+  await knex.raw(
+    'CREATE TABLE users_projects (' +
+      'user_id INTEGER NOT NULL REFERENCES users(id), ' +
+      'project_id INTEGER NOT NULL REFERENCES projects(id), ' +
+      'PRIMARY KEY (user_id, project_id))',
+  );
+  await knex('users').insert([{ name: 'Ada' }, { name: 'Alan' }, { name: 'Grace' }]);
+  await knex('projects').insert([{ name: 'Engines' }, { name: 'Machines' }]);
+  await knex('users_projects').insert([
+    { user_id: 1, project_id: 1 },
+    { user_id: 1, project_id: 2 },
+    { user_id: 2, project_id: 2 },
+  ]);
+  anygrest = await createAnygrest(database, { maxRows: 100 });
+  app = anygrest.app;
+});
+
+after(async () => {
+  await database.knex.destroy();
+});
+
+describe('many-to-many relations', () => {
+  it('infers both directions from the junction table', () => {
+    const users = anygrest.schema.table('users');
+    const forward = users?.forward.find((relation) => relation.targetTable === 'projects');
+    assert.ok(forward);
+    assert.equal(forward.junction?.table, 'users_projects');
+    assert.equal(users?.reverse.some((relation) => relation.sourceTable === 'projects'), true);
+  });
+
+  it('embeds the related rows of each parent', async () => {
+    const { status, body } = await request('/users?select=id,projects(name)&order=id.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { id: 1, projects: [{ name: 'Engines' }, { name: 'Machines' }] },
+      { id: 2, projects: [{ name: 'Machines' }] },
+      { id: 3, projects: [] },
+    ]);
+  });
+
+  it('embeds the pair in the reverse direction', async () => {
+    const { status, body } = await request('/projects?select=name,users(name)&order=id.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { name: 'Engines', users: [{ name: 'Ada' }] },
+      { name: 'Machines', users: [{ name: 'Ada' }, { name: 'Alan' }] },
+    ]);
+  });
+
+  it('counts the pairings of each parent', async () => {
+    const forward = await request('/users?select=id,projects(count)&order=id.asc');
+    assert.deepEqual(forward.body, [
+      { id: 1, projects: [{ count: 2 }] },
+      { id: 2, projects: [{ count: 1 }] },
+      { id: 3, projects: [{ count: 0 }] },
+    ]);
+
+    const reverse = await request('/projects?select=name,users(count)&order=id.asc');
+    assert.deepEqual(reverse.body, [
+      { name: 'Engines', users: [{ count: 1 }] },
+      { name: 'Machines', users: [{ count: 2 }] },
+    ]);
+  });
+
+  it('filters the related rows and drops the parents they leave empty', async () => {
+    const filtered = await request('/users?select=id,projects(name)&projects.name=eq.Engines&order=id.asc');
+    assert.deepEqual(filtered.body, [
+      { id: 1, projects: [{ name: 'Engines' }] },
+      { id: 2, projects: [] },
+      { id: 3, projects: [] },
+    ]);
+
+    const inner = await request('/users?select=id,projects!inner(name)&projects.name=eq.Engines');
+    assert.deepEqual(inner.body, [{ id: 1, projects: [{ name: 'Engines' }] }]);
+  });
+
+  it('embeds the junction table itself when it is named', async () => {
+    const { body } = await request('/projects?select=name,users_projects(project_id)&order=id.asc');
+    assert.deepEqual(body, [
+      { name: 'Engines', users_projects: [{ project_id: 1 }] },
+      { name: 'Machines', users_projects: [{ project_id: 2 }, { project_id: 2 }] },
+    ]);
+  });
+
+  it('lists the junction table among the supported relations', async () => {
+    const { status, body } = await request('/users?select=id,nope(id)');
+    assert.equal(status, 400);
+    const error = body as { code: string; hint: string };
+    assert.equal(error.code, 'PGRST200');
+    assert.match(error.hint, /Supported relations: projects, users_projects/);
+  });
+});
+
+describe('embedding controls', () => {
+  it('orders the embedded rows, not the parent rows', async () => {
+    const { status, body } = await request('/users?select=id,projects(name)&projects.order=name.desc&order=id.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { id: 1, projects: [{ name: 'Machines' }, { name: 'Engines' }] },
+      { id: 2, projects: [{ name: 'Machines' }] },
+      { id: 3, projects: [] },
+    ]);
+  });
+
+  it('rejects a control that names the root table', async () => {
+    // PostgREST resolves a control against the read plan's *children*
+    // (`Plan.hs` `updateNode`), so `users.order` on `/users` names no embed:
+    // `PGRST108`, never a root order.
+    const { status, body } = await request('/users?select=id&users.order=id.desc');
+    assert.equal(status, 400);
+    const error = body as { code: string; message: string; hint: string };
+    assert.equal(error.code, 'PGRST108');
+    assert.equal(error.message, "'users' is not an embedded resource in this request");
+    assert.match(error.hint, /^Verify that 'users' is included in the 'select' query parameter\./);
+  });
+
+  it('quotes the requested name of an aliased embed', async () => {
+    // `the_tasks` is an alias of `projects` in this select; the error names the
+    // embed the request wrote, not the table it resolves to.
+    const aliased = await request('/users?select=id,the_tasks:projects(name)&the_tasks.limit=1');
+    assert.equal(aliased.status, 200);
+    assert.deepEqual(
+      (aliased.body as Array<{ the_tasks: Array<{ name: string }> }>).map((row) => row.the_tasks.length),
+      [1, 1, 0],
+    );
+
+    const ordered = await request(
+      '/users?select=id,the_tasks:projects(name)&the_tasks.order=name.desc&the_tasks.limit=1&order=id.asc',
+    );
+    assert.equal(ordered.status, 200);
+    assert.deepEqual(
+      (ordered.body as Array<{ the_tasks: Array<{ name: string }> }>).map((row) => row.the_tasks),
+      [[{ name: 'Machines' }], [{ name: 'Machines' }], []],
+    );
+
+    const absent = await request('/users?select=id&the_tasks.order=name');
+    assert.equal(absent.status, 400);
+    assert.equal(
+      (absent.body as { message: string }).message,
+      "'the_tasks' is not an embedded resource in this request",
+    );
+  });
+
+  it('routes a logically combined embed filter to the embed', async () => {
+    const { status, body } = await request(
+      '/users?select=id,projects(name)&or=(projects.name.eq.Engines,projects.name.eq.Machines)&order=id.asc',
+    );
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { id: 1, projects: [{ name: 'Engines' }, { name: 'Machines' }] },
+      { id: 2, projects: [{ name: 'Machines' }] },
+      { id: 3, projects: [] },
+    ]);
+
+    // The same combination over an alias keeps the rows the terms select.
+    const aliased = await request(
+      '/users?select=id,my_projects:projects(name)&or=(my_projects.name.eq.Engines,my_projects.name.eq.Machines)&order=id.asc',
+    );
+    assert.equal(aliased.status, 200);
+    assert.deepEqual(aliased.body, [
+      { id: 1, my_projects: [{ name: 'Engines' }, { name: 'Machines' }] },
+      { id: 2, my_projects: [{ name: 'Machines' }] },
+      { id: 3, my_projects: [] },
+    ]);
+  });
+
+  it('rejects a control naming a table that is not embedded', async () => {
+    const { status, body } = await request('/users?select=id&projects.order=name');
+    assert.equal(status, 400);
+    assert.equal((body as { code: string }).code, 'PGRST108');
+  });
+});

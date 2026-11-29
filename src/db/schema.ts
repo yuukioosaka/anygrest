@@ -36,6 +36,24 @@ export interface RelationMeta {
   targetColumn: string;
   /** `one` when the fk column is unique, `many` otherwise. */
   cardinality: 'one' | 'many';
+  /**
+   * Set on a many-to-many relation: the junction table that joins the two
+   * tables (`SchemaCache.hs` `addM2MRels`, `Relationship` `Junction`).
+   */
+  junction?: JunctionMeta;
+}
+
+/** A junction table joining two tables through two of its foreign keys. */
+export interface JunctionMeta {
+  table: string;
+  /** Foreign key constraint on the junction side of the source table. */
+  sourceName: string;
+  /** Foreign key constraint on the junction side of the target table. */
+  targetName: string;
+  /** Junction column -> source column, in key order. */
+  sourceColumns: Array<{ column: string; foreignColumn: string }>;
+  /** Junction column -> target column, in key order. */
+  targetColumns: Array<{ column: string; foreignColumn: string }>;
 }
 
 /** Relation kinds PostgREST exposes (`pg_class.relkind` `r`/`p`/`v`/`m`/`f`). */
@@ -152,19 +170,55 @@ export class SchemaCache {
 
     const forward = table.forward.filter((rel) => rel.targetTable === alias);
     const reverse = table.reverse.filter((rel) => rel.sourceTable === alias);
-    if (forward.length + reverse.length > 1) {
+    // PostgREST keeps only the M2M relation when a junction table joins the two
+    // tables (`SchemaCache.hs` `addM2MRels`): the pair is embedded, not the
+    // intermediate table nor the plain foreign keys around it.
+    const m2mForward = forward.filter((rel) => rel.junction !== undefined);
+    const m2mReverse = reverse.filter((rel) => rel.junction !== undefined);
+    const plainForward = forward.filter((rel) => rel.junction === undefined);
+    const plainReverse = reverse.filter((rel) => rel.junction === undefined);
+    const toTable =
+      m2mForward.length > 0
+        ? m2mForward
+        : m2mReverse.length > 0
+          ? m2mReverse
+          : plainForward.length > 0
+            ? plainForward
+            : plainReverse;
+    if (toTable.length > 1) {
       throw new AnygrestError(
         300,
         'PGRST201',
         `Could not embed because more than one relationship was found for '${table.name}' and '${alias}'`,
         null,
-        `Ambiguous embed '${embed ?? alias}': add a hint (\`${alias}!<fk|column>\`) to pick one of ${forward.length + reverse.length} relationships`,
+        `Ambiguous embed '${embed ?? alias}': add a hint (\`${alias}!<fk|column>\`) to pick one of ${toTable.length} relationships`,
       );
     }
-    if (forward.length === 1 && forward[0]) return override({ meta: forward[0], forward: true });
-    if (reverse.length === 1 && reverse[0]) return override({ meta: reverse[0], forward: false });
+    const meta = toTable[0];
+    if (!meta) return undefined;
+    return override({ meta, forward: isForwardReference(table, meta, alias) });
+  }
 
-    return undefined;
+  /**
+   * The plain one-to-many/many-to-one relations of a table, ignoring the
+   * many-to-many pairs. An explicit hint that names an edge of a junction table
+   * still embeds the intermediate table, like PostgREST's `!<fk>` hints.
+   */
+  plainReference(tableName: string, alias: string, hints: readonly string[] = []): RelationReference | undefined {
+    const table = this.tables.get(tableName);
+    if (!table) return undefined;
+    const matches = (rel: RelationMeta): boolean =>
+      (rel.targetTable === alias || rel.sourceTable === alias) && rel.junction === undefined;
+    const named =
+      hints.length > 0
+        ? [...table.forward, ...table.reverse].find(
+            (rel) => matches(rel) && (rel.name === hints[hints.length - 1] || rel.sourceColumn === hints[hints.length - 1]),
+          )
+        : undefined;
+    const meta = named ?? [...table.forward, ...table.reverse].find(matches);
+    if (!meta) return undefined;
+    const forward = table.forward.includes(meta) && meta.targetTable === alias;
+    return { meta, forward };
   }
 
   /**
@@ -187,20 +241,71 @@ export class SchemaCache {
     // Every hint has to select something on its own, otherwise a typo combined
     // with a valid hint would silently pick a relation.
     let hintsMatched = true;
+    // A junction table is also a table of the schema, so a hint naming it
+    // resolves the embed to the junction itself rather than to the related
+    // table (`users?select=*,users_tasks(...)`).
+    if (alias !== table.name && hints.every((hint) => hint === alias)) {
+      const toJunction = table.forward.find(
+        (rel) => rel.junction !== undefined && rel.junction.table === alias,
+      );
+      if (toJunction) return { meta: toJunction, forward: true };
+    }
+    // The junction table's own name addresses the many-to-many relation when it
+    // is the only such relation between the tables (`many<->many relation
+    // reverse` in PostgREST's query spec: `users?select=id,tasks(id)`).
+    const viaJunction = [
+      ...table.forward.filter(
+        (rel) => rel.junction !== undefined && hints.every((hint) => hint === rel.junction?.table),
+      ),
+      ...table.reverse.filter(
+        (rel) => rel.junction !== undefined && hints.every((hint) => hint === rel.junction?.table),
+      ),
+    ].filter((rel) => rel.targetTable === alias || rel.sourceTable === alias);
+    if (viaJunction.length === 1 && viaJunction[0]) {
+      const meta = viaJunction[0];
+      return { meta, forward: table.forward.includes(meta) };
+    }
+    /** The table a hint names, when the hint is a table of the schema. */
+    const viaTable = hints.length === 1 ? this.table(hints[0]!)?.name : undefined;
     for (const hint of hints) {
-      const matched: RelationReference[] = [];
-      for (const meta of table.forward) {
-        if (meta.targetTable !== alias) continue;
-        if (meta.name === hint || meta.sourceColumn === hint) {
-          matched.push({ meta, forward: true });
-        }
-      }
-      for (const meta of table.reverse) {
-        if (meta.sourceTable !== alias) continue;
-        if (meta.name === hint || meta.targetColumn === hint) {
-          matched.push({ meta, forward: false });
-        }
-      }
+      // A hint that is a table names the table the relation goes through
+      // (`files!touched_files`, the junction between the two tables).
+      const relationTarget = viaTable !== undefined && viaTable !== alias ? viaTable : alias;
+      // A junction table names the many-to-many relation it joins through
+      // (`tasks!users_tasks`, Query.hs `matchJunction`). PostgREST pairs every
+      // key foreign key of a junction with every other one, so several
+      // relations can carry the name; all of them match and the embed is then
+      // reported as ambiguous.
+      const junction = [
+        ...table.forward.filter(
+          (rel) =>
+            rel.junction !== undefined &&
+            (rel.junction.table === hint || rel.junction.sourceName === hint || rel.junction.targetName === hint) &&
+            rel.targetTable === alias,
+        ),
+        ...table.reverse.filter(
+          (rel) =>
+            rel.junction !== undefined &&
+            (rel.junction.table === hint || rel.junction.sourceName === hint || rel.junction.targetName === hint) &&
+            rel.sourceTable === alias,
+        ),
+      ];
+      // The many-to-one and one-to-many views of a foreign key are the same
+      // relation, so a constraint or column name selects it either way.
+      const plainRelations = [...table.forward, ...table.reverse].filter(
+        (rel) =>
+          rel.junction === undefined && (rel.targetTable === relationTarget || rel.sourceTable === relationTarget),
+      );
+      const named = plainRelations.find(
+        (rel) => rel.name === hint || rel.sourceColumn === hint || rel.targetColumn === hint,
+      );
+      // Without a matching name, a hint that is a table of the schema names the
+      // table the relation goes through or points at (`files!touched_files`).
+      const fallback = viaTable !== undefined && viaTable !== alias ? plainRelations : junction;
+      const matched: RelationReference[] =
+        named !== undefined
+          ? [{ meta: named, forward: table.forward.includes(named) }]
+          : fallback.map((meta) => ({ meta, forward: table.forward.includes(meta) }));
       if (matched.length === 0) hintsMatched = false;
       candidates.push(...matched);
     }
@@ -284,17 +389,24 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     if (!sourceColumn.isPrimaryKey) {
       sourceColumn.foreignKey = { table: target.name, column: targetColumnName.toLowerCase() };
     }
+    // PostgREST refines a many-to-one into a one-to-one (`O2O`) when the fk
+    // columns are the whole of a primary key / unique key of the source table
+    // (`SchemaCache.hs` `allM2OandO2ORels`), not only when one column is unique.
+    const keyColumns = foreignKeyColumns(String(fk.name ?? ''), raw.foreignKeys, 'sourceColumn');
+    const isToOne = keyColumns.length > 0 ? isUniqueKey(source, keyColumns) : sourceColumn.isUnique;
     const relation: RelationMeta = {
       name: String(fk.name ?? ''),
       sourceTable: source.name,
       sourceColumn: sourceColumn.name,
       targetTable: target.name,
       targetColumn: targetColumnName.toLowerCase(),
-      cardinality: sourceColumn.isUnique ? 'one' : 'many',
+      cardinality: isToOne ? 'one' : 'many',
     };
     source.forward.push(relation);
     target.reverse.push(relation);
   }
+
+  addManyToManyRelations(tables, raw.foreignKeys);
 
   // Functions are a PostgreSQL feature (PostgREST's `db-schemas` functions).
   const wantsFunctions = options.functions ?? (dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift');
@@ -310,6 +422,21 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   }
 
   return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options));
+}
+
+/**
+ * A relation's direction for the table being embedded from: many-to-one from
+ * the foreign key's side, one-to-many from the other. A many-to-many relation is
+ * listed once on each of the two tables, with `sourceTable` on the side that
+ * owns the foreign key the relation starts from.
+ */
+function isForwardReference(table: TableMeta, meta: RelationMeta, alias: string): boolean {
+  const relation = meta.junction !== undefined ? meta.junction : undefined;
+  if (!relation) return table.forward.includes(meta);
+  // The pair is listed on both tables with the same `sourceTable`; the side the
+  // relation starts from is the table whose foreign keys are its source ones.
+  if (meta.sourceTable !== table.name) return table.forward.includes(meta);
+  return meta.targetTable === alias;
 }
 
 /**
@@ -404,6 +531,103 @@ interface ForeignKeyRow {
   sourceColumn: string;
   targetTable: string;
   targetColumn: string;
+}
+
+/** The source- or target-side columns of a foreign key, in key order. */
+function foreignKeyColumns(name: string, foreignKeys: readonly ForeignKeyRow[], side: 'sourceColumn' | 'targetColumn'): string[] {
+  return foreignKeys
+    .filter((fk) => fk.name === name)
+    .map((fk) => String(fk[side] ?? '').toLowerCase())
+    .filter((column) => column !== '');
+}
+
+/** The (target, source) column pairs of a foreign key, in key order. */
+function foreignKeyPairs(
+  name: string,
+  foreignKeys: readonly ForeignKeyRow[],
+  sourceTable: string,
+  targetTable: string,
+): Array<{ column: string; foreignColumn: string }> {
+  return foreignKeys
+    .filter(
+      (fk) =>
+        fk.name === name &&
+        fk.sourceTable.toLowerCase() === sourceTable &&
+        fk.targetTable.toLowerCase() === targetTable,
+    )
+    .map((fk) => ({
+      column: fk.targetColumn.toLowerCase(),
+      foreignColumn: fk.sourceColumn.toLowerCase(),
+    }))
+    .filter((pair) => pair.column !== '' && pair.foreignColumn !== '');
+}
+
+/** Whether the columns are exactly a primary key or a unique key of the table. */
+function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
+  const key = [...new Set(columns)].sort();
+  if (key.length === 0) return false;
+  const same = (candidate: readonly string[]): boolean => {
+    const unique = [...new Set(candidate.map((column) => column.toLowerCase()))].sort();
+    return unique.length === key.length && unique.every((column, index) => column === key[index]);
+  };
+  if (table.primaryKey.length > 0 && same(table.primaryKey)) return true;
+  return same(table.columns.filter((column) => column.isUnique).map((column) => column.name));
+}
+
+/** A junction table joins two tables: more foreign keys than that are not one. */
+const MAX_JUNCTION_FOREIGN_KEYS = 2;
+
+/**
+ * Many-to-many relations, as PostgREST's `addM2MRels` (`SchemaCache.hs`
+ * `addM2MRels`): a table whose key columns are exactly the columns of two of
+ * its foreign keys joins the two tables those keys point at. Both directions
+ * are added and carry the junction table's name, which is what a `!hint`
+ * (`tasks!users_tasks`) or the junction table itself selects (`Query.hs`
+ * `matchJunction`).
+ */
+function addManyToManyRelations(tables: Map<string, TableMeta>, foreignKeys: readonly ForeignKeyRow[]): void {
+  for (const junction of tables.values()) {
+    // PostgREST only looks at tables: relations come from `pg_constraint`.
+    if (junction.kind && junction.kind !== 'table') continue;
+    if (junction.primaryKey.length === 0) continue;
+    if (junction.forward.length === 0 || junction.forward.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
+
+    const primaryKey = [...new Set(junction.primaryKey.map((column) => column.toLowerCase()))].sort();
+    const keyFks = junction.forward.filter((fk) => {
+      const columns = foreignKeyColumns(fk.name, foreignKeys, 'sourceColumn');
+      return columns.length > 0 && columns.every((column) => primaryKey.includes(column));
+    });
+    if (keyFks.length === 0 || keyFks.length > MAX_JUNCTION_FOREIGN_KEYS) continue;
+    // The key columns of the key foreign keys together have to be the whole key.
+    const covered = new Set(keyFks.flatMap((fk) => foreignKeyColumns(fk.name, foreignKeys, 'sourceColumn')));
+    if (covered.size !== primaryKey.length || !primaryKey.every((column) => covered.has(column))) continue;
+
+    for (const first of keyFks) {
+      for (const second of keyFks) {
+        if (first === second) continue;
+        const source = tables.get(first.targetTable);
+        const target = tables.get(second.targetTable);
+        if (!source || !target) continue;
+        const relation: RelationMeta = {
+          name: junction.name,
+          sourceTable: source.name,
+          sourceColumn: first.sourceColumn,
+          targetTable: target.name,
+          targetColumn: second.sourceColumn,
+          cardinality: 'many',
+          junction: {
+            table: junction.name,
+            sourceName: first.name,
+            targetName: second.name,
+            sourceColumns: foreignKeyPairs(first.name, foreignKeys, junction.name, source.name),
+            targetColumns: foreignKeyPairs(second.name, foreignKeys, junction.name, target.name),
+          },
+        };
+        source.forward.push(relation);
+        target.reverse.push(relation);
+      }
+    }
+  }
 }
 
 interface RawRelation {
@@ -544,9 +768,13 @@ const PG_FK_SQL = `
   JOIN pg_class src ON src.oid = con.conrelid
   JOIN pg_namespace n ON n.oid = src.relnamespace
   JOIN pg_class dst ON dst.oid = con.confrelid
-  JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = con.conkey[1]
-  JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = con.confkey[1]
+  -- One row per column of the key: a composite foreign key has a column pair
+  -- per position, not only the first one.
+  JOIN LATERAL unnest(con.conkey, con.confkey) AS k(scol, tcol) ON true
+  JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.scol
+  JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = k.tcol
   WHERE con.contype = 'f' AND n.nspname = ${PG_SCOPE}
+  ORDER BY con.conname, sa.attnum
 `;
 
 async function readPostgresSchema(

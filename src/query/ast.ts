@@ -186,6 +186,11 @@ export interface EmbeddedControl {
    * instead of silently dropping a condition.
    */
   duplicateKeys?: string[];
+  /**
+   * The name the request used for the embed (`the_tasks.order` on
+   * `the_tasks:tasks`): `PGRST108` quotes it, not the resolved table.
+   */
+  requestedName?: string;
 }
 
 /**
