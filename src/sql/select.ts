@@ -426,13 +426,12 @@ export function buildSelectList(
         // A second alias (`a:id,b:id`) keeps its own name: the alias is a
         // distinct requested column, unlike a plain key repeated internally.
         list.push(projected(knex, column, prefix, aliased.alias, formatter));
-      } else if (outputNameTaken(table, select, node, list)) {
-        // The name is also written as a JSON tail (`note` vs `data->>note`) or
-        // was projected earlier (`email:id,id`): keep this copy under a private
-        // alias and place it back in request order, so neither value is hidden.
-        const privateKey = renamedProjection(node.alias || column.name, list);
-        list.push(projected(knex, column, prefix, privateKey, formatter));
       } else {
+        // A repeated name is projected as it is. PostgREST writes a plain item
+        // with no alias at all (`pgFmtSelectItem`, `Query/SqlFragment.hs`:
+        // `<> pgFmtAs alias`, and `pgFmtAs Nothing` is empty), so `id,id` is
+        // `SELECT id, id` and PostgreSQL names both columns `id` - the row
+        // reads one value, no numbering and no private alias.
         list.push(projected(knex, column, prefix, column.name, formatter));
       }
     }
@@ -484,12 +483,12 @@ export function shapeSelectOrder(
     const privateKey = `__anygrest_${node.alias || node.column}`;
     const source = node.jsonPath || !(privateKey in row) ? name : privateKey;
     if (!(source in row)) continue;
-    // A name already used (`note`, `note_1`, …) is qualified from the second
-    // occurrence on, which is what a colliding computed column and stored
-    // column need (JSON object keys are unique).
-    let key = name;
-    for (let index = 2; key in ordered; index += 1) key = `${name}_${index}`;
-    ordered[key] = row[source];
+    // A name already used by an earlier item is dropped, as PostgREST does:
+    // `pgFmtAs` (`Query/SqlFragment.hs`) emits the requested alias verbatim and
+    // never numbers or qualifies it, so `id,id` is one key and a JSON tail that
+    // collides with a column is shadowed rather than renamed.
+    if (Object.hasOwn(ordered, name)) continue;
+    ordered[name] = row[source];
   }
   return ordered;
 }

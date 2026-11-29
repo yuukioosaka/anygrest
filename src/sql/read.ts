@@ -985,15 +985,23 @@ async function embedCounts(
 
 /*
  * Oracle reports unquoted identifiers upper-case (`TITLE`), while the table
- * metadata anygrest queries by is lower-case; fold the keys in place so every
+ * metadata anygrest queries by is lower-case; fold such keys in place so every
  * later lookup (`row[pk]`, shaping, embeds) sees the names it uses.
+ *
+ * Only a name with no lower-case letter is folded. Oracle folds just the
+ * unquoted item, so a referenced column comes back upper-case while a quoted
+ * alias (`as "myId"`) comes back exactly as written; folding that alias to
+ * `myid` dropped it from the response (`select=myId:id` answered no key).
  */
 function foldKeys(rows: Record<string, unknown>[]): void {
   for (const row of rows) {
-    if (!Object.keys(row).some((key) => key !== key.toLowerCase())) continue;
+    const upper = Object.keys(row).filter((key) => key === key.toUpperCase() && key !== key.toLowerCase());
+    if (upper.length === 0) continue;
     const folded = caseInsensitiveKeys(row) as Record<string, unknown>;
-    for (const key of Object.keys(row)) delete row[key];
-    Object.assign(row, folded);
+    for (const key of upper) {
+      delete row[key];
+      row[key.toLowerCase()] = folded[key.toLowerCase()];
+    }
   }
 }
 

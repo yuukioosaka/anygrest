@@ -1,0 +1,541 @@
+import type { Knex as KnexInstance } from 'knex';
+import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
+import { AnygrestError } from '../errors.js';
+import type { ColumnNode, JsonPath, SelectNode } from '../query/ast.js';
+
+/**
+ * A column name as it can reach the engine.
+ *
+ * PostgREST quotes every identifier (`Catalog/Identifiers.hs:58-59`
+ * `escapeIdent`: wrap in `"` and double a `"`), so a name is free to hold any
+ * character a PostgreSQL identifier can — a column literally called
+ * `:arr->ow::cast` or `  col  w  space  ` is addressed as `"  col  w  space  "`
+ * (`ApiRequest/QueryParams.hs:385` `pFieldName`). The value never reaches the
+ * SQL text on its own: every use site quotes it (Knex `??`, `wrap`), so the only
+ * thing this refuses is a name that could not be a column at all — control
+ * characters and an embedded NUL (`trimNullChars`).
+ */
+const IDENTIFIER = /^[^\u0000-\u001f]+$/;
+
+export function assertIdentifier(name: string): string {
+  if (!IDENTIFIER.test(name)) {
+    throw AnygrestError.badRequest(
+      `invalid identifier '${name}'`,
+      'Identifiers must not be empty nor hold control characters',
+    );
+  }
+  return name;
+}
+
+/**
+ * Renders `expr::type` for the engine.
+ *
+ * PostgreSQL (and the engines that accept its syntax) get the type verbatim,
+ * like PostgREST (`CAST( <field> AS <cast> )`,
+ * `Query/SqlFragment.hs:329-334`): an unknown type is the engine's own 42704.
+ * SQLite has no `::` nor PostgreSQL's type names, so the common PostgreSQL
+ * types are mapped onto its affinities (`int` → `integer`, `jsonb` →
+ * `text`, …) instead of being rejected with 42704.
+ */
+export function castExpression(knex: KnexInstance, expression: string, type: string): string {
+  if (!CAST_TYPE.test(type)) {
+    throw AnygrestError.badRequest(`invalid cast type "${type}"`, 'Use a plain PostgreSQL type name');
+  }
+  if (!isSqlite(knex)) return `${expression}::${type}`;
+
+  const name = type.toLowerCase().replace(/\s+/g, ' ').trim();
+  // Arrays stay JSON text: SQLite has no array type, and the value is already
+  // stored as its text form.
+  if (/\[\]$/.test(type.trim())) return `CAST(${expression} AS text)`;
+  const mapped = SQLITE_CAST_TYPES.get(name);
+  if (mapped) return `CAST(${expression} AS ${mapped})`;
+  if (SQLITE_CAST_NAMES.has(name)) return `CAST(${expression} AS ${name})`;
+
+  throw new AnygrestError(
+    400,
+    '42704',
+    `type "${type}" does not exist`,
+    null,
+    'SQLite only supports the text, integer, real, numeric and blob cast targets',
+  );
+}
+
+/** Type grammar of a `::` cast: one or two words plus any number of `[]`. */
+const CAST_TYPE = /^[A-Za-z_][\w ]*[A-Za-z0-9_](?:\s*\[\])?$/;
+
+/** SQLite type names usable with `CAST` (https://sqlite.org/lang_expr.html). */
+const SQLITE_CAST_NAMES = new Set(['text', 'integer', 'real', 'numeric', 'blob']);
+
+/** PostgreSQL type names with an equivalent SQLite affinity (R7). */
+const SQLITE_CAST_TYPES = new Map<string, string>([
+  ['int', 'integer'],
+  ['int4', 'integer'],
+  ['int8', 'integer'],
+  ['integer', 'integer'],
+  ['bigint', 'integer'],
+  ['smallint', 'integer'],
+  ['int2', 'integer'],
+  ['tinyint', 'integer'],
+  ['boolean', 'integer'],
+  ['bool', 'integer'],
+  ['bit', 'integer'],
+  ['json', 'text'],
+  ['jsonb', 'text'],
+  ['timestamp', 'text'],
+  ['timestamp without time zone', 'text'],
+  ['timestamp with time zone', 'text'],
+  ['timestamptz', 'text'],
+  ['date', 'text'],
+  ['time', 'text'],
+  ['timetz', 'text'],
+  ['time without time zone', 'text'],
+  ['time with time zone', 'text'],
+  ['interval', 'text'],
+  ['uuid', 'text'],
+  ['name', 'text'],
+  ['varchar', 'text'],
+  ['char', 'text'],
+  ['character', 'text'],
+  ['character varying', 'text'],
+  ['bpchar', 'text'],
+  ['citext', 'text'],
+  ['inet', 'text'],
+  ['money', 'text'],
+  ['bytea', 'text'],
+  ['oid', 'integer'],
+  ['float4', 'real'],
+  ['float8', 'real'],
+  ['float', 'real'],
+  ['double precision', 'real'],
+  ['double', 'real'],
+  ['real', 'real'],
+  ['numeric', 'numeric'],
+  ['decimal', 'numeric'],
+  ['dec', 'numeric'],
+]);
+
+/**
+ * The SQL expression of a computed column: the function called on the row
+ * (`"always_true"("items")`, or `"always_true"("p"."items")` in an embed).
+ *
+ * The row argument is the relation's row variable, exactly as PostgREST writes
+ * it (`QueryBuilder.hs:302-316`: `fromQi relFunction <> "(" <> pgFmtIdent table <> "::" <> …`),
+ * so an overloaded function resolves against the right table.
+ */
+export function computedExpression(
+  knex: KnexInstance,
+  prefix: string | undefined,
+  table: { name: string },
+  computed: { functionName: string },
+): string {
+  const quote = (name: string): string => wrapIdentifier(knex, name);
+  // The row is the relation's own variable, which PostgREST leaves unquoted
+  // and PostgreSQL folds to lower case (`pgFmtIdent` is applied to the function
+  // name only, `QueryBuilder.hs:315`). A qualifier is an alias and stays quoted;
+  // a `row` that is not a bare identifier is a cast (`anygrest_rpc::items`) and
+  // is SQL as written.
+  const row = prefix ? `${quote(prefix)}.${quote(table.name)}` : table.name;
+  return `${quote(computed.functionName)}(${row})`;
+}
+
+/**
+ * Quotes one identifier through the dialect's own wrapper, without Knex's
+ * dot-splitting (`??` reads `a.b` as two parts). The same call sql/filters.ts`r
+ * `wrap` makes: Knex's `wrapIdentifier` runs its own callback.
+ */
+function wrapIdentifier(knex: KnexInstance, name: string): string {
+  const client = knex.client as unknown as {
+    wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
+    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+  };
+  const orig = (value: string): string => {
+    const compiler = client.queryCompiler?.({} as never);
+    if (compiler && typeof compiler.wrapString === 'function') return compiler.wrapString(value);
+    return `"${value.replace(/"/g, '""')}"`;
+  };
+  return client.wrapIdentifier(name, orig);
+}
+
+/** A column name as a request writes it: lower-case, without a table qualifier. */
+function requestName(name: string): string {
+  const bare = name.replace(/^.*\./, '');
+  return /^[a-z_][a-z0-9_$]*$/i.test(bare) ? bare.toLowerCase() : bare;
+}
+
+/**
+ * The catalogue type of a column, for the array an `(any)` / `(all)` quantifier
+ * builds. A computed column has no stored type, so the function's return type
+ * is its type for every purpose (`anti_id` is a `bigint`, so
+ * `lt(any).{3}` compares bigints).
+ */
+export function columnType(table: {
+  columns: ReadonlyArray<{ name: string; dataType?: string }>;
+  computedColumns?: ReadonlyArray<{ name: string; returnType: string }>;
+}): (name: string) => string | undefined {
+  const types = new Map<string, string>();
+  for (const column of table.columns) types.set(column.name.toLowerCase(), column.dataType ?? '');
+  for (const computed of table.computedColumns ?? []) types.set(computed.name.toLowerCase(), computed.returnType);
+  return (name: string): string | undefined => types.get(requestName(name));
+}
+
+/**
+ * The computed column named `name`, if the table has one. PostgREST resolves a
+ * selected name to a stored column first and to a computed one otherwise, so
+ * a function sharing an ordinary column's name never shadows it.
+ */
+export function findComputedColumn(table: Pick<TableMeta, 'computedColumns'>, name: string) {
+  const wanted = requestName(name);
+  return (table.computedColumns ?? []).find((candidate) => candidate.name === wanted);
+}
+
+/** Whether a select item names a computed column rather than a stored one. */
+export function isComputedColumn(table: Pick<TableMeta, 'columns' | 'computedColumns'>, name: string): boolean {
+  return !table.columns.some((column) => column.name === requestName(name)) && findComputedColumn(table, name) !== undefined;
+}
+
+export function findColumn(table: TableMeta, name: string): ColumnMeta {
+  const column = table.columns.find((candidate) => candidate.name === name);
+  if (!column) {
+    throw new AnygrestError(400, '42703', `column ${table.name}.${name} does not exist`);
+  }
+  return column;
+}
+
+/**
+ * A private alias for a hidden copy of an already-projected column. Rows are
+ * shaped afterwards, so the exact name only has to be unique per statement and
+ * a valid identifier.
+ */
+function renamedProjection(name: string, list: Array<string | KnexInstance.Raw>): string {
+  const taken = new Set(list.map((item) => projectedAlias(item)));
+  let candidate = `__anygrest_${name}`;
+  for (let index = 2; taken.has(candidate); index += 1) candidate = `__anygrest_${name}_${index}`;
+  return candidate;
+}
+
+/**
+ * Renders the JSON access of a column (`data->>name`). PostgreSQL, MySQL /
+ * MariaDB, SQL Server and Oracle all accept `->` / `->>`, so no dialect
+ * rewriting is needed. SQLite has the operators but not for this purpose (its
+ * `->` is a pointer access), so the engine reports it.
+ */
+export function jsonExpression(knex: KnexInstance, source: string, path: JsonPath): string {
+  // `source` is already quoted by the caller unless it is qualified.
+  const arrow = path.kind === 'text' ? '->>' : '->';
+  const key = path.key.replace(/'/g, "''");
+  const text = `${source} ${arrow} '${key}'`;
+  if (isSqlite(knex)) {
+    // SQLite has `->` / `->>`, but its `->` is a pointer operator that only
+    // accepts JSON array indexes, so both forms go through `json_extract`.
+    return `json_extract(${source}, '$.${key}')`;
+  }
+  return text;
+}
+
+function isSqlite(knex: KnexInstance): boolean {
+  const dialect = (knex.client as unknown as { dialect?: string }).dialect ?? '';
+  return dialect.startsWith('sqlite');
+}
+
+/**
+ * True when a column's output name (`name`) would collide with another request
+ * item: a JSON path whose key is that name (`data->>name` is issued as the key,
+ * `Select.hs`), the column's own name being shadowed by `x:name`, or the name
+ * already projected (`email:id,id`). The copy then gets a private alias and is
+ * restored in request order afterwards, so no value shadows another.
+ */
+function outputNameTaken(
+  table: TableMeta,
+  select: SelectNode[],
+  node: ColumnNode,
+  list: Array<string | KnexInstance.Raw>,
+): boolean {
+  const name = (node.alias || node.jsonPath?.key || node.column).toLowerCase();
+  // A JSON path (`data->>name`) may be written for a column that does not exist
+  // (`note` need not be a column of `data`'s row), so the parser only marks it
+  // on the node's own alias; one that aliases a real column compares its column.
+  const clash = select.some((other) => {
+    if (other === node || other.kind !== 'column') return false;
+    if (other.jsonPath) return (other.alias || other.jsonPath.key).toLowerCase() === name;
+    return (other.alias || other.column).toLowerCase() === name;
+  });
+  return clash || list.some((item) => projectedAlias(item) === (node.alias || node.column));
+
+}
+
+/** The alias `name`, or a numbered variant when the select already uses it. */
+function uniqueAlias(name: string, list: Array<string | KnexInstance.Raw>): string {
+  const taken = list.map((item) => projectedAlias(item));
+  if (!taken.includes(name)) return name;
+  let candidate = `${name}_1`;
+  for (let index = 2; taken.includes(candidate); index += 1) candidate = `${name}_${index}`;
+  return candidate;
+}
+
+/** The alias a compiled select item projects (`... as <alias>`). */
+function projectedAlias(item: string | KnexInstance.Raw): string | null {
+  const raw = item as { toSQL?: () => { sql: string } };
+  const sql = typeof raw.toSQL === 'function' ? raw.toSQL().sql : String(item);
+  const match = /\s+as\s+[\`"\[]?([A-Za-z0-9_$]+)[\`"\]]?$/.exec(sql);
+  return match ? match[1]! : null;
+}
+
+/**
+ * The data representation formatter of a column in `schema`, or `null` when its
+ * type has none (`db/schema.ts` `outputFormatter`). Only a domain can have one:
+ * it is the `<domain> -> json` cast function PostgREST reads from `pg_cast`
+ * (`Catalog/Query.hs` `dataRepresentations`, `Plan.hs` `withOutputFormat`).
+ */
+export function columnFormatter(
+  schema: { outputFormatter(column: Pick<ColumnMeta, 'dataType'>): string | null },
+): (column: ColumnMeta) => string | null {
+  return (column) => schema.outputFormatter(column);
+}
+
+/**
+ * A projected column, under `name`.
+ *
+ * Without a data representation it is the bare (optionally qualified) column,
+ * so the driver still reads the native value. With one — a domain column — the
+ * value is the formatter's result: `fmt(col)`, and it must be aliased, because
+ * the expression has no name of its own (`pgFmtCoerceNamed`,
+ * `Query/SqlFragment.hs:298-301`).
+ */
+function projected(
+  knex: KnexInstance,
+  column: ColumnMeta,
+  prefix: string | undefined,
+  name: string,
+  formatter?: (column: ColumnMeta) => string | null,
+): string | KnexInstance.Raw {
+  const source = prefix ? `${prefix}.${column.name}` : column.name;
+  const formatterFunction = formatter?.(column) ?? null;
+  if (formatterFunction) return knex.raw(`${formatterFunction}(??) as ??`, [knex.raw(source), name]);
+  // The column is always one identifier: it is quoted here rather than left as
+  // a bare string, because Knex reads a bare `a.b` as the qualified name `b`
+  // of `a`, and a column really called `a.dotted.column` must stay one name.
+  // It is returned as raw SQL, since a string would be quoted a second time.
+  const quoted = wrapIdentifier(knex, source);
+  return name === column.name ? knex.raw(quoted) : knex.raw(`${quoted} as ??`, [name]);
+}
+
+/**
+ * Builds the SQL select list for one table.
+ *
+ * `requiredColumns` (join keys used for stitching embeds) are always included,
+ * even when the query selects an explicit column list.
+ */
+export function buildSelectList(
+  table: TableMeta,
+  select: SelectNode[],
+  knex: KnexInstance,
+  prefix?: string,
+  requiredColumns: string[] = [],
+  /** Aggregates are compiled separately by the dialect (see `read.ts`). */
+  ignoreAggregates = false,
+  /**
+   * The data representation formatter of a column (`<domain> -> json`), applied
+   * to the projected value like `Query/SqlFragment.hs` `pgFmtTableCoerce`.
+   */
+  formatter?: (column: ColumnMeta) => string | null,
+): Array<string | KnexInstance.Raw> {
+  const list: Array<string | KnexInstance.Raw> = [];
+  const seen = new Set<string>();
+  const wantsAllColumns =
+    select.length === 0 ||
+    select.some((node) => node.kind === 'column' && (node.column === '*' || node.aggregate === 'count'));
+
+  if (wantsAllColumns) {
+    // Expanded explicitly (instead of `*`) so required join keys can be added.
+    for (const column of table.columns) {
+      seen.add(JSON.stringify(['*', column.name]));
+      list.push(projected(knex, column, prefix, column.name, formatter));
+    }
+  } else {
+    for (const node of select) {
+      if (node.kind !== 'column' || node.column === '*') continue;
+      if (node.aggregate) {
+        if (ignoreAggregates) continue;
+        // `count` is the only aggregate anygrest serves; the count itself is
+        // fetched by a dedicated query, the placeholder keeps the row shape.
+        const alias = node.alias || 'count';
+        list.push(knex.raw('0 as ??', [alias]));
+        continue;
+      }
+      const computed = isComputedColumn(table, node.column) ? findComputedColumn(table, node.column) : undefined;
+      if (computed) {
+        // A computed column is the function applied to the row
+        // (`QueryBuilder.hs:302-316`). Its output name is its alias, which the
+        // parser fills with the column name when no alias is written.
+        const name = node.alias || computed.name;
+        const expression = computedExpression(knex, prefix, table, computed);
+        const target = list.some((item) => projectedAlias(item) === name) ? uniqueAlias(name, list) : name;
+        list.push(knex.raw(`?? as ??`, [knex.raw(expression), target]));
+        continue;
+      }
+      const column = findColumn(table, node.column);
+      const aliased = node.alias && node.alias !== column.name ? { alias: node.alias } : null;
+      const target = aliased?.alias ?? column.name;
+      // The same item twice (`id,id`) is one column; two aliases of one column
+      // (`a:id,b:id`) are two, and neither replaces the other.
+      const seenKey = JSON.stringify([column.name, node.cast ?? null, node.jsonPath ?? null, target]);
+      if (seen.has(seenKey)) continue;
+      seen.add(seenKey);
+      const source = prefix ? `${prefix}.${column.name}` : column.name;
+      // Keep the first occurrence of a name: a plain `id` or a second alias
+      // (`a:id`) must not replace a column already projected under that name
+      // (PostgREST renders both items; the JSON object keys are unique).
+      const duplicateTarget = list.some((item) => projectedAlias(item) === target);
+      if (node.jsonPath) {
+        // PostgREST names the projected value after the key (`data->>name` is
+        // `name`) and always aliases it: the expression has no usable name. A
+        // name already taken is qualified (`name_1`) instead of being dropped,
+        // so `select=note,data->>note` keeps both values.
+        const expression = jsonExpression(knex, source, node.jsonPath);
+        const name = duplicateTarget ? uniqueAlias(target, list) : target;
+        list.push(knex.raw('?? as ??', [knex.raw(expression), name]));
+        continue;
+      }
+      if (node.cast) {
+        // A cast expression would be named after the SQL text, so it is always
+        // given the column's own name (what PostgREST returns). A domain
+        // column's formatter is applied first, `CAST(fmt(col) AS type)`:
+        // PostgREST casts the *formatted* value (`Query/SqlFragment.hs`
+        // `pgFmtApplyCast` over `pgFmtTableCoerce`), so `label_color::text` is
+        // the formatter's JSON text, `"\"#000000\""`, not the domain's `0`.
+        const formatterFunction = formatter?.(column) ?? null;
+        const expression = castExpression(
+          knex,
+          formatterFunction
+            ? `${formatterFunction}(${knex.client.wrapIdentifier(source, {}) as string})`
+            : (knex.client.wrapIdentifier(source, {}) as string),
+          node.cast,
+        );
+        // Some drivers (SQL Server) keep the last duplicate of a repeated
+        // column name as an array; a name already projected keeps its first
+        // value and this one gets a private name.
+        list.push(
+          knex.raw(`?? as ??`, [
+            knex.raw(expression),
+            aliased ? (duplicateTarget ? renamedProjection(target, list) : target) : column.name,
+          ]),
+        );
+        continue;
+      }
+      if (aliased) {
+        // A second alias (`a:id,b:id`) keeps its own name: the alias is a
+        // distinct requested column, unlike a plain key repeated internally.
+        list.push(projected(knex, column, prefix, aliased.alias, formatter));
+      } else if (outputNameTaken(table, select, node, list)) {
+        // The name is also written as a JSON tail (`note` vs `data->>note`) or
+        // was projected earlier (`email:id,id`): keep this copy under a private
+        // alias and place it back in request order, so neither value is hidden.
+        const privateKey = renamedProjection(node.alias || column.name, list);
+        list.push(projected(knex, column, prefix, privateKey, formatter));
+      } else {
+        list.push(projected(knex, column, prefix, column.name, formatter));
+      }
+    }
+  }
+
+  for (const required of requiredColumns) {
+    // The value may already be projected: as the column itself (the plain item
+    // is in `list`), under an alias (`id:x`, a cast keeps its own name), or
+    // under a private alias (a name collision). A second copy would only make
+    // the column name ambiguous in SQL.
+    const already =
+      list.includes(required) ||
+      list.some(
+        (item) => projectedAlias(item) === required || projectedAlias(item) === `__anygrest_${required}`,
+      );
+    if (already) continue;
+    list.push(prefix ? `${prefix}.${required}` : required);
+  }
+
+  return list;
+}
+
+/**
+ * Puts a fetched row into the order the select asked for.
+ *
+ * The select list keeps every requested value under a unique alias, so a column
+ * that a JSON path or another alias would have shadowed is fetched under a
+ * private name. This moves each request item back to its output name, in
+ * request order, so `select=email:id,id` is `{email, id}` and `select=note,data->>note`
+ * keeps both the column and the JSON value (the later one qualified as
+ * `note_1`, since JSON object keys are unique).
+ *
+ * `*` selects and aggregate selects return the row as fetched.
+ */
+export function shapeSelectOrder(
+  row: Record<string, unknown>,
+  select: SelectNode[],
+): Record<string, unknown> {
+  if (select.length === 0 || select.some((node) => node.kind === 'relation' || node.column === '*')) {
+    return row;
+  }
+  const ordered: Record<string, unknown> = {};
+  for (const node of select) {
+    if (node.kind !== 'column' || node.aggregate) continue;
+    const name = node.alias || node.jsonPath?.key || node.column;
+    // A column whose name collides is fetched under a private alias only when
+    // that alias is there (see `outputNameTaken`); a JSON path is always
+    // projected under its key, whatever the node's own alias says.
+    const privateKey = `__anygrest_${node.alias || node.column}`;
+    const source = node.jsonPath || !(privateKey in row) ? name : privateKey;
+    if (!(source in row)) continue;
+    // A name already used (`note`, `note_1`, …) is qualified from the second
+    // occurrence on, which is what a colliding computed column and stored
+    // column need (JSON object keys are unique).
+    let key = name;
+    for (let index = 2; key in ordered; index += 1) key = `${name}_${index}`;
+    ordered[key] = row[source];
+  }
+  return ordered;
+}
+
+/**
+ * The request output names a select renders (aliases, JSON keys, plain
+ * columns), ignoring a computed column's name so a stored column of the same
+ * name stays distinguishable from it: such a stored column must still be
+ * fetched for its `*`/plain item, even when the computed one shares its name
+ * (`select=*` alongside `select=id,always_true`).
+ */
+export function isProjectedColumn(
+  select: SelectNode[],
+  name: string,
+  isComputed: (column: string) => boolean,
+): boolean {
+  return select.some(
+    (node) =>
+      node.kind === 'column' &&
+      ((node.column === '*' && !node.alias) ||
+        ((node.alias ?? node.column) === name && !(node.alias === undefined && isComputed(node.column)))),
+  );
+}
+
+/** Columns referenced by a select clause, used for validation and column hints. */
+export function selectedColumnNames(select: SelectNode[]): string[] {
+  const names: string[] = [];
+  for (const node of select) {
+    if (node.kind === 'column' && node.column !== '*') names.push(node.column);
+  }
+  return names;
+}
+
+/**
+ * Splits a select tree into the `count` aggregates it requests.
+ *
+ * PostgREST turns such a select into a `count(*) [as alias]` (with the parent
+ * join keys added by the embed) and, outside an embed, refuses it with
+ * `PGRST123`. The caller decides which of the two to do.
+ */
+export function splitAggregates(select: SelectNode[]): { counts: ColumnNode[]; rest: SelectNode[] } {
+  const counts: ColumnNode[] = [];
+  const rest: SelectNode[] = [];
+  for (const node of select) {
+    if (node.kind === 'column' && node.aggregate === 'count') counts.push(node);
+    else rest.push(node);
+  }
+  return { counts, rest };
+}

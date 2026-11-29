@@ -177,13 +177,75 @@ describe('alias and key collisions keep every column (R9 / R10)', () => {
     });
     await anygrest.reload();
 
+    // PostgREST writes a JSON tail under its key with no alias of its own
+    // (`pgFmtSelectItem`, `Query/SqlFragment.hs`), so this request names `note`
+    // twice and PostgreSQL's own column naming decides which value that key
+    // holds. anygrest renames neither item; a request that wants both names the
+    // tail explicitly (the next test).
     const { status, body } = await request('/posts?select=id,note,data->>note&order=id.asc&limit=1');
     assert.equal(status, 206);
-    assert.deepEqual(body, [{ id: 1, note: 'column note', note_2: 'json note' }]);
+    assert.deepEqual(body, [{ id: 1, note: 'json note' }]);
   });
 
   it('keeps a renamed column next to the JSON key that uses its name (R10)', async () => {
     const { body } = await request('/posts?select=n:note,data->>note&order=id.asc&limit=1');
     assert.deepEqual(body, [{ n: 'column note', note: 'json note' }]);
+  });
+
+  it('keeps a column and its JSON tail apart when the tail is aliased (R10)', async () => {
+    const { body } = await request('/posts?select=id,note,jsonNote:data->>note&order=id.asc&limit=1');
+    assert.deepEqual(body, [{ id: 1, note: 'column note', jsonNote: 'json note' }]);
+  });
+});
+
+describe('select alias names the output (PostgREST "rename simple column")', () => {
+  it('renames a single column without a duplicate of the source (myId:id)', async () => {
+    // QuerySpec.hs "rename simple column": `select=myId:id` is `[{"myId":1}]`.
+    const { status, body } = await request('/posts?select=myId:id&order=id.asc&limit=1');
+    assert.equal(status, 206);
+    assert.deepEqual(body, [{ myId: 1 }]);
+  });
+
+  it('keeps the alias next to the plain column, in either order', async () => {
+    const leading = await request('/posts?select=myId:id,id&order=id.asc&limit=1');
+    assert.deepEqual(leading.body, [{ myId: 1, id: 1 }]);
+    const trailing = await request('/posts?select=id,myId:id&order=id.asc&limit=1');
+    assert.deepEqual(trailing.body, [{ id: 1, myId: 1 }]);
+  });
+
+  it('renames without a cast and with one', async () => {
+    // `rename simple column with casting` is `select=myId:id::text`.
+    const plain = await request('/posts?select=title_alias:title&order=id.asc&limit=1');
+    assert.deepEqual(plain.body, [{ title_alias: 'Intro to PostgREST' }]);
+    const cast = await request('/posts?select=myId:id::text&order=id.asc&limit=1');
+    assert.deepEqual(cast.body, [{ myId: '1' }]);
+  });
+
+  it('collapses an item repeated under the same name (id,id)', async () => {
+    // `id,id` is `SELECT id, id` upstream (`pgFmtSelectItem` renames nothing),
+    // so the JSON object holds one `id`.
+    const { body } = await request('/posts?select=id,id&order=id.asc&limit=1');
+    assert.deepEqual(body, [{ id: 1 }]);
+  });
+
+  it('renames inside an embed', async () => {
+    const { body } = await request('/posts?select=id,comments(myId:id)&order=id.asc&comments.order=id.asc&limit=1');
+    assert.deepEqual(body, [{ id: 1, comments: [{ myId: 1 }, { myId: 4 }, { myId: 5 }] }]);
+  });
+
+  it('renames a JSON path under its own alias', async () => {
+    await database.knex.raw('ALTER TABLE posts ADD COLUMN meta TEXT');
+    await database.knex('posts').where('id', 1).update({ meta: JSON.stringify({ title: 'json title' }) });
+    await anygrest.reload();
+
+    const { body } = await request('/posts?select=title:meta->>title&order=id.asc&limit=1');
+    assert.deepEqual(body, [{ title: 'json title' }]);
+  });
+
+  it('coexists with a `*` select', async () => {
+    const { body } = await request('/posts?select=*,myId:id&id=eq.1');
+    const [row] = body as Array<Record<string, unknown>>;
+    assert.equal(row?.id, 1);
+    assert.equal(row?.title, 'Intro to PostgREST');
   });
 });
