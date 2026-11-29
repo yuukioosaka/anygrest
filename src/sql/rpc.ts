@@ -95,13 +95,16 @@ export async function callFunction(
   const args = requestArguments(query, body, media, options.text ?? null, upper, schema, name);
   // Every parameter of the query string is handed to `findProc` as an argument
   // key (`paramKeys = S.fromList $ fst <$> qsParams'`, `Plan.hs:238-241`), and
-  // `pRequestFilter isRpcRead` turns any leftover value without an operator
-  // into a `QPError` (`QueryParams.hs:260-271`). Both happen before the
-  // routine's volatility matters, so `/rpc/f?id=0` on `GET` is `400 PGRST100`
-  // and `/rpc/f` written with no parameter at all is `404 PGRST202`.
-  for (const [key, value] of query.entries()) {
-    if (isRpcControlKey(key)) continue;
-    if (!splitOperator(value)) throw filterParseError(value);
+  // `pRequestFilter` runs over each pair before the routine's volatility
+  // matters. With `isRpcRead` a value that is not an operator expression is a
+  // plain argument, not an error (`Right <$> pOpExpr pSingleVal <|> pure (Left
+  // v)`, `QueryParams.hs:258-272`), so only a `POST` -- where the same
+  // parameter is never a read filter -- can reject one.
+  if (upper === 'POST') {
+    for (const [key, value] of query.entries()) {
+      if (isRpcControlKey(key)) continue;
+      if (!splitOperator(value)) throw filterParseError(value);
+    }
   }
   const match = resolveFunction(schema, name, args, upper);
 
