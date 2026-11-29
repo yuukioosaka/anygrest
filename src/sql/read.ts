@@ -1784,7 +1784,10 @@ function applyOrders(
       // a leading identifier binding as a bare keyword.
       qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [qualifier ? `${qualifier}.${column}` : column]);
     } else {
-      qb.orderBy(qualifier ? `${qualifier}.${column}` : column, direction);
+      // `ASC` is written even when the request did not ask for it
+      // (`pgFmtOrderTerm`): a bare `NULLS FIRST` is a syntax error, and
+      // `a.nullsfirst` has no direction of its own.
+      qb.orderByRaw(`?? ${direction}`, [qualifier ? `${qualifier}.${column}` : column]);
     }
   }
 }

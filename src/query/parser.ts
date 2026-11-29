@@ -1251,6 +1251,8 @@ class OrderOrderParser {
       return this.nulls();
     } catch (failure) {
       if (!(failure instanceof OrderParseFailure)) throw failure;
+      // `try` restores the input, so a `pNulls` that matched nothing leaves the
+      // cursor for `pEnd`, which reports the term's leftover (`id.ac`).
       this.pos = saved;
       return undefined;
     }
@@ -1275,109 +1277,84 @@ class OrderOrderParser {
       if (!(failure instanceof OrderParseFailure)) throw failure;
       this.pos = saved;
     }
+    // `pDelimiter *> string` consumed the `.` before failing, so the failure
+    // stands on the character after it, not on the `.` itself.
+    const afterDelimiter = this.input[this.pos] === '.' ? 1 : 0;
     this.fail([
-      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'unexpected', text: this.charAt(this.pos + afterDelimiter) },
       { kind: 'expecting', text: '"nullsfirst"' },
       { kind: 'expecting', text: '"nullslast"' },
     ]);
   }
 
   /**
-   * `optionMaybe pOrdDir`. A `.` followed by a keyword that starts `asc`,
-   * `desc`, `nullsfirst` or `nullslast` is what `try (pDelimiter *> string …)`
-   * consumed before it failed, so the cursor stops after the delimiter:
-   * `.ac` fails at the value's column 3, and a parsed `.nullslast` leaves the
-   * end of the term for `pNulls` (`id.asc.nullslasttt` fails at column 17).
-   * Anything else is "no direction", reported at `asc` or `desc`.
+   * `optionMaybe pOrdDir = optionMaybe (try (pDelimiter *> string "asc") <|>
+   * try (pDelimiter *> string "desc"))` (QueryParams.hs:827-829): a `.` with a
+   * direction is that direction, and anything else (`asc` included) leaves the
+   * cursor for `pNulls` / `pEnd` of the term.
    */
-  private ordDir(): 'asc' | 'desc' | undefined {
+  private ordDir(): 'asc' | 'desc' | 'nullsfirst' | 'nullslast' | undefined {
     const saved = this.pos;
-    try {
-      return this.ordDirKeyword();
-    } catch (failure) {
-      if (!(failure instanceof OrderParseFailure)) throw failure;
-      // A `.` and a prefix of `asc` / `desc` is what `try (pDelimiter *> string …)`
-      // consumed before it failed; `<|>` reports that failure, not "no
-      // direction", so `.ac` fails at the value's `.` (column 3).
-      if (failure.kind === 'consumed') {
-        this.pos = saved + 1;
-        return undefined;
-      }
-      // A `nulls` keyword is not `pOrdDir`'s, and `pNulls` runs after
-      // `optionMaybe pOrdDir` whatever it returned: `id.nullsfirst` is a term.
-      if (this.input[saved] !== '.') {
-        this.pos = saved;
-        return undefined;
-      }
-      try {
-        this.nulls();
-        this.pEndFailure();
-      } catch (inner) {
-        if (!(inner instanceof OrderParseFailure)) throw inner;
-      }
-      // `optionMaybe pNulls <* pEnd` consumed the delimiter, so `<|>` keeps its
-      // failure and merges it with `pEnd`'s; `pNulls`' left alternative did
-      // not consume, so its sibling's expectation of `nullsfirst` survives.
-      this.pos = saved + 1;
-      this.pEndFailure(1, true);
-    }
+    // `try (pDelimiter *> string "asc") <|> try (pDelimiter *> string "desc")`:
+    // both `try`, so a `.` with neither keyword backtracks. When no `.` was
+    // read at all the option is `Nothing` without touching the input.
+    if (this.input[saved] !== '.') return undefined;
+    this.pos = saved + 1;
+    const direction = this.keywordAt('asc') ?? this.keywordAt('desc');
+    if (direction) return direction;
+    this.pos = saved;
+    // A `.` with no direction: `pOrdDir`'s next alternative is `try pNulls`, so
+    // a nulls keyword is this option's `Nothing` (the term is an unwritten
+    // `asc`). Either way the delimiter is left to `nullsWhenEnd`, whose
+    // `pNulls` / `pEnd` decide the term: `a.nullsfirst` is a nulls-only term
+    // on an ascending field, and `a.b` ends there (`pEnd` accepts the end of
+    // input, as it does for a plain `a`).
+    return this.nullsAlternative(saved);
   }
 
   /**
-   * `ordDir`'s `try (pDelimiter *> string "asc") <|> try (pDelimiter *> string "desc")`:
-   * both `try`, so the two failures merge and report the character after the
-   * consumed `.`, not the `.` itself (`unexpected "c" expecting "asc" or "desc"`).
+   * `ordDir`'s middle alternative `try pNulls`. A keyword it consumed *and*
+   * matched leaves the cursor at its end and is the option's `Nothing`; one
+   * whose `string` matched only a prefix (`nulsfist` matches `n`) is a
+   * committed failure standing at that character, which `<|>` reports.
+   * Anything else backtracks and is no direction.
    */
-  private ordDirKeyword(): 'asc' | 'desc' | undefined {
-    const saved = this.pos;
-    try {
-      this.delimiter();
-      const direction = this.keywordAt('asc') ?? this.keywordAt('desc');
-      if (direction) return direction;
-      this.pos = saved + 1;
-      this.ordDirKeywordFailure(this.charAt(this.pos));
-    } catch (failure) {
-      if (!(failure instanceof OrderParseFailure)) throw failure;
-      this.pos = saved;
+  private nullsAlternative(saved: number): 'nullsfirst' | 'nullslast' | undefined {
+    this.pos = saved + 1;
+    const keyword = this.keywordAt('nullsfirst') ?? this.keywordAt('nullslast');
+    if (keyword !== undefined) return keyword;
+    const prefixes = ['nullsfirst', 'nullslast'].map((word) => this.prefixLength(word, saved + 1));
+    const consumed = Math.max(...prefixes);
+    if (consumed > 0) {
+      // `<|>` merges the two `try`ed alternatives: the furthest prefix decides
+      // where the error stands, and every alternative that matched some prefix
+      // keeps its expectation (`unexpected 'a' expecting "nullsfirst"` for
+      // `nulsfist`, whose `nullslast` matched nothing).
+      this.pos = saved + 1 + consumed;
+      this.fail([
+        { kind: 'unexpected', text: this.charAt(this.pos) },
+        ...prefixes
+          .map((matched, index) => ({ matched, word: ['nullsfirst', 'nullslast'][index]! }))
+          .filter(({ matched }) => matched > 0)
+          .map(({ word }) => ({ kind: 'expecting' as const, text: `"${word}"` })),
+      ]);
     }
-    this.ordDirKeywordFailure(this.charAt(this.pos));
+    this.pos = saved;
+    return undefined;
+  }
+
+  /** How many characters of `word` match at `start`. */
+  private prefixLength(word: string, start: number): number {
+    let matched = 0;
+    while (matched < word.length && this.input[start + matched] === word[matched]) matched += 1;
+    return matched;
   }
 
   /** `string s` as a lookahead: the direction it spells, or `undefined` leaving the position alone. */
-  private keywordAt(word: 'asc' | 'desc'): 'asc' | 'desc' | undefined {
+  private keywordAt<T extends string>(word: T): T | undefined {
     if (!this.input.startsWith(word, this.pos)) return undefined;
     this.pos += word.length;
     return word;
-  }
-
-  /**
-   * The merged report of `pOrdDir`: the character after the `.` when the
-   * alternatives' prefixes were eaten, or the given token when the delimiter
-   * itself was missing (`delimiter (.)` is the shared prefix's expectation).
-   */
-  private ordDirKeywordFailure(afterDelimiter: string): never {
-    this.fail([
-      { kind: 'unexpected', text: afterDelimiter },
-      { kind: 'expecting', text: '"asc"' },
-      { kind: 'expecting', text: '"desc"' },
-    ]);
-  }
-  /**
-   * `pEnd = try (void $ lookAhead (char ',')) <|> try eof`. Both alternatives
-   * `try`, so the failure is an *empty* one and `<|>` reports both expectation
-   * sets, `,` and the end of input.
-   */
-  private pEndFailure(offset = 0, withNullsFirst = false): void {
-    this.fail([
-      { kind: 'unexpected', text: this.charAt(this.pos + offset) },
-      { kind: 'expecting', text: '","' },
-      { kind: 'expecting', text: 'end of input' },
-      { kind: 'expecting', text: 'delimiter (.)' },
-      { kind: 'expecting', text: '"asc"' },
-      { kind: 'expecting', text: '"desc"' },
-      ...(withNullsFirst ? [{ kind: 'expecting' as const, text: '"nullsfirst"' }] : []),
-      { kind: 'expecting', text: '"nullslast"' },
-    ]);
   }
 
   private end(): void {
@@ -1506,6 +1483,8 @@ class OrderOrderParser {
     const rest = this.input.slice(this.pos);
     let matched = 0;
     while (matched < Math.min(rest.length, word.length) && rest[matched] === word[matched]) matched += 1;
+    // `string` consumes the shared prefix before failing, so a consumed failure
+    // stands after it (`id.descc` fails at column 8).
     this.pos += matched;
     this.fail(
       [
