@@ -30,3 +30,6 @@ $linuxFixtures = (wsl -e wslpath -u $fixtures).Trim()
 wsl -e docker exec anygrest-spec-postgres sh -c 'rm -rf /fixtures'
 wsl -e docker cp "${linuxFixtures}" anygrest-spec-postgres:/fixtures
 wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -U postgres -d postgres -f /fixtures/_load.sql
+
+# The load leaves `projects` at heap `2, 3, 4, 5, 1`; see `fixtures/_heap_order.sql`.
+wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres -f /fixtures/_heap_order.sql
