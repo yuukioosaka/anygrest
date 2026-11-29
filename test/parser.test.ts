@@ -304,6 +304,18 @@ describe('parseOrder / parsePrefer', () => {
     ]);
   });
 
+  it('reads a nulls keyword with no direction as an ascending term', () => {
+    // `ordDir`'s middle alternative is `try pNulls`, so `pNulls` has already
+    // consumed the keyword by the time `optionMaybe pNulls` would run
+    // (`QueryParams.hs:827-829`): the order is `asc` with that nulls order.
+    assert.deepEqual(parseOrder('name.nullsfirst'), [
+      { column: 'name', ascending: true, nulls: 'first', sourceStart: 0 },
+    ]);
+    assert.deepEqual(parseOrder('name.nullslast'), [
+      { column: 'name', ascending: true, nulls: 'last', sourceStart: 0 },
+    ]);
+  });
+
   it('keeps nulls order on every term of a composed order', () => {
     // `pOrder` separates terms with `,` and reads `nullsfirst` / `nullslast`
     // after the direction (QueryParams.hs:807-833).
@@ -317,9 +329,11 @@ describe('parseOrder / parsePrefer', () => {
     assert.deepEqual(parseOrderModifier('nulls last'), 'last');
     // `optionMaybe pNulls <* pEnd <|> pEnd $> Nothing` (QueryParams.hs:813-815)
     // runs after `optionMaybe pOrdDir` whatever it returned, so a nulls keyword
-    // with no direction is a term on the unwritten ascending direction.
-    assert.deepEqual(parseOrder('a.nullslast'), [{ column: 'a', ascending: true, sourceStart: 0 }]);
-    assert.deepEqual(parseOrder('a.nullsfirst'), [{ column: 'a', ascending: true, sourceStart: 0 }]);
+    // with no direction is a term on the unwritten ascending direction — and it
+    // is still that term's nulls order, even though `pOrdDir`'s `try pNulls`
+    // already consumed it.
+    assert.deepEqual(parseOrder('a.nullslast'), [{ column: 'a', ascending: true, nulls: 'last', sourceStart: 0 }]);
+    assert.deepEqual(parseOrder('a.nullsfirst'), [{ column: 'a', ascending: true, nulls: 'first', sourceStart: 0 }]);
   });
 
   it('reports a rejected order value like Megaparsec (400)', () => {

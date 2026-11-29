@@ -1386,7 +1386,13 @@ class OrderOrderParser {
     const start = this.pos;
     const column = this.field();
     const direction = this.ordDir();
-    const nulls = this.nullsWhenEnd();
+    // `ordDir`'s middle alternative is `try pNulls`: a nulls keyword there is
+    // this option's `Nothing` (an unwritten `asc`), but it *is* the term's
+    // nulls order, and `optionMaybe pNulls` afterwards finds nothing left.
+    const nulls =
+      direction === 'nullsfirst' || direction === 'nullslast'
+        ? (direction === 'nullsfirst' ? 'first' : 'last')
+        : this.nullsWhenEnd();
     return {
       column,
       ascending: direction !== 'desc',
