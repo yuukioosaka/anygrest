@@ -480,6 +480,8 @@ describe('GET /:table', () => {
     const profile = await request('/posts?select=id&limit=1', { headers: { 'accept-profile': 'public' } });
     // A `limit` slices the page, so it is a partial response (`RangeQuery.hs:126`).
     assert.equal(profile.status, 206);
+    // The header is echoed only because this request negotiated the schema
+    // (`ApiRequest.hs:210-227`); a profile-less request gets none.
     assert.equal(profile.headers.get('content-profile'), 'public');
     assert.deepEqual(profile.body, [{ id: 1 }]);
 

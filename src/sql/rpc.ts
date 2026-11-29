@@ -1,6 +1,6 @@
 import type { DbHandle } from '../db/knex.js';
 import { caseInsensitiveKeys } from '../db/knex.js';
-import type { FunctionMeta, SchemaCache } from '../db/schema.js';
+import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import { filterForEntity } from './filters.js';
 import {
@@ -169,9 +169,10 @@ export async function callFunction(
       };
     }
 
+    // A filter may name a stored or a computed column of the returned row type.
     const filters = filterForEntity(
       controls.filters,
-      new Set(table.columns.map((column) => column.name)),
+      new Set([...table.columns.map((column) => column.name), ...(table.computedColumns ?? []).map((computed) => computed.name)]),
     );
     const result = await readCall(
       database,
@@ -186,6 +187,7 @@ export async function callFunction(
         single,
       },
       table,
+      schema,
     );
     return {
       rows: result.rows,
@@ -235,14 +237,20 @@ function scalarRow(row: Record<string, unknown>): Record<string, unknown> {
 /** The exposed table a function returns rows of (columns can be projected). */function returnTable(
   schema: SchemaCache,
   fn: FunctionMeta,
-): { name: string; columns: Array<{ name: string }> } | undefined {
+): {
+  name: string;
+  columns: Array<{ name: string; dataType?: string }>;
+  computedColumns?: ComputedColumnMeta[];
+} | undefined {
   if (!fn.setReturning && !fn.composite) return undefined;
   const raw = (fn.returnType ?? '').toLowerCase().replace(/^setof\s+/, '');
   // `returnType` is `format_type(...)`: unqualified inside `search_path`, but
   // `schema.table` when the schema is not on it.
   const name = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
   const table = schema.table(name);
-  return table ? { name: table.name ?? name, columns: table.columns } : undefined;
+  return table
+    ? { name: table.name ?? name, columns: table.columns, computedColumns: table.computedColumns ?? [] }
+    : undefined;
 }
 
 /** The PostgreSQL type of every argument, for the OpenAPI document. */

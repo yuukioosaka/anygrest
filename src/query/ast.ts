@@ -102,6 +102,25 @@ export type FilterOperator =
   | 'not.isdistinct'
   | 'not.in'
   | 'not.is'
+  // Range / array operators taking one literal operand (`simpleOperator`,
+  // QueryParams.hs:215-225): `cs` `@>` contains, `cd` `<@` contained by,
+  // `ov` `&&` overlaps, `sl` `<<`, `sr` `>>`, `nxr` `&<`, `nxl` `&>`, `adj` `-|-`.
+  | 'cs'
+  | 'cd'
+  | 'ov'
+  | 'sl'
+  | 'sr'
+  | 'nxr'
+  | 'nxl'
+  | 'adj'
+  | 'not.cs'
+  | 'not.cd'
+  | 'not.ov'
+  | 'not.sl'
+  | 'not.sr'
+  | 'not.nxr'
+  | 'not.nxl'
+  | 'not.adj'
   | 'like(anyof)'
   | 'like(allof)'
   | 'ilike(anyof)'
@@ -110,6 +129,45 @@ export type FilterOperator =
   | 'not.like(allof)'
   | 'not.ilike(anyof)'
   | 'not.ilike(allof)'
+  // `(any)` / `(all)` quantifiers of a single-value operator (`id=eq(any).{1,2}`),
+  // kept apart from `(anyof)` / `(allof)`: they render `= ANY(ARRAY[...])` /
+  // `= ALL(ARRAY[...])` (`SqlFragment.hs:427-458`) instead of a list of `LIKE`s.
+  | 'eq(any)'
+  | 'eq(all)'
+  | 'gt(any)'
+  | 'gt(all)'
+  | 'gte(any)'
+  | 'gte(all)'
+  | 'lt(any)'
+  | 'lt(all)'
+  | 'lte(any)'
+  | 'lte(all)'
+  | 'like(any)'
+  | 'like(all)'
+  | 'ilike(any)'
+  | 'ilike(all)'
+  | 'match(any)'
+  | 'match(all)'
+  | 'imatch(any)'
+  | 'imatch(all)'
+  | 'not.eq(any)'
+  | 'not.eq(all)'
+  | 'not.gt(any)'
+  | 'not.gt(all)'
+  | 'not.gte(any)'
+  | 'not.gte(all)'
+  | 'not.lt(any)'
+  | 'not.lt(all)'
+  | 'not.lte(any)'
+  | 'not.lte(all)'
+  | 'not.like(any)'
+  | 'not.like(all)'
+  | 'not.ilike(any)'
+  | 'not.ilike(all)'
+  | 'not.match(any)'
+  | 'not.match(all)'
+  | 'not.imatch(any)'
+  | 'not.imatch(all)'
   // Text search, optionally carrying a dictionary: `fts(english)` (the
   // dictionary is checked for a bare identifier when the SQL is rendered).
   | `fts${string}`
@@ -185,11 +243,12 @@ export interface EmbeddedControl {
    */
   logic?: LogicGroup[];
   /**
-   * Filter keys written more than once (`comments.id=eq.1&comments.id=eq.2`).
-   * `filters` keeps the first value; this list makes the repetition a `400`
-   * instead of silently dropping a condition.
+   * Every filter of the embed in URL order, a repeated key included
+   * (`comments.id=eq.1&comments.id=eq.2` is two conditions, AND-ed like
+   * PostgREST's `qsFilters`, Plan.hs:1248-1249). `filters` keeps the first
+   * value for the callers that only need one.
    */
-  duplicateKeys?: string[];
+  filterList?: Array<[string, string]>;
 }
 
 /**

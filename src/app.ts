@@ -31,19 +31,28 @@ import {
   JSON_CONTENT_TYPE,
   SINGULAR_JSON_CONTENT_TYPE,
   TABLE_ALLOW,
+  contentLocation,
   contentRangeH,
+  contentTypeOf,
+  csvResponse,
   finish,
   headResponse,
   infoResponse,
   jsonResponse,
   isPreflight,
   methodNotAllowed,
+  negotiateMediaType,
+  negotiatedByProfile,
   pageWindow,
   parseRangeHeader,
   rangeStatus,
   rpcAllow,
   tableAllow,
+  JSON_MEDIA_TYPES,
+  SCALAR_MEDIA_TYPES,
+  stripNulls,
   type CorsOptions,
+  type MediaType,
   type ProtocolOptions,
 } from './http/response.js';
 import type { PreferOptions, QueryAST } from './query/ast.js';
@@ -154,12 +163,14 @@ export async function createAnygrest(
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
 
-  const app = new Hono<{ Variables: { claims: Claims; schemaName: string; dialect?: Dialect } }>();
-  const protocol: ProtocolOptions = { schemaName: schema.schema, ...(options.cors ? { cors: options.cors } : {}) };
+  const app = new Hono<{ Variables: { claims: Claims; schemaName: string; dialect?: Dialect; profile: boolean } }>();
 
   app.use('*', async (c, next) => {
     // `errorResponse` needs the dialect to read `mssql`/`oracle` error numbers.
     c.set('dialect', database.dialect);
+    // anygrest serves one schema, so `Content-Profile` is only sent when the
+    // request negotiated it with a profile header (`ApiRequest.hs:210-227`).
+    c.set('profile', negotiatedByProfile(c.req.method, c.req.raw.headers, [schema.schema]));
     if (options.authenticate) {
       const allowed = await options.authenticate(c.req.raw);
       if (!allowed) return errorResponse(c, jwtTokenRequired(), false);
@@ -169,20 +180,21 @@ export async function createAnygrest(
     c.set('claims', authenticateRequest(c.req.raw, options.jwt, verifier));
     c.set('schemaName', schema.schema);
     await next();
-    // Every response carries the CORS policy, `Vary` and `Content-Profile`.
-    if (c.finalized) c.res = finish(c.req.raw, c.res, protocol);
+    // Every response carries the CORS policy, `Vary` and — when the request
+    // negotiated one — `Content-Profile`.
+    if (c.finalized) c.res = finish(c.req.raw, c.res, protocolFor(c, schema, options));
   });
 
   // A CORS preflight is answered before the request reaches a route, so it
   // never 401s (auth) or 404s (an unknown table or path).
   app.use('*', async (c, next) => {
     if (!isPreflight(c.req.raw)) return next();
-    return infoResponse(c.req.raw, TABLE_ALLOW, protocol);
+    return infoResponse(c.req.raw, TABLE_ALLOW, protocolFor(c, schema, options));
   });
 
   app.on(['GET', 'HEAD', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS'], '/:table', async (c) => {
     const table = c.req.param('table');
-    if (!session) return handleRequest(c, database, schema, table, options, protocol);
+    if (!session) return handleRequest(c, database, schema, table, options, protocolFor(c, schema, options));
 
     // PostgREST runs every request in a transaction and applies the request
     // variables inside it, so the role switch and claims are request-local.
@@ -190,7 +202,7 @@ export async function createAnygrest(
     return withRequestContext(database.knex, session, context, (trx) =>
       withDebugTrace(trx, options.debug === true, () =>
         withPreRequest(trx, database.dialect, options.preRequest, () =>
-          handleRequest(c, { knex: trx, dialect: database.dialect }, schema, table, options, protocol),
+          handleRequest(c, { knex: trx, dialect: database.dialect }, schema, table, options, protocolFor(c, schema, options)),
         ),
       ),
     );
@@ -200,12 +212,12 @@ export async function createAnygrest(
   // answer `405 PGRST101` (`ApiRequest.hs:183-196`), not Hono's 404.
   app.all('/rpc/:name', async (c) => {
     const name = c.req.param('name');
-    if (!session) return handleRpc(c, database, schema, protocol);
+    if (!session) return handleRpc(c, database, schema, protocolFor(c, schema, options));
 
     const context = buildRequestContext(c, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
       withPreRequest(trx, database.dialect, options.preRequest, () =>
-        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, protocol),
+        handleRpc(c, { knex: trx, dialect: database.dialect }, schema, protocolFor(c, schema, options)),
       ),
     );
   });
@@ -249,6 +261,24 @@ export async function createAnygrest(
     async close() {
       await database.knex.destroy();
     },
+  };
+}
+
+/** The media type an `Accept` header asks for on a table route. */
+function responseMediaType(c: Context): MediaType {
+  return negotiateMediaType(c.req.raw.headers.get('accept'), JSON_MEDIA_TYPES);
+}
+
+/**
+ * The protocol options of this request: a server that exposes more than one
+ * schema always names the negotiated one (`ApiRequest.hs:216`), a
+ * single-schema server only does so once the request asked for its profile.
+ */
+function protocolFor(c: Context, schema: SchemaCache, options: AnygrestOptions): ProtocolOptions {
+  return {
+    schemaName: schema.schema,
+    ...(options.cors ? { cors: options.cors } : {}),
+    negotiatedByProfile: (c.get('profile') as boolean | undefined) === true,
   };
 }
 
@@ -419,7 +449,7 @@ async function handleRequest(
         mutation.base.prefer,
       );
       const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
-      return mutationResponse(c, result, mutation.base.prefer, status, schema.schema, isSingular(c.req.raw.headers));
+      return mutationResponse(c, result, mutation.base.prefer, status, responseMediaType(c));
     }
 
     if (mutation.kind === 'update') {
@@ -432,7 +462,7 @@ async function handleRequest(
         // `Prefer: handling`/`max-affected` until g6 parses them.
         c.req.raw.headers.get('prefer'),
       );
-      return mutationResponse(c, result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
+      return mutationResponse(c, result, mutation.base.prefer, 200, responseMediaType(c));
     }
 
     if (mutation.kind === 'replace') {
@@ -453,7 +483,7 @@ async function handleRequest(
         dialect: database.dialect,
         search,
       });
-      return mutationResponse(c, result, mutation.base.prefer, written.status, schema.schema, isSingular(c.req.raw.headers), written);
+      return mutationResponse(c, result, mutation.base.prefer, written.status, responseMediaType(c), written);
     }
 
     const result = await deleteRows(
@@ -464,7 +494,7 @@ async function handleRequest(
       // `Prefer: handling`/`max-affected` until g6 parses them.
       c.req.raw.headers.get('prefer'),
     );
-    return mutationResponse(c, result, mutation.base.prefer, 200, schema.schema, isSingular(c.req.raw.headers));
+    return mutationResponse(c, result, mutation.base.prefer, 200, responseMediaType(c));
   } catch (error) {
     // The parser reports PostgREST error codes itself (`PGRST100`, `PGRST123`,
     // `PGRST200`); anything else is a driver failure.
@@ -526,14 +556,17 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   // (`callFunction` parses all three), so the raw text is passed through.
   const contentType = c.req.raw.headers.get('content-type');
   const preferHeader = parsePrefer(c.req.raw.headers.get('prefer'));
-  const accept = c.req.raw.headers.get('accept') ?? '';
+  // A routine answers JSON only; an `Accept` naming any other type is a `406`
+  // (`Plan/Negotiate.hs`, `SchemaCache.hs:1005-1013`).
+  const mediaType = negotiateMediaType(c.req.raw.headers.get('accept'), SCALAR_MEDIA_TYPES);
+  const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const text = method === 'POST' ? await c.req.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
   const result = await callFunction(database, schema, name, url.searchParams, body, method, {
     ...(contentType !== null ? { contentType } : {}),
     ...(text !== null ? { text } : {}),
     ...(preferHeader ? { count: preferHeader.count } : {}),
-    ...(accept.includes('application/vnd.pgrst.object+json') ? { object: true } : {}),
+    ...(singular ? { object: true } : {}),
   });
 
   // The `Content-Range` of a function result follows the same rule as a read
@@ -547,11 +580,13 @@ async function handleRpc(c: Context, database: DbHandle, schema: SchemaCache, pr
   const start = Number(url.searchParams.get('offset') ?? 0);
   const contentRange = contentRangeH(start, start + result.rows.length - 1, result.total ?? result.rows.length);
   const headers = new Headers({
-    'content-type': accept.includes('application/vnd.pgrst.object+json') ? SINGULAR_JSON_CONTENT_TYPE : JSON_CONTENT_TYPE,
+    'content-type': contentTypeOf(mediaType),
     'content-range': contentRange,
   });
   const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
-  const response = jsonResponse(payload, { status, headers });
+  // A routine's body is a JSON document too, so `nulls=stripped` applies.
+  const stripped = mediaType === 'array-json-strip' || mediaType === 'singular-json-strip';
+  const response = jsonResponse(stripped ? stripNulls(payload) : payload, { status, headers });
   return method === 'HEAD' ? headResponse(response) : response;
 }
 
@@ -716,18 +751,35 @@ function assertProfile(headers: Headers, served: string, name: 'accept-profile' 
 }
 
 function readResponse(c: Context, result: ReadResult, offset: number, partial: boolean, head: boolean): Response {
-  const single = isSingular(c.req.raw.headers);
-  const headers = new Headers({ 'content-type': single ? SINGULAR_JSON_CONTENT_TYPE : JSON_CONTENT_TYPE });
-  headers.set('content-profile', c.get('schemaName'));
+  // `Accept` decides the shape of a read (`Plan/Negotiate.hs`): JSON or one
+  // object, and a table read may also be `text/csv` (`Query/SqlFragment.hs:208`,
+  // the CSV handler `SchemaCache.hs:1005-1013` adds to every relation). No
+  // acceptable type is a `406 PGRST107`.
+  const mediaType = responseMediaType(c);
+  const single = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
+  const csv = mediaType === 'csv';
+  const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
   // Every read carries `Content-Range`; it is only fully known with a count.
   const { status, contentRange } = rangeStatus(offset, result.rows.length, result.count, partial);
   headers.set('content-range', contentRange);
+  // `Content-Location` names the resource the page was read from
+  // (`Response.hs:69-77`), with the query string canonicalised.
+  const url = new URL(c.req.url);
+  headers.set('content-location', contentLocation(url.pathname, url.searchParams));
 
-  const response = single
-    ? result.rows[0]
-      ? jsonResponse(result.rows[0], { status, headers })
-      : jsonResponse(singularNoRows(), { status: 406, headers })
-    : jsonResponse(result.rows, { status, headers });
+  // `nulls=stripped` drops every `null` field before the document is written
+  // (`NullsStripSpec.hs`).
+  const rows = mediaType === 'array-json-strip' ? (stripNulls(result.rows) as Record<string, unknown>[]) : result.rows;
+  const response = csv
+    ? csvResponse(result.rows, { status, headers })
+    : single
+      ? result.rows[0]
+        ? jsonResponse(
+            mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
+            { status, headers },
+          )
+        : jsonResponse(singularNoRows(), { status: 406, headers })
+      : jsonResponse(rows, { status, headers });
   return head ? headResponse(response) : response;
 }
 
@@ -740,13 +792,17 @@ function mutationResponse(
     resolution?: 'merge-duplicates' | 'ignore-duplicates' | null;
   },
   status: number,
-  schemaName: string,
-  singular = false,
+  mediaType: MediaType = 'json',
   written?: WriteResponse,
 ): Response {
   const head = c.req.method.toUpperCase() === 'HEAD';
-  const headers = new Headers({ 'content-type': singular ? SINGULAR_JSON_CONTENT_TYPE : JSON_CONTENT_TYPE });
-  headers.set('content-profile', schemaName);
+  const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
+  const csv = mediaType === 'csv';
+  // `nulls=stripped` drops every `null` field of the written rows too
+  // (`NullsStripSpec.hs`).
+  const rows = mediaType === 'array-json-strip' ? (stripNulls(result.rows) as Record<string, unknown>[]) : result.rows;
+  // The answer keeps the negotiated type even when no representation is sent.
+  const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
   // A `PUT` decides its own status, headers and body (`write-read.ts`).
   if (written) {
     if (written.contentLocation) headers.set('content-location', written.contentLocation);
@@ -754,8 +810,13 @@ function mutationResponse(
     if (written.contentRange) headers.set('content-range', written.contentRange);
     if (written.preferenceApplied) headers.set('preference-applied', written.preferenceApplied);
     if (!written.sendBody) return new Response(null, { status: written.status, headers });
-    const payload = singular ? result.rows[0] : result.rows;
-    const response = jsonResponse(payload ?? null, { status: written.status, headers });
+    const payload = singular ? result.rows[0] : rows;
+    const body = singular && mediaType === 'singular-json-strip' && payload !== undefined
+      ? stripNulls(payload)
+      : payload;
+    const response = csv
+      ? csvResponse(result.rows, { status: written.status, headers })
+      : jsonResponse(body ?? null, { status: written.status, headers });
     return head ? headResponse(response) : response;
   }
   if (prefer.count) {
@@ -777,15 +838,21 @@ function mutationResponse(
 
   // PostgREST reads a singular `Accept` after the write too and answers with
   // the single written row (`PGRST116` when there is none, `PGRST116` when
-  // several), even without `Prefer: return=representation`.
+  // several), even without `Prefer: return=representation`. A `text/csv`
+  // `Accept` renders the written rows as CSV.
   const response = singular
     ? result.rows.length === 0
       ? jsonResponse(singularNoRows(), { status: 406, headers })
       : result.rows.length > 1
         ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
-        : jsonResponse(result.rows[0], { status, headers })
+        : jsonResponse(
+            mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
+            { status, headers },
+          )
     : prefer.returnRepresentation
-      ? jsonResponse(result.rows, { status, headers })
+      ? csv
+        ? csvResponse(result.rows, { status, headers })
+        : jsonResponse(rows, { status, headers })
       : new Response(null, { status: 204, headers });
   return head ? headResponse(response) : response;
 }
@@ -806,11 +873,6 @@ function singularMultiple(rows: number): Record<string, unknown> {
     hint: null,
     message: 'JSON object requested, multiple (or no) rows returned',
   };
-}
-
-function isSingular(headers: Headers): boolean {
-  const accept = headers.get('accept') ?? '';
-  return accept.includes('application/vnd.pgrst.object+json');
 }
 
 function errorResponse(c: Context, error: unknown, debug: boolean): Response {

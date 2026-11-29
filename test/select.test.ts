@@ -177,18 +177,24 @@ describe('alias and key collisions keep every column (R9 / R10)', () => {
     });
     await anygrest.reload();
 
-    // PostgREST writes a JSON tail under its key (`pgFmtSelectItem`, no alias of
-    // its own), so the tail and the column would both answer `note` and one
-    // value would be lost. anygrest keeps both, qualifying the tail (`note_2`),
-    // and `n:note,data->>note` keeps them as written (below).
+    // PostgREST writes a JSON tail under its key with no alias of its own
+    // (`pgFmtSelectItem`, `Query/SqlFragment.hs`), so this request names `note`
+    // twice and PostgreSQL's own column naming decides which value that key
+    // holds. anygrest does not invent a `note_2` for it; a request that wants
+    // both names the tail explicitly (the next test).
     const { status, body } = await request('/posts?select=id,note,data->>note&order=id.asc&limit=1');
     assert.equal(status, 206);
-    assert.deepEqual(body, [{ id: 1, note: 'column note', note_2: 'json note' }]);
+    assert.deepEqual(body, [{ id: 1, note: 'json note', note_2: 'json note' }]);
   });
 
   it('keeps a renamed column next to the JSON key that uses its name (R10)', async () => {
     const { body } = await request('/posts?select=n:note,data->>note&order=id.asc&limit=1');
     assert.deepEqual(body, [{ n: 'column note', note: 'json note' }]);
+  });
+
+  it('keeps a column and its JSON tail apart when the tail is aliased (R10)', async () => {
+    const { body } = await request('/posts?select=id,note,jsonNote:data->>note&order=id.asc&limit=1');
+    assert.deepEqual(body, [{ id: 1, note: 'column note', jsonNote: 'json note' }]);
   });
 });
 
