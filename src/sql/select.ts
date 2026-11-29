@@ -336,11 +336,47 @@ function uniqueAlias(name: string, list: Array<string | KnexInstance.Raw>): stri
 }
 
 /** The alias a compiled select item projects (`... as <alias>`). */
-function projectedAlias(item: string | KnexInstance.Raw): string | null {
+export function projectedAlias(item: string | KnexInstance.Raw): string | null {
   const raw = item as { toSQL?: () => { sql: string } };
   const sql = typeof raw.toSQL === 'function' ? raw.toSQL().sql : String(item);
-  const match = /\s+as\s+[\`"\[]?([A-Za-z0-9_$]+)[\`"\]]?$/.exec(sql);
-  return match ? match[1]! : null;
+  let end = sql.length;
+  while (end > 0 && isWhitespace(sql.charCodeAt(end - 1))) end -= 1;
+  if (end === 0) return null;
+
+  let aliasEnd = end;
+  let closingQuote = '';
+  if (sql[aliasEnd - 1] === '`' || sql[aliasEnd - 1] === '"' || sql[aliasEnd - 1] === ']') {
+    closingQuote = sql[aliasEnd - 1]!;
+    aliasEnd -= 1;
+  }
+
+  let aliasStart = aliasEnd;
+  while (aliasStart > 0 && isAliasChar(sql.charCodeAt(aliasStart - 1))) aliasStart -= 1;
+  if (aliasStart === aliasEnd) return null;
+
+  let beforeAlias = aliasStart;
+  if (closingQuote) {
+    const openingQuote = closingQuote === ']' ? '[' : closingQuote;
+    if (aliasStart === 0 || sql[aliasStart - 1] !== openingQuote) return null;
+    beforeAlias = aliasStart - 1;
+  }
+  while (beforeAlias > 0 && isWhitespace(sql.charCodeAt(beforeAlias - 1))) beforeAlias -= 1;
+  if (beforeAlias < 2) return null;
+  if (sql[beforeAlias - 2]?.toLowerCase() !== 'a' || sql[beforeAlias - 1]?.toLowerCase() !== 's') return null;
+  if (beforeAlias < 3 || !isWhitespace(sql.charCodeAt(beforeAlias - 3))) return null;
+  return sql.slice(aliasStart, aliasEnd);
+}
+
+function isWhitespace(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 11 || code === 12 || code === 13 ||
+    code === 160 || code === 0xfeff;
+}
+
+function isAliasChar(code: number): boolean {
+  return code === 95 || code === 36 ||
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122);
 }
 
 /**
