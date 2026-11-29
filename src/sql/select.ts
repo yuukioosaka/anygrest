@@ -441,6 +441,10 @@ export function shapeSelectOrder(
     return row;
   }
   const ordered: Record<string, unknown> = {};
+  // A name already used (`note`, `note_2`, …) is qualified from the second
+  // occurrence on: JSON object keys are unique, and both a colliding computed
+  // column and a column repeated by the request (`id,id`) need their own key.
+  const uses = new Map<string, number>();
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate) continue;
     const name = sharedOutputName(node.alias || node.jsonPath?.key || node.column, node, select);
@@ -449,12 +453,9 @@ export function shapeSelectOrder(
     const privateKey = `__anygrest_${node.alias || node.jsonPath?.key || node.column}`;
     const source = privateKey in row ? privateKey : name;
     if (!(source in row)) continue;
-    // A name already used (`note`, `note_1`, …) is qualified from the second
-    // occurrence on, which is what a colliding computed column and stored
-    // column need (JSON object keys are unique).
-    let key = name;
-    for (let index = 2; key in ordered; index += 1) key = `${name}_${index}`;
-    ordered[key] = row[source];
+    const seen = (uses.get(name) ?? 0) + 1;
+    uses.set(name, seen);
+    ordered[seen === 1 ? name : `${name}_${seen}`] = row[source];
   }
   return ordered;
 }
