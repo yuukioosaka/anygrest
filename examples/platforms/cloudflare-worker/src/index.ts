@@ -1,4 +1,4 @@
-// Cloudflare Workers: export the Hono app's fetch handler directly.
+// Cloudflare Workers: the Hono app's fetch handler is the default export.
 //
 // Workers have no Node `net`/`fs`, so the `sqlite3` driver used by the other
 // examples cannot run here. Use a Workers-compatible driver instead:

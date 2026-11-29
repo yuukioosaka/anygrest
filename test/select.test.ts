@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -9,7 +8,7 @@ import { projectedAlias } from '../src/sql/select.ts';
 
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 describe('projected alias extraction', () => {
   it('handles quoted aliases and whitespace without a regular expression', () => {
@@ -28,7 +27,7 @@ async function request(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; body: unknown; headers: Headers }> {
-  const response = await app.request(`http://localhost${path}`, init);
+  const response = await app.fetch(new Request(`http://localhost${path}`, init));
   const text = await response.text();
   return {
     status: response.status,

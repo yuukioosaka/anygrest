@@ -22,7 +22,7 @@ export async function dispose(): Promise<void> {
 const app = express();
 
 // `getRequestListener` converts Node's IncomingMessage/ServerResponse into the
-// standard Request/Response pair anygrest's Hono app expects. Everything below
+// standard Request/Response pair `app.fetch` takes. Everything below
 // the mount point is handed over untouched (no express.json(), no routing).
 app.use(
   MOUNT,

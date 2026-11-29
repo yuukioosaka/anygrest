@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -9,13 +8,13 @@ import { AnygrestError, translateDbError } from '../src/errors.ts';
 
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 async function request(
   path: string,
   init: RequestInit = {},
 ): Promise<{ status: number; body: unknown; headers: Headers }> {
-  const response = await app.request(`http://localhost${path}`, init);
+  const response = await app.fetch(new Request(`http://localhost${path}`, init));
   const text = await response.text();
   return {
     status: response.status,
@@ -536,10 +535,10 @@ describe('GET /:table', () => {
     });
 
     // `HEAD` negotiates the same type and still reports the `406`.
-    const head = await app.request('http://localhost/users?select=id', {
+    const head = await app.fetch(new Request('http://localhost/users?select=id', {
       method: 'HEAD',
       headers: { accept: 'application/vnd.pgrst.object+json' },
-    });
+    }));
     assert.equal(head.status, 406);
   });
 

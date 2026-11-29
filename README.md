@@ -4,10 +4,17 @@
 
 **Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
 
+> **Breaking changes in 0.2.0**: `anygrest.app` is no longer a Hono instance —
+> it is a plain `{ fetch(request) }` handler (also exposed as `anygrest.fetch`).
+> A Hono host must mount it by stripping the URL prefix instead of
+> `app.route('/api', anygrest.app)` (see [Using it from any framework](#using-it-from-any-framework)).
+> `hono` is no longer a dependency (and `@hono/node-server` is now a dev
+> dependency), so install whatever you use to serve requests yourself.
+
 anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Redshift / MSSQL / Oracle schema at startup and serves the exact query syntax PostgREST clients expect, so [`@supabase/postgrest-js`](https://github.com/supabase/postgrest-js) and `fetch` calls written for Supabase keep working against your own database.
 
 - TypeScript, ESM, strict mode
-- [Hono](https://hono.dev/) internally → the app is a standards-based `fetch` handler, usable from Node, Express, Next.js, Bun, Deno, Workers…
+- No web framework required → the app is a standards-based `(Request) => Response` handler (`app.fetch`), usable from Node, Express, Fastify, Next.js, Hono, AWS Lambda, Bun, Deno, Workers…
 - [Knex.js](https://knexjs.org/) for SQL generation with per-dialect handling
 
 ```bash
@@ -17,14 +24,27 @@ npm install anygrest knex sqlite3     # pick your driver: sqlite3 / pg / mysql2 
 ## Quick start
 
 ```ts
-import { serve } from '@hono/node-server';
+import { createServer } from 'node:http';
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
 const database = { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' as const };
 
-const { app } = await createAnygrest(database, { maxRows: 1000 });
+const { fetch } = await createAnygrest(database, { maxRows: 1000 });
 
-serve({ fetch: app.fetch, port: 3000 });
+// Any host that takes a `(Request) => Response` function works; this is the
+// smallest Node one. @hono/node-server's `serve({ fetch })` works too — install
+// it yourself, anygrest does not bring it in.
+createServer(async (req, res) => {
+  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(req.headers)) {
+    if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+  }
+  const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : req;
+  const response = await fetch(new Request(url, { method: req.method, headers, body, duplex: 'half' } as RequestInit));
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+}).listen(3000);
 ```
 
 ```bash
@@ -194,9 +214,12 @@ Operational notes:
 - SQLite has no variables, so `jwt` only performs authentication there — nothing is exposed to SQL.
 - Without `jwt` (or with `jwt.required: false` and no token) the requests still run in the context transaction with empty claims, and the `request.method` / `request.path` / headers / cookies variables are always set.
 
-## Using it outside Hono
+## Using it from any framework
 
-`createAnygrest()` returns a **Hono app**, and any Hono app can be mounted anywhere `(Request) => Response` is accepted. Verified setups:
+`createAnygrest()` returns `{ app, fetch, … }` where `app.fetch` (and the
+identical `fetch`) is a plain **`(Request) => Response`** function — the app is
+not tied to a router or web framework. Mount it anywhere a
+`(Request) => Response` handler is accepted. Verified setups:
 
 **Next.js (App Router, Node runtime)**
 
@@ -213,11 +236,11 @@ const getApp = () => (appPromise ??= createAnygrest({ knex: createSqliteKnex('./
 const MOUNT = '/api/anygrest';
 
 async function handler(request: Request) {
-  const { app } = await getApp();
+  const { fetch } = await getApp();
   const url = new URL(request.url);
   const inner = new URL(url.pathname.slice(MOUNT.length) || '/', url.origin);
   inner.search = url.search;
-  return app.fetch(new Request(inner, request));
+  return fetch(new Request(inner, request));
 }
 
 export { handler as GET, handler as POST, handler as PATCH, handler as DELETE, handler as HEAD, handler as OPTIONS };
@@ -237,13 +260,13 @@ export default nextConfig;
 
 ```ts
 import express from 'express';
-import { getRequestListener } from '@hono/node-server';
+import { getRequestListener } from '@hono/node-server'; // `npm i @hono/node-server`
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
-const { app } = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
+const { fetch } = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
 
 const server = express();
-server.use('/api', getRequestListener(app.fetch)); // mount under a prefix
+server.use('/api', getRequestListener(fetch)); // mount under a prefix
 server.listen(3000);
 ```
 
@@ -253,7 +276,7 @@ Every folder under [`examples/`](examples) is a runnable setup (dev script, conf
 
 | Target | Folder | Mount |
 | --- | --- | --- |
-| Hono (Node) | [`examples/hono`](examples/hono) | `app.route('/api', anygrest.app)` |
+| Hono (Node) | [`examples/hono`](examples/hono) | `app.all('/api/*', …)` + prefix strip |
 | Plain `node:http` | [`examples/node-http`](examples/node-http) | `createServer(getRequestListener(...))` |
 | Express 5 | [`examples/express`](examples/express) | `server.use('/api', getRequestListener(fetch))` |
 | Fastify 5 | [`examples/fastify`](examples/fastify) | catch-all `'/api/*'` route |
@@ -262,7 +285,7 @@ Every folder under [`examples/`](examples) is a runnable setup (dev script, conf
 | Bun | [`examples/bun`](examples/bun) | `Bun.serve({ fetch: app.fetch })` |
 | Deno | [`examples/deno`](examples/deno) | `Deno.serve({ fetch: app.fetch })` |
 | Cloudflare Workers | [`examples/platforms/cloudflare-worker`](examples/platforms/cloudflare-worker) | `export default { fetch }` + `wrangler.toml` |
-| Vercel (Function / Edge) | [`examples/platforms/vercel`](examples/platforms/vercel) | `api/[...path].ts` + `vercel.json` |
+| Vercel (Function / Edge) | [`examples/platforms/vercel`](examples/platforms/vercel) | export `app.fetch` as the route handler |
 | PostgreSQL + RLS + JWT | [`examples/postgres`](examples/postgres) | `DATABASE_URL=… JWT_SECRET=… npm run dev:postgres` (roles, policies and `request.jwt.claims`) |
 | MySQL / MariaDB + JWT | [`examples/mysql`](examples/mysql) | `DATABASE_URL=… JWT_SECRET=… npm run dev:mysql` (roles, `@jwt_claims` and an ownership view) |
 
@@ -278,10 +301,17 @@ npm run test:examples   # starts hono, node-http, express, fastify and next buil
 /api/posts?select=id,title   →  /posts?select=id,title     (strip the prefix)
 ```
 
-Hono's `.route()` does this for you; for every other framework strip the mount prefix yourself (see `examples/*/server.ts`). Hono also does not map `/api` to the app's `/` route, so serve the OpenAPI document explicitly:
+Every framework strips the mount prefix itself (see `examples/*/server.ts`, and
+`examples/_shared/mount.ts` for a reusable `mountAt`). In Hono there is no
+`app.route()` shortcut anymore — `anygrest.app` is not a Hono instance — so a
+catch-all route does it, and `/api` itself has to serve the OpenAPI document:
 
 ```ts
-app.route('/api', anygrest.app);
+app.all('/api/*', (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = url.pathname.slice('/api'.length) || '/';
+  return anygrest.app.fetch(new Request(url, c.req.raw));
+});
 app.get('/api', (c) => c.json(anygrest.openapi));
 ```
 
@@ -321,7 +351,8 @@ sql/                    database-side helpers per engine (claims functions, RLS 
 sql/mssql.sql, sql/oracle.sql, sql/redshift.sql
 src/
 ├── index.ts            public exports
-├── app.ts              createAnygrest(): routing, JWT, request context, Prefer handling, OpenAPI
+├── app.ts              createAnygrest(): routes, JWT, request context, Prefer handling, OpenAPI
+├── router.ts           the dependency-free router: 3 routes + 2 middleware (`app.fetch`)
 ├── errors.ts           AnygrestError + driver error → PGRST/SQLSTATE translation
 ├── server.ts, demo.ts  demo server + seed data
 ├── auth/

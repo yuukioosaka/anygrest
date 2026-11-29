@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { missingRelationHint } from '../src/sql/read.ts';
@@ -16,10 +15,10 @@ import { missingRelationHint } from '../src/sql/read.ts';
  */
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 async function request(path: string): Promise<{ status: number; body: unknown }> {
-  const response = await app.request(`http://localhost${path}`);
+  const response = await app.fetch(new Request(`http://localhost${path}`));
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null };
 }
@@ -151,7 +150,7 @@ describe('composite foreign keys', () => {
     ]);
     try {
       const reloaded = await createAnygrest(database, { maxRows: 100 });
-      const response = await reloaded.app.request('http://localhost/fittings?select=id,engines(maker,size)&order=id.asc');
+      const response = await reloaded.app.fetch(new Request('http://localhost/fittings?select=id,engines(maker,size)&order=id.asc'));
       const body = JSON.parse(await response.text());
       assert.equal(response.status, 200);
       // `id` 1 must pair with `size` 1600 only: `maker` alone is `Ford` for

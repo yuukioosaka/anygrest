@@ -1,6 +1,6 @@
 /**
  * A `Request` → `Response` handler, i.e. the shape every framework ultimately
- * needs. Anygrest's {@link Hono} app already exposes this as `app.fetch`.
+ * needs. Anygrest exposes this as `anygrest.app.fetch` (and `anygrest.fetch`).
  */
 export type FetchHandler = (request: Request) => Response | Promise<Response>;
 
@@ -12,9 +12,10 @@ export interface MountOptions {
 }
 
 /**
- * Hono routes match from the root, so when the app is mounted below a prefix
- * (Next.js route handlers, Express `server.use('/api', ...)`, …) the prefix has
- * to be removed from the URL before dispatching.
+ * The app routes match from the root, so when it is mounted below a prefix
+ * (Next.js route handlers, Express `server.use('/api', ...)`, a Hono
+ * `app.all('/api/*')`, …) the prefix has to be removed from the URL before
+ * dispatching.
  */
 export function rebaseRequest(request: Request, options: MountOptions = {}): Request {
   const { prefix = '', stripPrefix = true } = options;

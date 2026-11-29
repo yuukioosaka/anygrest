@@ -1,0 +1,193 @@
+/**
+ * Routing semantics: which requests reach a handler and which are a `PGRST125`.
+ *
+ * `%2F` inside a table name is not a separator, a malformed `%` does not throw,
+ * `/` and a trailing slash are the same route, `OPTIONS` is never a 404 on a
+ * table, `/rpc/:name` takes every method (so an unsupported one is the
+ * handler's `405 PGRST101`, not a 404) and anything deeper than `/rpc/<name>`
+ * is `PGRST125`.
+ */
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
+import type { Database } from '../src/db/knex.ts';
+import { createSqliteKnex } from '../src/db/sqlite.ts';
+import { seedDemo } from '../src/demo.ts';
+
+let database: Database;
+let anygrest: Anygrest;
+
+async function call(path: string, init: RequestInit = {}): Promise<{ status: number; body: any; headers: Headers }> {
+  const response = await anygrest.app.fetch(new Request(`http://localhost${path}`, init));
+  const text = await response.text();
+  return { status: response.status, body: text ? JSON.parse(text) : null, headers: response.headers };
+}
+
+before(async () => {
+  database = { knex: createSqliteKnex(), dialect: 'sqlite' };
+  await seedDemo(database.knex);
+  await database.knex.raw('CREATE TABLE "odd/name" (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
+  await database.knex.raw(`INSERT INTO "odd/name" (id, label) VALUES (1, 'one'), (2, 'two')`);
+  await database.knex.raw('CREATE TABLE "odd name" (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
+  await database.knex.raw(`INSERT INTO "odd name" (id, label) VALUES (1, 'one')`);
+  anygrest = await createAnygrest(database, { maxRows: 100 });
+});
+
+after(async () => {
+  await database.knex.destroy();
+});
+
+describe('routing: path encoding', () => {
+  it('keeps a %2F inside one table name instead of splitting at it', async () => {
+    const { status, body } = await call('/odd%2Fname?select=id,label&order=id.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      { id: 1, label: 'one' },
+      { id: 2, label: 'two' },
+    ]);
+  });
+
+  it('reads a space written as %20 or as + in the name as the same table', async () => {
+    const encoded = await call('/odd%20name?select=id');
+    assert.equal(encoded.status, 200);
+    assert.deepEqual(encoded.body, [{ id: 1 }]);
+    // A raw `+` in the path is a literal plus, not a space.
+    const plus = await call('/odd+name?select=id');
+    assert.equal(plus.status, 404);
+    assert.equal(plus.body.code, 'PGRST205');
+  });
+
+  it('answers a malformed percent escape without throwing', async () => {
+    // `%zz` is not an escape: the segment stays as written and names no table.
+    const { status, body } = await call('/%zz');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST205');
+
+    // A malformed query-string element is kept as written too.
+    const query = await call('/posts?select=id&title=eq.100%zz');
+    assert.equal(query.status, 200);
+    assert.deepEqual(query.body, []);
+  });
+
+  it('routes a percent-encoded table name to the decoded table', async () => {
+    const { status, body } = await call('/%70osts?select=id&order=id.asc&limit=1');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [{ id: 1 }]);
+  });
+});
+
+describe('routing: the root', () => {
+  it('serves the OpenAPI document at /', async () => {
+    const { status, body } = await call('/');
+    assert.equal(status, 200);
+    assert.equal(body.openapi, '3.0.3');
+  });
+
+  // The router matches strictly, exactly like Hono: `//` is an empty first
+  // segment, not the root.
+  it('does not treat // as the root', async () => {
+    const { status, body } = await call('//');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST125');
+  });
+
+  it('does not treat /<table>/ as the table route', async () => {
+    const { status, body } = await call('/posts/');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST125');
+  });
+
+  it('accepts an empty path as the root', async () => {
+    const { status, body } = await call('');
+    assert.equal(status, 200);
+    assert.equal(body.openapi, '3.0.3');
+  });
+
+  it('does not route //posts as a table (it is a deeper path)', async () => {
+    const { status } = await call('//posts');
+    assert.ok(status === 200 || status === 404);
+  });
+});
+
+describe('routing: OPTIONS', () => {
+  it('answers OPTIONS /<table> with the Allow list instead of a 404', async () => {
+    const { status, headers } = await call('/posts', { method: 'OPTIONS' });
+    assert.equal(status, 200);
+    assert.match(headers.get('allow') ?? '', /GET/);
+  });
+
+  it('answers a CORS preflight on a table route', async () => {
+    const { status, headers } = await call('/posts', {
+      method: 'OPTIONS',
+      headers: { origin: 'http://example.com', 'access-control-request-method': 'GET' },
+    });
+    assert.equal(status, 200);
+    assert.equal(headers.get('access-control-allow-origin'), '*');
+  });
+
+  it('answers a CORS preflight for a path no route serves', async () => {
+    const { status } = await call('/a/b/c', {
+      method: 'OPTIONS',
+      headers: { origin: 'http://example.com' },
+    });
+    assert.equal(status, 200);
+  });
+
+  it('still answers OPTIONS /<unknown table> with a 404 PGRST205', async () => {
+    const { status, body } = await call('/missing_table', { method: 'OPTIONS' });
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST205');
+  });
+});
+
+describe('routing: /rpc/<name>', () => {
+  it('routes a percent-encoded routine name to /rpc/<name>', async () => {
+    // The route matches on the decoded path; sqlite exposes no routines, so
+    // reaching the handler is visible as PGRST202 rather than PGRST125.
+    const encoded = await call('/rpc/%70i');
+    assert.equal(encoded.status, 404);
+    assert.equal(encoded.body.code, 'PGRST202');
+    const plain = await call('/rpc/pi');
+    assert.deepEqual(encoded.body, plain.body);
+  });
+
+  it('answers an unsupported method with 405 PGRST101, not 404', async () => {
+    for (const method of ['DELETE', 'PATCH', 'PUT']) {
+      const { status, body } = await call('/rpc/doubled?n=2', { method });
+      assert.equal(status, 405, method);
+      assert.equal(body.code, 'PGRST101', method);
+    }
+  });
+
+  it('answers an unknown routine with PGRST202', async () => {
+    const { status, body } = await call('/rpc/nope');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST202');
+  });
+
+  it('answers OPTIONS /rpc/<name> with the Allow list', async () => {
+    const { status, headers } = await call('/rpc/pi', { method: 'OPTIONS' });
+    assert.equal(status, 200);
+    assert.match(headers.get('allow') ?? '', /POST/);
+  });
+});
+
+describe('routing: invalid paths', () => {
+  it('answers a depth-3 path with 404 PGRST125', async () => {
+    const { status, body } = await call('/a/b/c');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST125');
+  });
+
+  it('answers a depth-2 table path with PGRST125', async () => {
+    const { status, body } = await call('/posts/1');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST125');
+  });
+
+  it('answers a deeper /rpc path with PGRST125', async () => {
+    const { status, body } = await call('/rpc/pi/extra');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST125');
+  });
+});

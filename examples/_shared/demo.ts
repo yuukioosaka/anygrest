@@ -1,6 +1,5 @@
 import type { Knex } from 'knex';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest, type AnygrestOptions } from '../../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp, type AnygrestOptions } from '../../src/app.ts';
 import { createSqliteKnex } from '../../src/db/sqlite.ts';
 import { seedDemo } from '../../src/demo.ts';
 
@@ -15,10 +14,10 @@ export async function createDemoAnygrest(options: AnygrestOptions = {}): Promise
 }
 
 /** Convenience wrapper used by adapters that only need `app.fetch`. */
-export async function createDemoApp(): Promise<Hono> {
+export async function createDemoApp(): Promise<AnygrestApp> {
   const anygrest = await createDemoAnygrest();
   return anygrest.app;
 }
 
-export type { Anygrest, Hono, Knex };
+export type { Anygrest, AnygrestApp, Knex };
 export { createAnygrest, createSqliteKnex, seedDemo };

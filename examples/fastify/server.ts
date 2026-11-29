@@ -14,7 +14,7 @@ function getInstance(): Promise<Anygrest> {
 const fastify = Fastify({ logger: false });
 
 // Fastify hands us the raw Node request/reply; reassemble them into the
-// standard Request/Response pair anygrest's Hono app works with.
+// standard Request/Response pair `app.fetch` works with.
 fastify.all(`${MOUNT}/*`, async (request, reply) => {
   const anygrest = await getInstance();
   const host = `http://${request.headers.host ?? 'localhost'}`;

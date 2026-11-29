@@ -12,10 +12,18 @@ app.use('*', logger());
 app.get('/health', (c) => c.json({ ok: true }));
 
 const anygrest = await createDemoAnygrest();
-app.route(MOUNT, anygrest.app);
 
-// Hono's `route()` does not map `/` onto the mount point, so serve the
-// OpenAPI document at both `/api` and `/api/`.
+// `anygrest.app` is a plain `(Request) => Response` handler, not a Hono
+// instance, so it is mounted the way any other fetch handler is: strip the
+// prefix from the URL, then dispatch.
+app.all(`${MOUNT}/*`, (c) => {
+  const url = new URL(c.req.url);
+  url.pathname = url.pathname.slice(MOUNT.length) || '/';
+  return anygrest.app.fetch(new Request(url, c.req.raw));
+});
+
+// Hono's `/api/*` does not match `/api` itself, so serve the OpenAPI document
+// at the mount point too.
 app.get(MOUNT, (c) => c.json(anygrest.openapi!));
 
 /** Closes the sqlite pool (tests / graceful shutdown). */

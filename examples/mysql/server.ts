@@ -43,7 +43,7 @@ const anygrest: Anygrest = await createAnygrest(
 );
 
 const port = Number(process.env.PORT ?? 3000);
-serve({ fetch: anygrest.app.fetch, port }, (info) => {
+serve({ fetch: anygrest.fetch, port }, (info) => {
   console.log(`anygrest (${dialect}) on http://localhost:${info.port}`);
   console.log('  anon:  curl "http://localhost:%d/posts?select=id,title"', info.port);
   console.log('  user:  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d/my_posts"', info.port);

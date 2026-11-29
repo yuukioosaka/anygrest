@@ -1,4 +1,11 @@
-export { createAnygrest, type Anygrest, type AnygrestOptions, type JwtOptions } from './app.js';
+export {
+  createAnygrest,
+  type Anygrest,
+  type AnygrestApp,
+  type AnygrestOptions,
+  type JwtOptions,
+} from './app.js';
+export type { RequestListener } from './router.js';
 export {
   claimsWithRole,
   createJwtVerifier,

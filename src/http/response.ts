@@ -86,9 +86,10 @@ export const SINGULAR_JSON_CONTENT_TYPE = 'application/vnd.pgrst.object+json; ch
  * the length of the JSON it renders and never answers chunked
  * (`Response.hs` `jsonResponse`).
  *
- * The body is passed as bytes, not as a string: Hono's `Context` replaces the
- * `Content-Type` of a string body with its own (`text/plain; charset=UTF-8`),
- * so a string would lose the JSON media type and its charset.
+ * The body is passed as bytes, not as a string: a `Response` built from a
+ * string body replaces the `Content-Type` with its own
+ * (`text/plain; charset=UTF-8`), so a string would lose the JSON media type and
+ * its charset.
  */
 export function jsonResponse(value: unknown, init: { status: number; headers?: HeadersInit }): Response {
   const bytes = new TextEncoder().encode(JSON.stringify(value));

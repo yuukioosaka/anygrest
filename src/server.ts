@@ -41,7 +41,7 @@ const anygrest = await createAnygrest(database, {
   maxRows: Number(process.env.MAX_ROWS ?? 1000),
 });
 
-serve({ fetch: anygrest.app.fetch, port }, (info) => {
+serve({ fetch: anygrest.fetch, port }, (info) => {
   console.log(`anygrest listening on http://localhost:${info.port} (${database.dialect})`);
   if (isMemorySqlite) {
     console.log('Seeded demo data: tables users, posts, comments');

@@ -61,7 +61,7 @@ const anygrest: Anygrest = await createAnygrest(
 );
 
 const port = Number(process.env.PORT ?? 4300);
-serve({ fetch: anygrest.app.fetch, port }, (info) => {
+serve({ fetch: anygrest.fetch, port }, (info) => {
   console.log(`anygrest (${dialect}, schema ${anygrest.schemaName}) on http://localhost:${info.port}`);
   console.log('  anon: curl "http://localhost:%d/authors?select=id,name"', info.port);
 });

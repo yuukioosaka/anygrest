@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import type { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 
@@ -24,10 +23,10 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
  */
 let database: Database;
 let anygrest: Anygrest;
-let app: Hono;
+let app: AnygrestApp;
 
 async function request(path: string): Promise<{ status: number; body: unknown; headers: Headers }> {
-  const response = await app.request(`http://localhost${path}`);
+  const response = await app.fetch(new Request(`http://localhost${path}`));
   const text = await response.text();
   return { status: response.status, body: text ? JSON.parse(text) : null, headers: response.headers };
 }
@@ -188,9 +187,9 @@ describe('embedded logic groups', () => {
 
   it('refuses a legacy target name when url-use-legacy-target-names is off', async () => {
     const strict = await createAnygrest(database, { maxRows: 100, urlUseLegacyTargetNames: false });
-    const response = await strict.app.request(
+    const response = await strict.app.fetch(new Request(
       'http://localhost/entities?select=id,my_children:child_entities(id)&child_entities.id=eq.1',
-    );
+    ));
     assert.equal(response.status, 400);
     assert.deepEqual(await response.json(), {
       code: 'PGRST108',
