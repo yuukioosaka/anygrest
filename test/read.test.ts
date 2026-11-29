@@ -14,7 +14,7 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { parseFilters, parseSelect } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
-import { executeRead, keyedSourceFor } from '../src/sql/read.ts';
+import { executeRead } from '../src/sql/read.ts';
 import { connectDatabase } from '../src/db/knex.ts';
 import { parseFilters, resolvePlaceholder } from '../src/query/parser.ts';
 import {
@@ -254,49 +254,6 @@ describe('computed columns', () => {
       computedColumn: (name) => findComputedColumn(posts, name),
     });
     assert.match(qb.toSQL().toNative().sql, /"is_first"\(posts\)/i);
-    void db.destroy();
-  });
-});
-
-describe('keyed source (no `order=` on PostgreSQL)', () => {
-  // Upstream writes no `ORDER BY` unless `?order=` was given
-  // (`orderF _ [] = mempty`, `Query/SqlFragment.hs:571-573`): the order is the
-  // one its joins produce (`getJoin`, `QueryBuilder.hs:106-108`, `addRels`,
-  // `Plan.hs:575-639`), and the fixture's empty statistics keep those joins in
-  // the order they are written. `keyedSource` builds that source, so these
-  // check the statement the read runs.
-  const relation = (sourceTable: string, sourceColumn: string, targetTable: string, targetColumn: string) =>
-    ({ name: `${sourceTable}_${sourceColumn}`, sourceTable, sourceColumn, targetTable, targetColumn, cardinality: 'many' }) as const;
-  const projects = {
-    name: 'projects',
-    columns: [
-      { name: 'id', dataType: 'integer', nullable: false, primary: true },
-      { name: 'name', dataType: 'text', nullable: true, primary: false },
-      { name: 'client_id', dataType: 'integer', nullable: true, primary: false },
-    ],
-    primaryKey: ['id'],
-    forward: [relation('projects', 'client_id', 'clients', 'id')],
-    reverse: [relation('tasks', 'project_id', 'projects', 'id')],
-  } as unknown as TableMeta;
-
-  it('reads the table under the key of each relation that joins it', () => {
-    const db = knex({ client: 'postgres', useNullAsDefault: true });
-    const sql = keyedSourceFor({ dialect: 'postgres', knex: db } as unknown as Database, projects) ?? '';
-    void db.destroy();
-    // The rows the table keeps, joined under its own outgoing foreign key; a
-    // `SELECT *` there would have dropped `Orphan`, whose key is null.
-    assert.match(sql, /FROM "projects" AS "projects"/);
-    assert.match(
-      sql,
-      /EXISTS \(SELECT 1 FROM "clients" AS "projects_0" WHERE "projects_0"\."id" = "projects"\."client_id"\)/,
-    );
-    assert.match(sql, /"projects"\."client_id" IS NULL OR EXISTS/);
-  });
-
-  it('keeps the plain table for a relation no constraint joins', () => {
-    const db = knex({ client: 'postgres', useNullAsDefault: true });
-    const lonely = { ...projects, name: 'no_pk', forward: [], reverse: [] } as unknown as TableMeta;
-    assert.equal(keyedSourceFor({ dialect: 'postgres', knex: db } as unknown as Database, lonely), undefined);
     void db.destroy();
   });
 });

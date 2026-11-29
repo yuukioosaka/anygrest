@@ -46,6 +46,7 @@ CREATE TEMP TABLE heap_order_users_projects ON COMMIT DROP AS SELECT * FROM user
 CREATE TEMP TABLE heap_order_users_tasks ON COMMIT DROP AS SELECT * FROM users_tasks;
 CREATE TEMP TABLE heap_order_comments ON COMMIT DROP AS SELECT * FROM comments;
 CREATE TEMP TABLE heap_order_child_entities ON COMMIT DROP AS SELECT * FROM child_entities;
+CREATE TEMP TABLE heap_order_grandchild_entities ON COMMIT DROP AS SELECT * FROM grandchild_entities;
 CREATE TEMP TABLE heap_order_project_invoices ON COMMIT DROP AS SELECT * FROM project_invoices;
 CREATE TEMP TABLE heap_order_files ON COMMIT DROP AS SELECT * FROM files;
 CREATE TEMP TABLE heap_order_items ON COMMIT DROP AS SELECT * FROM items;
@@ -55,7 +56,7 @@ CREATE TEMP TABLE heap_order_simple_pk ON COMMIT DROP AS SELECT * FROM simple_pk
 
 TRUNCATE
   entities, clients, users, projects, tasks, users_projects, users_tasks, comments,
-  child_entities, project_invoices, files, items, items2, items3, simple_pk
+  child_entities, grandchild_entities, project_invoices, files, items, items2, items3, simple_pk
   CASCADE;
 
 INSERT INTO entities SELECT * FROM heap_order_entities ORDER BY id;
@@ -67,6 +68,7 @@ INSERT INTO users_projects SELECT * FROM heap_order_users_projects ORDER BY proj
 INSERT INTO users_tasks SELECT * FROM heap_order_users_tasks ORDER BY task_id, user_id;
 INSERT INTO comments SELECT * FROM heap_order_comments ORDER BY id;
 INSERT INTO child_entities SELECT * FROM heap_order_child_entities ORDER BY id;
+INSERT INTO grandchild_entities SELECT * FROM heap_order_grandchild_entities ORDER BY id;
 INSERT INTO project_invoices SELECT * FROM heap_order_project_invoices ORDER BY id;
 INSERT INTO files SELECT * FROM heap_order_files ORDER BY project_id, filename;
 INSERT INTO items SELECT * FROM heap_order_items ORDER BY id;
