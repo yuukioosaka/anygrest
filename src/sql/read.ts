@@ -552,11 +552,16 @@ function notAnEmbeddedResource(name: string): AnygrestError {
  * join projects `json_agg` of the embedded rows rather than their columns
  * (`QueryBuilder.hs:128-129`). A row with no column therefore renders as `{}`,
  * and a to-many join that matched nothing renders as `[]`.
+ *
+ * A nested `!inner` does not stop a branch being empty: it projects nothing
+ * either, so the branch still renders no key. What it adds is that its parents
+ * may be dropped, which `embedRelation` records for the level that holds it —
+ * not something this predicate can see from the outside.
  */
 function isEmptyEmbed(relation: RelationNode): boolean {
   const relations = relation.children.filter((child): child is RelationNode => child.kind === 'relation');
   if (relations.length !== relation.children.length) return false;
-  return relations.every((child) => isEmptyEmbed(child)) && relations.every((child) => child.joinType !== 'inner');
+  return relations.every((child) => isEmptyEmbed(child));
 }
 
 /**
@@ -902,8 +907,14 @@ async function embedJunction(
         junctionFilters: new Map([...(constraints.junctionFilters ?? []), [relation.alias, childFilters]]),
       }
     : constraints;
-  await embedRelation(database, schema, junctionTable, rows, relatedNode, nestedConstraints);
-  // The junction rows are grouped by the parent's key columns before the
+  const relatedSurvivors = await embedRelation(
+    database,
+    schema,
+    junctionTable,
+    rows,
+    relatedNode,
+    nestedConstraints,
+  );
   // junction columns are dropped. A composite key groups on all of them; the
   // junctions' own columns are grouped under whichever of the pair's two names
   // the row carries, so a junction key that shares a name with the parent's
@@ -919,6 +930,13 @@ async function embedJunction(
   for (const [key, matches] of [...grouped]) {
     const kept: Record<string, unknown>[] = [];
     for (const match of matches) {
+      // An empty inner embed renders no key, so its related row is observable
+      // only as the junction row's membership in the survivor set
+      // (`QuerySpec.hs:1677-1684`).
+      if (relatedSurvivors !== null) {
+        if (relatedSurvivors.has(match)) kept.push(match);
+        continue;
+      }
       const related = match[relation.alias];
       const value = Array.isArray(related) ? related[0] ?? null : related ?? null;
       if (value === null || value === undefined) continue;
@@ -950,12 +968,13 @@ async function embedJunction(
     if (emptyEmbed) {
       // The key an empty embed would have carried is dropped; only the join it
       // represents stays observable, as the parents it kept
-      // (`QuerySpec.hs:1651-1700`).
+      // (`QuerySpec.hs:1651-1700`). A `left` embed keeps every parent, so it
+      // reports no survivors at all and cannot narrow anything.
       delete parent[relation.alias];
       if (relation.joinType !== 'inner' || matches.length > 0) keptParents.add(parent);
     } else parent[relation.alias] = isSingle ? matches[0] ?? null : matches;
   }
-  return emptyEmbed ? keptParents : null;
+  return emptyEmbed && relation.joinType === 'inner' ? keptParents : null;
 }
 
 /** The `offset` / `limit` slice of one parent's rows (`db-max-rows` bounded). */
@@ -1298,14 +1317,17 @@ async function embedRelation(
     // (`QuerySpec.hs:1651-1700`, `QueryBuilder.hs:85-86,114,128-129`).
     const kept = new Set<Record<string, unknown>>(parents);
     if (relation.joinType === 'inner') {
-      const column = keys.includes(childColumn) ? childColumn : childKey;
+      // The join's child side is `childColumn` when the child has it; otherwise
+      // the two sides are the same column (a self-relationship reuses the fk's
+      // name), and the parent's key doubles as the child's.
+      const childSide = keys.includes(childColumn) ? childColumn : parentKey;
       const surviving = await innerSurvivors(
         database,
         schema,
         childTable,
         parents,
         relation,
-        column,
+        childSide,
         parentKey,
         childFilters,
         isSingleRow,
@@ -1315,7 +1337,9 @@ async function embedRelation(
       }
     }
     for (const parent of parents) delete parent[relation.alias];
-    return kept;
+    // Only an `!inner` empty embed can narrow its parents; a `left` one keeps
+    // them all, so it reports no survivors and stays out of the payload filter.
+    return relation.joinType === 'inner' ? kept : null;
   }
 
   const childQuery = knex(childTable.name).select(
@@ -1495,6 +1519,8 @@ async function innerSurvivors(
 ): Promise<Set<string> | null> {
   const values = parentValuesOf(parents, parentKey);
   if (values.length === 0) return new Set();
+  // The child's side of the join carries the parent's key value, so it is both
+  // matched against and returned as the surviving parent identifier.
   const match = database.knex(table.name).select(database.knex.raw('?? as ??', [key, key]));
   // The embed's own filters are part of its join, so a filtered-out child does
   // not keep its parent (`clients!inner()&clients.id=eq.2`).
@@ -1998,6 +2024,8 @@ function uniqueKeyTuples(
   }
   return tuples;
 }
+
+
 
 
 
