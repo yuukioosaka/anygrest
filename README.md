@@ -18,33 +18,21 @@ anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Red
 - [Knex.js](https://knexjs.org/) for SQL generation with per-dialect handling
 
 ```bash
-npm install anygrest knex sqlite3     # pick your driver: sqlite3 / pg / mysql2 / mssql / oracledb
+npm install anygrest knex sqlite3 @hono/node-server   # pick your driver: sqlite3 / pg / mysql2 / mssql / oracledb
 ```
 
 ## Quick start
 
 ```ts
-import { createServer } from 'node:http';
+import { serve } from '@hono/node-server';
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
 const database = { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' as const };
 
-const { fetch } = await createAnygrest(database, { maxRows: 1000 });
+// `anygrest.fetch` is a plain `(Request) => Response`, so any host works.
+const anygrest = await createAnygrest(database, { maxRows: 1000 });
 
-// Any host that takes a `(Request) => Response` function works; this is the
-// smallest Node one. @hono/node-server's `serve({ fetch })` works too — install
-// it yourself, anygrest does not bring it in.
-createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-  const headers = new Headers();
-  for (const [name, value] of Object.entries(req.headers)) {
-    if (value !== undefined) headers.set(name, Array.isArray(value) ? value.join(', ') : value);
-  }
-  const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : req;
-  const response = await fetch(new Request(url, { method: req.method, headers, body, duplex: 'half' } as RequestInit));
-  res.writeHead(response.status, Object.fromEntries(response.headers));
-  res.end(Buffer.from(await response.arrayBuffer()));
-}).listen(3000);
+serve({ fetch: anygrest.fetch, port: 3000 });
 ```
 
 ```bash
@@ -263,10 +251,10 @@ import express from 'express';
 import { getRequestListener } from '@hono/node-server'; // `npm i @hono/node-server`
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
-const { fetch } = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
+const anygrest = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
 
 const server = express();
-server.use('/api', getRequestListener(fetch)); // mount under a prefix
+server.use('/api', getRequestListener(anygrest.fetch)); // mount under a prefix
 server.listen(3000);
 ```
 
