@@ -178,6 +178,25 @@ describe('translateDbError', () => {
     );
   });
 
+  it('reads a 42501 message in time whatever the driver sends', () => {
+    // The target used to be `(.+)` after `\s+`, so a long run of spaces let the
+    // two repetitions claim the same characters (`js/polynomial-redos`).
+    const started = performance.now();
+    assert.equal(
+      translate({ code: '42501', message: `permission denied for type ${' '.repeat(200_000)}x` }).message,
+      'permission denied for type x',
+    );
+    assert.equal(
+      translate({ code: '42501', message: `permission denied for type ${' '.repeat(200_000)}` }).message,
+      'permission denied for table',
+    );
+    assert.equal(
+      translate({ code: '42501', message: `permission denied for type ${'x'.repeat(200_000)}` }).message,
+      `permission denied for type ${'x'.repeat(200_000)}`,
+    );
+    assert.ok(performance.now() - started < 1000, 'a 42501 message took over a second to parse');
+  });
+
   it('forwards the 22P02 message with the empty element of an in list', () => {
     // `?int_data=in.( ,3,4)` reaches PostgreSQL as a list holding `''`
     // (`pListElement`, QueryParams.hs:731; `QuerySpec.hs:1597-1602`).

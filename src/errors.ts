@@ -246,9 +246,20 @@ function sqlStateBody(
  * `permission denied for table authors_only` (and its `sequence` / `function` /
  * `schema` variants). A driver that reports nothing usable keeps the bare
  * `permission denied for table`.
+ *
+ * The pattern is anchored on both sides, and the target cannot begin with
+ * whitespace, so the separator's `\s+` and the target can never match the same
+ * characters and the match stays linear in the message's length. Written as
+ * `(.+)` the two repetitions overlapped and long runs of spaces backtracked
+ * polynomially (CodeQL `js/polynomial-redos`).
  */
+const PERMISSION_DENIED =
+  /^permission denied for (table|sequence|function|schema|database|tablespace|type|language|large object|foreign-data wrapper|foreign server|column)\s+(\S[\s\S]*)$/i;
+
 function permissionTarget(message: string | undefined): string {
-  const match = message && /^permission denied for (table|sequence|function|schema|database|tablespace|type|language|large object|foreign-data wrapper|foreign server|column)\s+(.+)$/i.exec(message.trim());
+  const trimmed = message?.trim();
+  if (!trimmed) return 'permission denied for table';
+  const match = PERMISSION_DENIED.exec(trimmed);
   if (!match) return 'permission denied for table';
   return `permission denied for ${match[1]!.toLowerCase()} ${match[2]!}`;
 }
