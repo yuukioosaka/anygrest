@@ -41,6 +41,13 @@ export class AnygrestError extends Error {
     this.headers = headers;
   }
 
+  /**
+   * Who raised the error: `hook` for a `db-pre-request` hook that failed. Not
+   * part of the body; `Error.hs:583-586` turns a `42501` into a 401 only for
+   * the request's own role, never for the hook's decision.
+   */
+  origin?: 'hook';
+
   toJSON(): ErrorBody {
     return {
       code: responseCode(this.code),

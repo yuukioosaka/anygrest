@@ -42,8 +42,8 @@ const anygrest: Anygrest = await createAnygrest(
       // `PGRST_JWT_SECRET=` (empty) is PostgREST started without a secret: an
       // attempted auth then answers 500 PGRST300 and everything else works.
       ...(process.env.PGRST_JWT_SECRET === '' ? {} : { secret: process.env.JWT_SECRET ?? 'secret' }),
-      // `jwt-aud` (`PGRST_JWT_AUD`); no audience means the `aud` claim is
-      // only shape-checked, never matched.
+      // `jwt-aud` (`PGRST_JWT_AUD`); a configured audience is matched against
+      // the `aud` claim (`Auth/Jwt.hs:75-81`), an absent one ignores it.
       ...(process.env.JWT_AUD ? { audience: process.env.JWT_AUD } : {}),
       // `db-anon-role`; `PGRST_DB_ANON_ROLE=` (empty) is a server without one,
       // where a request carrying no token is 401 PGRST302.
@@ -53,9 +53,10 @@ const anygrest: Anygrest = await createAnygrest(
       roleClaimKey: '$.role',
       // `jwt-cache-max-entries`; PostgREST caches 0 entries without the setting.
       cacheMaxEntries: Number(process.env.PGRST_JWT_CACHE_MAX_ENTRIES ?? 0),
-      // A token is optional, like PostgREST: without one the request runs as
-      // the anonymous role.
-      required: false,
+      // The legacy `jwt.required: false` answers 200 to a token that cannot be
+      // verified, while PostgREST answers PGRST301/PGRST303 (`AuthSpec.hs`), so
+      // the spec server keeps PostgREST's strict answer: a tokenless request
+      // still runs as `db-anon-role` without it.
     },
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
