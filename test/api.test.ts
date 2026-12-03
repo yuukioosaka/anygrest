@@ -296,8 +296,12 @@ describe('GET /:table', () => {
   it('spreads a one-to-many embed into arrays beside the parent columns', async () => {
     // `SpreadQueriesSpec.hs`: `...comments(...)` lifts each child column onto the
     // parent row as an array, in the embed's order, instead of nesting objects.
-    const { body } = await request('/posts?select=id,...comments(id)&order=id');
-    assert.deepEqual(body, [{ id: 1, id: [1, 2] }, { id: 2, id: [] }, { id: 3, id: [3] }]);
+    const { body } = await request('/posts?select=id,...comments(comment_id:id)&order=id');
+    assert.deepEqual(body, [
+      { id: 1, comment_id: [1, 2] },
+      { id: 2, comment_id: [] },
+      { id: 3, comment_id: [3] },
+    ]);
   });
 
   it('spreads an aliased column under its alias', async () => {
@@ -342,16 +346,15 @@ describe('GET /:table', () => {
     ]);
 
     // A spread nested in a to-many embed stays an array of arrays under the
-    // embed's own key, one list of values per related row. A row with no related
-    // row contributes no list at all.
+    // embed's own key, one list of values per related row.
     const nested = await request('/users?select=name,posts(id,...comments(who:author_name))&id=eq.1');
     const users = nested.body as Array<{ posts: Array<{ id: number; comments: string[][] }> }>;
     const posts = users[0]?.posts ?? [];
     assert.ok(posts.length > 0);
     // Each value is a list per related row, so the key holds arrays of arrays.
     for (const post of posts) {
-      assert.ok(Array.isArray(post.comments), post.id);
-      for (const values of post.comments) assert.ok(Array.isArray(values), post.id);
+      assert.ok(Array.isArray(post.comments), String(post.id));
+      for (const values of post.comments) assert.ok(Array.isArray(values), String(post.id));
     }
     // The fixture gives the first post one comment and the second a comment
     // whose author is null, which is one null element, not an empty list

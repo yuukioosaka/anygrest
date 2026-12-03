@@ -146,7 +146,7 @@ export function parseRequest(
 export function parseReadQuery(  table: string,
   search: URLSearchParams,
   headers?: Headers,
-  schema?: Pick<SchemaCache, "table">,
+  schema?: Pick<SchemaCache, "table" | "key">,
 ): QueryAST {
   const { options, applyControls } = selectOptions(table, schema);
   // A control of an aliased embed (`the_tasks.order` on `the_tasks:tasks`) is
@@ -535,7 +535,7 @@ function relationForFilterKey(
  */
 function selectOptions(
   table: string,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: Pick<SchemaCache, 'table' | 'key'>,
 ): { options: ParseOptions; applyControls: (nodes: SelectNode[], controls: EmbeddedControl[], startPath?: string[]) => void } {
   let path = [table];
   const options: ParseOptions = schema
@@ -567,7 +567,12 @@ function selectOptions(
             true,
           ),
         // An embed's aggregate shorthand (`comments(count)`) names no column.
-        isColumn: (name, column) => schema.table(name)?.columns.some((each) => each.name === column) ?? false,
+        // Engines that fold identifiers report their columns upper-case
+        // (`BODY`), so the name is compared the way the cache keys tables.
+        // Engines that fold identifiers report their columns upper-case
+        // (Oracle's `BODY`), so the name is compared the way the cache keys tables.
+        isColumn: (name, column) =>
+          schema.table(name)?.columns.some((each) => schema.key(each.name) === schema.key(column)) ?? false,
         hasTable: (name) => schema.table(name) !== undefined,
         table,
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
@@ -1228,7 +1233,7 @@ function parseMutationBase(
   search: URLSearchParams,
   prefer: MutationBase['prefer'],
   table: string,
-  schema: Pick<SchemaCache, "table"> | undefined,
+  schema: Pick<SchemaCache, "table" | "key"> | undefined,
   /** `false` for an update: only plain columns and aliases can be selected. */
   embeds = true,
 ): MutationBase {
