@@ -354,6 +354,16 @@ if (!URL) {
       assert.deepEqual(singular.rows, [{ id: 2 }]);
     });
 
+    // A composite sent through the JSON-body path (`id := pgrst_body."id"`,
+    // which is how a named argument arrives) decoded to its PostgreSQL text
+    // form `(2,1,"second")` instead of a JSON object, because that branch
+    // built its own `select (...)` and skipped `to_jsonb`.
+    it('answers a JSON-body composite call as an object, not PostgreSQL text (K4)', async () => {
+      const found = await post('/rpc/task_row', JSON.stringify({ id: 2 }));
+      assert.equal(found.status, 200);
+      assert.deepEqual(found.body, [{ id: 2, user_id: 1, title: 'second' }]);
+    });
+
     // blocked by the driver/REQUEST K4: a NULL composite is decoded to a row
     // of nulls before callFunction can see it.
     it('coerces a missing row to 406 PGRST116', async () => {
