@@ -21,7 +21,8 @@ export interface RelationRow {
   insertable?: unknown;
   updatable?: unknown;
   deletable?: unknown;
-}
+  /** A view the database rewrites itself, so `PUT` needs no primary key. */
+  autoUpdatable?: unknown;}
 
 export interface ViewCatalog {
   /** Catalogue query listing tables and views (one statement). */
@@ -49,6 +50,7 @@ export function relationCapabilities(row: RelationRow): { kind: RelationKind; ca
   const updatable = truthy(row.updatable);
   const deletable = truthy(row.deletable);
   const capabilities: TableCapabilities = { insertable, updatable, deletable };
+  if (row.autoUpdatable !== undefined) capabilities.autoUpdatable = truthy(row.autoUpdatable);
   if (!insertable && !updatable && !deletable) capabilities.readOnly = true;
   return { kind: row.kind, capabilities };
 }

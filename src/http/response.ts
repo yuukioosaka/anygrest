@@ -55,10 +55,19 @@ export function negotiatedByProfile(
   return servedSchemas.length !== 1;
 }
 
-/** PostgREST `corsMethods` (`Cors.hs`). */
-const CORS_METHODS = 'GET, POST, PATCH, PUT, DELETE, OPTIONS, HEAD';
-/** PostgREST `corsRequestHeaders` prepended to the requested headers (`Cors.hs`). */
-const CORS_REQUEST_HEADERS = ['Authorization', 'Accept', 'Accept-Language', 'Content-Language'];
+/** PostgREST `corsMethods` (`Cors.hs`) — wai-cors adds `HEAD` from `simpleMethods`. */
+const CORS_METHODS = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE', 'OPTIONS', 'HEAD'];
+/** `simpleMethods` of wai-cors, unioned into the advertised method list. */
+const CORS_SIMPLE_METHODS = ['GET', 'HEAD', 'POST'];
+/**
+ * `simpleHeaders` of wai-cors as PostgREST unions them into
+ * `Access-Control-Allow-Headers`: `Cors.hs`'s `union` is `Data.List.union` over
+ * `Data.CaseInsensitive` keys, so a requested `Content-Type` is compared
+ * case-insensitively and never appears twice (`CorsSpec.hs`).
+ */
+const CORS_SIMPLE_HEADERS = ['Accept', 'Accept-Language', 'Content-Language'];
+/** PostgREST `corsRequestHeaders` (`Cors.hs`: `"Authorization" : accHeaders`). */
+const CORS_REQUEST_HEADERS = ['Authorization'];
 /** PostgREST `corsExposedHeaders` (`Cors.hs`). */
 const CORS_EXPOSED_HEADERS =
   'Content-Encoding, Content-Location, Content-Range, Content-Type, Date, Location, Server, Transfer-Encoding, Range-Unit';
@@ -149,49 +158,90 @@ export function headResponse(response: Response): Response {
 }
 
 /**
- * Header values for a CORS policy (Wai `middleware.cors`) attached to a
- * response. Nothing is attached unless the request carries `Origin`
- * (`Cors.hs`: `corsPolicy` returns `Nothing` without it), or the caller forces
- * it with `always` (an INFO/`OPTIONS` answer always sends `*`,
- * `Response.hs:238-240`).
+ * Header values for a CORS policy (`Cors.hs` handing off to wai-cors).
+ *
+ * `Cors.hs` only yields a policy when the request carries `Origin`; every other
+ * request bypasses the middleware, so nothing is attached. The
+ * `Access-Control-Allow-Origin: *` an `OPTIONS` answer always sends is not CORS
+ * at all — PostgREST writes it into the INFO response itself
+ * (`Response.hs:238-240`), which {@link infoResponse} does.
+ *
+ * With no allowed origins listed the policy allows any origin and answers `*`;
+ * otherwise a listed origin is echoed back with `Access-Control-Allow-Credentials`
+ * and an unlisted one gets no CORS headers at all (`corsIgnoreFailures`).
  */
-export function corsHeaders(request: Request, cors: CorsOptions | undefined, always = false): Map<string, string> {
+export function corsHeaders(request: Request, cors: CorsOptions | undefined): Map<string, string> {
   const out = new Map<string, string>();
   const origin = request.headers.get('origin');
-  if (origin === null && !always) return out;
+  if (origin === null) return out;
 
   const allowed = cors?.allowedOrigins ?? [];
   let allowOrigin: string | null = null;
   if (allowed.length === 0) allowOrigin = '*';
-  else if (origin !== null) {
-    const wildcard = allowed.some((entry) => entry === '*');
-    if (wildcard || allowed.includes(origin)) allowOrigin = origin;
-  }
-  // Like Wai, a disallowed origin gets no CORS headers at all (`corsIgnoreFailures`).
+  else if (allowed.some((entry) => entry === '*')) allowOrigin = origin;
+  else if (allowed.includes(origin)) allowOrigin = origin;
   if (allowOrigin === null) return out;
   out.set('access-control-allow-origin', allowOrigin);
   if (allowed.length > 0) out.set('access-control-allow-credentials', 'true');
 
-  out.set('access-control-expose-headers', CORS_EXPOSED_HEADERS);
+  // A preflight is answered by the middleware with the policy headers only; a
+  // real request is passed through and gets the exposed-header list.
   if (request.method.toUpperCase() === 'OPTIONS') {
-    out.set('access-control-allow-methods', CORS_METHODS);
+    out.set('access-control-allow-methods', joinHeaders(unionHeaders(CORS_METHODS, CORS_SIMPLE_METHODS)));
     const requested = request.headers.get('access-control-request-headers');
-    const names = requested
-      ? [...CORS_REQUEST_HEADERS, ...requested.split(',').map((name) => name.trim())]
-      : [...CORS_REQUEST_HEADERS];
-    // De-duplicated case-insensitively, first spelling wins.
-    const seen = new Set<string>();
-    const unique: string[] = [];
-    for (const name of names) {
-      const key = name.toLowerCase();
-      if (name === '' || seen.has(key)) continue;
-      seen.add(key);
-      unique.push(name);
+    if (requested !== null) {
+      const parsed = requested.split(',').map((name) => name.trim()).filter((name) => name !== '');
+      out.set(
+        'access-control-allow-headers',
+        joinHeaders(unionHeaders(unionHeaders(CORS_REQUEST_HEADERS, parsed), CORS_SIMPLE_HEADERS)),
+      );
     }
-    out.set('access-control-allow-headers', unique.join(', '));
     out.set('access-control-max-age', String(cors?.maxAge ?? CORS_MAX_AGE));
+  } else {
+    out.set('access-control-expose-headers', CORS_EXPOSED_HEADERS);
   }
   return out;
+}
+
+/** wai-cors `union` on case-insensitive header names: the left side's spelling, then the new ones. */
+function unionHeaders(left: readonly string[], right: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const name of [...left, ...right]) {
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(name);
+  }
+  return out;
+}
+
+function joinHeaders(names: readonly string[]): string {
+  return names.join(', ');
+}
+
+/**
+ * The `Server-Timing` phases, in the order PostgREST renders them
+ * (`Performance.hs` `Metric`: `Jwt`, `Parse`, `Plan`, `Transaction`, `Response`).
+ */
+export const SERVER_TIMING_PHASES = ['jwt', 'parse', 'plan', 'transaction', 'response'] as const;
+
+export type ServerTimingPhase = (typeof SERVER_TIMING_PHASES)[number];
+
+/**
+ * The `Server-Timing` phases that ran, in `Metric` order, as `[name, ms]` pairs.
+ *
+ * `Performance.hs` sorts by the metric's tag, so the phases come out in
+ * `jwt, parse, plan, transaction, response` regardless of the order they were
+ * measured in, and only the phases that actually ran are reported.
+ */
+export function serverTimings(
+  timings: Partial<Record<ServerTimingPhase, number>>,
+): Array<[ServerTimingPhase, number]> {
+  return SERVER_TIMING_PHASES.flatMap((phase) => {
+    const duration = timings[phase];
+    return duration === undefined ? [] : [[phase, duration] as [ServerTimingPhase, number]];
+  });
 }
 
 /**
@@ -202,10 +252,18 @@ export function finish(
   request: Request,
   response: Response,
   options: ProtocolOptions,
-  extra: { corsAlways?: boolean; serverTiming?: ReadonlyArray<[string, number]> } = {},
+  extra: {
+    corsAlways?: boolean;
+    serverTiming?: ReadonlyArray<[string, number]>;
+  } = {},
 ): Response {
-  const headers = new Headers(response.headers);
-  for (const [name, value] of corsHeaders(request, options.cors, extra.corsAlways)) {
+  const headers = new Headers(response.headers);  // The INFO answer carries its own `*` (`Response.hs`), which a CORS policy
+  // never replaces: several `Access-Control-Allow-Origin` values are invalid,
+  // so a reflected origin wins and `*` is only kept when nothing else sets it.
+  if (extra.corsAlways && !headers.has('access-control-allow-origin')) {
+    headers.set('access-control-allow-origin', '*');
+  }
+  for (const [name, value] of corsHeaders(request, options.cors)) {
     headers.set(name, value);
   }
   if (!headers.has('vary')) headers.set('vary', VARY);
@@ -381,11 +439,15 @@ export function contentLocation(pathname: string, search: URLSearchParams): stri
   return `${pathname}?${pairs.map((key) => `${key}=${search.get(key) ?? ''}`).join('&')}`;
 }
 
-/** PostgREST's INFO answer for `OPTIONS` on a path it knows (`Response.hs:238`). */
+/**
+ * PostgREST's INFO answer for `OPTIONS` on a path it knows (`Response.hs:238`):
+ * `Content-Length: 0`, `Access-Control-Allow-Origin: *` and `Allow`.
+ */
 export function infoResponse(request: Request, allow: string, options: ProtocolOptions): Response {
   const headers = new Headers({
     'content-type': JSON_CONTENT_TYPE,
     'content-length': '0',
+    'access-control-allow-origin': '*',
     allow,
   });
   return finish(request, new Response(null, { status: 200, headers }), options, { corsAlways: true });
@@ -411,7 +473,17 @@ export function tableAllow(schema: SchemaCache, tableName: string): string {
   const methods = ['OPTIONS,GET,HEAD'];
   if (table.readOnly !== true) {
     if (table.insertable !== false) methods.push('POST');
-    if (table.insertable !== false && table.updatable !== false && table.primaryKey.length > 0) methods.push('PUT');
+    // `PUT` needs INSERT and UPDATE (`Plan.hs` `MutationSingleUpsert`) and a
+    // key to address the row: the primary key, or — for an auto-updatable view,
+    // which has none — the columns of the payload (`SchemaCache.hs`
+    // `tablePKCols` is empty for a view; `OptionsSpec.hs:34-37`).
+    if (
+      table.insertable !== false &&
+      table.updatable !== false &&
+      (table.primaryKey.length > 0 || table.autoUpdatable === true)
+    ) {
+      methods.push('PUT');
+    }
     if (table.updatable !== false) methods.push('PATCH');
     if (table.deletable !== false) methods.push('DELETE');
   }

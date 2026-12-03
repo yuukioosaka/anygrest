@@ -96,6 +96,14 @@ export interface TableCapabilities {
   insertable?: boolean;
   updatable?: boolean;
   deletable?: boolean;
+  /**
+   * A view the database rewrites itself, with no `INSTEAD OF` trigger
+   * (`information_schema.views.is_trigger_updatable` is false). PostgREST
+   * addresses such a view with `PUT` although it has no primary key — the key
+   * columns come from the payload, since `tablePKCols` is empty for a view
+   * (`OptionsSpec.hs:34-43`).
+   */
+  autoUpdatable?: boolean;
 }
 
 export interface TableMeta extends TableCapabilities {
@@ -1249,7 +1257,13 @@ const PG_RELATIONS_SQL = `
          c.relkind AS "relkind",
          (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 8) = 8)) AS "insertable",
          (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 4) = 4)) AS "updatable",
-         (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 16) = 16)) AS "deletable"
+         (c.relkind IN ('r', 'p') OR (c.relkind IN ('v', 'f') AND (pg_relation_is_updatable(c.oid::regclass, TRUE) & 16) = 16)) AS "deletable",
+         -- A view is auto-updatable when the database rewrites it itself;
+         -- an INSTEAD OF trigger makes it "not auto updatable" instead, even
+         -- though pg_relation_is_updatable reports the same bits for both
+         -- (information_schema.views.is_trigger_updatable)
+         (c.relkind IN ('v', 'f') AND NOT EXISTS (
+           SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal)) AS "auto_updatable"
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE n.nspname = ${PG_SCOPE}
@@ -1394,6 +1408,7 @@ async function readPostgresSchema(
         insertable: row.insertable,
         updatable: row.updatable,
         deletable: row.deletable,
+        autoUpdatable: row.auto_updatable,
       });
       // Every relation is kept, tables included: a table with no columns has
       // no row in the column query, and it is only reachable through here.
