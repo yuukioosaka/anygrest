@@ -540,11 +540,11 @@ for (const target of targets) {
         assert.equal((rows.body as unknown[]).length, 2);
       });
 
-      it('rejects GET for a volatile function and unknown functions', async () => {
+      it('serves GET for a volatile function and rejects unknown ones', async () => {
         if (!hasFunctions()) return;
+        // `getAction` (`ApiRequest.hs:189-196`) allows GET on every routine.
         const volatile = await request('/rpc/bump?id=1');
-        assert.equal(volatile.status, 405);
-        assert.equal((volatile.body as { code: string }).code, 'PGRST101');
+        assert.equal(volatile.status, 200);
 
         const missing = await request('/rpc/nope');
         assert.equal(missing.status, 404);

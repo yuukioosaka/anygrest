@@ -769,7 +769,7 @@ async function handleRequest(
         ),
       );
       const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
-      return mutationResponse(state, result, mutation.base.prefer, status, responseMediaType(state));
+      return mutationResponse(state, result, mutation.base.prefer, status, responseMediaType(state), undefined, true);
     }
 
     if (mutation.kind === 'update') {
@@ -914,16 +914,20 @@ async function handleRpc(
     ...(singular ? { object: true } : {}),
   }));
 
-  // The `Content-Range` of a function result follows the same rule as a read
-  // (PostgREST `Response.hs` `CallReadPlan`), with the total the routine
-  // reports when `count=` was asked for.
-  // A table function's result is a page of a larger set, so it is a `206`; a
-  // scalar routine answers the whole result (`Response.hs` `CallReadPlan`).
-  const setReturning = !result.scalar && (result.total !== null || search.has('limit')
-    || search.has('offset'));
-  const status = setReturning ? 206 : 200;
+  // A function result is answered like a read (`Response.hs` `CallReadPlan`).
+  // `Content-Range` and the status come from `RangeQuery.rangeStatusHeader`
+  // (`RangeQuery.hs:96-111`): the page's own row count is the total, so a page
+  // that is shorter than that total is a `206` and anything else is a `200`.
+  // The `count=` total is a separate value that only fills in the denominator
+  // of `Content-Range`, and only when the request asked to count
+  // (`Response.hs:109`; `RpcSpec.hs:125-145` expects `0-0/1` with a `200`).
   const start = Number(search.get('offset') ?? 0);
-  const contentRange = contentRangeH(start, start + result.rows.length - 1, result.total ?? result.rows.length);
+  const pageTotal = result.rows.length;
+  const denominator = preferHeader?.count ? (result.total ?? null) : null;
+  const contentRange = contentRangeH(start, start + pageTotal - 1, denominator);
+  // `lower + queryTotal - 1 < total` is exactly `start + pageTotal < total`.
+  const total = denominator ?? pageTotal;
+  const status = !result.scalar && start + pageTotal < total ? 206 : 200;
   const headers = new Headers({
     'content-type': contentTypeOf(mediaType),
     'content-range': contentRange,
@@ -1223,6 +1227,8 @@ function mutationResponse(
   status: number,
   mediaType: MediaType = 'json',
   written?: WriteResponse,
+  /** `true` for an insert, the one write whose bodiless answer is `201`. */
+  creates = false,
 ): Response {
   const head = state.request.method.toUpperCase() === 'HEAD';
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
@@ -1230,6 +1236,9 @@ function mutationResponse(
   // `nulls=stripped` drops every `null` field of the written rows too
   // (`NullsStripSpec.hs`).
   const rows = mediaType === 'array-json-strip' ? (stripNulls(result.rows) as Record<string, unknown>[]) : result.rows;
+  // Without a representation an insert is `201` and every other write is `204`
+  // (`Response.hs:106-178`).
+  const bodilessStatus = creates ? 201 : 204;
   // The answer keeps the negotiated type even when no representation is sent.
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
   // A `PUT` decides its own status, headers and body (`write-read.ts`).
@@ -1249,14 +1258,17 @@ function mutationResponse(
     return head ? headResponse(response) : response;
   }
   if (prefer.count) {
-    // PostgREST renders an empty range as `*` (e.g. `*/*` or `*/0`); a
-    // representation-less response (204) always has the empty range and reports
-    // the affected row count as its total.
-    const range = result.rows.length === 0 ? '*' : `0-${result.rows.length - 1}`;
-    const total = result.count === null ? '*' : String(result.count);
-    headers.set('content-range', `${range}/${total}`);
+    // PostgREST gives an insert an empty range `1 0` (`Response.hs:106-110`) and
+    // an update or a delete the written rows `0 (n-1)` (`Response.hs:120-124`);
+    // `contentRangeH` renders either with `*` when the total is unknown.
+    const lower = creates ? 1 : 0;
+    const upper = creates ? 0 : result.rows.length - 1;
+    headers.set('content-range', contentRangeH(lower, upper, result.count ?? null));
   }
+  // `return=minimal` is echoed like any other accepted representation
+  // (`Preferences.hs` `responsePreferences`, `InsertSpec.hs:72-83`).
   if (prefer.returnRepresentation) headers.set('preference-applied', 'return=representation');
+  else if (bodilessStatus === 201 || bodilessStatus === 204) headers.set('preference-applied', 'return=minimal');
   if (prefer.resolution) {
     // PostgREST lists the resolved preference first:
     // `resolution=merge-duplicates, return=representation`.
@@ -1271,11 +1283,14 @@ function mutationResponse(
   // `Accept` renders the written rows as CSV.
   let response: Response;
   if (!singular && !prefer.returnRepresentation) {
-    // A `204` carries no body, so PostgREST sends no `Content-Type` with it.
-    // The `Content-Range` counted above is still sent: it reports the affected
-    // rows (`Response.hs`: a `return=minimal` write answers `*/*` or `*/N`).
+    // Without a representation the status is not the caller's `status`: an
+    // insert is `201` (`Response.hs:106-115`), while an update, a delete and a
+    // `PUT` upsert are `204` (`Response.hs:140-178`). No body means no
+    // `Content-Type`; the `Content-Range` counted above is still sent.
     headers.delete('content-type');
-    response = new Response(null, { status: 204, headers });
+    // An empty write still states its length (`InsertSpec.hs:877-890`).
+    headers.set('content-length', '0');
+    response = new Response(null, { status: bodilessStatus, headers });
   } else if (singular) {
     response = result.rows.length === 0
       ? jsonResponse(singularNoRows(), { status: 406, headers })

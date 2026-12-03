@@ -619,7 +619,8 @@ describe('mutations', () => {
       { name: 'Multi A', email: 'a@example.com' },
       { name: 'Multi B', email: 'b@example.com' },
     ]));
-    assert.equal(created.status, 204);
+    // An insert answers `201` even without a representation (`Response.hs:106-115`).
+    assert.equal(created.status, 201);
     assert.equal(created.body, null);
 
     const check = await request('/users?name=like.Multi%25&select=name&order=name.asc');
@@ -659,7 +660,7 @@ describe('mutations', () => {
       { name: 'Batch A', email: 'batch-a@example.com', bio: 'one' },
       { name: 'Batch B', email: 'batch-b@example.com' },
     ], { prefer: 'missing=ignore' }));
-    assert.equal(status, 204);
+    assert.equal(status, 201);
     assert.deepEqual(
       (await request('/users?name=like.Batch%25&select=name,bio&order=name.asc')).body,
       [{ name: 'Batch A', bio: null }, { name: 'Batch B', bio: null }],
@@ -724,13 +725,15 @@ describe('mutations', () => {
     assert.match(headers.get('content-range') ?? '', /\/3$/);
   });
 
-  it('reports the written rows as the total of a representation-less 204', async () => {
+  // An insert is `201` without a representation; an update and a delete are
+  // `204` (`Response.hs:113-145`), and every one of them counts its rows.
+  it('reports the written rows as the total of a representation-less write', async () => {
     // `Content-Range` is `*` (no rows returned) over the number of rows
     // written, which postgrest-js parses as `count`.
     // A fresh email, so the insert is not rejected: the previous tests have
     // already written `counted@example.com` (and the delete below removes it).
     const insert = await request('/users', json({ name: 'Counted', email: 'count-me@example.com' }, { prefer: 'count=exact' }));
-    assert.equal(insert.status, 204);
+    assert.equal(insert.status, 201);
     assert.equal(insert.headers.get('content-range'), '*/1');
 
     // A filter that matches nothing writes nothing but still reports the total
@@ -747,7 +750,7 @@ describe('mutations', () => {
       [{ name: 'Batch C', email: 'batch-c@example.com' }, { name: 'Batch D', email: 'batch-d@example.com' }],
       { prefer: 'count=exact' },
     ));
-    assert.equal(batch.status, 204);
+    assert.equal(batch.status, 201);
     assert.equal(batch.headers.get('content-range'), '*/2');
 
     const update = await request('/users?email=eq.count-me@example.com', {

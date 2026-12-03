@@ -435,10 +435,13 @@ if (!URL) {
       assert.equal(body, 'hello nobody');
     });
 
-    it('refuses a GET for a volatile function with 405 PGRST101', async () => {
+    // `getAction` (`ApiRequest.hs:189-196`) permits GET on every routine; the
+    // volatility only picks `SQL.Read`/`SQL.Write` (`Plan.hs:243-247`), and the
+    // suite calls VOLATILE fixtures over GET (`RpcSpec.hs:361-367`).
+    it('serves a GET for a volatile function', async () => {
       const { status, body } = await request('/rpc/bump?id=1');
-      assert.equal(status, 405);
-      assert.equal((body as { code: string }).code, 'PGRST101');
+      assert.equal(status, 200);
+      assert.equal(typeof body, 'number');
     });
 
     // GET|HEAD|POST|OPTIONS, so DELETE never reaches `callFunction`.

@@ -142,7 +142,7 @@ describe('Prefer: count=planned|estimated produces a real count (P2)', () => {
 
   it('reports the count of a POST, PATCH and DELETE', async () => {
     const inserted = await request('/users', json({ name: 'Counted', email: 'counted@example.com' }, { prefer: 'count=planned' }));
-    assert.equal(inserted.status, 204);
+    assert.equal(inserted.status, 201);
     assert.equal(inserted.headers.get('content-range'), '*/*');
 
     const patched = await request('/posts?user_id=eq.1', {
