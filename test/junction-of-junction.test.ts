@@ -66,7 +66,7 @@ before(async () => {
     { filename: 'a.sql', project_id: 'a.sql', task_id: 1, user_id: 1 },
     { filename: 'b.sql', project_id: 'b.sql', task_id: 1, user_id: 2 },
   ]);
-  anygrest = await createAnygrest(database, { maxRows: 100 });
+  anygrest = await createAnygrest(database, { maxRows: 100, dbAggregates: true });
   app = anygrest.app;
 });
 

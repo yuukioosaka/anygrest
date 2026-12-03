@@ -8,6 +8,9 @@
 // select
 // ---------------------------------------------------------------------------
 
+/** The aggregates PostgREST serves (`AggregateFunctionsSpec.hs`). */
+export type AggregateFunction = 'count' | 'sum' | 'avg' | 'min' | 'max';
+
 export interface ColumnNode {
   kind: 'column';
   /** Column name as written in the query. */
@@ -17,8 +20,13 @@ export interface ColumnNode {
    * column itself must exist; the key is only validated by the engine.
    */
   jsonPath?: JsonPath;
-  /** `count` aggregation, only valid for embedded relations (`posts(count)`). */
-  aggregate?: 'count';
+  /**
+   * Aggregation applied to the column: `count()` (also the `count` shorthand)
+   * or `<column>.sum()|avg()|min()|max()|count()`. A select that carries any
+   * aggregate is a grouped read, and every selected column without one joins
+   * the `GROUP BY` (`QueryBuilder.hs` `pgFmtGroup`).
+   */
+  aggregate?: AggregateFunction;
   /** Output alias (`alias:column`). Defaults to `column`. */
   alias: string;
   /**
@@ -27,6 +35,12 @@ export interface ColumnNode {
    * written, so an unknown type is the engine's own error (`42704`).
    */
   cast?: string;
+  /**
+   * Cast written on an aggregate's argument, before the aggregate itself
+   * (`jsonb_col->>key::integer.sum()` sums the integer). It applies to the
+   * expression the aggregate reads, not to its result.
+   */
+  inputCast?: string;
   /**
    * A name that contains a `.` (`text_search_vector.tsearch_to_tsvector`): the
    * function that takes the row type of a composite return type, looked up by

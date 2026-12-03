@@ -10,6 +10,7 @@ import {
   type LogicNode,
   type OrderNode,
   type PreferOptions,
+  type AggregateFunction,
   type QueryAST,
   type RelationNode,
   type SelectNode,
@@ -197,6 +198,15 @@ export interface ParseOptions {
    * the hint that selects it.
    */
   resolveTable?: (name: string, depth: number) => { table: string; hints?: string[] } | undefined;
+  /**
+   * `true` when the name is a column of the table the embed resolves to. It
+   * separates an aggregate shorthand (`comments(count)`) from a real column.
+   */
+  isColumn?: (table: string, name: string) => boolean;
+  /** `true` when the name is a table of the served schema. */
+  hasTable?: (name: string) => boolean;
+  /** The table a top-level select reads, for the `isColumn` check. */
+  table?: string;
   /** Nesting depth of the node being parsed (0 = routed table's select). */
   depth?: number;
   /**
@@ -319,14 +329,81 @@ function parseSelectNodes(trimmed: string, options: ParseOptions): SelectNode[] 
 }
 
 function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
-  // Only the literal `count()` is an aggregate in PostgREST v12 (in an embed).
-  // `alias:count()` is rejected there with `PGRST123`, like other aggregates.
-  if (entry.trim() === 'count()') return parseColumnItem('count');
+  // `select=count` is the backwards-compatible spelling of `count()`: a bare
+  // `count` is an aggregate whenever the table has no column of that name
+  // (`ApiRequest.hs` `pRequestSelect` reads it as the aggregate's alias).
+  const bare = aliasPart(entry).trim();
+  const outerTable = options.table;
+  if (bare === 'count' && outerTable && options.isColumn && !options.isColumn(outerTable, 'count')) {
+    return { kind: 'column', column: '', alias: 'count', aggregate: 'count' };
+  }
+  // An aggregate is `count()` or `col.fn()`, optionally followed by a cast
+  // (`sum()::text`); an embed is `rel(...)`, whose braces hold no dot before
+  // them. Only the aggregate form skips the embed check.
+  if (isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
   const braceIndex = findEmbedBrace(entry);
   if (braceIndex !== -1 && entry.endsWith(')')) {
     return parseRelationItem(entry.slice(0, braceIndex), entry.slice(braceIndex + 1, -1), options);
   }
   return parseColumnItem(entry);
+}
+
+/** `true` when the item is an aggregate rather than an embed. */
+function isAggregateItem(item: string): boolean {
+  const text = item.trim();
+  if (text === 'count()') return true;
+  return /\.[a-z]+\(\)(?:\s*::.*)?$/i.test(text);
+}
+
+/**
+ * The table an embed reads: the one its relation resolves to, else the name
+ * itself when that names a table, else `undefined` (nothing to check columns
+ * against, so the aggregate shorthand cannot be told apart).
+ */
+function resolveEmbedTable(
+  options: ParseOptions,
+  related: { table: string } | undefined,
+  written: string,
+): string | undefined {
+  if (!options.hasTable) return undefined;
+  if (related && options.hasTable(related.table)) return related.table;
+  if (options.hasTable(written)) return written;
+  return undefined;
+}
+
+/** The item with any `alias:` prefix removed. */
+function aliasPart(entry: string): string {
+  const colon = aliasSeparator(entry);
+  return colon === -1 ? entry : entry.slice(colon + 1);
+}
+
+/**
+ * Splits `col.fn()` and its cast (`col.sum()::text`) off an item. The cast
+ * applies to the aggregate's result, so it is returned separately; the rest of
+ * the item (`alias:` prefix included) parses exactly like a plain column.
+ */
+function splitAggregate(entry: string): { rest: string; cast?: string; aggregate?: AggregateFunction } {
+  const names: AggregateFunction[] = ['sum', 'avg', 'min', 'max', 'count'];
+  const trimmed = entry.trimEnd();
+  // `count()` alone counts every row of the group rather than a column.
+  if (trimmed === 'count()' || trimmed.startsWith('count()::')) {
+    const cast = trimmed.slice('count()'.length).replace(/^::/, '').split('::')[0]!.trim();
+    return { rest: '', ...(cast ? { cast } : {}), aggregate: 'count' };
+  }
+  for (const name of names) {
+    const suffix = `.${name}()`;
+    // The aggregate's own cast follows the call, never an earlier one such as
+    // the cast of an accessed key (`->>key::int.sum()`).
+    const at = trimmed.indexOf(suffix);
+    if (at === -1) continue;
+    const after = trimmed.slice(at + suffix.length);
+    if (after !== '' && !after.startsWith('::')) continue;
+    const rest = trimmed.slice(0, at);
+    if (rest.trim() === '') continue;
+    const cast = after.startsWith('::') ? after.slice(2).split('::')[0]!.trim() : '';
+    return { rest, ...(cast ? { cast } : {}), aggregate: name };
+  }
+  return { rest: entry };
 }
 
 /**
@@ -432,7 +509,7 @@ function findOutsideQuotes(input: string, text: string): number {
  * the first (`data->>a->>b` becomes `(data->>a) ->> b`). The key is emitted as
  * written and reaches the engine, so an unknown key is not an error.
  */
-export function splitJsonPath(input: string): { column: string; jsonPath?: JsonPath } {
+export function splitJsonPath(input: string): { column: string; jsonPath?: JsonPath; cast?: string } {
   const arrow = findOutsideQuotes(input, '->');
   if (arrow === -1) return { column: input };
   const column = input.slice(0, arrow);
@@ -443,31 +520,41 @@ export function splitJsonPath(input: string): { column: string; jsonPath?: JsonP
   if (key === '') {
     throw new QueryParseError(`failed to parse JSON path in '${input}'`);
   }
-  return { column, jsonPath: { kind: input[arrow + 2] === '>' ? 'text' : 'json', key } };
+  // `col->>key::integer` casts the accessed value, so the cast belongs to the
+  // item rather than to the key.
+  const after = end === -1 ? '' : rest.slice(end);
+  const cast = after.startsWith('::') ? after.slice(2).split('::')[0]!.trim() : '';
+  return { column, jsonPath: { kind: input[arrow + 2] === '>' ? 'text' : 'json', key }, ...(cast ? { cast } : {}) };
 }
 
 function parseColumnItem(entry: string): ColumnNode {
   let rest = entry;
   let alias: string | undefined;
+  // `aliasSeparator` points at the first `:` of a `::` cast when the item has
+  // no alias (`count()::text`, `col::int.sum()`), so that is not an alias.
   const colon = aliasSeparator(rest);
-  if (colon !== -1) {
+  if (colon !== -1 && rest[colon + 1] !== ':') {
     alias = rest.slice(0, colon).trim();
     rest = rest.slice(colon + 1).trim();
   }
 
-  // `count()` is the only aggregate form PostgREST v12 accepts (inside an
-  // embed). A dotted name (`col.count()`) is not an aggregate and not a column.
+  // The pieces nest, outermost last: `alias:` `col` `->>key` `::cast` `.fn()`
+  // `::cast`. The access is read first (it ends at `->` or `::`), then the
+  // aggregate, so neither a call nor a cast is mistaken for a key or a column.
+  const split = splitAggregate(rest);
+  const aggregate = split.aggregate;
   const quoted = rest.trimStart().startsWith('"');
-  const { column: source, jsonPath } = splitJsonPath(rest);
+  const { column: source, jsonPath, cast: jsonCast } = splitJsonPath(split.rest);
   const { column: written, cast } = splitCast(source);
   const column = unquoteIdentifier(written);
+  // A cast written on the column (`col::int.sum()`) or after the access
+  // (`->>key::int.sum()`) applies before the aggregate; one written after the
+  // aggregate (`sum()::text`) applies to its result and is the one reported.
+  const outputCast = split.cast ?? (aggregate ? undefined : cast ?? jsonCast);
+  const inputCast = aggregate ? cast ?? jsonCast : undefined;
   const notQualifiedColumn = !quoted && column.indexOf('.') !== -1;
-  if (notQualifiedColumn && jsonPath !== undefined) {
-    throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
-  }
-  const aggregate: 'count' | undefined = rest === 'count' ? 'count' : undefined;
 
-  if (rest === '' || column === '') {
+  if (rest === '' && aggregate !== 'count') {
     throw new QueryParseError(`failed to parse select parameter: '${entry}'`);
   }
 
@@ -480,11 +567,12 @@ function parseColumnItem(entry: string): ColumnNode {
     // the whole written name up in the row type's columns, and the output key
     // is the name as written (`Plan.hs:336-344` `resolveTableFieldName`,
     // `Query.hs` `pgStmt` projection).
-    ...(notQualifiedColumn ? { qualifiedName: unquoteIdentifier(written) } : {}),
-    alias: alias ?? (aggregate ? 'count' : jsonPath ? jsonPath.key : column),
+    ...(notQualifiedColumn ? { qualifiedName: unquoteIdentifier(source) } : {}),
+    alias: alias ?? (aggregate ? aggregate : jsonPath ? jsonPath.key : column),
     ...(aggregate ? { aggregate } : {}),
     ...(jsonPath ? { jsonPath } : {}),
-    ...(cast ? { cast } : {}),
+    ...(outputCast ? { cast: outputCast } : {}),
+    ...(inputCast ? { inputCast } : {}),
   };
 }
 
@@ -517,9 +605,10 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     throw new QueryParseError(`failed to parse relation in select: '${head}'`);
   }
 
+  // `col.count()` is an aggregate on a column, never an embed; the aggregate is
+  // stripped before this point, so a dot left here names no relation.
   const table = rest;
   if (table.indexOf('.') !== -1) {
-    // `col.count()` is not a PostgREST aggregate and does not name a relation.
     throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
   }
   // `parseSelect` starts at 0, so the relation itself is one level below its
@@ -534,6 +623,9 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   // embed selects the related table's columns (`?select=projects(*)` beside
   // `projects_client_id_fkey`, `Plan.hs` legacy target names).
   const related = isRelation && options.resolveTable ? options.resolveTable(table, depth) : undefined;
+  // The shorthand check needs the table the embed actually reads; a resolver
+  // that answers with the embedding table names no column of it (`user`).
+  const resolvedTable = resolveEmbedTable(options, related, table);
   if (!isRelation) {
     throw new QueryParseError(
       `Could not find a relationship between the requested and embedded resource '${table}'`,
@@ -544,14 +636,45 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   const relatedTable = related?.table ?? table;
   const relatedHints = related?.hints ?? hints;
   const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
+  // An embed borrows the `col:rel(...)` alias form for its aggregate shorthand
+  // (`count` or JSON keys in place of a column), so an unaliased item that
+  // names no column of the related table becomes `count` (`ApiRequest.hs`
+  // `pRequestSelect` uses the item as the alias and `count` as the aggregate).
+  // The embed reads the table of the relation it resolved to, never the name
+  // written for it (`user` is a constraint of `comments` on `users`).
+  const embeddedTable = resolvedTable;
+  const isColumn = options.isColumn && embeddedTable
+    ? (name: string) => options.isColumn!(embeddedTable, name)
+    : undefined;
+  // Without a schema to check against, `rel(count)` is still the shorthand: a
+  // bare `count` beside nothing else is never a column of the related table.
+  if (!isColumn && children.length === 1 && children[0]!.kind === 'column') {
+    const only = children[0] as ColumnNode;
+    if (!only.aggregate && !only.jsonPath && !only.cast && only.column === 'count') {
+      only.aggregate = 'count';
+      only.column = '';
+    }
+  }
+  for (const child of children) {
+    if (child.kind !== 'column' || child.aggregate || child.column === '*' || !isColumn) continue;
+    // The shorthand names a JSON key as well as a column (`data->>name`), so
+    // the last path segment decides.
+    if (isColumn(child.column)) continue;
+    if (child.jsonPath && isColumn(child.jsonPath.key)) continue;
+    child.aggregate = 'count';
+    child.alias = child.column;
+    child.column = '';
+    child.jsonPath = undefined;
+  }
   // `name(*)` keeps the parser's long-standing all-columns node; only an
   // empty list (`name()`) means the embed selects no column.
   if (children.length === 0 && body.trim() === '*') children.push({ kind: 'column', column: '*', alias: '*' });
   if (body.trim() === '') children.length = 0;
+  // An aggregate embed aggregates its related rows, so it groups by nothing: a
+  // nested embed would need those rows to be both grouped and joined
+  // (`AggregateFunctionsSpec.hs` only aggregates plain columns).
   const aggregates = children.filter((node) => node.kind === 'column' && node.aggregate).length;
-  if (aggregates > 0 && (aggregates > 1 || children.some((node) => node.kind === 'relation'))) {
-    // PostgREST's aggregate is a single `count(*)`: a nested embed or a second
-    // aggregate in the same embed does not parse.
+  if (aggregates > 0 && children.some((node) => node.kind === 'relation')) {
     throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
   }
 

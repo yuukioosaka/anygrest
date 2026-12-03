@@ -125,6 +125,12 @@ export interface AnygrestOptions {
   /** Upper bound for `limit` (PostgREST `db-max-rows`). */
   maxRows?: number;
   /**
+   * Serve aggregate selects (`count()`, `col.sum()`, …) — PostgREST
+   * `db-aggregates-enabled`, off by default; a request using one is then
+   * `PGRST123`.
+   */
+  dbAggregates?: boolean;
+  /**
    * Send `Server-Timing` with the measured phases (PostgREST
    * `server-timing-enabled`, on by default).
    */
@@ -717,6 +723,7 @@ async function handleRequest(
         markPhase(state, 'transaction');
         const result = await executeRead(handle, schema, tableName, query, {
           maxRows: options.maxRows,
+          ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
           offset: window.offset,
           ...(window.limit !== undefined ? { limit: window.limit } : {}),
           ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),

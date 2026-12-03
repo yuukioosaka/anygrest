@@ -34,7 +34,7 @@ function json(body: unknown, extra: Record<string, string> = {}): RequestInit {
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100, debug: true });
+  anygrest = await createAnygrest(database, { maxRows: 100, debug: true, dbAggregates: true });
   app = anygrest.app;
 });
 
@@ -461,22 +461,55 @@ describe('GET /:table', () => {
     ]);
   });
 
-  it('accepts `count()` only, like PostgREST v12', async () => {
-    // `count:total` names the aggregated column (`*`), so the alias is `total`.
-    const aliased = await request('/posts?select=id,comments(count:total)');
-    assert.equal(aliased.status, 400);
-    assert.equal((aliased.body as { code: string }).code, '42703');
-    for (const select of ["id%2Ccomments(body.count())", "id%2Ctotal%3Acomments.count()"]) {
-      const result = await request(`/posts?select=${select}`);
-      assert.equal(result.status, 400);
-      assert.equal((result.body as { code: string }).code, 'PGRST123');
+  it('aggregates an embedded relation with any aggregate function', async () => {
+    // `AggregateFunctionsSpec.hs:143-153` selects five aggregates at once.
+    const result = await request('/posts?select=id,comments(count)&order=id.asc');
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, [
+      { id: 1, comments: [{ count: 2 }] },
+      { id: 2, comments: [{ count: 0 }] },
+      { id: 3, comments: [{ count: 1 }] },
+    ]);
+  });
+
+  it('casts an aggregate result and its argument', async () => {
+    // `AggregateFunctionsSpec.hs:82-92`: the cast after the call converts the
+    // result, the one before it converts the value the aggregate reads.
+    const output = await request('/posts?select=total:count()::text');
+    assert.equal(output.status, 200);
+    assert.deepEqual(output.body, [{ total: '3' }]);
+
+    const input = await request('/posts?select=published.sum()');
+    assert.equal(input.status, 200);
+    assert.deepEqual(input.body, [{ sum: 2 }]);
+  });
+
+  it('rejects aggregates unless the server enables them', async () => {
+    // `AggregateFunctionsSpec.hs` "disallowed": `db-aggregates-enabled` is off
+    // by default, and both a top-level and an embedded aggregate are refused.
+    const off = await createAnygrest(database, { maxRows: 100 });
+    for (const path of ['/posts?select=count()', '/posts?select=id,comments(count)']) {
+      const response = await off.app.fetch(new Request(`http://localhost${path}`));
+      assert.equal(response.status, 400, path);
+      assert.equal(((await response.json()) as { code: string }).code, 'PGRST123', path);
     }
   });
 
-  it('rejects a top-level aggregate', async () => {
-    const result = await request('/posts?select=count()');
-    assert.equal(result.status, 400);
-    assert.equal((result.body as { code: string }).code, 'PGRST123');
+  it('groups a top-level aggregate by the plain selected columns', async () => {
+    // `AggregateFunctionsSpec.hs:30-33`: the count is grouped by the fields
+    // that carry no aggregate.
+    const grouped = await request('/posts?select=published,c:count()&order=published');
+    assert.equal(grouped.status, 200);
+    assert.deepEqual(grouped.body, [{ published: 0, c: 1 }, { published: 1, c: 2 }]);
+
+    const total = await request('/posts?select=count()');
+    assert.equal(total.status, 200);
+    assert.deepEqual(total.body, [{ count: 3 }]);
+
+    // An alias and a cast are both accepted (`:34-38`).
+    const aliased = await request('/posts?select=cnt:count(),total:count()::text');
+    assert.equal(aliased.status, 200);
+    assert.deepEqual(aliased.body, [{ cnt: 3, total: '3' }]);
   });
 
   it('returns counts in content-range', async () => {

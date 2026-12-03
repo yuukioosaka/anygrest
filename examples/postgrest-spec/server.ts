@@ -87,6 +87,9 @@ const anygrest: Anygrest = await createAnygrest(
     // runs the suite with it off.
     urlUseLegacyTargetNames: process.env.PGRST_URL_USE_LEGACY_TARGET_NAMES !== 'false',
     maxRows: Number(process.env.MAX_ROWS ?? 1000),
+    // `AggregateFunctionsSpec` runs with `db-aggregates-enabled` on; only its
+    // "disallowed" half asserts the default, so the flag defaults to on here.
+    dbAggregates: process.env.DB_AGGREGATES_ENABLED !== 'false',
   },
 );
 

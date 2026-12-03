@@ -76,6 +76,8 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 ?select=id,name,posts(title,comments(*))          # columns, aliases (alias:col), embedded relations
 ?select=*,author:users(name)
 ?select=id,tasks(count)                           # aggregate count per embed
+?select=count(),total:amount.sum()::text          # aggregates (needs dbAggregates)
+?select=id,tasks(count)                           # aggregate count per embed
 ?id=eq.1&name=ilike.*ada*                         # eq neq gt gte lt lte like ilike in is
 ?id=in.(1,2,3)&name=in.("Ada, Lovelace",Grace)     # quoted list values keep commas
 ?id=eq(any).{1,2,3}                               # (any) / (all) quantifiers
@@ -110,6 +112,7 @@ The official Supabase client works through a `/rest/v1` prefix (`test/supabase-j
 ```ts
 const anygrest = await createAnygrest(database, {
   maxRows: 1000,                       // hard cap on `limit` (PostgREST db-max-rows)
+  dbAggregates: false,                 // serve aggregate selects (PostgREST db-aggregates-enabled)
   tables: ['users', 'posts'],          // expose only these (default: all); a `(table) => boolean` also works
   authenticate: (req) =>               // return false for a 401 PGRST302 (WWW-Authenticate: Bearer)
     req.headers.get('authorization') === `Bearer ${process.env.API_KEY}`,

@@ -145,7 +145,7 @@ describe('RPC result projection (K4)', () => {
   const users = table('users', ['id', 'name']);
   it('projects the requested columns', () => {
     const projection = rpcProjection(users, [{ kind: 'column', column: 'name', alias: 'name' }]);
-    assert.deepEqual(projection, [{ column: 'name', as: 'name', single: false, count: false, scalar: false }]);
+    assert.deepEqual(projection, [{ column: 'name', as: 'name', single: false, scalar: false }]);
   });
 
   it('rejects an unknown column with 42703', () => {

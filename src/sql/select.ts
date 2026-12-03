@@ -424,6 +424,38 @@ function projected(
  * `requiredColumns` (join keys used for stitching embeds) are always included,
  * even when the query selects an explicit column list.
  */
+/**
+ * An aggregate select (`count()`, `col.sum()`, `col->>key::int.sum()`), rendered
+ * as `fn(expression) as alias` (`Query/SqlFragment.hs` `pgFmtSelectItem`, whose
+ * aggregate arm wraps the column expression). `count()` counts every row of the
+ * group and has no expression to wrap.
+ */
+function aggregateItem(
+  knex: KnexInstance,
+  table: TableMeta,
+  node: ColumnNode,
+  prefix: string | undefined,
+  looseCase: boolean,
+): KnexInstance.Raw {
+  const name = node.alias || node.aggregate!;
+  const fn = node.aggregate!;
+  // The cast applies to the aggregate's result, not to the column it reads.
+  const wrapped = (expression: string) => knex.raw(
+    node.cast ? `CAST(??(${expression}) AS ${node.cast}) as ??` : `??(${expression}) as ??`,
+    [knex.raw(fn), name],
+  );
+  if (node.column === '') return wrapped('*');
+
+  const column = findColumn(table, node.column, looseCase);
+  const source = prefix ? `${prefix}.${column.name}` : column.name;
+  let expression = knex.client.wrapIdentifier(source, {}) as string;
+  if (node.jsonPath) expression = `(${jsonExpression(knex, source, node.jsonPath)})`;
+  // A cast written before the aggregate (`x::int.sum()`) converts the value the
+  // aggregate reads; the one after it (`sum()::text`) converts its result.
+  if (node.inputCast) expression = `CAST(${expression} AS ${node.inputCast})`;
+  return wrapped(expression);
+}
+
 export function buildSelectList(
   table: TableMeta,
   select: SelectNode[],
@@ -443,7 +475,7 @@ export function buildSelectList(
   const looseCase = isCaseInsensitive(knexDialect(knex));
   const wantsAllColumns =
     select.length === 0 ||
-    select.some((node) => node.kind === 'column' && (node.column === '*' || node.aggregate === 'count'));
+    select.some((node) => node.kind === 'column' && node.column === '*');
 
   if (wantsAllColumns) {
     // Expanded explicitly (instead of `*`) so required join keys can be added.
@@ -456,10 +488,7 @@ export function buildSelectList(
       if (node.kind !== 'column' || node.column === '*') continue;
       if (node.aggregate) {
         if (ignoreAggregates) continue;
-        // `count` is the only aggregate anygrest serves; the count itself is
-        // fetched by a dedicated query, the placeholder keeps the row shape.
-        const alias = node.alias || 'count';
-        list.push(knex.raw('0 as ??', [alias]));
+        list.push(aggregateItem(knex, table, node, prefix, looseCase));
         continue;
       }
       // A name with a `.` is a computed column looked up by its whole written
@@ -595,8 +624,8 @@ export function shapeSelectOrder(
   }
   const ordered: Record<string, unknown> = {};
   for (const node of select) {
-    if (node.kind !== 'column' || node.aggregate) continue;
-    const name = node.alias || node.jsonPath?.key || node.column;
+    if (node.kind !== 'column') continue;
+    const name = node.alias || (node.aggregate ? node.aggregate : node.jsonPath?.key || node.column);
     // A selected item is fetched under `name` itself: a plain column keeps its
     // own name, an alias is its `AS`, and a cast is given `AS <name>` (see
     // `buildSelectList`). A JSON path is projected under its key whatever the
@@ -647,8 +676,21 @@ export function projectedTypes(
 ): Map<string, string> | null {
   const types = new Map<string, string>();
   for (const node of select) {
-    if (node.kind !== 'column' || node.column === '*' || node.jsonPath) continue;
-    const name = node.alias || node.column;
+    if (node.kind !== 'column' || node.column === '*') continue;
+    // A JSON path's own value type is the engine's (`->>` yields text unless it
+    // is cast), but an aggregate over one has the aggregate's type.
+    if (node.jsonPath && !node.aggregate) continue;
+    const name = node.alias || node.aggregate || node.column;
+    // `count` is a bigint, `sum`/`avg` a numeric, and `min`/`max` keep the type
+    // of the column they aggregate (`Query/SqlFragment.hs` `pgFmtAggregate`).
+    if (node.aggregate) {
+      const aggregated = table.columns.find((candidate) => candidate.name === node.column);
+      const own = node.aggregate === 'count' ? 'bigint'
+        : node.aggregate === 'sum' || node.aggregate === 'avg' ? 'numeric'
+          : aggregated?.dataType || aggregated?.baseType || '';
+      types.set(name.toLowerCase(), node.cast ?? own);
+      continue;
+    }
     const computed = isComputedColumn(table, node.column);
     if (computed) continue;
     const column = table.columns.find((candidate) => candidate.name === requestName(node.column));
@@ -668,17 +710,16 @@ export function selectedColumnNames(select: SelectNode[]): string[] {
 }
 
 /**
- * Splits a select tree into the `count` aggregates it requests.
+ * Splits a select tree into the aggregates it requests.
  *
- * PostgREST turns such a select into a `count(*) [as alias]` (with the parent
- * join keys added by the embed) and, outside an embed, refuses it with
- * `PGRST123`. The caller decides which of the two to do.
+ * An aggregate select is grouped by its plain columns (`Query/SqlFragment.hs`
+ * `pgFmtGroup`); inside an embed the group also carries the parent join key.
  */
 export function splitAggregates(select: SelectNode[]): { counts: ColumnNode[]; rest: SelectNode[] } {
   const counts: ColumnNode[] = [];
   const rest: SelectNode[] = [];
   for (const node of select) {
-    if (node.kind === 'column' && node.aggregate === 'count') counts.push(node);
+    if (node.kind === 'column' && node.aggregate) counts.push(node);
     else rest.push(node);
   }
   return { counts, rest };
