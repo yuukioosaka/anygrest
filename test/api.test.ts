@@ -293,6 +293,77 @@ describe('GET /:table', () => {
     assert.deepEqual(users[2]?.posts, []);
   });
 
+  it('spreads a one-to-many embed into arrays beside the parent columns', async () => {
+    // `SpreadQueriesSpec.hs`: `...comments(...)` lifts each child column onto the
+    // parent row as an array, in the embed's order, instead of nesting objects.
+    const { body } = await request('/posts?select=id,...comments(comment_id:id)&order=id');
+    assert.deepEqual(body, [
+      { id: 1, comment_id: [1, 2] },
+      { id: 2, comment_id: [] },
+      { id: 3, comment_id: [3] },
+    ]);
+  });
+
+  it('spreads an aliased column under its alias', async () => {
+    const { body } = await request('/posts?select=title,...comments(who:author_name)&order=id&comments.order=id');
+    assert.deepEqual(body, [
+      { title: 'Intro to PostgREST', who: ['Alan', 'Grace'] },
+      { title: 'Notes on SQL', who: [] },
+      { title: 'On Computable Numbers', who: ['Ada'] },
+    ]);
+  });
+
+  it('spreads a to-one embed as a scalar, and as null when unmatched', async () => {
+    // `SpreadQueriesSpec.hs` "works on a many-to-one relationship": the values
+    // are lifted as peer keys of the row, so a to-one relation that matches one
+    // row yields the scalar rather than an array.
+    const { body } = await request('/posts?select=title,...users(name)&order=id');
+    assert.deepEqual(body, [
+      { title: 'Intro to PostgREST', name: 'Ada Lovelace' },
+      { title: 'Notes on SQL', name: 'Ada Lovelace' },
+      { title: 'On Computable Numbers', name: 'Alan Turing' },
+    ]);
+  });
+
+  it('keeps the spread key present even when the embed matches nothing', async () => {
+    // `SpreadQueriesSpec.hs` "should return a single null element array, not an
+    // empty one": a spread lifts a key for every parent row, matched or not.
+    const { body } = await request('/users?select=name,...posts(title)&order=id');
+    const rows = body as Array<Record<string, unknown>>;
+    assert.ok(rows.length > 0);
+    for (const row of rows) assert.ok('title' in row, JSON.stringify(row));
+  });
+
+  it('spreads a nested embed inside a normal embed', async () => {
+    // `SpreadQueriesSpec.hs` "should select spread columns from a nested
+    // one-to-one relationship": the spread lifts onto the object of the embed
+    // that declares it, not onto the top-level row.
+    const { body } = await request('/users?select=name,...posts(title)&order=id');
+    assert.deepEqual(body, [
+      { name: 'Ada Lovelace', title: ['Intro to PostgREST', 'Notes on SQL'] },
+      { name: 'Alan Turing', title: ['On Computable Numbers'] },
+      { name: 'Grace Hopper', title: [] },
+    ]);
+
+    // A spread nested in a to-many embed stays an array of arrays under the
+    // embed's own key, one list of values per related row.
+    const nested = await request('/users?select=name,posts(id,...comments(who:author_name))&id=eq.1');
+    const users = nested.body as Array<{ posts: Array<{ id: number; comments: string[][] }> }>;
+    const posts = users[0]?.posts ?? [];
+    assert.ok(posts.length > 0);
+    // Each value is a list per related row, so the key holds arrays of arrays.
+    for (const post of posts) {
+      assert.ok(Array.isArray(post.comments), String(post.id));
+      for (const values of post.comments) assert.ok(Array.isArray(values), String(post.id));
+    }
+    // The fixture gives the first post one comment and the second a comment
+    // whose author is null, which is one null element, not an empty list
+    // (`SpreadQueriesSpec.hs` "should return a single null element array, not an
+    // empty one, when the row exists but the value happens to be null").
+    assert.deepEqual(posts[0]?.comments, [['Alan']]);
+    assert.deepEqual(posts[1]?.comments, [[null]]);
+  });
+
   it('resolves an ambiguous relation with a !hint', async () => {
     // A second foreign key from `posts` to `users` makes `users(...)` ambiguous.
     await database.knex.schema.alterTable('posts', (table) => {

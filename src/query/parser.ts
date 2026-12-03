@@ -184,6 +184,11 @@ export interface ParseOptions {
    * Such terms are left to the SQL side via a `JSON_PATH_MARKER` placeholder.
    */
   colonSeparated?: boolean;
+  /**
+   * Set when a control replaces the select of a spread embed (`...projects`),
+   * whose columns are lifted onto its parent's row rather than nested.
+   */
+  spread?: boolean;
   /** Table name used to validate relation names (unknown relations are pass-through filters). */
   isRelation?: (name: string) => boolean;
   /**
@@ -341,9 +346,14 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
   // (`sum()::text`); an embed is `rel(...)`, whose braces hold no dot before
   // them. Only the aggregate form skips the embed check.
   if (isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
-  const braceIndex = findEmbedBrace(entry);
-  if (braceIndex !== -1 && entry.endsWith(')')) {
-    return parseRelationItem(entry.slice(0, braceIndex), entry.slice(braceIndex + 1, -1), options);
+  // A spread embed (`...projects(name)`) is an embed whose columns are lifted
+  // onto the parent row, so it is parsed exactly like one.
+  const spread = entry.trimStart().startsWith('...') || options.spread === true;
+  const head = spread ? entry.trimStart().slice(3) : entry;
+  const braceIndex = findEmbedBrace(head);
+  if (braceIndex !== -1 && head.endsWith(')')) {
+    const relation = parseRelationItem(head.slice(0, braceIndex), head.slice(braceIndex + 1, -1), options);
+    return spread ? { ...relation, spread: true } : relation;
   }
   return parseColumnItem(entry);
 }
@@ -2336,9 +2346,16 @@ export function validateFilters(
   table: string,
   schema: FilterSchema | undefined,
   dialect: string,
+  /**
+   * The embed names the select spreads. A spread renders no key of its own, so
+   * `processes=is.null` filters it as a whole rather than naming a column
+   * (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
+   */
+  spreadAliases: ReadonlySet<string> = new Set(),
 ): void {
   if (!filters || !schema) return;
   visitFilters(filters, (condition) => {
+    if (spreadAliases.has(condition.column.split('.')[0]!)) return;
     const { path, column } = splitFilterKey(condition.column, table, schema);
     const entity = path.length === 0 ? table : path[path.length - 1]!;
     const columns = columnsOf(entity, schema, exactColumns(schema));

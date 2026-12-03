@@ -66,6 +66,12 @@ export interface RelationNode {
    * or the foreign key column (`posts!owner`, `users!id`).
    */
   hints?: string[];
+  /**
+   * A spread embed (`...projects(name)`): its selected columns are lifted
+   * onto the parent row as arrays, one value per related row, instead of
+   * being nested under the relation's key (`SpreadQueriesSpec.hs`).
+   */
+  spread?: boolean;
   /** Ordering applied inside the embedded relation. */
   orders: OrderNode[];
   limit?: number;

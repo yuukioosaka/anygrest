@@ -146,7 +146,7 @@ export function parseRequest(
 export function parseReadQuery(  table: string,
   search: URLSearchParams,
   headers?: Headers,
-  schema?: Pick<SchemaCache, "table">,
+  schema?: Pick<SchemaCache, "table" | "key">,
 ): QueryAST {
   const { options, applyControls } = selectOptions(table, schema);
   // A control of an aliased embed (`the_tasks.order` on `the_tasks:tasks`) is
@@ -468,8 +468,20 @@ function validateFilterRequest(
   for (const entry of entityFilters) {
     // The cache's `table()` reports the computed columns too, which a filter or
     // an order may name (`QuerySpec.hs:587-600`).
-    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect);
+    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect, spreadAliasesOf(query.select ?? []));
   }
+}
+
+/** The names a select spreads: their filters address the embed, not a column. */
+function spreadAliasesOf(select: ReadonlyArray<{ kind: string }>): Set<string> {
+  const names = new Set<string>();
+  for (const node of select) {
+    const relation = node as { kind: string; alias?: string; table?: string; spread?: boolean };
+    if (relation.kind !== 'relation' || relation.spread !== true) continue;
+    if (relation.alias) names.add(relation.alias);
+    if (relation.table) names.add(relation.table);
+  }
+  return names;
 }
 
 /** The relation a `<embed>.not.or` control names: `comments.not` -> `comments`. */
@@ -523,7 +535,7 @@ function relationForFilterKey(
  */
 function selectOptions(
   table: string,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: Pick<SchemaCache, 'table' | 'key'>,
 ): { options: ParseOptions; applyControls: (nodes: SelectNode[], controls: EmbeddedControl[], startPath?: string[]) => void } {
   let path = [table];
   const options: ParseOptions = schema
@@ -555,7 +567,12 @@ function selectOptions(
             true,
           ),
         // An embed's aggregate shorthand (`comments(count)`) names no column.
-        isColumn: (name, column) => schema.table(name)?.columns.some((each) => each.name === column) ?? false,
+        // Engines that fold identifiers report their columns upper-case
+        // (`BODY`), so the name is compared the way the cache keys tables.
+        // Engines that fold identifiers report their columns upper-case
+        // (Oracle's `BODY`), so the name is compared the way the cache keys tables.
+        isColumn: (name, column) =>
+          schema.table(name)?.columns.some((each) => schema.key(each.name) === schema.key(column)) ?? false,
         hasTable: (name) => schema.table(name) !== undefined,
         table,
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
@@ -1000,8 +1017,11 @@ export function applyEmbeddings(
         // A control's select is relative to the embed's own entity, so the
         // depth matcher continues from the relation instead of the route.
         const depth = options.startDepth ?? options.startPath?.length;
+        // The control replaces the embed's select, so a spread keeps its shape:
+        // the marker is a property of the embed, not of what it selects.
         node.children = parseSelect(control.select, {
           colonSeparated: false,
+          ...(node.spread ? { spread: true } : {}),
           ...(options.isRelationDepth ? { isRelationDepth: options.isRelationDepth } : {}),
           ...(depth !== undefined ? { depth } : {}),
         });
@@ -1213,7 +1233,7 @@ function parseMutationBase(
   search: URLSearchParams,
   prefer: MutationBase['prefer'],
   table: string,
-  schema: Pick<SchemaCache, "table"> | undefined,
+  schema: Pick<SchemaCache, "table" | "key"> | undefined,
   /** `false` for an update: only plain columns and aliases can be selected. */
   embeds = true,
 ): MutationBase {
@@ -1239,7 +1259,13 @@ function parseMutationBase(
   // the statement is built, so a key that is not a column cannot reach the
   // whole table (PostgREST plans the mutation's filters too, `Plan.hs:906-919`).
   if (schema) {
-    validateFilters(filters, table, schema, (schema as { dialect?: string }).dialect ?? 'postgres');
+    validateFilters(
+      filters,
+      table,
+      schema,
+      (schema as { dialect?: string }).dialect ?? 'postgres',
+      spreadAliasesOf(select),
+    );
   }
 
   return {
