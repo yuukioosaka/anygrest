@@ -970,7 +970,11 @@ export async function readCall(
   database: DbHandle,
   call: BuiltCall,
   options: RpcReadOptions,
-  table?: { name: string; columns: Array<{ name: string; dataType?: string; baseType?: string }> },
+  table?: {
+    name: string;
+    columns: Array<{ name: string; dataType?: string; baseType?: string }>;
+    setReturning?: boolean;
+  },
   /** The schema cache, for the computed columns of the return type. */
   schema?: Pick<SchemaCache, 'table'>,
 ): Promise<RpcReadResult> {
@@ -1010,11 +1014,13 @@ export async function readCall(
   // is the boolean its function returned, not `"1"` (`QuerySpec.hs:888-896`).
   const serialize = rowSerializer(database.dialect, table, rpcProjectedTypes(projection));
   for (const row of rows) serialize(row);
-  // A composite row whose every value is NULL is the caller's `NULL` result,
-  // not a row of the set (`RpcSpec.hs` "coerces a NULL composite to no row").
-  const found = rows.filter((row) =>
-    Object.values(row).some((value) => value !== null && value !== undefined),
-  );
+  // A *scalar* call that returned SQL NULL is no row, not a row of nulls
+  // (`RpcSpec.hs` "coerces a NULL composite to no row"). A `SETOF` result keeps
+  // every row the function produced, even an all-NULL one — it is a real row of
+  // the set (`reveal_big_jwt()` without claims is exactly that).
+  const found = table?.setReturning ?? false
+    ? rows
+    : rows.filter((row) => Object.values(row).some((value) => value !== null && value !== undefined));
   if (options.single && found.length !== 1) {
     throw new AnygrestError(
       406,

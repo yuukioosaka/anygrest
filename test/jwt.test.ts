@@ -84,6 +84,62 @@ describe('JWT verification', () => {
     assert.deepEqual(decodeClaims(token), { role: 'web_user' });
     assert.equal(decodeClaims('nope'), null);
   });
+
+  it('rejects an empty token as a decoding error', () => {
+    // A bare `Authorization: Bearer` carries an empty token (`Auth/Jwt.hs:90`).
+    assert.equal(verifier.verify(''), null);
+  });
+
+  it('accepts a JWK and a JWKSet as the secret', () => {
+    const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const header = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+    const payload = base64Url(JSON.stringify({ role: 'author' }));
+    const signature = sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey);
+    const token = `${header}.${payload}.${base64Url(signature)}`;
+
+    const jwk = { ...publicKey.export({ format: 'jwk' }), use: 'sig', alg: 'RS256' };
+    assert.deepEqual(createJwtVerifier({ secret: JSON.stringify(jwk) }).verify(token), { role: 'author' });
+    assert.deepEqual(createJwtVerifier({ secret: JSON.stringify({ keys: [jwk] }) }).verify(token), {
+      role: 'author',
+    });
+    // A JWK is key material, not an HMAC secret: HS256 tokens stop verifying.
+    assert.equal(createJwtVerifier({ secret: JSON.stringify(jwk) }).verify(signHs256({ role: 'x' })), null);
+  });
+});
+
+describe('audience claim', () => {
+  it('matches the string and array forms', () => {
+    assert.equal(validateClaims({ aud: 'a' }, 'a'), null);
+    assert.equal(validateClaims({ aud: 'b' }, 'a'), 'JWT not in audience');
+    assert.equal(validateClaims({ aud: ['b', 'a'] }, 'a'), null);
+    assert.equal(validateClaims({ aud: ['b'] }, 'a'), 'JWT not in audience');
+  });
+
+  it('fails on an empty string only when jwt-aud is configured', () => {
+    // `AudienceJwtSecretSpec.hs:53` (configured) vs `:194` (not configured).
+    assert.equal(validateClaims({ aud: '' }, 'a'), 'JWT not in audience');
+    assert.equal(validateClaims({ aud: '' }, undefined), null);
+  });
+
+  it('ignores an empty array and a null audience', () => {
+    // `AudienceJwtSecretSpec.hs:130,145` and `disabledSpec:239`/`spec:202`.
+    assert.equal(validateClaims({ aud: [] }, 'a'), null);
+    assert.equal(validateClaims({ aud: null }, 'a'), null);
+    assert.equal(validateClaims({ aud: [] }, undefined), null);
+    assert.equal(validateClaims({ aud: null }, undefined), null);
+  });
+
+  it('passes an absent audience claim', () => {
+    // `claim` folds `mempty` when the key is absent (`Auth/Jwt.hs:86`).
+    assert.equal(validateClaims({}, 'a'), null);
+    assert.equal(validateClaims({}, undefined), null);
+  });
+
+  it('rejects a malformed audience even without jwt-aud', () => {
+    // Only the *match* is opt-in; the shape has its own message (`Auth/Jwt.hs:72-75`).
+    assert.equal(validateClaims({ aud: 1 }, undefined), "The JWT 'aud' claim must be a string or an array of strings");
+    assert.equal(validateClaims({ aud: ['a', 1] }, undefined), "The JWT 'aud' claim must be a string or an array of strings");
+  });
 });
 
 describe('claim validation', () => {

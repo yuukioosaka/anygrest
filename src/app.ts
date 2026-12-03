@@ -2,15 +2,19 @@ import {
   anonymousClaims,
   claimsWithRole,
   createJwtVerifier,
+  createKeySet,
   decodeJwt,
   JwtAuthError,
   jwtRejected,
   jwtSecretMissing,
   jwtTokenRequired,
+  JwtCache,
   requestRole,
+  unauthorized,
   type Claims,
   type JwtVerifier,
   type JwtVerifierOptions,
+  type KeySet,
 } from './auth/jwt.js';
 import type { Database as DatabaseClient, DbHandle, Dialect } from './db/knex.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
@@ -100,6 +104,12 @@ export interface JwtOptions {
   required?: boolean;
   /** Use a custom verifier instead of `secret` / `publicKey`. */
   verifier?: JwtVerifier;
+  /**
+   * Tokens whose claims are remembered for the life of the process
+   * (`jwt-cache-max-entries`). Caching is opt-in: `0`/absent verifies every
+   * request, which is what a spec run with a small cache expects.
+   */
+  cacheMaxEntries?: number;
 }
 
 export interface AnygrestOptions {
@@ -112,6 +122,11 @@ export interface AnygrestOptions {
   tables?: string[] | ((table: TableMeta) => boolean);
   /** Upper bound for `limit` (PostgREST `db-max-rows`). */
   maxRows?: number;
+  /**
+   * Send `Server-Timing` with the measured phases (PostgREST
+   * `server-timing-enabled`, on by default).
+   */
+  serverTiming?: boolean;
   /** Called for every request; return `false` to reject with 401. */
   authenticate?: (request: Request) => boolean | Promise<boolean>;
   /**
@@ -157,6 +172,10 @@ interface RequestState extends RouterRequest {
     schemaName?: string;
     dialect?: Dialect;
     profile?: boolean;
+    /** Whether the request ran as `db-anon-role` (`anonymous`) or authenticated. */
+    claimsRole?: 'anonymous' | 'authenticated';
+    /** Milliseconds the token was verified in, for `Server-Timing`. */
+    jwtDuration?: number;
   };
 }
 
@@ -217,9 +236,18 @@ export async function createAnygrest(
     const context = buildRequestContext(state, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
       withDebugTrace(trx, options.debug === true, () =>
-        withPreRequest(trx, database.dialect, options.preRequest, () => work({ knex: trx, dialect: database.dialect })),
+        // The hook runs inside the request's role, so a request that has none
+        // (no `jwt`, or a JWT server without `db-anon-role`) skips it.
+        withPreRequest(trx, database.dialect, options.preRequest, context.role !== undefined, () =>
+          work({ knex: trx, dialect: database.dialect }),
+        ),
       ),
-    );
+      // A `42501` is 401 for an anonymous request and 403 for an authenticated
+      // one (`Error.hs:583-586` reads the request's role), so the transaction
+      // scope is where the status is decided.
+    ).catch((error: unknown) => {
+      throw unauthorizedWhenAnonymous(state, error);
+    });
   };
 
   // The routing middleware reads the request and carries its state on it;
@@ -243,7 +271,25 @@ export async function createAnygrest(
       }
 
       // Resolve the token before routing so 401s never touch the database.
-      state.vars.claims = authenticateRequest(c.request, options.jwt, verifier);
+      const startedAt = performance.now();
+      // PostgREST leaks no table metadata to an anonymous request when the
+      // server has no `db-anon-role` (`ApiRequest.hs:199-201`): the resource
+      // (including whether it exists) only answers 401 PGRST302, which has to
+      // happen here because routing is what knows the table names.
+      if (skipsAnonymous(c.request, options.jwt, verifier)) throw anonymousAccessDisabled();
+      const claims = authenticateRequest(c.request, options.jwt, verifier);
+      state.vars.claims = claims;
+      // `Server-Timing: jwt;dur=…` measures the token's verification, cache
+      // hits included (`JwtCache.hs`).
+      if (options.jwt) state.vars.jwtDuration = performance.now() - startedAt;
+      // A `42501` answers 401 for an anonymous request and 403 for one that
+      // authenticated (`Error.hs:583-586`). A token that resolves to
+      // `db-anon-role` runs as the anonymous role too, so `AuthSpec.hs:136-145`
+      // (a JWT with no `role` claim) is 401, not 403. A request without a `jwt`
+      // runs as the connecting role, which is never the anonymous role.
+      state.vars.claimsRole = options.jwt
+        ? (hasBearer(c.request) && claims.role !== options.jwt.anonymousRole ? 'authenticated' : 'anonymous')
+        : undefined;
       state.vars.schemaName = schema.schema;
       return true;
     },
@@ -281,7 +327,12 @@ export async function createAnygrest(
     // it answers `PGRST125` (`Error.hs:124,171,198`).
     notFound: invalidPathResponse,
     error: (c, error) => errorResponse(stateOf(c), error, options.debug === true),
-    finish: (c, response) => finish(c.request, response, protocol(stateOf(c))),
+    finish: (c, response) => {
+      const state = stateOf(c);
+      return finish(c.request, response, protocol(state), {
+        ...(state.vars.jwtDuration !== undefined ? { serverTiming: [['jwt', state.vars.jwtDuration] as [string, number]] } : {}),
+      });
+    },
   });
 
   const app: AnygrestApp = {
@@ -371,6 +422,7 @@ function protocolFor(state: RequestState, schema: SchemaCache, options: Anygrest
     schemaName: schema.schema,
     ...(options.cors ? { cors: options.cors } : {}),
     negotiatedByProfile: state.vars.profile === true,
+    ...(options.serverTiming === false ? { serverTiming: false } : {}),
   };
 }
 
@@ -416,9 +468,21 @@ async function withDebugTrace<T>(trx: unknown, enabled: boolean, work: () => Pro
  * Engines that cannot call a function from a bare statement (MySQL, MariaDB,
  * SQLite) skip the hook; PostgreSQL/CockroachDB and MS SQL take a source
  * function, Oracle takes a PL/SQL procedure or a function.
+ *
+ * A request that runs as the connecting role — a server with no `jwt`, so
+ * there is no request role to swap to (`Auth/Auth.hs:11-18`), or a JWT server
+ * started without `db-anon-role`, where the request is 401 PGRST302 anyway —
+ * never runs the hook: it would otherwise answer with its own `42501` for the
+ * connecting role instead of the request's error (`NoAnonSpec.hs:26-31`).
  */
-async function withPreRequest<T>(trx: unknown, dialect: Dialect, name: string | undefined, work: () => Promise<T>): Promise<T> {
-  if (!name) return work();
+async function withPreRequest<T>(
+  trx: unknown,
+  dialect: Dialect,
+  name: string | undefined,
+  hasRequestRole: boolean,
+  work: () => Promise<T>,
+): Promise<T> {
+  if (!hasRequestRole || !name) return work();
   const raw = (trx as { raw?: (sql: string) => Promise<unknown> }).raw;
   if (typeof raw !== 'function') return work();
   const routine = quoteRoutine(dialect, name);
@@ -463,7 +527,10 @@ function quoteRoutine(dialect: Dialect, name: string): string {
 }
 
 async function loadSchema(database: DatabaseClient, options: AnygrestOptions): Promise<SchemaCache> {
-  const schema = await introspectSchema(database.knex, database.dialect, { schema: options.context?.schema });
+  const schema = await introspectSchema(database.knex, database.dialect, {
+    schema: options.context?.schema,
+    extraSearchPath: options.context?.extraSearchPath,
+  });
   if (!options.tables) return schema;
 
   const predicate =
@@ -806,14 +873,22 @@ function createSession(database: DatabaseClient, options: AnygrestOptions): Dial
 function createVerifier(jwt: JwtOptions | undefined): JwtVerifier | null {
   if (!jwt) return null;
   if (jwt.verifier) return jwt.verifier;
-  // Without a secret or public key no token can be verified; requests that
+  // Without a secret (or public key) no token can be verified; requests that
   // send one get PGRST300 (PostgREST's `JwtSecretMissing`) from
   // `authenticateRequest`.
   if (!jwt.secret && !jwt.publicKey) return null;
-  return createJwtVerifier(verifierOptions(jwt));
+  const verifier = createJwtVerifier(verifierOptions(jwt));
+  // `jwt-cache-max-entries`: a repeated token skips the signature check.
+  return jwt.cacheMaxEntries && jwt.cacheMaxEntries > 0
+    ? new JwtCache(verifier, jwt.cacheMaxEntries)
+    : verifier;
 }
 
-/** The verifier settings for a `jwt` option (`jwt-aud`, `jwt-secret`, role claim). */
+/**
+ * The verifier settings for a `jwt` option (`jwt-aud`, `jwt-secret` role claim).
+ * A `jwt-secret` that is a JWK or a JWKSet is asymmetric key material, which
+ * `createJwtVerifier` detects on its own (`Config.hs` `parseSecret`).
+ */
 function verifierOptions(jwt: JwtOptions): JwtVerifierOptions {
   return {
     ...(jwt.secret ? { secret: jwt.secret } : {}),
@@ -822,6 +897,24 @@ function verifierOptions(jwt: JwtOptions): JwtVerifierOptions {
     // `aud` is opt-in: enforced only when `jwt-aud` is configured (`Config.hs:79`).
     ...(jwt.audience ? { audience: jwt.audience } : {}),
   };
+}
+
+/**
+ * Whether the request runs with no role at all: a JWT server started without
+ * `db-anon-role` and without a token to take a role claim from. Its answer is
+ * 401 PGRST302 before routing (`ApiRequest.hs:199-201`), so the resource is
+ * never disclosed. A request that *did* send a token goes through
+ * `authenticateRequest`, which decides on the token's own errors.
+ */
+function skipsAnonymous(request: Request, jwt: JwtOptions | undefined, verifier: JwtVerifier | null): boolean {
+  if (!jwt || jwt.anonymousRole) return false;
+  if (!(request.headers.get('authorization') ?? '').toLowerCase().startsWith('bearer')) return true;
+  // A legacy `required: false` server without a key keeps the connecting role.
+  return verifier === null && jwt.required === false;
+}
+
+function anonymousAccessDisabled(): JwtAuthError {
+  return jwtTokenRequired();
 }
 
 /**
@@ -837,34 +930,42 @@ function authenticateRequest(request: Request, jwt: JwtOptions | undefined, veri
   const lower = header.toLowerCase();
   if (!lower.startsWith('bearer')) {
     // No bearer token (no header, or a non-Bearer scheme): anonymous request.
-    return anonymousClaims(jwt.anonymousRole, jwt.required);
+    return anonymousClaims(jwt.anonymousRole, jwt.required, verifier !== null);
   }
-  // A bare `Authorization: Bearer` carries an empty token (`Auth/Jwt.hs:90`).
-  const token = header.trim().toLowerCase() === 'bearer' ? '' : header.slice(6).trim();
-  const claims = verifyToken(token, jwt, verifier);
-  const role = requestRole(claims, jwt.roleClaimKey ?? '$.role', jwt.anonymousRole);
-  return claimsWithRole(claims, role);
+  // A bare `Authorization: Bearer` carries an empty token (`Auth/Jwt.hs:90`);
+  // an empty token is a decoding error (PGRST301), never an anonymous request.
+  const token = header.slice(6).trim();
+  // The built-in verification loads the key set once (a JWK/JWKSet is parsed
+  // here, not on every request); a custom verifier keeps its own keys.
+  const keys = verifier && !jwt.verifier ? createKeySet(verifierOptions(jwt)) : {};
+  const claims = verifyToken(token, jwt, verifier, keys);
+  // The claims always carry the role the request runs as: from the token or
+  // from `db-anon-role` (`Auth/Jwt.hs:115-121`), and 401 PGRST302 when neither
+  // names one. The exception is a legacy `required: false` server without a
+  // key, whose requests keep the connecting role.
+  if (!verifier && !jwt.anonymousRole) return claims;
+  return claimsWithRole(claims, requestRole(claims, jwt.roleClaimKey ?? '$.role', jwt.anonymousRole));
 }
 
 /**
  * The verified claims of a token. Without a key no token can be verified, so
- * any token is PGRST300 (`Auth/JwtCache.hs:62-63`). `jwt.required === false`
- * is the legacy "do not require a token" switch: a rejected token then yields
- * no claims (the request runs as the connecting role) instead of a 401.
+ * any token is PGRST300 (`Auth/JwtCache.hs:62-63`), whatever `jwt.required`
+ * says. `jwt.required === false` is the legacy "do not require a token" switch:
+ * a *rejected* token then runs as the anonymous role instead of answering 401.
  */
-function verifyToken(token: string, jwt: JwtOptions, verifier: JwtVerifier | null): Claims {
-  if (!verifier) {
-    if (jwt.required === false) return {};
-    throw jwtSecretMissing();
-  }
+function verifyToken(token: string, jwt: JwtOptions, verifier: JwtVerifier | null, keys: KeySet): Claims {
+  // A server without `jwt-secret` answers 500 PGRST300 to any token
+  // (`Auth/JwtCache.hs:62-63`, `NoJwtSecretSpec.hs:29-36`); `required: false`
+  // only relaxes the *verification* of a configured key.
+  if (!verifier) throw jwtSecretMissing();
 
   // The custom verifier checks the signature (PostgREST's decoding and claim
   // validation still apply); the built-in one verifies against secret/publicKey.
-  const result = decodeJwt(token, verifierOptions(jwt), jwt.verifier);
-  if ('error' in result) {
-    if (jwt.required === false) return {};
-    throw jwtRejected(result.error);
-  }
+  const result = decodeJwt(token, verifierOptions(jwt), jwt.verifier, keys);
+  // A broken token is always 401, even with `db-anon-role`: the anonymous role
+  // covers a request that sends no token, not one that sends an invalid one
+  // (an expired token must never be silently downgraded to anonymous).
+  if ('error' in result) throw jwtRejected(result.error);
   return result.claims;
 }
 
@@ -1044,6 +1145,32 @@ function singularMultiple(rows: number): Record<string, unknown> {
     hint: null,
     message: 'Cannot coerce the result to a single JSON object',
   };
+}
+
+/**
+ * `42501` (insufficient privilege) is 401 `WWW-Authenticate: Bearer` when the
+ * request ran as the anonymous role and 403 otherwise: PostgREST compares the
+ * transaction's role with `db-anon-role` (`Error.hs:583-586`), so the same
+ * denial asks the caller to authenticate when they could still do so.
+ */
+function unauthorizedWhenAnonymous(state: RequestState, error: unknown): unknown {
+  if (!(error instanceof AnygrestError) || error.code !== '42501' || error.status !== 403) return error;
+  return anonymousRequest(state) ? unauthorized(error) : error;
+}
+
+/**
+ * Whether the request ran as PostgREST's anonymous role. A request with a
+ * `Bearer` token is authenticated whatever role it names — PostgREST compares
+ * the transaction role, but a token is what distinguishes the two callers here,
+ * and is what the anonymous role stands in for.
+ */
+function anonymousRequest(state: RequestState): boolean {
+  return state.vars.claimsRole === 'anonymous';
+}
+
+/** A request that carries a (possibly empty) `Bearer` token. */
+function hasBearer(request: Request): boolean {
+  return (request.headers.get('authorization') ?? '').trim().toLowerCase().startsWith('bearer');
 }
 
 function errorResponse(state: RequestState, error: unknown, debug: boolean): Response {

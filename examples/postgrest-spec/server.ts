@@ -39,13 +39,26 @@ const anygrest: Anygrest = await createAnygrest(
   { knex, dialect },
   {
     jwt: {
-      secret: process.env.JWT_SECRET ?? 'secret',
-      anonymousRole: 'postgrest_test_anonymous',
+      // `PGRST_JWT_SECRET=` (empty) is PostgREST started without a secret: an
+      // attempted auth then answers 500 PGRST300 and everything else works.
+      ...(process.env.PGRST_JWT_SECRET === '' ? {} : { secret: process.env.JWT_SECRET ?? 'secret' }),
+      // `jwt-aud` (`PGRST_JWT_AUD`); no audience means the `aud` claim is
+      // only shape-checked, never matched.
+      ...(process.env.JWT_AUD ? { audience: process.env.JWT_AUD } : {}),
+      // `db-anon-role`; `PGRST_DB_ANON_ROLE=` (empty) is a server without one,
+      // where a request carrying no token is 401 PGRST302.
+      ...(process.env.PGRST_DB_ANON_ROLE === ''
+        ? { anonymousRole: undefined }
+        : { anonymousRole: process.env.PGRST_DB_ANON_ROLE || 'postgrest_test_anonymous' }),
       roleClaimKey: '$.role',
+      // `jwt-cache-max-entries`; PostgREST caches 0 entries without the setting.
+      cacheMaxEntries: Number(process.env.PGRST_JWT_CACHE_MAX_ENTRIES ?? 0),
       // A token is optional, like PostgREST: without one the request runs as
       // the anonymous role.
       required: false,
     },
+    // `server-timing-enabled`, on unless turned off.
+    ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
     // `db-schemas`: the schema `/` and `Accept-Profile` address. It also becomes
     // the transaction's `search_path` (`db-schemas` + `db-extra-search-path`),
     // which is why statements must not quote the schema into the relation name

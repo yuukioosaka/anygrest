@@ -165,6 +165,19 @@ describe('translateDbError', () => {
     assert.equal(translate({ code: '22001', message: 'value too long for type character varying(2)' }).message, 'value too long for type');
   });
 
+  it('names the relation in a 42501 message when the engine does (Error.hs:583)', () => {
+    // `AuthSpec.hs:25-33` expects `permission denied for table authors_only`.
+    assert.equal(
+      translate({ code: '42501', message: 'permission denied for table authors_only' }).message,
+      'permission denied for table authors_only',
+    );
+    // Row-level security reports no relation: keep the fixed PostgREST text.
+    assert.equal(
+      translate({ code: '42501', message: 'new row violates row-level security policy for table "posts"' }).message,
+      'permission denied for table',
+    );
+  });
+
   it('forwards the 22P02 message with the empty element of an in list', () => {
     // `?int_data=in.( ,3,4)` reaches PostgreSQL as a list holding `''`
     // (`pListElement`, QueryParams.hs:731; `QuerySpec.hs:1597-1602`).

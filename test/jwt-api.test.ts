@@ -59,8 +59,16 @@ describe('JWT authentication over SQLite', () => {
     );
   });
 
-  it('rejects a token signed with another secret (PGRST301, Error.hs:657)', async () => {
+  it('answers a bare Bearer with PGRST301 rather than treating it as anonymous', async () => {
     const response = await anygrest.app.fetch(
+      new Request('http://localhost/posts', { headers: { authorization: 'Bearer' } }),
+    );
+    assert.equal(response.status, 401);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, 'PGRST301');
+  });
+
+  it('rejects a token signed with another secret (PGRST301, Error.hs:657)', async () => {    const response = await anygrest.app.fetch(
       new Request('http://localhost/posts', auth(token({ role: 'web_user' }, 'wrong'))),
     );
     assert.equal(response.status, 401);

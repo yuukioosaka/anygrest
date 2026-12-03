@@ -255,9 +255,37 @@ function requestArguments(
 /** `pgrst_scalar` — the column a scalar/`SETOF scalar` result is returned as. */
 export const SCALAR_COLUMN = 'pgrst_scalar';
 
-/** The single-column table a `SETOF <scalar>` result is read as. */
-function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: string }> } {
-  return { name: fn.name, columns: [{ name: SCALAR_COLUMN }] };
+/**
+ * `format_type` names, mapped back to the catalogue names the serializer keys
+ * its conversions on (`bigint` → `int8`, `timestamp with time zone` →
+ * `timestamptz`). An already-catalogue name is left alone.
+ */
+const CATALOG_TYPES: Record<string, string> = {
+  bigint: 'int8',
+  integer: 'int4',
+  smallint: 'int2',
+  'double precision': 'float8',
+  real: 'float4',
+  boolean: 'bool',
+  'timestamp with time zone': 'timestamptz',
+  'timestamp without time zone': 'timestamp',
+  'time with time zone': 'timetz',
+  'time without time zone': 'time',
+  'character varying': 'varchar',
+  'character': 'bpchar',
+  decimal: 'numeric',
+};
+
+function catalogTypeName(formatted: string): string {
+  const type = formatted.trim().toLowerCase().replace(/\s+/g, ' ');
+  const array = type.endsWith('[]');
+  const base = array ? type.slice(0, -2) : type;
+  const mapped = CATALOG_TYPES[base] ?? base;
+  return array ? `${mapped}[]` : mapped;
+}
+
+/** The single-column table a `SETOF <scalar>` result is read as. */function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: string }>; setReturning: boolean } {
+  return { name: fn.name, columns: [{ name: SCALAR_COLUMN }], setReturning: fn.setReturning };
 }
 
 /** `{ pgrst_scalar: 1 }` → `{ t: 1 }`, so each row renders as a bare value. */
@@ -265,22 +293,48 @@ function scalarRow(row: Record<string, unknown>): Record<string, unknown> {
   return { t: row[SCALAR_COLUMN] };
 }
 
-/** The exposed table a function returns rows of (columns can be projected). */function returnTable(
+/**
+ * The exposed table a function returns rows of (columns can be projected).
+ */
+function returnTable(
   schema: SchemaCache,
   fn: FunctionMeta,
 ): {
   name: string;
   columns: Array<{ name: string; dataType?: string }>;
   computedColumns?: ComputedColumnMeta[];
+  /** Whether the call returns a set (so an all-NULL row is still a row). */
+  setReturning: boolean;
 } | undefined {
   if (!fn.setReturning && !fn.composite) return undefined;
+  // `RETURNS TABLE(...)` declares its columns instead of naming a table: its
+  // row type is the anonymous `pg_catalog.record`, and the columns come from
+  // the function's OUT parameters, so the read projects them by name.
+  if (fn.returnType.trim().toLowerCase() === 'record') {
+    return {
+      name: fn.name,
+      columns: (fn.tableColumns ?? []).map((column, index) => ({
+        // An unnamed OUT parameter is addressed by its ordinal (`column1`, …).
+        name: column.name ?? `column${index + 1}`,
+        // The catalog type name: the serializer keys its conversions on it
+        // (`int8`, not the formatted `bigint`).
+        dataType: catalogTypeName(column.type),
+      })),
+      setReturning: fn.setReturning,
+    };
+  }
   const raw = (fn.returnType ?? '').toLowerCase().replace(/^setof\s+/, '');
   // `returnType` is `format_type(...)`: unqualified inside `search_path`, but
   // `schema.table` when the schema is not on it.
   const name = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
   const table = schema.table(name);
   return table
-    ? { name: table.name ?? name, columns: table.columns, computedColumns: table.computedColumns ?? [] }
+    ? {
+        name: table.name ?? name,
+        columns: table.columns,
+        computedColumns: table.computedColumns ?? [],
+        setReturning: fn.setReturning,
+      }
     : undefined;
 }
 

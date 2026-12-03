@@ -155,6 +155,12 @@ export interface FunctionMeta {
   variadic: boolean;
   /** `proargdefaults` presence, i.e. the trailing arguments may be omitted. */
   hasDefaults: boolean;
+  /**
+   * The columns of a `RETURNS TABLE(...)` function, read from
+   * `proargmodes`/`proallargtypes`. Its row type is the anonymous
+   * `pg_catalog.record`, so these are the only place its columns are known.
+   */
+  tableColumns?: Array<{ name: string | null; type: string }>;
 }
 
 /**
@@ -566,6 +572,11 @@ export interface IntrospectOptions {
    * `search_path` per transaction (the PostgREST model).
    */
   schema?: string;
+  /**
+   * `db-extra-search-path` schemas. A `/rpc/<name>` call resolves against the
+   * exposed schema *and* these, so their functions are introspected too.
+   */
+  extraSearchPath?: readonly string[] | undefined;
   /** Read the `/rpc` functions as well. Default: `true` for PostgreSQL only. */
   functions?: boolean;
 }
@@ -589,6 +600,27 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
       forward: [],
       reverse: [],
       ...(relation ? { kind: relation.kind, ...relation.capabilities } : {}),
+    });
+  }
+
+  // A relation with no usable column (`CREATE TABLE private_table ()`) has no
+  // row in the columns query but is still exposed, so a request for it reaches
+  // the database and fails on privileges rather than as an unknown table
+  // (`AuthSpec.hs:25-33`).
+  for (const name of raw.relations.keys()) {
+    // `raw.columns.has(name)` and not `tables.has(name)`: a relation whose
+    // every column belongs to a dropped attribute keeps its empty array in
+    // `raw.columns`, while the loop above only creates a table per column.
+    if (raw.columns.has(name)) continue;
+    const relation = raw.relations.get(name)!;
+    tables.set(name, {
+      name,
+      columns: [],
+      primaryKey: [],
+      forward: [],
+      reverse: [],
+      kind: relation.kind,
+      ...relation.capabilities,
     });
   }
 
@@ -772,13 +804,16 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
     name: string;
     argumentNames: unknown;
     argumentTypes: unknown;
+    allArgumentTypes: unknown;
+    argumentModes: unknown;
+    allArgumentNames: unknown;
     returnType: string;
     setReturning: unknown;
     composite: unknown;
     volatility: string;
     variadic: unknown;
     defaults: unknown;
-  }>(db, PG_FUNCTIONS_SQL, [options.schema ?? '']);
+  }>(db, PG_FUNCTIONS_SQL, [functionSchemas(options)]);
 
   for (const row of rows) {
     const name = String(row.name).toLowerCase();
@@ -797,6 +832,8 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
       variadic: toBool(row.variadic),
       hasDefaults: toBool(row.defaults),
     };
+    const tableColumns = tableColumnsOf(row);
+    if (tableColumns.length > 0) meta.tableColumns = tableColumns;
     const list = functions.get(name) ?? [];
     list.push(meta);
     functions.set(name, list);
@@ -804,25 +841,71 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
   return functions;
 }
 
+/**
+ * The schemas a `/rpc/<name>` call resolves against: `db-schemas` first, then
+ * `db-extra-search-path`. PostgREST searches the whole config on every call, so
+ * a function in `public` is reachable from a `test`-scoped request.
+ */
+function functionSchemas(options: IntrospectOptions): string[] {
+  const schemas = [options.schema, ...(options.extraSearchPath ?? [])].filter(
+    (name): name is string => typeof name === 'string' && name !== '',
+  );
+  return [...new Set(schemas)];
+}
+
+/**
+ * The `RETURNS TABLE(...)` columns of a function: the `t` (and `b`, for an
+ * `INOUT`) modes of `proargmodes`, paired with `proallargtypes`. `allargtypes`
+ * covers the input arguments too, so the two arrays line up by index.
+ */
+function tableColumnsOf(row: {
+  argumentModes: unknown;
+  allArgumentTypes: unknown;
+  allArgumentNames?: unknown;
+}): Array<{ name: string | null; type: string }> {
+  const modes = toArray(row.argumentModes);
+  const all = toArray(row.allArgumentTypes);
+  const names = toArray(row.allArgumentNames ?? []);
+  if (modes.length === 0 || all.length === 0) return [];
+  const columns: Array<{ name: string | null; type: string }> = [];
+  for (let index = 0; index < modes.length && index < all.length; index++) {
+    const mode = String(modes[index]);
+    if (mode !== 't' && mode !== 'o' && mode !== 'b') continue;
+    const columnName = names[index];
+    columns.push({ name: columnName ? String(columnName) : null, type: String(all[index]) });
+  }
+  return columns;
+}
+
+const PG_SCOPE = `COALESCE(NULLIF(?, '')::text, current_schema())`;
+
 /*
  * `information_schema.parameters` hides nothing from a non-owner, but the
  * return type (`prorettype`, `proretset`) and volatility are only in
- * `pg_proc`; both are joined here. `?` is the schema (empty = `current_schema()`).
+ * `pg_proc`; both are joined here. `?` is a PostgreSQL array of the schemas
+ * the functions are callable from — `db-schemas` followed by
+ * `db-extra-search-path`, which is what `/rpc/<name>` resolves against.
  */
-const PG_SCOPE = `COALESCE(NULLIF(?, '')::text, current_schema())`;
 const PG_FUNCTIONS_SQL = `
   SELECT p.proname AS "name",
          ARRAY(SELECT x FROM unnest(p.proargnames) WITH ORDINALITY AS t(x, i) WHERE x IS NOT NULL ORDER BY i) AS "argumentNames",
          ARRAY(SELECT format_type(t, NULL) FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
+         ARRAY(SELECT format_type(t, NULL) FROM unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])) t) AS "allArgumentTypes",
+         COALESCE(p.proargmodes::text[], ARRAY[]::text[]) AS "argumentModes",
+         COALESCE(p.proargnames::text[], ARRAY[]::text[]) AS "allArgumentNames",
+         p.prorettype AS "returnTypeOid",
          format_type(p.prorettype, NULL) AS "returnType",
          p.proretset AS "setReturning",
-         (p.prorettype IN (SELECT oid FROM pg_type WHERE typtype IN ('c', 'p')) OR p.proallargtypes IS NOT NULL) AS "composite",
+         ((p.prorettype IN (SELECT oid FROM pg_type WHERE typtype IN ('c', 'p'))
+           AND p.prorettype <> 'pg_catalog.record'::regtype)
+           OR (p.proargmodes IS NOT NULL
+             AND p.proargmodes && ARRAY['o', 'b']::"char"[])) AS "composite",
          p.provolatile AS "volatility",
          p.provariadic <> 0 AS "variadic",
          p.pronargdefaults > 0 AS "defaults"
   FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
-  WHERE n.nspname = ${PG_SCOPE}
+  WHERE n.nspname = ANY(COALESCE(NULLIF(?::text[], ARRAY[]::text[]), ARRAY[current_schema()::text]))
     AND p.prokind = 'f'
     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
   ORDER BY p.proname
@@ -1146,8 +1229,8 @@ const PG_COLUMNS_SQL = `
   ) uq ON uq.indrelid = c.oid AND uq.attname = a.attname
   WHERE n.nspname = ${PG_SCOPE}
     AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    -- CockroachDB reports relispartition as NULL, and NOT NULL is never
-    -- true, so it would hide every relation there.
+    -- NOT NULL is never true, so CockroachDB's NULL relispartition would
+    -- hide every relation here too.
     AND NOT COALESCE(c.relispartition, false)
   ORDER BY c.relname, a.attnum
 `;
@@ -1305,7 +1388,6 @@ async function readPostgresSchema(
     ]);
     for (const row of relationRows) {
       const kind = pgKind(row.relkind);
-      if (kind === 'table') continue;
       const capabilities = relationCapabilities({
         name: String(row.table),
         kind,
@@ -1313,6 +1395,8 @@ async function readPostgresSchema(
         updatable: row.updatable,
         deletable: row.deletable,
       });
+      // Every relation is kept, tables included: a table with no columns has
+      // no row in the column query, and it is only reachable through here.
       relations.set(String(row.table), capabilities);
     }
   }
@@ -1775,7 +1859,7 @@ function buildRawSchema(
   };
 }
 
-async function queryRows<T>(db: Knex, sql: string, bindings: string[] = []): Promise<T[]> {
+async function queryRows<T>(db: Knex, sql: string, bindings: readonly (string | string[])[] = []): Promise<T[]> {
   const result = await db.raw(sql, bindings);
   // knex 3 wraps the rows in the result array: `[[rows], fields]`.
   const rows = Array.isArray(result) && Array.isArray(result[0]) ? result[0] : result;

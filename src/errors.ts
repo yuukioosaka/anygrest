@@ -204,6 +204,7 @@ function sqlStateStatus(state: string): number {
  */
 function sqlStateBody(
   state: string,
+  message?: string,
 ): { message: string; details: string | null; hint: string | null } | null {
   switch (state) {
     case '23505':
@@ -225,14 +226,28 @@ function sqlStateBody(
     case '21000':
       return { message: 'cardinality violation', details: null, hint: null };
     case '42501':
-      return { message: 'permission denied for table', details: null, hint: null };
+      // PostgREST reports only the object (`Error.hs:520`), never the driver's
+      // full text: `permission denied for table authors_only`.
+      return { message: permissionTarget(message), details: null, hint: null };
     default:
       return null;
   }
 }
 
-function constraint(state: string): AnygrestError {
-  const body = sqlStateBody(state);
+/**
+ * `42501`'s message names the object the role was denied: PostgreSQL's
+ * `permission denied for table authors_only` (and its `sequence` / `function` /
+ * `schema` variants). A driver that reports nothing usable keeps the bare
+ * `permission denied for table`.
+ */
+function permissionTarget(message: string | undefined): string {
+  const match = message && /^permission denied for (table|sequence|function|schema|database|tablespace|type|language|large object|foreign-data wrapper|foreign server|column)\s+(.+)$/i.exec(message.trim());
+  if (!match) return 'permission denied for table';
+  return `permission denied for ${match[1]!.toLowerCase()} ${match[2]!}`;
+}
+
+function constraint(state: string, message?: string): AnygrestError {
+  const body = sqlStateBody(state, message);
   return new AnygrestError(
     sqlStateStatus(state),
     state,
@@ -411,7 +426,7 @@ export function translateDbError(
     // own `message`/`details`/`hint` (`Error.hs:490-520`), minus the statement
     // the driver put in front of it.
     if (!sqlStateBody(state)) return engineFailure(state, err, stripStatement(message));
-    return constraint(state);
+    return constraint(state, stripStatement(message));
   }
 
   // MySQL/MariaDB legacy `errno` values with a unique PostgREST equivalent.
