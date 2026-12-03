@@ -352,7 +352,7 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
 function isAggregateItem(item: string): boolean {
   const text = item.trim();
   if (text === 'count()') return true;
-  return /\.[a-z]+\(\)(?:\s*::.*)?$/i.test(text);
+  return /\.[a-z]+\(\)(?:::[\s\S]*)?$/i.test(text);
 }
 
 /**

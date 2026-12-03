@@ -484,6 +484,12 @@ describe('GET /:table', () => {
     assert.deepEqual(input.body, [{ sum: 2 }]);
   });
 
+  it('treats an aggregate with a spaced cast as an aggregate', async () => {
+    const response = await request('/posts?select=total:count():: text');
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, [{ total: '3' }]);
+  });
+
   it('rejects aggregates unless the server enables them', async () => {
     // `AggregateFunctionsSpec.hs` "disallowed": `db-aggregates-enabled` is off
     // by default, and both a top-level and an embedded aggregate are refused.
