@@ -1000,8 +1000,11 @@ export function applyEmbeddings(
         // A control's select is relative to the embed's own entity, so the
         // depth matcher continues from the relation instead of the route.
         const depth = options.startDepth ?? options.startPath?.length;
+        // The control replaces the embed's select, so a spread keeps its shape:
+        // the marker is a property of the embed, not of what it selects.
         node.children = parseSelect(control.select, {
           colonSeparated: false,
+          ...(node.spread ? { spread: true } : {}),
           ...(options.isRelationDepth ? { isRelationDepth: options.isRelationDepth } : {}),
           ...(depth !== undefined ? { depth } : {}),
         });
