@@ -29,7 +29,7 @@ import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
  */
 
 /** Integral types, which PostgreSQL writes as JSON numbers. */
-const PG_INTEGRAL = /^(smallint|integer|bigint|oid)$/;
+const PG_INTEGRAL = /^(smallint|integer|bigint|oid|int2|int4|int8)$/;
 /** Types whose text is a JSON number (`numeric` and the floats included). */
 const PG_NUMBER_TEXT = /^(numeric|decimal|real|double precision|float4|float8)$/;
 /** Temporal types (and `interval`), which are rendered in `to_json`'s form. */

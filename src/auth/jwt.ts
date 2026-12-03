@@ -139,11 +139,21 @@ export function decodeJwt(
     if (!signature.verify(token)) return { error: decodeRejection(NO_SUITABLE_KEY, KEY_ERROR_DETAILS) };
   } else {
     const secret = options.secret ?? keys.secret;
-    const publicKey = options.publicKey ? publicKeyFor(options.publicKey) : keys.publicKey;
-    if (!usableFor(algorithm, secret, publicKey)) {
+    // A JWK/JWKSet secret supplies several keys; any one of them may verify
+    // the token (jose's `checkKeys` tries each in turn). A JWK is not also an
+    // HMAC secret, so `secret` stays out of the asymmetric path.
+    const candidates = options.publicKey
+      ? [publicKeyFor(options.publicKey)]
+      : keys.publicKeys ?? [keys.publicKey];
+    const publicKeys = candidates.filter((key): key is KeyObject => key !== undefined);
+    const hmacSecret = options.publicKey || keys.publicKeys ? undefined : secret;
+    if (!usableFor(algorithm, hmacSecret, publicKeys)) {
       return { error: decodeRejection(NO_SUITABLE_KEY, NO_SUITABLE_KEY_DETAILS) };
     }
-    if (!verifySignature(algorithm, segments[0]!, segments[1]!, base64UrlToBuffer(segments[2]!), secret, publicKey)) {
+    const input = { headerPart: segments[0]!, payloadPart: segments[1]!, signature: base64UrlToBuffer(segments[2]!) };
+    const verified = publicKeys.some((publicKey) => verifySignature(algorithm, input, hmacSecret, publicKey)) ||
+      verifySignature(algorithm, input, hmacSecret, undefined);
+    if (!verified) {
       // Every per-key failure is swallowed and reported as one `KeyError`.
       return { error: decodeRejection(NO_SUITABLE_KEY, KEY_ERROR_DETAILS) };
     }
@@ -164,10 +174,15 @@ export function decodeJwt(
   return { claims: payload as Claims };
 }
 
-/** Loaded keys for signature checks. */
-interface KeySet {
+/**
+ * Loaded keys for signature checks. A PostgREST `jwt-secret` may also be a JWK
+ * or a JWKSet (`Config.hs` `parseSecret`), in which case `publicKeys` holds
+ * every usable key and `secret` stays undefined.
+ */
+export interface KeySet {
   secret?: string | undefined;
   publicKey?: KeyObject | undefined;
+  publicKeys?: KeyObject[] | undefined;
 }
 
 /**
@@ -193,26 +208,120 @@ function publicKeyFor(pem: string): KeyObject | undefined {
 
 function acceptedAlgorithms(options: JwtVerifierOptions): JwtAlgorithm[] {
   if (options.algorithms) return options.algorithms;
-  return options.publicKey ? ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512'] : ['HS256', 'HS384', 'HS512'];
+  return options.publicKey || options.secret?.trimStart().startsWith('{')
+    ? ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'ES512']
+    : ['HS256', 'HS384', 'HS512'];
+}
+
+/**
+ * The keys a `jwt-secret` carries when it is a JWK or a JWKSet (a JSON object
+ * with a `keys` array) instead of an HMAC secret — PostgREST's `parseSecret`
+ * (`Config.hs`). Keys that are not asymmetric signature keys (`oct`,
+ * `use: "enc"`, `key_ops` without `verify`) are skipped, as jose does. An
+ * unparsable JWK yields no key, so every RS/ES token is then a `KeyError`.
+ */
+export function jwkKeys(json: string): KeyObject[] {
+  let document: unknown;
+  try {
+    document = JSON.parse(json);
+  } catch {
+    return [];
+  }
+  if (!document || typeof document !== 'object') return [];
+  const record = document as Record<string, unknown>;
+  const entries = Array.isArray(record.keys) ? record.keys : [record];
+  const keys: KeyObject[] = [];
+  for (const entry of entries) {
+    const key = jwkKey(entry);
+    if (key) keys.push(key);
+  }
+  return keys;
+}
+
+function jwkKey(entry: unknown): KeyObject | null {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+  const jwk = entry as Record<string, unknown>;
+  if (jwk.kty !== 'RSA' && jwk.kty !== 'EC') return null;
+  if (jwk.use !== undefined && jwk.use !== 'sig') return null;
+  if (Array.isArray(jwk.key_ops) && !jwk.key_ops.includes('verify')) return null;
+  // `key_ops` and `use` never reach `createPublicKey`: Node rejects some of
+  // them and they are not part of the key material.
+  const { key_ops: _ops, use: _use, alg: _alg, kid: _kid, ...material } = jwk;
+  try {
+    return createPublicKey({ key: material as unknown as import('node:crypto').JsonWebKey, format: 'jwk' });
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Verifies JWT signatures and claim validity the way PostgREST does: HMAC
- * secrets support `HS*`, a PEM public key supports `RS*`/`ES*`, `aud` must
- * match when configured, and `exp` / `nbf` / `iat` are checked.
+ * secrets support `HS*`, a PEM public key or JWK/JWKSet supports `RS*`/`ES*`,
+ * `aud` must match when configured, and `exp` / `nbf` / `iat` are checked.
  */
+/**
+ * The keys a `jwt-secret`/`jwt-public-key` supplies. A JWK or JWKSet is parsed
+ * once here rather than per request (`Config.hs` `parseSecret` -> `configJWKS`).
+ */
+export function createKeySet(options: JwtVerifierOptions): KeySet {
+  if (options.publicKey) return { publicKey: publicKeyFor(options.publicKey) };
+  if (isJwk(options.secret)) return { publicKeys: jwkKeys(options.secret!) };
+  return { secret: options.secret };
+}
+
 export function createJwtVerifier(options: JwtVerifierOptions): JwtVerifier {
   if (!options.secret && !options.publicKey) {
     throw new Error('createJwtVerifier requires a secret or a publicKey');
   }
-    const keys = { secret: options.secret, publicKey: options.publicKey ? publicKeyFor(options.publicKey) : undefined };
+  const keys = createKeySet(options);
 
-    return {
-      verify(token: string): Claims | null {
-        const result = decodeJwt(token, options, undefined, keys);
-        return 'claims' in result ? result.claims : null;
-      },
-    };
+  return {
+    verify(token: string): Claims | null {
+      const result = decodeJwt(token, options, undefined, keys);
+      return 'claims' in result ? result.claims : null;
+    },
+  };
+}
+
+/**
+ * A verifier that remembers the claims of the tokens it accepted, so a repeated
+ * token costs no signature check (`JwtCache.hs`). Only a token whose claims
+ * carry an `exp` is cached — without one the token never expires and jose's own
+ * `exp` check could never evict it — and only until that `exp`.
+ */
+export class JwtCache implements JwtVerifier {
+  private readonly entries = new Map<string, { claims: Claims; expiresAt: number }>();
+
+  constructor(
+    private readonly inner: JwtVerifier,
+    /** `jwt-cache-max-entries`; 0 disables the cache (`Config.hs`). */
+    private readonly maxEntries = 0,
+  ) {}
+
+  verify(token: string): Claims | null {
+    if (this.maxEntries <= 0) return this.inner.verify(token);
+    const now = Date.now();
+    const hit = this.entries.get(token);
+    if (hit && hit.expiresAt > now) return hit.claims;
+    if (hit) this.entries.delete(token);
+
+    const claims = this.inner.verify(token);
+    if (claims === null) return null;
+    const exp = claims.exp;
+    if (typeof exp !== 'number' || !Number.isFinite(exp)) return claims;
+    // Insertion order is insertion time order, so the oldest entry is evicted
+    // first once the cache is full.
+    if (this.entries.size >= this.maxEntries) {
+      const oldest = this.entries.keys().next();
+      if (!oldest.done) this.entries.delete(oldest.value);
+    }
+    this.entries.set(token, { claims, expiresAt: exp * 1000 });
+    return claims;
+  }
+}
+
+function isJwk(secret: string | undefined): secret is string {
+  return secret !== undefined && secret.trimStart().startsWith('{');
 }
 
 /**
@@ -221,34 +330,35 @@ export function createJwtVerifier(options: JwtVerifierOptions): JwtVerifier {
  */
 function verifySignature(
   algorithm: JwtAlgorithm,
-  headerPart: string,
-  payloadPart: string,
-  signature: Buffer,
+  input: { headerPart: string; payloadPart: string; signature: Buffer },
   secret: string | undefined,
   publicKey: KeyObject | undefined,
 ): boolean | 'key' {
   const hmacHash = HMAC_ALGORITHMS[algorithm];
   if (hmacHash) {
     if (secret === undefined) return false;
-    const expected = createHmac(hmacHash, secret).update(`${headerPart}.${payloadPart}`).digest();
-    return expected.length === signature.length && timingSafeEqual(expected, signature);
+    const expected = createHmac(hmacHash, secret).update(`${input.headerPart}.${input.payloadPart}`).digest();
+    return expected.length === input.signature.length && timingSafeEqual(expected, input.signature);
   }
 
   if (!publicKey) return 'key';
-  const input = Buffer.from(`${headerPart}.${payloadPart}`);
+  const data = Buffer.from(`${input.headerPart}.${input.payloadPart}`);
   const nodeAlgorithm = algorithm.startsWith('ES') ? ES_HASHES[algorithm as 'ES256' | 'ES384' | 'ES512'] : `sha${algorithm.slice(2)}`;
   try {
     const key = algorithm.startsWith('ES') ? { key: publicKey, dsaEncoding: 'ieee-p1363' as const } : publicKey;
-    return cryptoVerify(nodeAlgorithm, input, key, signature);
+    return cryptoVerify(nodeAlgorithm, data, key, input.signature);
   } catch {
     return 'key';
   }
 }
 
-/** Whether the configured keys can verify this algorithm (jose filters the key set). */
-function usableFor(algorithm: JwtAlgorithm, secret: string | undefined, publicKey: KeyObject | undefined): boolean {
+/** Whether any configured key can verify this algorithm (jose filters the key set). */
+function usableFor(algorithm: JwtAlgorithm, secret: string | undefined, publicKeys: KeyObject[]): boolean {
   if (HMAC_ALGORITHMS[algorithm]) return secret !== undefined;
-  if (!publicKey) return false;
+  return publicKeys.some((publicKey) => keyUsableFor(algorithm, publicKey));
+}
+
+function keyUsableFor(algorithm: JwtAlgorithm, publicKey: KeyObject): boolean {
   if (publicKey.asymmetricKeyType !== (algorithm.startsWith('ES') ? 'ec' : 'rsa')) return false;
   const curve = curveFor(algorithm);
   return curve === undefined || publicKey.asymmetricKeyDetails?.namedCurve === curve;
@@ -291,12 +401,17 @@ export function validateClaims(claims: Claims, audience: string | string[] | und
   if (iat.kind === 'invalid') return IAT_NOT_NUMBER;
   if (iat.kind === 'value' && now + skew < iat.seconds) return JWT_ISSUED_AT_FUTURE;
 
+  // `aud` as PostgREST's `ValidAud` (`Auth/Jwt.hs:67-86`). The shape is always
+  // checked and reported with its own message; only the *match* is opt-in, and
+  // when it is configured a string must equal it (`""` therefore fails), an
+  // array is ignored when empty or when any element matches, and `null` passes.
+  const aud = audienceOf(claims.aud);
+  if (aud === 'invalid') return AUD_NOT_STRING_OR_ARRAY;
+
   if (audience !== undefined) {
     const wanted = Array.isArray(audience) ? audience : [audience];
-    const aud = parseAudience(claims.aud);
-    if (aud === 'invalid') return AUD_NOT_STRING_OR_ARRAY;
-    // An empty `aud` array passes, as PostgREST does (`Auth/Jwt.hs:75`).
-    if (aud !== 'absent' && aud.values.length > 0 && !aud.values.some((value) => wanted.includes(value))) {
+    if (aud.kind === 'string' && !wanted.includes(aud.value)) return JWT_NOT_IN_AUDIENCE;
+    if (aud.kind === 'array' && aud.values.length > 0 && !aud.values.some((v) => wanted.includes(v))) {
       return JWT_NOT_IN_AUDIENCE;
     }
   }
@@ -313,13 +428,25 @@ function numericDate(value: unknown): NumericDate {
   return { kind: 'value', seconds: Math.floor(value) };
 }
 
-type Audience = 'absent' | 'invalid' | { values: string[] };
+/** `invalid` when the claim is not a `ValidAud` (`Auth/Jwt.hs:57-58,84`). */
+type Audience =
+  | 'invalid'
+  | { kind: 'absent' | 'null' }
+  | { kind: 'string'; value: string }
+  | { kind: 'array'; values: string[] };
 
-/** `aud` must be a string or an array of strings (`Auth/Jwt.hs:43-46,72-75`). */
-function parseAudience(value: unknown): Audience {
-  if (value === undefined) return 'absent';
-  if (typeof value === 'string') return { values: [value] };
-  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) return { values: value as string[] };
+/**
+ * PostgREST's `ValidAud` (`Auth/Jwt.hs:57-58`) parses a string or an array of
+ * strings and nothing else; `aud: null` is the absent claim, so it never fails
+ * on shape.
+ */
+function audienceOf(value: unknown): Audience {
+  if (value === undefined) return { kind: 'absent' };
+  if (value === null) return { kind: 'null' };
+  if (typeof value === 'string') return { kind: 'string', value };
+  if (Array.isArray(value) && value.every((item) => typeof item === 'string')) {
+    return { kind: 'array', values: value as string[] };
+  }
   return 'invalid';
 }
 
@@ -502,16 +629,22 @@ function roleValue(found: unknown): string | undefined {
  * Claims without a usable role: `anonymousRole` when PostgREST has a
  * `db-anon-role`, otherwise 401 PGRST302 (`Auth/Jwt.hs:115-121`: a role only
  * comes from the configured claim path or `db-anon-role` — never from the
- * connecting role). `jwt.required === false` is the legacy escape hatch that
- * keeps the connecting role.
+ * connecting role). `jwt.required === false` keeps the connecting role only
+ * while a secret is configured: with none there is no `jwt` to authenticate
+ * against, so the request is still the anonymous one.
  */
-export function anonymousClaims(anonymousRole: string | undefined, required?: boolean): Claims {
-  if (!anonymousRole && required === false) return {};
+export function anonymousClaims(anonymousRole: string | undefined, required?: boolean, hasKey = true): Claims {
+  if (!anonymousRole && required === false && hasKey) return {};
   if (!anonymousRole) throw jwtTokenRequired();
   return claimsWithRole({}, anonymousRole);
 }
 
-/** The role a request runs as: the token's role claim, or `db-anon-role` (`Auth/Jwt.hs:118-121`). */
+/**
+ * The role a request runs as: the token's role claim, or `db-anon-role`
+ * (`Auth/Jwt.hs:115-121`). PostgREST's `anonRole` falls back to
+ * `db-role-claims-key`'s default only — never to the connecting role — so a
+ * verified token without a role claim and no `db-anon-role` is 401 PGRST302.
+ */
 export function requestRole(claims: Claims, roleClaimKey: string, anonymousRole: string | undefined): string {
   const role = roleFromClaims(claims, roleClaimKey) ?? anonymousRole;
   if (!role) throw jwtTokenRequired();

@@ -59,8 +59,16 @@ describe('JWT authentication over SQLite', () => {
     );
   });
 
-  it('rejects a token signed with another secret (PGRST301, Error.hs:657)', async () => {
+  it('answers a bare Bearer with PGRST301 rather than treating it as anonymous', async () => {
     const response = await anygrest.app.fetch(
+      new Request('http://localhost/posts', { headers: { authorization: 'Bearer' } }),
+    );
+    assert.equal(response.status, 401);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, 'PGRST301');
+  });
+
+  it('rejects a token signed with another secret (PGRST301, Error.hs:657)', async () => {    const response = await anygrest.app.fetch(
       new Request('http://localhost/posts', auth(token({ role: 'web_user' }, 'wrong'))),
     );
     assert.equal(response.status, 401);
@@ -105,6 +113,29 @@ describe('JWT authentication over SQLite', () => {
     );
     const response = await relaxed.app.fetch(new Request('http://localhost/posts?select=id'));
     assert.equal(response.status, 200);
+  });
+
+  it('falls back to the anonymous role when jwt.required is false rejects a token', async () => {
+    // The legacy switch asks for no token, so one that cannot be verified is
+    // ignored and the request runs as `db-anon-role` instead of answering 401.
+    const relaxed = await createAnygrest(
+      { knex: db, dialect: 'sqlite' },
+      { jwt: { secret: 'potato', anonymousRole: 'anon', required: false } },
+    );
+    const response = await relaxed.app.fetch(
+      new Request('http://localhost/posts?select=id', auth(token({ role: 'web_user' }, 'other-secret'))),
+    );
+    assert.equal(response.status, 200);
+  });
+
+  it('answers a token on a server without jwt-secret with PGRST300', async () => {
+    const secretless = await createAnygrest(
+      { knex: db, dialect: 'sqlite' },
+      { jwt: { anonymousRole: 'anon', required: false } },
+    );
+    const response = await secretless.app.fetch(new Request('http://localhost/posts', auth(token({ role: 'web_user' }))));
+    assert.equal(response.status, 500);
+    assert.equal(((await response.json()) as { code: string }).code, 'PGRST300');
   });
 
   it('authenticates through a custom verifier', async () => {

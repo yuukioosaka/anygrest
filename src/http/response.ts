@@ -30,6 +30,8 @@ export interface ProtocolOptions {
    * (`ApiRequest.hs:210-227`). A single-schema server sends no profile header.
    */
   negotiatedByProfile?: boolean;
+  /** `server-timing` (PostgREST `server-timing-enabled`, on by default). */
+  serverTiming?: boolean;
 }
 
 /**
@@ -200,7 +202,7 @@ export function finish(
   request: Request,
   response: Response,
   options: ProtocolOptions,
-  extra: { corsAlways?: boolean } = {},
+  extra: { corsAlways?: boolean; serverTiming?: ReadonlyArray<[string, number]> } = {},
 ): Response {
   const headers = new Headers(response.headers);
   for (const [name, value] of corsHeaders(request, options.cors, extra.corsAlways)) {
@@ -209,6 +211,14 @@ export function finish(
   if (!headers.has('vary')) headers.set('vary', VARY);
   if (!headers.has('content-profile') && options.schemaName && options.negotiatedByProfile === true) {
     headers.set('content-profile', options.schemaName);
+  }
+  // `Server-Timing: jwt;dur=0.42` (`App.hs` `serverTimingHeader`): the measured
+  // phase durations, in milliseconds.
+  if (options.serverTiming !== false && extra.serverTiming && extra.serverTiming.length > 0) {
+    headers.set(
+      'server-timing',
+      extra.serverTiming.map(([name, duration]) => `${name};dur=${duration.toFixed(3)}`).join(', '),
+    );
   }
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

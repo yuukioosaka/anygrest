@@ -266,13 +266,19 @@ describe('PostgREST auth defaults', () => {
   });
 
   describe('legacy jwt.required === false', () => {
-    it('leaves a tokenless request without a role instead of answering PGRST302', async () => {
-      const { fetch } = await api({ secret: 'potato', required: false });
-      // `required: false` keeps the pre-PostgREST behaviour of running the
-      // request as the connecting role (the JWT library mounts SQLite without
-      // a role switch, so the request itself succeeds).
+    it('runs a tokenless request as the anonymous role', async () => {
+      const { fetch } = await api({ secret: 'potato', required: false }, 'anon');
+      // Without `required`, a tokenless request is 401 PGRST302; the legacy
+      // switch keeps it running as `db-anon-role`.
       const response = await fetch();
       assert.equal(response.status, 200);
+    });
+
+    it('answers any token with PGRST300 when there is no secret to verify it', async () => {
+      const { fetch } = await api({ required: false }, 'anon');
+      const response = await fetch('http://localhost/posts?select=id', bearer(token({ role: 'web_user' })));
+      assert.equal(response.status, 500);
+      assert.equal((await body(response)).code, 'PGRST300');
     });
   });
 });
