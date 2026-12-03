@@ -545,7 +545,19 @@ function selectOptions(
         ),
         // A relation name that is not a table (constraint / fk column /
         // junction) embeds the table it relates to, selected by that hint.
-        resolveTable: (name) => relationNameResolution(schema, schema.table(path[path.length - 1] ?? table), name, true),
+        resolveTable: (name, depth) =>
+          relationNameResolution(
+            schema,
+            // The embed is parsed one level below its parent, so the parent is
+            // the table at this depth (`paths` is built as the tree is walked).
+            schema.table(path[Math.min(depth ?? 0, path.length - 1)] ?? table),
+            name,
+            true,
+          ),
+        // An embed's aggregate shorthand (`comments(count)`) names no column.
+        isColumn: (name, column) => schema.table(name)?.columns.some((each) => each.name === column) ?? false,
+        hasTable: (name) => schema.table(name) !== undefined,
+        table,
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
         // even though the name resolves to the `tasks` table.
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
@@ -788,7 +800,15 @@ export function relationNameResolution(
   );
   const keyTables = new Set(byKey.map((relation) => (relation.sourceTable === parent.name ? relation.targetTable : relation.sourceTable)));
   if (keyTables.size === 1) {
-    return { table: byKey[0]!.sourceTable === parent.name ? byKey[0]!.targetTable : byKey[0]!.sourceTable, hints: [name] };
+    // The related table is the far side of the key; a relation read from its
+    // target side (`comments` reached from `users`) still names the parent as
+    // its source, so the parent is what decides which side is the far one.
+    // The related table is the far side of the key from this table.
+    const key = byKey[0]!;
+    const table = key.sourceTable === parent.name ? key.targetTable
+      : key.targetTable === parent.name ? key.sourceTable
+        : key.targetTable;
+    return { table, hints: [name] };
   }
   for (const relation of parent.forward) {
     if (relation.junction) {

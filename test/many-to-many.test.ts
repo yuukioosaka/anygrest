@@ -39,7 +39,7 @@ before(async () => {
     { user_id: 1, project_id: 2 },
     { user_id: 2, project_id: 2 },
   ]);
-  anygrest = await createAnygrest(database, { maxRows: 100 });
+  anygrest = await createAnygrest(database, { maxRows: 100, dbAggregates: true });
   app = anygrest.app;
 });
 

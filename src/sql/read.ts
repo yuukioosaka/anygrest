@@ -44,6 +44,8 @@ export interface ReadOptions {
   limit?: number;
   offset?: number;
   count?: 'exact' | 'planned' | 'estimated';
+  /** Serves aggregate selects (PostgREST `db-aggregates-enabled`). */
+  dbAggregates?: boolean;
   /** Filters for embedded relations, keyed by relation alias. */
   embeddedFilters?: Map<string, FilterNode>;
   /**
@@ -95,6 +97,11 @@ interface Constraints {
    */
   junctionFilters?: Map<string, FilterNode>;
   maxRows?: number;
+  /**
+   * Whether an aggregate select is served (PostgREST `db-aggregates-enabled`,
+   * off by default): with it off every aggregate is `PGRST123`.
+   */
+  dbAggregates?: boolean;
 }
 
 interface EntityOptions {
@@ -138,14 +145,10 @@ export async function executeRead(
         options.ambientFilterPaths,
       ),
     maxRows: options.maxRows,
+    dbAggregates: options.dbAggregates ?? false,
   };
 
   const select = options.select ?? query.select;
-  // PostgREST only aggregates inside an embed (`comments(count)`); a top-level
-  // aggregate mixed with rows cannot be expressed, so it is rejected.
-  if (splitAggregates(select).counts.length > 0) {
-    throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
-  }
 
   return readEntity(
     database,
@@ -627,6 +630,31 @@ export function findFilteredRelation(
   return undefined;
 }
 
+/**
+ * The `GROUP BY` keys of an aggregate select: every projected column that is
+ * not aggregated (`Query/SqlFragment.hs` `pgFmtGroup`). A key that the select
+ * does not project is still projected by PostgREST, so it is added here.
+ */
+function groupKeys(table: TableMeta, select: SelectNode[]): string[] {
+  const keys: string[] = [];
+  for (const node of select) {
+    if (node.kind !== 'column' || node.aggregate || node.column === '*' || node.column === '') continue;
+    if (!table.columns.some((column) => column.name === node.column)) continue;
+    if (!keys.includes(node.column)) keys.push(node.column);
+  }
+  return keys;
+}
+
+/** The `GROUP BY` columns a grouped select does not project itself. */
+function unprojectedGroupKeys(select: SelectNode[], grouping: string[]): SelectNode[] {
+  const projected = new Set(
+    select.flatMap((node) => (node.kind === 'column' && !node.aggregate ? [node.column] : [])),
+  );
+  return grouping
+    .filter((name) => !projected.has(name))
+    .map((name) => ({ kind: 'column' as const, column: name, alias: name }));
+}
+
 async function readEntity(
   database: DatabaseClient,
   schema: SchemaCache,
@@ -664,8 +692,34 @@ async function readEntity(
   ];
   const hidden = new Set(required);
   const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema)));
+  // A select carrying an aggregate is a grouped read: every projected column
+  // without an aggregate is a group key (`Query/SqlFragment.hs` `pgFmtGroup`),
+  // and an aggregate over an empty relation is one row of NULLs.
+  // Only a select that actually aggregates is grouped; `required` carries the
+  // join keys an embed stitches with, which are not group keys on their own.
+  const aggregatesSelected = select.some((node) => node.kind === 'column' && node.aggregate);
+  // Aggregates are a disabled feature unless the server turns them on
+  // (`ApiRequest.hs`, `configDbAggregates`; `AggregateFunctionsSpec.hs`).
+  if (aggregatesSelected && !constraints.dbAggregates) {
+    throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
+  }
+  const grouping = aggregatesSelected
+    ? [...new Set([...groupKeys(table, select), ...required.filter((name) => columns.has(name))])]
+    : [];
+  if (grouping.length > 0) {
+    const extra = unprojectedGroupKeys(select, grouping);
+    if (extra.length > 0) qb.select(buildSelectList(table, extra, knex, undefined, required, false, columnFormatter(schema)));
+    qb.groupBy(grouping);
+  }
   applyFilters(qb, filters, tableFilterOptions(database, table, schema));
   applyOrders(database, table, qb, options.orders);
+  // Without an `order`, PostgREST reads the rows in primary key order: the
+  // window an embed uses to stitch parents is ordered by it, and so is the
+  // whole result (`Query.hs` `readPlan` orders by the primary key when the
+  // request asks for nothing else).
+  if ((options.orders ?? []).length === 0 && table.primaryKey.length > 0) {
+    for (const name of table.primaryKey) qb.orderBy(knex.raw('??', [name]), 'asc');
+  }
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
   if (options.offset !== undefined) qb.offset(options.offset);
@@ -808,6 +862,9 @@ async function embedJunction(
   // `tasks(count)` counts the related rows of each parent, exactly like the
   // plain one-to-many embed: the junction rows are the counted rows.
   const aggregates = splitAggregates(relation.children);
+  if (aggregates.counts.length > 0 && !constraints.dbAggregates) {
+    throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
+  }
   if (aggregates.counts.length > 0) {
     const near = forward ? junction.sourceColumns : junction.targetColumns;
     const parentKey = near[0]?.foreignColumn ?? reference.meta.targetColumn;
@@ -1234,8 +1291,15 @@ async function embedRelation(
    * map to the `GROUP BY` error PostgREST produces for the same query.
    */
   const aggregates = splitAggregates(relation.children);
+  if (aggregates.counts.length > 0 && !constraints.dbAggregates) {
+    throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
+  }
   if (aggregates.counts.length > 0) {
-    const aggregateItems = [...aggregates.counts, ...relation.children.filter((node) => node.kind === 'relation')];
+    // The grouped embed keeps the plain columns as group keys beside its
+    // aggregates (`Query/SqlFragment.hs` `pgFmtGroup`).
+    const aggregateItems = relation.children.filter(
+      (node) => node.kind === 'relation' || (node.kind === 'column' && !node.column.includes('*')),
+    );
     await embedCounts(
       database,
       schema,
@@ -1647,20 +1711,52 @@ async function embedCounts(
   const key = assertIdentifier(childKey);
   const filters = filterForEntity(resolve(childFilters), new Set(columns));
 
-  const countQuery = knex(childTable.name)
-    .select(knex.raw('count(*) as ??', ['anygrest_count']))
-    .select(key)
-    .groupBy(knex.raw('??', [key]));
+  // The child is aggregated per parent: the join key is always grouped by, and
+  // so is every plain column the embed names (`Query/SqlFragment.hs`
+  // `pgFmtGroup`). One `count(*)` is kept beside the requested aggregates so a
+  // parent with no matching child still counts zero.
+  const aggregated = children.filter((node): node is ColumnNode => node.kind === 'column');
+  // The parent join key is always grouped by, even when the embed does not
+  // project it: it is what tells one parent's aggregate row from another's.
+  const grouping = [childKey, ...aggregated.filter((node) => !node.aggregate).map((node) => node.column)].filter(
+    (name, index, all) =>
+      all.indexOf(name) === index && childTable.columns.some((column) => column.name === name),
+  );
+  // A projected aggregate never carries the join key, so it is added here; a
+  // requested column of the same name already does.
+  const projectKey = !aggregated.some((node) => !node.aggregate && node.column === childKey);
+  const selectList: Array<string | KnexInstance.Raw> = [
+    knex.raw('count(*) as ??', ['anygrest_count']),
+    ...buildSelectList(childTable, aggregated, knex, undefined, [], false, columnFormatter(schema)),
+    ...(projectKey ? [knex.raw('??', [key])] : []),
+  ];
+  const countQuery = knex(childTable.name).select(selectList);
+  if (grouping.length > 0) {
+    countQuery.groupBy(knex.raw(grouping.map(() => '??').join(', '), grouping));
+    // A grouped read is ordered by its group keys, which is the order
+    // PostgREST returns its groups in.
+    for (const name of grouping) countQuery.orderBy(knex.raw('??', [name]), 'asc');
+  }
   applyFilters(countQuery, filters, tableFilterOptions(database, childTable, schema));
   const rows = (await countQuery) as Record<string, unknown>[];
   foldKeys(rows);
 
-  const counts = new Map<string, number>();
+  // A grouped embed returns every group of every parent, so the parent key is
+  // part of each row.
+  const groupedRows = new Map<string, Record<string, unknown>[]>();
   for (const row of rows) {
     const value = rowValue(row, childKey);
-    if (value === null || value === undefined) continue;
-    counts.set(String(value), Number(row.anygrest_count ?? 0));
+    const name = value === null || value === undefined ? '' : String(value);
+    const list = groupedRows.get(name) ?? [];
+    list.push(row);
+    groupedRows.set(name, list);
   }
+
+  // An aggregate is read as text by the PostgreSQL driver, so its value goes
+  // through the same conversion a plain column's does (`count` is a bigint, a
+  // `sum` a numeric); otherwise it would reach the response as a string.
+  const serialize = rowSerializer(database.dialect, childTable, projectedTypes(childTable, aggregated));
+  for (const row of rows) serialize(row);
 
   // Nested embeds inside an aggregate select are resolved per child row, so the
   // child rows are fetched only when the select asks for them.
@@ -1691,16 +1787,24 @@ async function embedCounts(
 
   for (const parent of parents) {
     const value = parent[parentKey];
-    // A parent without any matching child still gets an array with one zero:
-    // the count is the cardinality of the (filtered) child set.
-    const count = value === null || value === undefined ? 0 : counts.get(String(value)) ?? 0;
+    // A parent without any matching child still gets one row: the aggregate of
+    // an empty set is `0` for a count and NULL for the others.
+    const matches = value === null || value === undefined ? [] : groupedRows.get(String(value)) ?? [];
     if (isSingle) {
       parent[relation.alias] = null;
       continue;
     }
     const entry: Record<string, unknown> = {};
-    for (const node of children) {
-      if (node.kind === 'column') entry[node.alias || 'count'] = count;
+    for (const node of aggregated) {
+      const name = node.alias || node.aggregate || node.column;
+      if (!node.aggregate) {
+        entry[name] = matches[0]?.[name] ?? null;
+        continue;
+      }
+      const aggregate = node.aggregate;
+      entry[name] = matches.length === 0
+        ? (aggregate === 'count' ? 0 : null)
+        : matches[0]![name] ?? (aggregate === 'count' ? 0 : null);
     }
     for (const node of nested) {
       const matches = groupedChildren.get(String(value)) ?? [];

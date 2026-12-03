@@ -341,13 +341,14 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     assert.equal(deleted.count, 1);
     assert.equal(deleted.data?.length, 1);
 
-    // A 204 without a representation carries `Content-Range: */<count>`, which
+    // A bodiless insert is `201`; a bodiless update or delete is `204`. All
+    // carry `Content-Range: */<count>`, which
     // postgrest-js parses into `count` exactly like PostgREST's.
     const silentInsert = await client
       .from('users')
       .insert({ name: 'Silent', email: 'silent@example.com' }, { count: 'exact' });
     assert.equal(silentInsert.error, null);
-    assert.equal(silentInsert.status, 204);
+    assert.equal(silentInsert.status, 201);
     assert.equal(silentInsert.count, 1);
 
     const silentUpdate = await client.from('posts').update({ title: 'Counted twice' }, { count: 'exact' }).eq('id', 2);

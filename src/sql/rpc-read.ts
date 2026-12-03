@@ -612,8 +612,11 @@ export interface ProjectionItem {
   as: string;
   /** `true` when the column is read with `row_to_json(…) ->> 'column'`. */
   single: boolean;
-  /** A `count` aggregate over the column (an embedded relation's `count()`). */
-  count: boolean;
+  /**
+   * The aggregate this item computes over `column`, or `undefined` for a plain
+   * projection. `count` over an empty column is `count(*)`.
+   */
+  aggregate?: string;
   /** A `SETOF <scalar>` call aliased as `pgrst_scalar`: one column already. */
   scalar: boolean;
   /**
@@ -682,7 +685,6 @@ export function rpcProjection(
         column: wanted,
         as: node.alias || wanted,
         single: false,
-        count: false,
         scalar: false,
         computed: match,
         computedRowType: `${RPC_TABLE}::${table.name}`,
@@ -693,7 +695,7 @@ export function rpcProjection(
       column: node.column,
       as: node.alias || node.column,
       single: false,
-      count: node.aggregate === 'count',
+      ...(node.aggregate ? { aggregate: node.aggregate } : {}),
       scalar: table.columns.length === 1 && table.columns[0]!.name === node.column,
     });
   }
@@ -996,6 +998,11 @@ export async function readCall(
   if (projection.length === 0) qb.select('*');
   else for (const item of projection) qb.select(selectionOf(knex, item));
 
+  // A select carrying an aggregate over the call's rows is a grouped read, like
+  // the same select on a table (`Query/SqlFragment.hs` `pgFmtGroup`).
+  const grouping = projection.filter((item) => !item.aggregate).map((item) => item.column);
+  if (projection.some((item) => item.aggregate) && grouping.length > 0) qb.groupBy(grouping);
+
   // A singular request must see at most one row (`RpcSpec.hs:1150-1160`); the
   // limit is applied after the filters, like the entity read path does.
   if (options.single && options.limit === undefined) qb.limit(2);
@@ -1046,7 +1053,7 @@ function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('k
     const expression = computedExpression(knex, undefined, { name: row }, item.computed);
     return knex.raw('?? as ??', [knex.raw(expression), item.as]);
   }
-  if (item.count) return knex.raw('count(??)::integer as ??', [item.column, item.as]);
+  if (item.aggregate) return knex.raw(`??(??) as ??`, [knex.raw(item.aggregate), item.column, item.as]);
   if (!item.single) return knex.raw('?? as ??', [item.column, item.as]);
   if (item.scalar) return knex.raw('?? as "t"', [item.column]);
   return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [item.column, item.column, item.as]);

@@ -503,7 +503,8 @@ describe('Content-Profile (H-3)', () => {
       headers: { 'content-type': 'application/json', 'content-profile': 'public', prefer: 'return=minimal' },
       body: JSON.stringify({ user_id: 1, title: 'profile', published: 0 }),
     });
-    assert.equal(response.status, 204);
+    // An insert is `201` even with `return=minimal` (`Response.hs:106-115`).
+    assert.equal(response.status, 201);
     assert.equal(response.headers.get('content-profile'), 'public');
     await response.text();
   });

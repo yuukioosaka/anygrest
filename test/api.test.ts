@@ -34,7 +34,7 @@ function json(body: unknown, extra: Record<string, string> = {}): RequestInit {
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100, debug: true });
+  anygrest = await createAnygrest(database, { maxRows: 100, debug: true, dbAggregates: true });
   app = anygrest.app;
 });
 
@@ -461,22 +461,61 @@ describe('GET /:table', () => {
     ]);
   });
 
-  it('accepts `count()` only, like PostgREST v12', async () => {
-    // `count:total` names the aggregated column (`*`), so the alias is `total`.
-    const aliased = await request('/posts?select=id,comments(count:total)');
-    assert.equal(aliased.status, 400);
-    assert.equal((aliased.body as { code: string }).code, '42703');
-    for (const select of ["id%2Ccomments(body.count())", "id%2Ctotal%3Acomments.count()"]) {
-      const result = await request(`/posts?select=${select}`);
-      assert.equal(result.status, 400);
-      assert.equal((result.body as { code: string }).code, 'PGRST123');
+  it('aggregates an embedded relation with any aggregate function', async () => {
+    // `AggregateFunctionsSpec.hs:143-153` selects five aggregates at once.
+    const result = await request('/posts?select=id,comments(count)&order=id.asc');
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, [
+      { id: 1, comments: [{ count: 2 }] },
+      { id: 2, comments: [{ count: 0 }] },
+      { id: 3, comments: [{ count: 1 }] },
+    ]);
+  });
+
+  it('casts an aggregate result and its argument', async () => {
+    // `AggregateFunctionsSpec.hs:82-92`: the cast after the call converts the
+    // result, the one before it converts the value the aggregate reads.
+    const output = await request('/posts?select=total:count()::text');
+    assert.equal(output.status, 200);
+    assert.deepEqual(output.body, [{ total: '3' }]);
+
+    const input = await request('/posts?select=published.sum()');
+    assert.equal(input.status, 200);
+    assert.deepEqual(input.body, [{ sum: 2 }]);
+  });
+
+  it('treats an aggregate with a spaced cast as an aggregate', async () => {
+    const response = await request('/posts?select=total:count():: text');
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, [{ total: '3' }]);
+  });
+
+  it('rejects aggregates unless the server enables them', async () => {
+    // `AggregateFunctionsSpec.hs` "disallowed": `db-aggregates-enabled` is off
+    // by default, and both a top-level and an embedded aggregate are refused.
+    const off = await createAnygrest(database, { maxRows: 100 });
+    for (const path of ['/posts?select=count()', '/posts?select=id,comments(count)']) {
+      const response = await off.app.fetch(new Request(`http://localhost${path}`));
+      assert.equal(response.status, 400, path);
+      assert.equal(((await response.json()) as { code: string }).code, 'PGRST123', path);
     }
   });
 
-  it('rejects a top-level aggregate', async () => {
-    const result = await request('/posts?select=count()');
-    assert.equal(result.status, 400);
-    assert.equal((result.body as { code: string }).code, 'PGRST123');
+  it('groups a top-level aggregate by the plain selected columns', async () => {
+    // `AggregateFunctionsSpec.hs:30-33`: the count is grouped by the fields
+    // that carry no aggregate.
+    const grouped = await request('/posts?select=published,c:count()&order=published');
+    assert.equal(grouped.status, 200);
+    assert.deepEqual(grouped.body, [{ published: 0, c: 1 }, { published: 1, c: 2 }]);
+
+    const total = await request('/posts?select=count()');
+    assert.equal(total.status, 200);
+    assert.deepEqual(total.body, [{ count: 3 }]);
+
+    // An alias and a cast are both accepted (`:34-38`).
+    const aliased = await request('/posts?select=cnt:count(),total:count()::text');
+    assert.equal(aliased.status, 200);
+    assert.deepEqual(aliased.body, [{ cnt: 3, total: '3' }]);
   });
 
   it('returns counts in content-range', async () => {
@@ -619,7 +658,8 @@ describe('mutations', () => {
       { name: 'Multi A', email: 'a@example.com' },
       { name: 'Multi B', email: 'b@example.com' },
     ]));
-    assert.equal(created.status, 204);
+    // An insert answers `201` even without a representation (`Response.hs:106-115`).
+    assert.equal(created.status, 201);
     assert.equal(created.body, null);
 
     const check = await request('/users?name=like.Multi%25&select=name&order=name.asc');
@@ -659,7 +699,7 @@ describe('mutations', () => {
       { name: 'Batch A', email: 'batch-a@example.com', bio: 'one' },
       { name: 'Batch B', email: 'batch-b@example.com' },
     ], { prefer: 'missing=ignore' }));
-    assert.equal(status, 204);
+    assert.equal(status, 201);
     assert.deepEqual(
       (await request('/users?name=like.Batch%25&select=name,bio&order=name.asc')).body,
       [{ name: 'Batch A', bio: null }, { name: 'Batch B', bio: null }],
@@ -724,13 +764,15 @@ describe('mutations', () => {
     assert.match(headers.get('content-range') ?? '', /\/3$/);
   });
 
-  it('reports the written rows as the total of a representation-less 204', async () => {
+  // An insert is `201` without a representation; an update and a delete are
+  // `204` (`Response.hs:113-145`), and every one of them counts its rows.
+  it('reports the written rows as the total of a representation-less write', async () => {
     // `Content-Range` is `*` (no rows returned) over the number of rows
     // written, which postgrest-js parses as `count`.
     // A fresh email, so the insert is not rejected: the previous tests have
     // already written `counted@example.com` (and the delete below removes it).
     const insert = await request('/users', json({ name: 'Counted', email: 'count-me@example.com' }, { prefer: 'count=exact' }));
-    assert.equal(insert.status, 204);
+    assert.equal(insert.status, 201);
     assert.equal(insert.headers.get('content-range'), '*/1');
 
     // A filter that matches nothing writes nothing but still reports the total
@@ -747,7 +789,7 @@ describe('mutations', () => {
       [{ name: 'Batch C', email: 'batch-c@example.com' }, { name: 'Batch D', email: 'batch-d@example.com' }],
       { prefer: 'count=exact' },
     ));
-    assert.equal(batch.status, 204);
+    assert.equal(batch.status, 201);
     assert.equal(batch.headers.get('content-range'), '*/2');
 
     const update = await request('/users?email=eq.count-me@example.com', {

@@ -66,8 +66,11 @@ export interface RpcOptions extends RpcBody {
  *
  * - The query string is split between function arguments and result controls
  *   (`ApiRequest/QueryParams.hs:141-161`, `Plan.hs:276-327`).
- * - `GET`/`HEAD` only reach `STABLE` / `IMMUTABLE` functions (`PGRST101`
- *   otherwise, `RpcSpec.hs:1070-1071`).
+ * - `GET`/`HEAD` reach any routine whatever its volatility: `getAction`
+ *   (`ApiRequest.hs:189-196`) allows them for every `ResourceRoutine`, and the
+ *   volatility only picks the transaction mode (`Plan.hs:243-247`). The suite
+ *   calls `VOLATILE` fixtures such as `test.getproject` over `GET`
+ *   (`RpcSpec.hs:361-367`).
  * - The call is wrapped in a derived table so `select`, filters, `order`,
  *   `limit`/`offset` and `Prefer: count=` apply to its rows
  *   (`QueryBuilder.hs:193-238`).
@@ -107,16 +110,6 @@ export async function callFunction(
     }
   }
   const match = resolveFunction(schema, name, args, upper);
-
-  if (match.fn.volatile && upper !== 'POST') {
-    throw new AnygrestError(
-      405,
-      'PGRST101',
-      `Only GET or HEAD requests are allowed for volatile functions: ${name}`,
-      null,
-      'Use POST to call a VOLATILE function',
-    );
-  }
 
   const table = returnTable(schema, match.fn);
   // A scalar is returned as one `pgrst_scalar` column (`QueryBuilder.hs:195-196`),

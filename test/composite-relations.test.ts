@@ -84,7 +84,7 @@ before(async () => {
     { model_name: 'DeLorean', model_year: 1982, dealer_name: 'Springfield Cars', dealer_city: 'Springfield' },
     { model_name: 'Murcielago', model_year: 2001, dealer_name: 'Franklin deals', dealer_city: 'Franklin' },
   ]);
-  anygrest = await createAnygrest(database, { maxRows: 100 });
+  anygrest = await createAnygrest(database, { maxRows: 100, dbAggregates: true });
   app = anygrest.app;
 });
 
