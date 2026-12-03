@@ -58,8 +58,24 @@ const anygrest: Anygrest = await createAnygrest(
       // the spec server keeps PostgREST's strict answer: a tokenless request
       // still runs as `db-anon-role` without it.
     },
+    // `server-cors-allowed-origins` (`PGRST_SERVER_CORS_ALLOWED_ORIGINS`); an
+    // empty list allows any origin with `*` (`Cors.hs`).
+    ...(process.env.PGRST_SERVER_CORS_ALLOWED_ORIGINS
+      ? {
+          cors: {
+            allowedOrigins: process.env.PGRST_SERVER_CORS_ALLOWED_ORIGINS
+              .split(',')
+              .map((origin) => origin.trim())
+              .filter((origin) => origin !== ''),
+          },
+        }
+      : {}),
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
+    // `db-write-tx-rollback-all`: every request's transaction is rolled back
+    // unless it asked to commit (`MainTx.hs` `rollbackRequested`), which is how
+    // the suite runs a write spec without the fixtures drifting.
+    ...(process.env.PGRST_DB_TX_ROLLBACK_ALL === 'true' ? { txRollbackAll: true } : {}),
     // `db-schemas`: the schema `/` and `Accept-Profile` address. It also becomes
     // the transaction's `search_path` (`db-schemas` + `db-extra-search-path`),
     // which is why statements must not quote the schema into the relation name

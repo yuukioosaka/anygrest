@@ -2427,8 +2427,10 @@ function applyPrefer(prefer: PreferOptions, key: PreferField, value: string): vo
     case 'handling':
       prefer.handling = value as 'strict' | 'lenient';
       return;
+    case 'tx':
+      prefer.transaction = value as 'commit' | 'rollback';
+      return;
     default:
-      // `tx=` is accepted by PostgREST but has no counterpart here.
       return;
   }
 }

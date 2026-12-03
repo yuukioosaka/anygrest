@@ -6,6 +6,7 @@ import { introspectSchema, type TableMeta } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { relationCapabilities, type RelationRow } from '../src/db/introspect/views.ts';
+import { tableAllow } from '../src/http/response.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -110,6 +111,39 @@ describe('views (K8: no invented primary key)', () => {
   it('keeps the primary key of a real table unchanged (K8)', () => {
     assert.deepEqual(table('posts').primaryKey, ['id']);
     assert.equal(table('posts').kind, undefined);
+  });
+
+  it('lists PUT on a view the database rewrites itself (OptionsSpec)', () => {
+    // A SQLite view is never auto-updatable, so `PUT` stays gated on a primary
+    // key; the PostgreSQL arm is asserted through `relationCapabilities`.
+    const auto = relationCapabilities({
+      name: 'projects_auto_updatable_view_without_pk',
+      kind: 'view',
+      insertable: true,
+      updatable: true,
+      deletable: true,
+      autoUpdatable: true,
+    });
+    assert.equal(auto.capabilities.autoUpdatable, true);
+    const allow = tableAllow(
+      { table: () => ({ name: 'v', columns: [], primaryKey: [], forward: [], reverse: [], kind: 'view', ...auto.capabilities }) } as never,
+      'v',
+    );
+    assert.equal(allow, 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
+
+    const triggered = relationCapabilities({
+      name: 'projects_view_with_all_triggers_without_pk',
+      kind: 'view',
+      insertable: true,
+      updatable: true,
+      deletable: true,
+      autoUpdatable: false,
+    });
+    const triggeredAllow = tableAllow(
+      { table: () => ({ name: 'v', columns: [], primaryKey: [], forward: [], reverse: [], kind: 'view', ...triggered.capabilities }) } as never,
+      'v',
+    );
+    assert.equal(triggeredAllow, 'OPTIONS,GET,HEAD,POST,PATCH,DELETE');
   });
 });
 

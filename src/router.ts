@@ -102,7 +102,9 @@ export function createFetch(call: RouterCall): (c: RouterRequest) => Promise<Res
       return call.finish(c, await route(c, call));
     } catch (error) {
       // A response the middleware already set is final, an error is mapped.
-      return call.finish(c, c.response ?? call.error(c, error));
+      // An error never reaches `Response.actionResponse`, so it reports no
+      // `response` phase (`ServerTimingSpec.hs:157-164`).
+      return call.finish(c, c.response ?? call.error(c, error), { failed: true });
     }
   };
 }
@@ -127,8 +129,14 @@ async function route(c: RouterRequest, call: RouterCall): Promise<Response> {
   }
 
   if (segments.length === 0 && routeMethod(method) === 'GET' && call.openapi) {
-    const response = call.root();
+    const response = await call.root(c);
     return method === 'HEAD' ? headOnly(response) : response;
+  }
+
+  // `OPTIONS /` is the schema's info response (`Plan.hs:198` `ActSchemaInfo`
+  // → `Response.hs:234`), so it is served with the document enabled or not.
+  if (segments.length === 0 && method === 'OPTIONS') {
+    return call.rootInfo(c);
   }
 
   return call.notFound();
@@ -142,9 +150,11 @@ interface RouterCall {
   preflight: (c: RouterRequest) => Promise<Response | null>;
   table: (c: RouterRequest) => Promise<Response>;
   rpc: (c: RouterRequest) => Promise<Response>;
-  root: () => Response;
+  root: (c: RouterRequest) => Response | Promise<Response>;
+  /** `OPTIONS /`: the schema's info response. */
+  rootInfo: (c: RouterRequest) => Response;
   openapi: boolean;
   notFound: () => Response;
   error: (c: RouterRequest, error: unknown) => Response;
-  finish: (c: RouterRequest, response: Response) => Response;
+  finish: (c: RouterRequest, response: Response, path?: { failed?: boolean }) => Response;
 }

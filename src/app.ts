@@ -49,6 +49,7 @@ import {
   parseRangeHeader,
   rangeStatus,
   rpcAllow,
+  serverTimings,
   tableAllow,
   JSON_MEDIA_TYPES,
   SCALAR_MEDIA_TYPES,
@@ -56,6 +57,7 @@ import {
   type CorsOptions,
   type MediaType,
   type ProtocolOptions,
+  type ServerTimingPhase,
 } from './http/response.js';
 import { createFetch, type RequestListener, type RouterRequest } from './router.js';
 import type { PreferOptions, QueryAST } from './query/ast.js';
@@ -127,6 +129,13 @@ export interface AnygrestOptions {
    * `server-timing-enabled`, on by default).
    */
   serverTiming?: boolean;
+  /**
+   * Roll every request's transaction back unless it asked for `Prefer:
+   * tx=commit` (PostgREST `db-tx-rollback-all`). The suite runs its write
+   * specs this way so the fixtures do not drift (`MainTx.hs`
+   * `rollbackRequested`).
+   */
+  txRollbackAll?: boolean;
   /** Called for every request; return `false` to reject with 401. */
   authenticate?: (request: Request) => boolean | Promise<boolean>;
   /**
@@ -174,8 +183,12 @@ interface RequestState extends RouterRequest {
     profile?: boolean;
     /** Whether the request ran as `db-anon-role` (`anonymous`) or authenticated. */
     claimsRole?: 'anonymous' | 'authenticated';
-    /** Milliseconds the token was verified in, for `Server-Timing`. */
-    jwtDuration?: number;
+    /** `Server-Timing` phases recorded so far (`Performance.hs` `Metric`). */
+    timings?: Partial<Record<ServerTimingPhase, number>>;
+    /** Roll the request's transaction back instead of committing it. */
+    rollback?: boolean;
+    /** `server-timing-enabled=false`: record no phase. */
+    timingsDisabled?: boolean;
     /** Whether the request addresses the root (`/`), which is not a resource. */
     root?: boolean;
   };
@@ -229,11 +242,15 @@ export async function createAnygrest(
   const protocol = (state: RequestState): ProtocolOptions => protocolFor(state, schema, options);
 
   // Runs the request inside PostgREST's transaction, with the request variables,
-  // the `db-pre-request` hook and — with `debug` — the SQL log.
+  // the `db-pre-request` hook and — with `debug` — the SQL log. `rollback`
+  // discards the work instead of committing it (`db-tx-rollback-all`).
+  // The `transaction` phase is what `Server-Timing` reports for it
+  // (`Performance.hs` `Metric`).
   const inTransaction = <T>(
     state: RequestState,
     work: (database: DbHandle) => Promise<T>,
-  ): Promise<T> => {
+    rollback = state.vars.rollback === true,
+  ): Promise<T> => timed(state, 'transaction', async () => {
     if (!session) return work(database);
     const context = buildRequestContext(state, options.jwt);
     return withRequestContext(database.knex, session, context, (trx) =>
@@ -244,13 +261,14 @@ export async function createAnygrest(
           work({ knex: trx, dialect: database.dialect }),
         ),
       ),
+      { rollback },
       // A `42501` is 401 for an anonymous request and 403 for an authenticated
       // one (`Error.hs:583-586` reads the request's role), so the transaction
       // scope is where the status is decided.
     ).catch((error: unknown) => {
       throw unauthorizedWhenAnonymous(state, error);
     });
-  };
+  });
 
   // The routing middleware reads the request and carries its state on it;
   // `dispatch` is the router's `fetch`.
@@ -261,6 +279,13 @@ export async function createAnygrest(
       const state = c as RequestState;
       state.vars = {};
       state.vars.dialect = database.dialect;
+      // `Server-Timing` phases (`Performance.hs` `Metric`): `jwt` is recorded by
+      // the auth step, `parse` around request parsing, `plan` around building the
+      // SQL and `transaction` around the database work, so an error still reports
+      // the phases that ran before it. `response` is added when the answer is
+      // rendered. A disabled timer records nothing (`NoTimer`).
+      state.vars.timings = {};
+      if (options.serverTiming === false) state.vars.timingsDisabled = true;
       // The openapi document (`/`) is not a resource: it carries no table
       // metadata, and the spec suites read it as their first request.
       state.vars.root = new URL(c.request.url).pathname === '/';
@@ -276,18 +301,25 @@ export async function createAnygrest(
       }
 
       // Resolve the token before routing so 401s never touch the database.
-      const startedAt = performance.now();
+      const jwtStartedAt = performance.now();
       // PostgREST answers 401 PGRST302 before it looks for the resource when
       // the server has no `db-anon-role` and the request sent no token
       // (`ApiRequest.hs:199-201`), so a table is never disclosed. The openapi
       // document (`/`) is not a resource and is served either way — the spec
       // suites read it as their first request.
       if (!state.vars.root && skipsAnonymous(c.request, options.jwt, verifier)) throw anonymousAccessDisabled();
-      const claims = authenticateRequest(c.request, options.jwt, verifier);
+      let claims: Claims;
+      try {
+        claims = authenticateRequest(c.request, options.jwt, verifier);
+      } finally {
+        // `Server-Timing: jwt;dur=…` measures the token's verification, cache
+        // hits included (`App.hs:176-178`), and a token that fails it reports
+        // only that phase (`ServerTimingSpec.hs:129-137`).
+        markPhase(state, 'jwt', performance.now() - jwtStartedAt);
+      }
       state.vars.claims = claims;
-      // `Server-Timing: jwt;dur=…` measures the token's verification, cache
-      // hits included (`JwtCache.hs`).
-      if (options.jwt) state.vars.jwtDuration = performance.now() - startedAt;
+      // The `parse` phase covers reading the request (the path, the query
+      // string, the body); it is added by the route that reads it.
       // A `42501` answers 401 for an anonymous request and 403 for one that
       // authenticated (`Error.hs:583-586`). A token that resolves to
       // `db-anon-role` runs as the anonymous role too, so `AuthSpec.hs:136-145`
@@ -304,6 +336,11 @@ export async function createAnygrest(
         state.vars.claimsRole = hasBearer(c.request) && claims.role !== options.jwt.anonymousRole ? 'authenticated' : 'anonymous';
       }
       state.vars.schemaName = schema.schema;
+      // `db-tx-rollback-all`: a request keeps its write only when it asked to
+      // commit (`MainTx.hs:164-169` `rollbackRequested`).
+      if (options.txRollbackAll) {
+        state.vars.rollback = parsePrefer(c.request.headers.get('prefer')).transaction !== 'commit';
+      }
       return true;
     },
     // Middleware 2: a CORS preflight is answered before the request reaches a
@@ -319,18 +356,35 @@ export async function createAnygrest(
       // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
       // `getResource [table]`), see `requestPathSegments`.
       const table = selected[0]!;
-      return inTransaction(state, (handle) => handleRequest(state, handle, schema, table, options, protocol(state)));
+      return handleRequest(state, database, schema, table, options, protocol(state), inTransaction);
     },
     async rpc(c) {
       const state = stateOf(c);
       const selected = selectedPathSegments(state.request);
       if (selected.length !== 2 || selected[0] !== 'rpc') return invalidPathResponse();
       const routine = selected[1]!;
-      return inTransaction(state, (handle) => handleRpc(state, handle, schema, routine, protocol(state)));
+      return handleRpc(state, database, schema, routine, protocol(state), inTransaction);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
-    root: () => jsonResponse(buildOpenApi(schema), { status: 200, headers: { 'content-type': JSON_CONTENT_TYPE } }),
+    // The document is planned before it is served, and serves no transaction.
+    root: (c) => {
+      const measured = stateOf(c);
+      const response = () =>
+        jsonResponse(buildOpenApi(schema), { status: 200, headers: { 'content-type': JSON_CONTENT_TYPE } });
+      return timed(measured, 'plan', async () => {
+        markPhase(measured, 'parse');
+        markPhase(measured, 'transaction');
+        return response();
+      });
+    },
+    rootInfo: (c) => {
+      const measured = stateOf(c);
+      markPhase(measured, 'parse');
+      markPhase(measured, 'plan');
+      markPhase(measured, 'transaction');
+      return infoResponse(measured.request, 'OPTIONS,GET,HEAD', protocol(measured));
+    },
     // `POST /` is not a route (`_ -> Left InvalidResourcePath`), and without
     // `openapi` the root is not served at all; both are `PGRST125`.
     openapi: options.openapi !== false,
@@ -340,10 +394,16 @@ export async function createAnygrest(
     // it answers `PGRST125` (`Error.hs:124,171,198`).
     notFound: invalidPathResponse,
     error: (c, error) => errorResponse(stateOf(c), error, options.debug === true),
-    finish: (c, response) => {
+    finish: (c, response, outcome) => {
       const state = stateOf(c);
+      // `response` measures turning the result into a body (`App.hs:266-273`,
+      // `Response.actionResponse`). It only exists for a result that got past
+      // the transaction: a failure before it ends the request with the phases
+      // recorded so far (`ServerTimingSpec.hs:157-164`).
+      if (outcome?.failed !== true) markPhase(state, 'response');
+      const serverTiming = serverTimings(state.vars.timings ?? {});
       return finish(c.request, response, protocol(state), {
-        ...(state.vars.jwtDuration !== undefined ? { serverTiming: [['jwt', state.vars.jwtDuration] as [string, number]] } : {}),
+        ...(serverTiming.length > 0 ? { serverTiming } : {}),
       });
     },
   });
@@ -577,6 +637,33 @@ async function loadSchema(database: DatabaseClient, options: AnygrestOptions): P
   return schema;
 }
 
+/**
+ * Records a `Server-Timing` phase with a measured duration (`Performance.hs`
+ * `timed`).
+ */
+function markPhase(state: RequestState, phase: ServerTimingPhase, duration?: number): void {
+  if (state.vars.timingsDisabled === true) return;
+  state.vars.timings = { ...state.vars.timings, [phase]: duration ?? 0 };
+}
+
+/** Measures one `Server-Timing` phase (`Performance.hs` `timed`). */
+function timed<T>(state: RequestState, phase: ServerTimingPhase, work: () => Promise<T>): Promise<T> {
+  const startedAt = performance.now();
+  return work().finally(() => {
+    markPhase(state, phase, performance.now() - startedAt);
+  });
+}
+
+/**
+ * Runs `work` inside the request's transaction; `rollback` discards its effect
+ * (`db-tx-rollback-all`, `MainTx.hs` `rollbackRequested`).
+ */
+type InTransaction = <T>(
+  state: RequestState,
+  work: (database: DbHandle) => Promise<T>,
+  rollback?: boolean,
+) => Promise<T>;
+
 async function handleRequest(
   state: RequestState,
   database: DbHandle,
@@ -584,11 +671,19 @@ async function handleRequest(
   tableName: string,
   options: AnygrestOptions,
   protocol: ProtocolOptions,
+  inTransaction: InTransaction,
 ): Promise<Response> {
   const table = schema.table(tableName);
   const method = state.request.method.toUpperCase();
 
-  if (method === 'OPTIONS') return tableInfo(state, database, schema, tableName, protocol);
+  if (method === 'OPTIONS') {
+    // A table `OPTIONS` reads no arguments, so its `parse` phase is only the
+    // path and it plans nothing (`Plan.hs:191-198` `ActRelationInfo`).
+    markPhase(state, 'parse');
+    markPhase(state, 'plan');
+    markPhase(state, 'transaction');
+    return tableInfo(state, database, schema, tableName, protocol);
+  }
 
   if (!table) throw AnygrestError.notFound(tableName, schema.schema);
   if (method !== 'GET' && method !== 'HEAD' && !WRITE_METHODS.has(method)) {
@@ -616,16 +711,21 @@ async function handleRequest(
       const range = parseRangeHeader(state.request);
       const paged = range.lower !== null || query.limit !== undefined || query.offset !== undefined;
       const window = pageWindow(range, query.limit, query.offset);
-      const result = await executeRead(database, schema, tableName, query, {
-        maxRows: options.maxRows,
-        offset: window.offset,
-        ...(window.limit !== undefined ? { limit: window.limit } : {}),
-        ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
-        ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
-      });
-      return readResponse(state, result, window.offset, paged, method === 'HEAD', {
-        legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
-        useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
+      markPhase(state, 'parse');
+      return inTransaction(state, async (handle) => {
+        markPhase(state, 'plan');
+        markPhase(state, 'transaction');
+        const result = await executeRead(handle, schema, tableName, query, {
+          maxRows: options.maxRows,
+          offset: window.offset,
+          ...(window.limit !== undefined ? { limit: window.limit } : {}),
+          ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
+          ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
+        });
+        return readResponse(state, result, window.offset, paged, method === 'HEAD', {
+          legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
+          useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
+        });
       });
     }
 
@@ -636,6 +736,7 @@ async function handleRequest(
       throw methodNotAllowed(state.request, tableAllow(schema, tableName));
     }
     rejectInvalidPreferences(mutation.base.prefer);
+    markPhase(state, 'parse');
 
     const query: QueryAST = {
       table: tableName,
@@ -653,39 +754,48 @@ async function handleRequest(
         : {}),
     };
     const maximum = options.maxRows;
+    // `Plan.hs:191-198`: a plan over a relation or a routine is `Db`, so it
+    // needs no transaction of its own before its statement runs.
+    markPhase(state, 'plan');
 
     if (mutation.kind === 'insert') {
-      const result = await insertRows(
-        { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
-        table,
-        mutation.rows ?? [],
-        query,
-        mutation.base.prefer,
+      const result = await inTransaction(state, (handle) =>
+        insertRows(
+          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          table,
+          mutation.rows ?? [],
+          query,
+          mutation.base.prefer,
+        ),
       );
       const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
       return mutationResponse(state, result, mutation.base.prefer, status, responseMediaType(state));
     }
 
     if (mutation.kind === 'update') {
-      const result = await updateRows(
-        { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
-        table,
-        mutation.patch ?? {},
-        query,
-        mutation.base.prefer,
-        // `Prefer: handling`/`max-affected` until g6 parses them.
-        state.request.headers.get('prefer'),
+      const result = await inTransaction(state, (handle) =>
+        updateRows(
+          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          table,
+          mutation.patch ?? {},
+          query,
+          mutation.base.prefer,
+          // `Prefer: handling`/`max-affected` until g6 parses them.
+          state.request.headers.get('prefer'),
+        ),
       );
       return mutationResponse(state, result, mutation.base.prefer, 200, responseMediaType(state));
     }
 
     if (mutation.kind === 'replace') {
-      const result = await replaceRows(
-        { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
-        table,
-        mutation.rows ?? [],
-        query,
-        mutation.base.prefer,
+      const result = await inTransaction(state, (handle) =>
+        replaceRows(
+          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          table,
+          mutation.rows ?? [],
+          query,
+          mutation.base.prefer,
+        ),
       );
       // `201` when the row was inserted, `200` when it replaced one
       // (`Response.hs:148-164`, the `PUT` arm).
@@ -700,16 +810,22 @@ async function handleRequest(
       return mutationResponse(state, result, mutation.base.prefer, written.status, responseMediaType(state), written);
     }
 
-    const result = await deleteRows(
-      { database, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
-      table,
-      query,
-      mutation.base.prefer,
-      // `Prefer: handling`/`max-affected` until g6 parses them.
-      state.request.headers.get('prefer'),
+    const result = await inTransaction(state, (handle) =>
+      deleteRows(
+        { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+        table,
+        query,
+        mutation.base.prefer,
+        // `Prefer: handling`/`max-affected` until g6 parses them.
+        state.request.headers.get('prefer'),
+      ),
     );
     return mutationResponse(state, result, mutation.base.prefer, 200, responseMediaType(state));
   } catch (error) {
+    // A `400` from `parseRequest` is a failure of the `parse` phase, and the
+    // transaction never opened, so the header reports `jwt, parse` only
+    // (`ServerTimingSpec.hs:143-150`).
+    if (error instanceof QueryParseError) markPhase(state, 'parse');
     // The parser reports PostgREST error codes itself (`PGRST100`, `PGRST123`,
     // `PGRST200`); anything else is a driver failure.
     if (error instanceof AnygrestError) throw error;
@@ -765,10 +881,15 @@ async function handleRpc(
   schema: SchemaCache,
   name: string,
   protocol: ProtocolOptions,
+  inTransaction: InTransaction,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
-  // PostgREST answers `OPTIONS /rpc/:name` without calling the routine.
-  if (method === 'OPTIONS') return infoResponse(state.request, rpcAllow(schema, name), protocol);
+  // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
+  // reports only the `jwt`, `parse` and `response` phases (`Performance.hs`).
+  if (method === 'OPTIONS') {
+    markPhase(state, 'parse');
+    return infoResponse(state.request, rpcAllow(schema, name), protocol);
+  }
 
   const url = new URL(state.request.url);
   const search = searchParamsOf(url.search);
@@ -782,12 +903,16 @@ async function handleRpc(
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const text = method === 'POST' ? await state.request.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
-  const result = await callFunction(database, schema, name, search, body, method, {
+  markPhase(state, 'parse');
+  markPhase(state, 'plan');
+  // A routine call is `ActRoutine`, which is always a database action
+  // (`Plan.hs:191-198` `actionPlan`).
+  const result = await inTransaction(state, (handle) => callFunction(handle, schema, name, search, body, method, {
     ...(contentType !== null ? { contentType } : {}),
     ...(text !== null ? { text } : {}),
     ...(preferHeader ? { count: preferHeader.count } : {}),
     ...(singular ? { object: true } : {}),
-  });
+  }));
 
   // The `Content-Range` of a function result follows the same rule as a read
   // (PostgREST `Response.hs` `CallReadPlan`), with the total the routine
@@ -1144,20 +1269,27 @@ function mutationResponse(
   // the single written row (`PGRST116` when there is none, `PGRST116` when
   // several), even without `Prefer: return=representation`. A `text/csv`
   // `Accept` renders the written rows as CSV.
-  const response = singular
-    ? result.rows.length === 0
+  let response: Response;
+  if (!singular && !prefer.returnRepresentation) {
+    // A `204` carries no body, so PostgREST sends no `Content-Type` with it.
+    // The `Content-Range` counted above is still sent: it reports the affected
+    // rows (`Response.hs`: a `return=minimal` write answers `*/*` or `*/N`).
+    headers.delete('content-type');
+    response = new Response(null, { status: 204, headers });
+  } else if (singular) {
+    response = result.rows.length === 0
       ? jsonResponse(singularNoRows(), { status: 406, headers })
       : result.rows.length > 1
         ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
         : jsonResponse(
             mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
             { status, headers },
-          )
-    : prefer.returnRepresentation
-      ? csv
-        ? csvResponse(result.rows, { status, headers })
-        : jsonResponse(rows, { status, headers })
-      : new Response(null, { status: 204, headers });
+          );
+  } else {
+    response = csv
+      ? csvResponse(result.rows, { status, headers })
+      : jsonResponse(rows, { status, headers });
+  }
   return head ? headResponse(response) : response;
 }
 

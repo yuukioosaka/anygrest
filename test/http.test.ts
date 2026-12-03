@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { AnygrestError } from '../src/errors.ts';
-import { methodNotAllowed, rangeStatus, tableAllow } from '../src/http/response.ts';
+import { finish, methodNotAllowed, rangeStatus, serverTimings, tableAllow } from '../src/http/response.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -80,6 +80,65 @@ describe('CORS (H1)', () => {
     assert.equal(response.headers.get('access-control-allow-origin'), null);
     await response.text();
   });
+
+  // `Feature.CorsSpec` drives the policy through the finishing layer, which is
+  // the only production path: these asserts run on `finish` itself.
+  it('answers a preflight through the policy with the wai-cors header list (CorsSpec)', () => {
+    const request = new Request('http://localhost/', {
+      method: 'OPTIONS',
+      headers: {
+        accept: '*/*',
+        ...ORIGIN,
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'Foo,Bar',
+      },
+    });
+    const response = finish(request, new Response(null, { status: 200 }), { schemaName: 'public' });
+    assert.equal(response.headers.get('access-control-allow-origin'), '*');
+    assert.equal(response.headers.get('access-control-allow-methods'), 'GET, POST, PATCH, PUT, DELETE, OPTIONS, HEAD');
+    assert.equal(
+      response.headers.get('access-control-allow-headers'),
+      'Authorization, Foo, Bar, Accept, Accept-Language, Content-Language',
+    );
+    assert.equal(response.headers.get('access-control-max-age'), '86400');
+    // A preflight carries no exposed-header list (`Cors.hs` is a preflight-only
+    // answer from wai-cors).
+    assert.equal(response.headers.get('access-control-expose-headers'), null);
+  });
+
+  it('echoes a listed origin and keeps the exposed-header list on a read (CorsSpec)', () => {
+    const request = new Request('http://localhost/items', { headers: { accept: '*/*', ...ORIGIN } });
+    const response = finish(request, new Response(null, { status: 200 }), {
+      schemaName: 'public',
+      cors: { allowedOrigins: ['http://example.com'] },
+    });
+    assert.equal(response.headers.get('access-control-allow-origin'), 'http://example.com');
+    assert.equal(response.headers.get('access-control-allow-credentials'), 'true');
+    assert.equal(response.headers.get('access-control-allow-methods'), null);
+    assert.equal(
+      response.headers.get('access-control-expose-headers'),
+      'Content-Encoding, Content-Location, Content-Range, Content-Type, Date, Location, Server, Transfer-Encoding, Range-Unit',
+    );
+  });
+});
+
+describe('Server-Timing phases (ServerTimingSpec)', () => {
+  it('renders only the phases that ran, in metric order (ServerTimingSpec)', () => {
+    assert.deepEqual(serverTimings({}), []);
+    // Order is the `Metric` tag (`Performance.hs` `sortOn fst`), never the
+    // order the phases were measured in.
+    assert.deepEqual(serverTimings({ transaction: 3, jwt: 1, response: 5, plan: 2 }), [
+      ['jwt', 1],
+      ['plan', 2],
+      ['transaction', 3],
+      ['response', 5],
+    ]);
+    const request = new Request('http://localhost/items');
+    const response = finish(request, new Response(null, { status: 200 }), { schemaName: 'public' }, {
+      serverTiming: serverTimings({ parse: 0, jwt: 1.23456 }),
+    });
+    assert.equal(response.headers.get('server-timing'), 'jwt;dur=1.235, parse;dur=0.000');
+  });
 });
 
 describe('Vary (H5)', () => {
@@ -117,16 +176,16 @@ describe('OPTIONS / Allow (H2, H3)', () => {
     });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('access-control-allow-origin'), '*');
-    assert.match(response.headers.get('access-control-allow-methods') ?? '', /\bPATCH\b/);
+    assert.equal(
+      response.headers.get('access-control-allow-methods'),
+      'GET, POST, PATCH, PUT, DELETE, OPTIONS, HEAD',
+    );
     assert.equal(
       response.headers.get('access-control-allow-headers'),
-      'Authorization, Accept, Accept-Language, Content-Language, Foo, Bar',
+      'Authorization, Foo, Bar, Accept, Accept-Language, Content-Language',
     );
     assert.equal(response.headers.get('access-control-max-age'), '86400');
-    assert.equal(
-      response.headers.get('access-control-expose-headers'),
-      'Content-Encoding, Content-Location, Content-Range, Content-Type, Date, Location, Server, Transfer-Encoding, Range-Unit',
-    );
+    assert.equal(response.headers.get('access-control-expose-headers'), null);
     await response.text();
   });
 

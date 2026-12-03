@@ -117,6 +117,7 @@ export async function withRequestContext<T>(
   session: DialectSession,
   context: RequestContext,
   work: (trx: Knex.Transaction) => Promise<T>,
+  options: { rollback?: boolean } = {},
 ): Promise<T> {
   // CockroachDB rejects custom settings until the first round trip has told the
   // session which form it accepts, and a refused statement aborts the
@@ -129,7 +130,8 @@ export async function withRequestContext<T>(
       const result = await work(trx);
       // Connection-scoped engines: clear before the connection is released.
       if (session.reset) await session.reset(trx).catch(() => undefined);
-      await trx.commit();
+      // `db-tx-rollback-all`: the work happened, but nothing is kept.
+      await (options.rollback === true ? trx.rollback() : trx.commit());
       return result;
     } catch (error) {
       if (session.reset) await session.reset(trx).catch(() => undefined);

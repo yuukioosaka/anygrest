@@ -301,6 +301,12 @@ export interface PreferOptions {
   missingPreference?: 'default' | 'null' | 'ignore';
   resolution: 'merge-duplicates' | 'ignore-duplicates' | null;
   /**
+   * `tx=` (`Preferences.hs` `PreferTransaction`). With `db-tx-rollback-all`
+   * set, only `commit` keeps the request's write (`MainTx.hs`
+   * `rollbackRequested`).
+   */
+  transaction?: 'commit' | 'rollback';
+  /**
    * `handling=` (`Preferences.hs:137`), default `lenient` when not sent.
    * PostgREST only *rejects* invalid preferences when `handling=strict` is
    * sent (`ApiRequest.hs:122`); whether strict is treated as the effective
