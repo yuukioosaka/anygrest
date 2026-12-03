@@ -468,8 +468,20 @@ function validateFilterRequest(
   for (const entry of entityFilters) {
     // The cache's `table()` reports the computed columns too, which a filter or
     // an order may name (`QuerySpec.hs:587-600`).
-    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect);
+    validateFilters(entry.filters ?? null, entry.table, schema as unknown as FilterSchema, dialect, spreadAliasesOf(query.select ?? []));
   }
+}
+
+/** The names a select spreads: their filters address the embed, not a column. */
+function spreadAliasesOf(select: ReadonlyArray<{ kind: string }>): Set<string> {
+  const names = new Set<string>();
+  for (const node of select) {
+    const relation = node as { kind: string; alias?: string; table?: string; spread?: boolean };
+    if (relation.kind !== 'relation' || relation.spread !== true) continue;
+    if (relation.alias) names.add(relation.alias);
+    if (relation.table) names.add(relation.table);
+  }
+  return names;
 }
 
 /** The relation a `<embed>.not.or` control names: `comments.not` -> `comments`. */
@@ -1242,7 +1254,13 @@ function parseMutationBase(
   // the statement is built, so a key that is not a column cannot reach the
   // whole table (PostgREST plans the mutation's filters too, `Plan.hs:906-919`).
   if (schema) {
-    validateFilters(filters, table, schema, (schema as { dialect?: string }).dialect ?? 'postgres');
+    validateFilters(
+      filters,
+      table,
+      schema,
+      (schema as { dialect?: string }).dialect ?? 'postgres',
+      spreadAliasesOf(select),
+    );
   }
 
   return {

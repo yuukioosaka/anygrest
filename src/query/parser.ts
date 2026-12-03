@@ -2346,9 +2346,16 @@ export function validateFilters(
   table: string,
   schema: FilterSchema | undefined,
   dialect: string,
+  /**
+   * The embed names the select spreads. A spread renders no key of its own, so
+   * `processes=is.null` filters it as a whole rather than naming a column
+   * (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
+   */
+  spreadAliases: ReadonlySet<string> = new Set(),
 ): void {
   if (!filters || !schema) return;
   visitFilters(filters, (condition) => {
+    if (spreadAliases.has(condition.column.split('.')[0]!)) return;
     const { path, column } = splitFilterKey(condition.column, table, schema);
     const entity = path.length === 0 ? table : path[path.length - 1]!;
     const columns = columnsOf(entity, schema, exactColumns(schema));
