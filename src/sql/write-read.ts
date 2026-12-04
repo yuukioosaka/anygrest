@@ -184,6 +184,7 @@ function renderLocationValue(value: unknown, dialect: string): string {
  * - `resolution=…` — inserts only, and only with a conflict target (a primary
  *   key or `on_conflict=`);
  * - `missing=…` — inserts and updates only, when it was asked for;
+ * - `tx=…` — when `db-tx-allow-override` let it apply;
  * - `return=representation|headers-only` — a mutation, when it was asked for
  *   (never `return=minimal`, never the default, never `return=*`);
  * - `count=…` — when it was asked for;
@@ -200,10 +201,16 @@ function preferenceAppliedHeader(input: WriteResponseInput): string | null {
     && prefer.missingPreference !== undefined;
   if (missingApplies) parts.push(`missing=${prefer.missing}`);
   const representation = representationOf(prefer);
-  if (input.kind !== 'replace' && representation !== 'minimal') {
+  // A `PUT` reads no `return=` (`Response.hs:148-164`): its status decides.
+  if (input.kind === 'replace') {
+    if (prefer.returnPreference) parts.push(`return=${prefer.returnPreference}`);
+  } else if (representation !== 'minimal') {
     parts.push(`return=${representation === 'full' ? 'representation' : 'headers-only'}`);
+  } else {
+    parts.push('return=minimal');
   }
   if (prefer.count) parts.push(`count=${prefer.count}`);
+  if (prefer.transaction) parts.push(`tx=${prefer.transaction}`);
   if (prefer.handling) parts.push(`handling=${prefer.handling}`);
   return parts.length > 0 ? parts.join(', ') : null;
 }

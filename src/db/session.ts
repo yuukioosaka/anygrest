@@ -116,28 +116,47 @@ export async function withRequestContext<T>(
   knex: Knex,
   session: DialectSession,
   context: RequestContext,
-  work: (trx: Knex.Transaction) => Promise<T>,
-  options: { rollback?: boolean } = {},
+  work: (query: Knex) => Promise<T>,
+  options: { rollback?: boolean; deferredConstraints?: boolean } = {},
 ): Promise<T> {
   // CockroachDB rejects custom settings until the first round trip has told the
   // session which form it accepts, and a refused statement aborts the
   // transaction, so that one failure is retried in a fresh transaction.
   const attempts = 2;
   for (let attempt = 1; ; attempt++) {
-    const trx = await knex.transaction();
+    // The work runs on a connection this request holds, so the transaction can
+    // end after it has finished: a deferred constraint is checked then, and a
+    // rollback discards what the work wrote (`MainTx.hs` `applySteps`, `dbBody`).
+    const connection = await knex.client.acquireConnection();
+    let transaction: Knex.Transaction | undefined;
     try {
-      await session.apply(trx, context);
-      const result = await work(trx);
+      transaction = await (knex as unknown as {
+        transaction: (
+          container: undefined,
+          config: { connection: unknown },
+        ) => Promise<Knex.Transaction>;
+      }).transaction(undefined, { connection });
+      await session.apply(transaction, context);
+      const result = await work(transaction);
       // Connection-scoped engines: clear before the connection is released.
-      if (session.reset) await session.reset(trx).catch(() => undefined);
+      if (session.reset) await session.reset(transaction).catch(() => undefined);
+      // A deferred constraint is checked when the transaction ends, which is
+      // what `COMMIT AND CHAIN` does in PostgREST (`Hasql.Transaction.Sessions`,
+      // `MainTx.hs`). Checking it first leaves the request's abort to the failed
+      // commit; a driver that ends the transaction with a plain `COMMIT` does
+      // not raise the check there, so it has to be asked for (`Main.hs`).
+      if (options.deferredConstraints) await transaction.raw('SET CONSTRAINTS ALL IMMEDIATE');
       // `db-tx-rollback-all`: the work happened, but nothing is kept.
-      await (options.rollback === true ? trx.rollback() : trx.commit());
+      if (options.rollback === true) await transaction.rollback();
+      else await transaction.commit();
       return result;
     } catch (error) {
-      if (session.reset) await session.reset(trx).catch(() => undefined);
-      if (!trx.isCompleted()) await trx.rollback().catch(() => undefined);
+      if (session.reset && transaction) await session.reset(transaction).catch(() => undefined);
+      if (transaction && !transaction.isCompleted()) await transaction.rollback().catch(() => undefined);
       if (attempt < attempts && isAbortedTransaction(error)) continue;
       throw error;
+    } finally {
+      await knex.client.releaseConnection(connection as never);
     }
   }
 }
