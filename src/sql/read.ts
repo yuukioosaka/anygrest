@@ -48,6 +48,10 @@ function setOwn(target: Record<string, unknown>, key: string, value: unknown): v
  * reaches the prototype chain for anything not defined on `target` itself.
  */
 export function deleteOwn(target: Record<string, unknown>, key: string): void {
+  // setOwn writes __proto__ as an own key on purpose (a column can carry
+  // that name), so the bookkeeping must never be the thing that reaches the
+  // prototype: delete on an inherited accessor would do just that.
+  if (key === '__proto__' || key === 'constructor' || key === 'prototype') return;
   if (Object.hasOwn(target, key)) delete target[key];
 }
 
