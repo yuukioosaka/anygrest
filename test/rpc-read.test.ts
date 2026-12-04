@@ -22,6 +22,7 @@ const fn = (overrides: Partial<FunctionMeta> & Pick<FunctionMeta, 'name'>): Func
   volatile: false,
   variadic: false,
   hasDefaults: false,
+  requiredCount: 0,
   ...overrides,
 });
 

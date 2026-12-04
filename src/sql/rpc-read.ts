@@ -318,57 +318,76 @@ export function resolveFunction(
   method: string,
 ): ProcMatch {
   const { query, body, media } = args;
-  const candidates = declaredOrder(schema.functionCandidates(name), query.keys).map((fn) =>
-    realignArguments(fn, query.suggested),
-  );
+  // `findProc` (`Plan.hs:276-291`) partitions every routine of the name in
+  // catalog order (`overloadedProcPartition`, a right fold) into the named-
+  // argument matches and the single-unnamed-parameter fallbacks; the list it
+  // reports for an ambiguity keeps that order.
+  const candidates = schema.functionCandidates(name);
   const isInvokePost = method.toUpperCase() === 'POST';
   const keys = new Set<string>([...query.keys, ...body.named.keys()]);
 
-  const matched: ProcMatch[] = [];
+  const matched: FunctionMeta[] = [];
   const fallback: FunctionMeta[] = [];
   for (const candidate of candidates) {
-    if (matchesParams(candidate, keys, { method, media })) {
-      matched.push(assemble(candidate, query, body));
-    } else if (hasSingleUnnamedParam(candidate, media, isInvokePost)) {
-      fallback.push(candidate);
-    }
+    if (matchesParams(candidate, keys, hasRawBody(media, isInvokePost))) matched.push(candidate);
+    else if (hasSingleUnnamedParam(candidate, media, isInvokePost)) fallback.push(candidate);
   }
 
-  if (matched.length === 1) return matched[0]!;
-  if (matched.length > 1) {
-    // Like `findProc` (`SchemaCache.hs:369-423`), the overload whose parameters
-    // are exactly the supplied ones wins over one that would run on defaults,
-    // so `overloaded()` and `overloaded(a, b)` are not ambiguous for `?a=&b=`.
-    const exact = matched.filter((entry) => entry.fn.arguments.length === keys.size);
-    const pool = exact.length > 0 ? exact : matched;
-    if (pool.length === 1) return pool[0]!;
-    // Overloads whose parameter names are identical are told apart by the
-    // value: an explicit cast, or the value's own literals (`arg=value` is
-    // `text`, `arg=1` is not). A JSON body value is typed too.
-    const narrowed = narrowByValues(pool, args);
-    if (narrowed.length === 1) return narrowed[0]!;
-    throw ambiguous(schema.schema, name, narrowed.map((entry) => entry.fn));
+  // `findProc`: no named match falls back to the single unnamed parameter
+  // function; one match wins, several are ambiguous (`Plan.hs:282-291`).
+  const named = matched.length > 0;
+  const pool = named ? matched : fallback;
+  if (pool.length === 0) {
+    throw noRpcError(schema, name, [...keys].sort(), { method, media }, candidates);
   }
-  if (fallback.length === 1) {
-    const fn = fallback[0]!;
-    return { fn, named: new Map(), jsonBody: false, raw: body.raw ?? '' };
+  const ordered = declareArguments(pool, args);
+  if (ordered.length === 1) {
+    const fn = ordered[0]!;
+    return matched.length === 0
+      ? { fn, named: new Map(), jsonBody: false, raw: body.raw ?? '' }
+      : assemble(fn, query, body);
   }
-  if (fallback.length > 1) throw ambiguous(schema.schema, name, fallback);
-  throw noRpcError(schema, name, [...keys].sort(), { method, media }, candidates);
+  throw ambiguous(schema.schema, name, ordered);
 }
 
-function matchesParams(fn: FunctionMeta, keys: Set<string>, shape: { method: string; media: Media }): boolean {
-  const params = fn.arguments;
-  const isInvokePost = shape.method.toUpperCase() === 'POST';
-  const rawMedia = shape.media === 'text' || shape.media === 'xml' || shape.media === 'bytea';
-  if (params.length === 0) return keys.size === 0 && !(isInvokePost && rawMedia);
+/**
+ * Puts the cache's alphabetized parameter names back into declaration order
+ * (`pg_proc` keeps them positionally; the cache aggregates them `ORDER BY x`),
+ * so a call binds `num := …, str := …` the way the routine declared them and a
+ * quoted name (`"fullName"`) is passed as written. The declared order is only
+ * known when the request names every parameter.
+ */
+function declareArguments(candidates: FunctionMeta[], args: RpcArguments): FunctionMeta[] {
+  return candidates.map((fn) => {
+    const ordered = declaredOrder([fn], [...args.query.args.keys(), ...args.body.named.keys()])[0]!;
+    return realignArguments(ordered, args.query.suggested);
+  });
+}
 
+/**
+ * `matchesParams` (`Plan.hs:316-325`): a routine with no parameter answers only
+ * a call with no argument; one with parameters answers when every argument it
+ * requires is named and no argument is unknown. The arguments with a default
+ * may be given or omitted, and PostgREST never ignores an argument it does not
+ * know (`RpcSpec.hs:299-310`).
+ */
+function matchesParams(fn: FunctionMeta, keys: Set<string>, bodyMedia: boolean): boolean {
+  const params = fn.arguments;
+  if (params.length === 0) {
+    // `isInvPost && contentMediaType elem [octet-stream, text, xml]` belongs to
+    // the single unnamed parameter fallback, not to a parameterless routine.
+    return keys.size === 0 && !bodyMedia;
+  }
   const named = params.filter((param) => param.name !== null);
   if (named.length !== params.length) return false;
-  // Unknown arguments never match (PostgREST does not ignore them,
-  // `RpcSpec.hs:299-310`). Missing parameters are left to their defaults; the
-  // engine reports the "no value for parameter" error if there are none.
-  return [...keys].every((key) => named.some((param) => param.name === key));
+  const known = new Set(named.map((param) => param.name!));
+  for (const key of keys) if (!known.has(key)) return false;
+  // The required ones are the leading `requiredCount` (a default is only
+  // allowed on a trailing parameter).
+  for (const required of named.slice(0, Math.max(fn.requiredCount, 0))) {
+    if (!keys.has(required.name!)) return false;
+  }
+  return true;
 }
 
 /**
@@ -477,6 +496,15 @@ function hasSingleUnnamedParam(fn: FunctionMeta, media: Media, isInvokePost: boo
   }
 }
 
+/**
+ * `isInvPost && contentMediaType elem [octet-stream, text, xml]` of
+ * `matchesParams` (`Plan.hs:319`): a `POST` whose body is the routine's own
+ * value instead of JSON or a form cannot call a parameterless routine.
+ */
+function hasRawBody(media: Media, isInvokePost: boolean): boolean {
+  return isInvokePost && (media === 'text' || media === 'xml' || media === 'bytea');
+}
+
 function assemble(fn: FunctionMeta, query: RpcQuery, body: BodyArguments): ProcMatch {
   const named = new Map<string, unknown>();
   for (const param of fn.arguments) {
@@ -500,7 +528,7 @@ export function ambiguous(schemaName: string, name: string, overloads: FunctionM
     .map(
       (fn) =>
         `${schemaName}.${name}(${fn.arguments
-          .map((argument) => `${argument.name ?? ''} => ${argument.type}`)
+          .map((argument, index) => `${fn.rawArgumentNames?.[index] ?? argument.name ?? ''} => ${argument.type}`)
           .join(', ')})`,
     )
     .join(', ');
@@ -653,6 +681,8 @@ export function rpcProjection(
   select: SelectNode[],
   /** The schema cache, to find the computed columns of the return type. */
   schema?: Pick<SchemaCache, 'table'>,
+  /** `anygrest_rpc` for a derived table, `pgrst_call` for the call's row itself. */
+  alias: string = RPC_TABLE,
 ): ProjectionItem[] {
   const wantsAll = select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*');
   if (wantsAll) return [];
@@ -687,7 +717,7 @@ export function rpcProjection(
         single: false,
         scalar: false,
         computed: match,
-        computedRowType: `${RPC_TABLE}::${table.name}`,
+        computedRowType: `${alias}::${table.name}`,
       });
       continue;
     }
@@ -711,8 +741,12 @@ function computedColumnsOf(
   table: { name: string; computedColumns?: ComputedColumnMeta[] },
   schema: Pick<SchemaCache, 'table'> | undefined,
 ): ComputedColumnMeta[] {
-  return table.computedColumns ?? schema?.table(table.name)?.computedColumns ?? [];
+  if (table.computedColumns) return table.computedColumns;
+  // An unexposed relation (a `record` return type included) has no entry.
+  return schema?.table(table.name)?.computedColumns ?? [];
 }
+
+
 
 // ---------------------------------------------------------------------------
 // argument values (`QueryBuilder.hs:226-238`)
@@ -833,6 +867,11 @@ export function buildCall(
     return { sql: call(`?${sqlType}`), bindings: [match.raw ?? ''] };
   }
 
+  // A JSON body names its arguments; a query string names them by key. Both are
+  // passed as written (`pgFmtIdent (ppName a)`, `QueryBuilder.hs:229`) so a
+  // quoted parameter (`"fullName"`) reaches the routine with its spelling.
+  const written = (param: FunctionMeta['arguments'][number]): string =>
+    fn.rawArgumentNames?.[params.indexOf(param)] ?? param.name!;
   const supplied = params.filter((param) => param.name !== null && match.named.has(param.name));
   if (supplied.length === 0) {
     return { sql: call(''), bindings: [] };
@@ -846,7 +885,7 @@ export function buildCall(
     const json = jsonBodyText(match.named);
     if (fields.length === params.length) {
       const named = params.map(
-        (param) => `${param === variadic ? 'variadic ' : ''}${param.name} := pgrst_body.${quote(param.name!)}`,
+        (param) => `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := pgrst_body.${quote(param.name!)}`,
       );
       return {
         sql: value
@@ -872,7 +911,7 @@ export function buildCall(
     // writes it before the parameter name): `v := variadic $1` is a syntax
     // error, `variadic v := $1` is not.
     args.push(
-      `${param === variadic ? 'variadic ' : ''}${param.name} := ?${type === null ? '' : `::${type}`}`,
+      `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ?${type === null ? '' : `::${type}`}`,
     );
     bindings.push(
       param === variadic
@@ -948,6 +987,7 @@ function rpcFilterOptions(
         name: string;
         columns: Array<{ name: string; dataType?: string; baseType?: string }>;
         computedColumns?: ComputedColumnMeta[];
+        singleObject?: boolean;
       }
     | undefined,
   schema?: Pick<SchemaCache, 'table'>,
@@ -955,14 +995,17 @@ function rpcFilterOptions(
   if (!table) return {};
   // The computed columns of the return type, as `rpcProjection` finds them.
   const computed = computedColumnsOf(table, schema);
+  // A call's row is read from a derived table named `RPC_TABLE`, except an
+  // OUT/INOUT row, which is the call's own `pgrst_call` (`readCall`).
+  const alias = table.singleObject === true ? 'pgrst_call' : RPC_TABLE;
   return {
     columns: columnTypes(table.columns.map((column) => ({ ...column, dataType: column.dataType ?? '' }))),
     columnType: columnType(table),
-    table: { name: RPC_TABLE },
+    table: { name: alias },
     computedColumn: (column: string) => {
       if (table.columns.some((stored) => stored.name === column)) return undefined;
       const match = computed.find((entry) => entry.name === column);
-      return match ? { ...match, table: `${RPC_TABLE}::${table.name}` } : undefined;
+      return match ? { ...match, table: `${alias}::${table.name}` } : undefined;
     },
   };
 }
@@ -976,25 +1019,33 @@ export async function readCall(
     name: string;
     columns: Array<{ name: string; dataType?: string; baseType?: string }>;
     setReturning?: boolean;
+    /** The call results in a single object (a composite or an OUT/INOUT row). */
+    singleObject?: boolean;
   },
   /** The schema cache, for the computed columns of the return type. */
   schema?: Pick<SchemaCache, 'table'>,
 ): Promise<RpcReadResult> {
   const { knex } = database;
-  const subquery = (): import('knex').Knex.Raw =>
-    knex.raw(`(${call.sql}) as ??`, [...(call.bindings as import('knex').Knex.RawBinding[]), 'anygrest_rpc']);
+  // A single object (an OUT/INOUT row) is the call's own row (`pgrst_call`); every
+  // other result is read from the derived table `anygrest_rpc` (`QueryBuilder.hs:196`).
+  const alias = table?.singleObject === true ? 'pgrst_call' : RPC_TABLE;
+  const source =
+    table?.singleObject === true
+      ? knex.raw(`(${call.sql})`, call.bindings as import('knex').Knex.RawBinding[])
+      : knex.raw(`(${call.sql}) as ??`, [...(call.bindings as import('knex').Knex.RawBinding[]), alias]);
+  const readOptions = { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) };
 
   let count: number | null = null;
   if (options.count) {
-    const countQuery = knex.from(subquery()).count<Array<Record<string, unknown>>>({ c: '*' });
-    applyFilters(countQuery, options.filters, { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) });
+    const countQuery = knex.from(source).count<Array<Record<string, unknown>>>({ c: '*' });
+    applyFilters(countQuery, options.filters, readOptions);
     const [raw] = await countQuery;
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
     count = Number(row?.c ?? 0);
   }
 
-  const projection = rpcProjection(table, options.select, schema);
-  const qb = knex.from(subquery());
+  const projection = rpcProjection(table, options.select, schema, alias);
+  const qb = knex.from(source);
   if (projection.length === 0) qb.select('*');
   else for (const item of projection) qb.select(selectionOf(knex, item));
 
@@ -1004,10 +1055,13 @@ export async function readCall(
   if (projection.some((item) => item.aggregate) && grouping.length > 0) qb.groupBy(grouping);
 
   // A singular request must see at most one row (`RpcSpec.hs:1150-1160`); the
-  // limit is applied after the filters, like the entity read path does.
-  if (options.single && options.limit === undefined) qb.limit(2);
+  // limit is applied after the filters, like the entity read path does. A call
+  // that results in a single object (a composite, an OUT/INOUT row) is read
+  // the same way (`QueryBuilder.hs:240`).
+  const oneRow = options.single || table?.singleObject === true;
+  if (oneRow && options.limit === undefined) qb.limit(2);
 
-  applyFilters(qb, options.filters, { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) });
+  applyFilters(qb, options.filters, readOptions);
   applyOrders(qb, options.orders);
   if (options.limit !== undefined) qb.limit(options.limit);
   if (options.offset !== undefined) qb.offset(options.offset);
@@ -1036,9 +1090,8 @@ export async function readCall(
       `The result contains ${found.length} rows`,
     );
   }
-  return { rows: options.single ? found.slice(0, 1) : found, count };
+  return { rows: oneRow ? found.slice(0, 1) : found, count };
 }
-
 /**
  * One selected column of the result (`pgFmtAs`/`pgFmtSelectItem` in
  * `QueryBuilder.hs`): a plain column is a reference, a composite one is read
