@@ -1,4 +1,4 @@
-import { caseInsensitiveKeys, type DbHandle, type Database as DatabaseClient } from '../db/knex.js';
+import { caseInsensitiveKeys, defineSafeProperty, type DbHandle, type Database as DatabaseClient } from '../db/knex.js';
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
@@ -127,7 +127,7 @@ export function fillPayloadColumns(
   return rows.map((row) => {
     const filled = { ...row };
     for (const name of columns) {
-      if (!Object.hasOwn(filled, name)) filled[name] = DEFAULT_VALUE;
+      if (!Object.hasOwn(filled, name)) defineSafeProperty(filled, name, DEFAULT_VALUE);
     }
     return filled;
   });
@@ -160,7 +160,7 @@ function resolveDefaults(
   if (supportsReturning(database) || !Object.values(row).some(isDefaultValue)) return row;
   const values: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(row)) {
-    values[name] = isDefaultValue(value) ? constantDefault(table, name) : value;
+    defineSafeProperty(values, name, isDefaultValue(value) ? constantDefault(table, name) : value);
   }
   return values;
 }
@@ -386,7 +386,7 @@ export async function insertRows(
   const serialized: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(row)) {
     const column = table.columns.find((candidate) => candidate.name === name);
-    serialized[name] = serializeValue(column, value);
+    defineSafeProperty(serialized, name, serializeValue(column, value));
   }
   return { rows: [serialized], count: selected.count, created };
 }
@@ -424,7 +424,7 @@ function withPlannedDefaults(
   const filled = { ...values };
   for (const column of table.columns) {
     if (!query.columns.includes(column.name) || Object.hasOwn(filled, column.name)) continue;
-    filled[column.name] = plannedDefault(column);
+    defineSafeProperty(filled, column.name, plannedDefault(column));
   }
   return filled;
 }
@@ -460,7 +460,7 @@ async function fillPlannedDefaults(
     if (value !== null && typeof value === 'object' && 'sql' in value) {
       throw new Error('expression defaults are not supported by fillPlannedDefaults');
     }
-    values[column.name] = value;
+    defineSafeProperty(values, column.name, value);
   }
   if (Object.keys(values).length === 0) return null;
   const qb = database.knex(table.name).update(values);
@@ -485,7 +485,7 @@ function pickSelected(row: Record<string, unknown>, select: SelectNode[] | undef
   const shaped: Record<string, unknown> = {};
   for (const name of names) {
     const value = valueOf(row, name);
-    if (value !== undefined) shaped[name] = value;
+    if (value !== undefined) defineSafeProperty(shaped, name, value);
   }
   return shaped;
 }
@@ -697,7 +697,7 @@ function withMissing(
     // (the default still applies, like PostgREST's insert does).
     if (column.isGenerated) continue;
     if (missing === 'null' && column.defaultValue !== null && column.defaultValue !== undefined) continue;
-    filled[column.name] = null;
+    defineSafeProperty(filled, column.name, null);
   }
   return filled;
 }
@@ -726,7 +726,7 @@ function withDefaultLiterals(
     if (filled[column.name] !== undefined) continue;
     const literal = defaultLiteral(column.defaultValue);
     if (literal === undefined) continue;
-    filled[column.name] = literal;
+    defineSafeProperty(filled, column.name, literal);
   }
   return filled;
 }
@@ -1611,7 +1611,7 @@ function shapeSelected(
     // of a column the statement projected, so the alias is looked for too.
     const projected = Object.hasOwn(row, node.column) || Object.hasOwn(row, name);
     if (!projected) continue;
-    shaped[name] = Object.hasOwn(row, name) ? row[name] : row[node.column];
+    defineSafeProperty(shaped, name, Object.hasOwn(row, name) ? row[name] : row[node.column]);
   }
   return shaped;
 }
@@ -1840,7 +1840,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
           `Could not find the '${assertIdentifier(key)}' column of '${table.name}' in the schema cache`,
         );
       }
-      output[named.name] = value;
+      defineSafeProperty(output, named.name, value);
       continue;
     }
     // The payload names a column as the client writes it, which on an engine
@@ -1861,14 +1861,14 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
     // generated always columns"), and a sent `null`/missing key writes nothing
     // so the default applies.
     if (column.isGenerated) {
-      if (value !== null && value !== undefined) output[column.name] = value;
+      if (value !== null && value !== undefined) defineSafeProperty(output, column.name, value);
       continue;
     }
     if (/date|time/i.test(column.dataType) && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
-      output[column.name] = new Date(value);
+      defineSafeProperty(output, column.name, new Date(value));
       continue;
     }
-    output[column.name] = value;
+    defineSafeProperty(output, column.name, value);
   }
   return output;
 }

@@ -9,6 +9,7 @@ import type {
   SelectNode,
 } from './ast.js';
 import type { SchemaCache, TableMeta } from '../db/schema.js';
+import { defineSafeProperty } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
 import { findFilteredRelation, missingRelationHint } from '../sql/read.js';
@@ -756,7 +757,7 @@ export function parseAmbientFiltersWithLogic(
     // Every occurrence is collected (a repeated key is two AND-ed conditions,
     // `Plan.hs` addFilterToLogicForest); `params` keeps the first for the
     // callers that read a single value.
-    if (!(shown in controls)) controls[shown] = value;
+    if (!(shown in controls)) defineSafeProperty(controls, shown, value);
     params.set(name, controls);
   };
   for (const [key, value] of search.entries()) {

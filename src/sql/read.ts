@@ -1,5 +1,5 @@
 import type { Knex as KnexInstance } from 'knex';
-import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex.js';
+import { caseInsensitiveKeys, defineSafeProperty, type DbHandle as DatabaseClient } from '../db/knex.js';
 import type { RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type {
@@ -36,6 +36,20 @@ const resolve = (filters: FilterNode | null): FilterNode | null => (filters ? re
 type FilterQueryBuilder = Parameters<typeof applyFilters>[0];
 /** A compiled raw expression (one of which opens a transaction). */
 type RawSql = { toSQL(): unknown };
+
+/** `defineSafeProperty` for the JSON payload the read builds. */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  defineSafeProperty(target, key, value);
+}
+
+/**
+ * Removes an own key a read added for its own bookkeeping, leaving a name the
+ * row does not own (the prototype accessors among them) untouched: `delete`
+ * reaches the prototype chain for anything not defined on `target` itself.
+ */
+export function deleteOwn(target: Record<string, unknown>, key: string): void {
+  if (Object.hasOwn(target, key)) delete target[key];
+}
 
 export interface ReadOptions {
   /** Filters targeting this entity only (overrides the AST filters). */
@@ -848,7 +862,7 @@ async function readEntity(
   // `QueryBuilder.hs:85-86,114,128-129`).
   for (const relation of relations) {
     if (!retainedEmbeds(relation).size) {
-      for (const row of result) delete row[relation.alias];
+      for (const row of result) deleteOwn(row, relation.alias);
     }
   }
 
@@ -868,7 +882,7 @@ async function readEntity(
   });
   result = result.map((row) => {
     const ordered = shapeSelectOrder(row, select);
-    for (const name of liftedNames) if (name in row && !(name in ordered)) ordered[name] = row[name];
+    for (const name of liftedNames) if (name in row && !(name in ordered)) setOwn(ordered, name, row[name]);
     return ordered;
   });
   // This level's own values become their JSON form before anything is stitched
@@ -1008,7 +1022,7 @@ async function embedJunction(
   const childFilters =
     relation.spread === true ? withoutOwnName(embedFilters, relation.alias) : embedFilters;
   if (values.length === 0) {
-    for (const parent of parents) parent[relation.alias] = isSingle ? null : [];
+    for (const parent of parents) setOwn(parent, relation.alias, isSingle ? null : []);
     return null;
   }
 
@@ -1118,7 +1132,7 @@ async function embedJunction(
   }
   for (const related of grouped.values()) {
     for (const row of related) {
-      for (const column of orderColumns) delete row[orderAlias(column)];
+      for (const column of orderColumns) deleteOwn(row, orderAlias(column));
     }
   }
   // A spread through the junction lifts the related columns onto the parent as
@@ -1145,7 +1159,7 @@ async function embedJunction(
       );
       if (!owner) continue;
       claimed.add(owner);
-      for (const name of spreadColumns) owner[name] = matches.map((row) => row[name] ?? null);
+      for (const name of spreadColumns) setOwn(owner, name, matches.map((row) => row[name] ?? null));
     }
     // Any narrowing — an `!inner` join or a filter on the spread's own name —
     // is reported so the payload keeps only the parents that survived.
@@ -1162,9 +1176,9 @@ async function embedJunction(
       // represents stays observable, as the parents it kept
       // (`QuerySpec.hs:1651-1700`). A `left` embed keeps every parent, so it
       // reports no survivors at all and cannot narrow anything.
-      delete parent[relation.alias];
+      deleteOwn(parent, relation.alias);
       if (relation.joinType !== 'inner' || matches.length > 0) keptParents.add(parent);
-    } else parent[relation.alias] = isSingle ? matches[0] ?? null : matches;
+    } else setOwn(parent, relation.alias, isSingle ? matches[0] ?? null : matches);
   }
   return emptyEmbed && relation.joinType === 'inner' ? keptParents : null;
 }
@@ -1284,7 +1298,7 @@ function shapeTopLevel(
   for (const row of rows) {
     for (const column of Object.keys(row)) {
       if (laid.has(column)) continue;
-      if (!requested.has(column) && !keys.has(column) && hidden.has(column)) delete row[column];
+      if (!requested.has(column) && !keys.has(column) && hidden.has(column)) deleteOwn(row, column);
     }
   }
 }
@@ -1492,7 +1506,7 @@ async function embedRelation(
   const isSpread = relation.spread === true;
   const parentValues = uniqueValues(parents, parentKey);
   if (parentValues.length === 0) {
-    for (const parent of parents) parent[relation.alias] = isSingle ? null : [];
+    for (const parent of parents) setOwn(parent, relation.alias, isSingle ? null : []);
     return null;
   }
 
@@ -1637,7 +1651,7 @@ async function embedRelation(
         if (!(surviving ?? new Set<string>()).has(String(parent[parentKey]))) kept.delete(parent);
       }
     }
-    for (const parent of parents) delete parent[relation.alias];
+    for (const parent of parents) deleteOwn(parent, relation.alias);
     // Only an `!inner` empty embed can narrow its parents; a `left` one keeps
     // them all, so it reports no survivors and stays out of the payload filter.
     return relation.joinType === 'inner' ? kept : null;
@@ -1678,7 +1692,7 @@ async function embedRelation(
   }
   // Every parent row was missing a column of the pair: nothing can match.
   if (joinTerms.length === 0) {
-    for (const parent of parents) parent[relation.alias] = isSingle ? null : [];
+    for (const parent of parents) setOwn(parent, relation.alias, isSingle ? null : []);
     return null;
   }
   childQuery.whereRaw(`(${joinTerms.join(' or ')})`, joinBindings);
@@ -1712,7 +1726,7 @@ async function embedRelation(
   }
   foldKeys(children);
   const hidden = new Set(childHidden);
-  for (const child of children) delete child[WINDOW_RANK];
+  for (const child of children) deleteOwn(child, WINDOW_RANK);
   // The junction filter still runs in memory, so it must compare the domain's
   // text form, as a SQL filter on the same column does (`Plan.hs`
   // `withTextParse`): formatters and parsers are not inverses upstream, so
@@ -1833,7 +1847,7 @@ async function embedRelation(
   for (const row of shaped.values()) {
     for (const nestedRelation of nested) {
       if (nestedRelation.spread === true || retained.has(nestedRelation.alias)) continue;
-      delete row[nestedRelation.alias];
+      deleteOwn(row, nestedRelation.alias);
     }
   }
   // A nested `!inner` embed that selects columns is a join with this level: the
@@ -1867,17 +1881,17 @@ async function embedRelation(
     const liftedHere = constraints.liftedValues?.get(child);
     if (liftedHere) {
       const holder: Record<string, unknown[]> = {};
-      for (const [alias, values] of liftedHere) holder[alias] = values;
+      for (const [alias, values] of liftedHere) setOwn(holder, alias, values);
       holders.set(copy, holder);
     }
     // A spread lifted through a to-one embed below this row is a scalar of that
     // row, so it is written onto it directly rather than wrapped in a list.
     const scalarHere = constraints.liftedScalars?.get(child);
-    if (scalarHere) for (const [alias, value] of scalarHere) copy[alias] = value;
+    if (scalarHere) for (const [alias, value] of scalarHere) setOwn(copy, alias, value);
     // A nested spread renders no key of its own, so it is not stitched: the
     // names it lifted are set below, and the child row still holds the raw
     // column those names were derived from.
-    for (const alias of nestedAliases) if (alias in child) copy[alias] = child[alias];
+    for (const alias of nestedAliases) if (alias in child) setOwn(copy, alias, child[alias]);
   }
   // A spread nested below this level keeps the enclosing key and becomes an
   // array of arrays under it: each child contributes the list of values its own
@@ -1887,9 +1901,9 @@ async function embedRelation(
     for (const [alias, values] of Object.entries(holder)) {
       const list = (row[alias] as unknown[]) ?? [];
       list.push(values);
-      row[alias] = list;
+      setOwn(row, alias, list);
     }
-    for (const alias of liftedAliases) if (!(alias in row)) row[alias] = [];
+    for (const alias of liftedAliases) if (!(alias in row)) setOwn(row, alias, []);
   }
   const spreadColumns = isSpread ? spreadColumnNames(relation) : [];
   // A plain embed nested inside a spread renders its own key on the row the
@@ -1946,7 +1960,7 @@ async function embedRelation(
         // A spread directly inside a to-one embed lifts scalars onto the object
         // that embed renders, since there is at most one related row.
         const row = rows[0] ?? {};
-        for (const name of spreadColumns) target[name] = row[name] ?? null;
+        for (const name of spreadColumns) setOwn(target, name, row[name] ?? null);
       } else if (owners) {
         // A top-level spread writes into the row of this call's own parent. The
         // value is an array through a to-many relation and a scalar through a
@@ -1959,22 +1973,22 @@ async function embedRelation(
         if (!owner) continue;
         claimed.add(owner);
         for (const name of spreadColumns) {
-          owner[name] = isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null);
+          setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
         for (const key of nestedKeys) {
-          owner[key] = isSingle ? (rows[0]?.[key] ?? null) : rows.map((row) => row[key] ?? null);
+          setOwn(owner, key, isSingle ? (rows[0]?.[key] ?? null) : rows.map((row) => row[key] ?? null));
         }
       } else {
-        for (const name of spreadColumns) parent[name] = rows.map((row) => row[name] ?? null);
+        for (const name of spreadColumns) setOwn(parent, name, rows.map((row) => row[name] ?? null));
       }
       continue;
     }
     const matches = (grouped.get(key) ?? []).filter(keepsInner).filter(keepsChildren);
     if (isSingle) {
       const match = matches[0];
-      parent[relation.alias] = match ? shaped.get(match) ?? null : null;
+      setOwn(parent, relation.alias, match ? shaped.get(match) ?? null : null);
     } else {
-      parent[relation.alias] = matches.map((match) => shaped.get(match) ?? {});
+      setOwn(parent, relation.alias, matches.map((match) => shaped.get(match) ?? {}));
     }
   }
   // Only a nested empty `!inner` embed makes the row's own survival decided
@@ -2189,26 +2203,26 @@ async function embedCounts(
     // an empty set is `0` for a count and NULL for the others.
     const matches = value === null || value === undefined ? [] : groupedRows.get(String(value)) ?? [];
     if (isSingle) {
-      parent[relation.alias] = null;
+      setOwn(parent, relation.alias, null);
       continue;
     }
     const entry: Record<string, unknown> = {};
     for (const node of aggregated) {
       const name = node.alias || node.aggregate || node.column;
       if (!node.aggregate) {
-        entry[name] = matches[0]?.[name] ?? null;
+        setOwn(entry, name, matches[0]?.[name] ?? null);
         continue;
       }
       const aggregate = node.aggregate;
-      entry[name] = matches.length === 0
+      setOwn(entry, name, matches.length === 0
         ? (aggregate === 'count' ? 0 : null)
-        : matches[0]![name] ?? (aggregate === 'count' ? 0 : null);
+        : matches[0]![name] ?? (aggregate === 'count' ? 0 : null));
     }
     for (const node of nested) {
       const matches = groupedChildren.get(String(value)) ?? [];
-      entry[node.alias] = matches.map((match) => match[node.alias] ?? {});
+      setOwn(entry, node.alias, matches.map((match) => match[node.alias] ?? {}));
     }
-    parent[relation.alias] = [entry];
+    setOwn(parent, relation.alias, [entry]);
   }
 }
 
@@ -2228,8 +2242,8 @@ function foldKeys(rows: Record<string, unknown>[]): void {
     if (upper.length === 0) continue;
     const folded = caseInsensitiveKeys(row) as Record<string, unknown>;
     for (const key of upper) {
-      delete row[key];
-      row[key.toLowerCase()] = folded[key.toLowerCase()];
+      deleteOwn(row, key);
+      setOwn(row, key.toLowerCase(), folded[key.toLowerCase()]);
     }
   }
 }
@@ -2258,11 +2272,11 @@ function shapeRow(
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
     if (key !== columnKey && hidden.has(key) && !requested.has(key)) continue;
-    if (hasStar || requested.has(key)) copy[key] = value;
+    if (hasStar || requested.has(key)) setOwn(copy, key, value);
     // Nested embeds were already stitched onto the row.
-    if (nested.some((child) => child.alias === key)) copy[key] = value;
+    if (nested.some((child) => child.alias === key)) setOwn(copy, key, value);
   }
-  for (const child of nested) if (!(child.alias in copy)) copy[child.alias] = [];
+  for (const child of nested) if (!(child.alias in copy)) setOwn(copy, child.alias, []);
   return copy;
 }
 

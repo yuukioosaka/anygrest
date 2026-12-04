@@ -393,6 +393,22 @@ checks that the tag matches `package.json`, re-runs build, typecheck and the
 unit tests, then `npm publish --provenance`. Publishing needs an `NPM_TOKEN`
 repository secret.
 
+`package.json` and every `examples/*/package.json` pin `tar` to `^8.0.0` under
+`overrides.sqlite3`. `tar` reaches the tree only through `sqlite3`, whose 7.x
+transitive copy carries every outstanding advisory, while the fixed line is
+`tar@8` — a major npm will not cross on its own. Scoping the override to
+`sqlite3` leaves any other consumer free to keep the major it declares.
+
+`tar@8` declares `engines: node >=22` and this package supports Node 20, so
+the override is only safe because nothing runs `tar` on the Node 20 leg:
+`sqlite3` is N-API (`binary.napi_versions`), and its install script is
+`prebuild-install -r napi || node-gyp rebuild`. The prebuild covers every
+supported Node major and `prebuild-install` unpacks it with `tar-fs`, not
+`tar`; only the `node-gyp rebuild` fallback touches `tar`, and that fallback
+runs when no N-API prebuild exists for the platform at all, which a Node 20
+upgrade never causes. `npm audit --omit=dev` reports no vulnerability with the
+override in place.
+
 The PostgREST `QuerySpec` suite is deliberately not part of CI: it needs a
 built upstream PostgREST and a database the fixtures are loaded into.
 

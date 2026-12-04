@@ -16,7 +16,7 @@ import {
   type JwtVerifierOptions,
   type KeySet,
 } from './auth/jwt.js';
-import type { Database as DatabaseClient, DbHandle, Dialect } from './db/knex.js';
+import { defineSafeProperty, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
 import { introspectSchema, type SchemaCache, type TableMeta } from './db/schema.js';
 import {
@@ -1341,7 +1341,7 @@ function verifyToken(token: string, jwt: JwtOptions, verifier: JwtVerifier | nul
 function headerObject(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
-    out[key.toLowerCase()] = value;
+    defineSafeProperty(out, key.toLowerCase(), value);
   });
   return out;
 }

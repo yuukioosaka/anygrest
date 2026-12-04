@@ -1,4 +1,5 @@
 import type { SchemaCache } from '../db/schema.js';
+import { defineSafeProperty } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 
 /**
@@ -475,7 +476,7 @@ export function stripNulls(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value;
   const out: Record<string, unknown> = {};
   for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
-    if (inner !== null) out[key] = stripNulls(inner);
+    if (inner !== null) defineSafeProperty(out, key, stripNulls(inner));
   }
   return out;
 }

@@ -6,6 +6,11 @@
     "start": "tsx server.ts",
     "test": "bash ../run-example-test.sh node-http 3000 "
   },
+  "overrides": {
+    "sqlite3": {
+      "tar": "^8.0.0"
+    }
+  },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
     "anygrest": "file:../..",
