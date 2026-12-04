@@ -43,6 +43,13 @@ export interface WriteOutcome {
 }
 
 export interface WriteResponseInput {
+  /** The insert wrote a row: `201` rather than `200` (`Response.hs:108-118`). */
+  created?: boolean;
+  /**
+   * An update that names no column wrote nothing (`false`): its `Content-Range`
+   * is `*​/total`, not the range of the rows it matched.
+   */
+  wroteColumns?: boolean;
   kind: WriteKind;
   table: TableMeta;
   prefer: WritePreferences;
@@ -91,7 +98,7 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
   let status: number;
   switch (input.kind) {
     case 'insert':
-      status = input.outcome.created === false ? 200 : 201;
+      status = (input.created ?? input.outcome.created === true) ? 201 : 200;
       break;
     case 'replace':
       status = body ? (input.outcome.created === true ? 201 : 200) : 204;
@@ -125,7 +132,15 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
   if (count === null || count === 'planned') return null;
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
-  const returned = input.kind === 'insert' ? input.outcome.rows.length : Math.max(input.outcome.rows.length, total ?? 0);
+  // An insert counts its returned rows (`contentRangeH 1 0` of the body);
+  // an update counts the rows it touched, which a patch of no column leaves
+  // as the total alone (the select reads no row: `QueryBuilder.hs:679-694`).
+  if (input.kind === 'insert') {
+    const returned = input.outcome.rows.length;
+    return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
+  }
+  if (input.wroteColumns === false) return `*/${total === null ? '*' : total}`;
+  const returned = Math.max(input.outcome.rows.length, total ?? 0);
   return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
 }
 
@@ -139,9 +154,34 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
 function locationHeader(input: WriteResponseInput): string | null {
   if (input.kind !== 'insert') return null;
   if (representationOf(input.prefer) !== 'headers-only') return null;
-  if (input.outcome.created === false) return null;
+  if (input.created === false || (input.created === undefined && input.outcome.created === false)) return null;
   if (input.outcome.rows.length !== 1) return null;
   return renderLocation(input.table, input.outcome.rows[0]!, input.dialect);
+}
+
+/**
+ * `Location` of a `return=headers-only` insert (`Query/Statements.hs:65-78`,
+ * `SqlFragment.hs:255-266`): PostgREST reads the row of the insert's result set
+ * — the `RETURNING` columns — and names every primary key column the row
+ * carries; a key column left out of that set, or `NULL`, is skipped, and a
+ * composite primary key qualifies all of its non-`NULL` columns.
+ */
+export function insertLocation(
+  table: Pick<TableMeta, 'name' | 'primaryKey'>,
+  rows: Record<string, unknown>[],
+  dialect: string,
+): string | null {
+  const keys = table.primaryKey;
+  if (keys.length === 0 || rows.length !== 1) return null;
+  const row = rows[0]!;
+  const parts: string[] = [];
+  for (const key of keys) {
+    const value = valueOf(row, key);
+    if (value === null || value === undefined) continue;
+    parts.push(`${encodeURIComponent(key)}=eq.${encodeURIComponent(renderLocationValue(value, dialect))}`);
+  }
+  if (parts.length === 0) return null;
+  return `/${encodeURIComponent(table.name)}?${parts.join('&')}`;
 }
 
 /**
@@ -197,9 +237,7 @@ function preferenceAppliedHeader(input: WriteResponseInput): string | null {
     && prefer.resolution !== null
     && (input.table.primaryKey.length > 0 || (input.onConflict?.length ?? 0) > 0);
   if (resolutionApplies) parts.push(`resolution=${prefer.resolution}`);
-  const missingApplies = (input.kind === 'insert' || input.kind === 'update')
-    && prefer.missingPreference !== undefined;
-  if (missingApplies) parts.push(`missing=${prefer.missing}`);
+
   const representation = representationOf(prefer);
   // A `PUT` reads no `return=` (`Response.hs:148-164`): its status decides.
   if (input.kind === 'replace') {

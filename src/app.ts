@@ -76,7 +76,7 @@ import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
 import { deleteRows, insertRows, replaceRows, updateRows } from './sql/write.js';
-import { writeResponse, type WriteResponse } from './sql/write-read.js';
+import { insertLocation, writeResponse, type WriteResponse } from './sql/write-read.js';
 
 /** JWT authentication settings (the subset of PostgREST's auth options). */
 export interface JwtOptions {
@@ -788,19 +788,41 @@ async function handleRequest(
 
     const write = <T>(statement: (handle: DbHandle) => Promise<T>): Promise<T> => inTransaction(state, statement);
 
+    // The status of an insert is the create (`201`) or, for a
+    // `merge-duplicates` upsert whose every row already existed, the update
+    // (`200`); the rest of the response is a write's (`write-read.ts`).
+    const writePlan = (
+      result: { rows: Record<string, unknown>[]; count: number | null; created?: boolean },
+      kind: 'insert' | 'replace',
+    ): WriteResponse => {
+      const written = writeResponse({
+        kind,
+        table,
+        prefer: mutation.base.prefer,
+        ...(mutation.base.onConflict ? { onConflict: mutation.base.onConflict } : {}),
+        outcome: { rows: result.rows, count: result.count ?? null, ...(result.created !== undefined ? { created: result.created } : {}) },
+        dialect: database.dialect,
+        search,
+      });
+      // A `headers-only` insert names its row from the `RETURNING` columns, the
+      // primary key kept even when the select leaves it out
+      // (`Query/Statements.hs:65-78`).
+      if (kind === 'insert' && mutation.base.prefer.returnPreference === 'headers-only' && !written.location) {
+        return { ...written, location: insertLocation(table, result.rows, database.dialect) };
+      }
+      return written;
+    };
     const insertResponse = (result: {
       rows: Record<string, unknown>[];
       count: number | null;
       created?: boolean;
-    }): Response => mutationResponse(
-      state,
-      result,
-      mutation.base.prefer,
-      mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201,
-      responseMediaType(state),
-      undefined,
-      true,
-    );
+    }): Response => {
+      const written = writePlan(result, mutation.kind === 'replace' ? 'replace' : 'insert');
+      return mutationResponse(state, result, mutation.base.prefer, written.status, responseMediaType(state), written, {
+        creates: true,
+        preserveBodilessHeaders: mutation.base.prefer.returnPreference === undefined,
+      });
+    };
 
     // A read of the written rows is planned with the write's statement (the
     // checks after it, `MainTx.hs` `resultSteps`), so it rejects the
@@ -853,15 +875,7 @@ async function handleRequest(
       );
       // `201` when the row was inserted, `200` when it replaced one
       // (`Response.hs:148-164`, the `PUT` arm).
-      const response = writeResponse({
-        kind: 'replace',
-        table,
-        prefer: mutation.base.prefer,
-        outcome: { rows: result.rows, count: result.count ?? null, created: result.created === true },
-        dialect: database.dialect,
-        search,
-      });
-      return mutationResponse(state, result, mutation.base.prefer, response.status, responseMediaType(state), response);
+      return insertResponse(result);
     }
 
     const result = await write(
@@ -1272,12 +1286,82 @@ async function readJsonBody(state: RequestState): Promise<unknown> {
   const method = state.request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE' || method === 'OPTIONS') return null;
   const text = await state.request.text();
-  if (text.trim() === '') return {};
+  // An empty body is no JSON document (`ApiRequest.hs` `pRequestJson`:
+  // `Empty or invalid json`), for every write.
+  if (text.trim() === '') throw invalidJson();
+  const contentType = (state.request.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase();
+  if (contentType === 'application/x-www-form-urlencoded') {
+    return formBodyRows(text);
+  }
+  if (contentType === 'text/csv' || contentType === 'application/csv') {
+    return csvBodyRows(text);
+  }
   try {
     return JSON.parse(text);
   } catch {
-    throw new AnygrestError(400, 'PGRST102', 'Failed to parse request body as JSON');
+    throw invalidJson();
   }
+}
+
+/** `PGRST102` of a body that is not JSON (`Error.hs` `RequestBodyError`). */
+function invalidJson(): AnygrestError {
+  return new AnygrestError(400, 'PGRST102', 'Empty or invalid json');
+}
+
+/**
+ * An `application/x-www-form-urlencoded` body is one row of text values
+ * (`ApiRequest.hs` `pRequestSelect`'s form branch), whatever the method.
+ */
+function formBodyRows(text: string): Record<string, string> {
+  return Object.fromEntries(new URLSearchParams(text).entries());
+}
+
+/**
+ * A `text/csv` body: the first line names the columns, every other line is a
+ * row, and `NULL` is the `null` value (`ApiRequest.hs` `pRequestSelect`,
+ * `insertBody`'s CSV decoder). A line of another width is refused.
+ */
+function csvBodyRows(text: string): Record<string, unknown>[] {
+  const lines = text.split(/\r?\n/).filter((line, index, all) => !(index === all.length - 1 && line === ''));
+  const [header, ...records] = lines;
+  if (header === undefined) throw invalidJson();
+  const columns = csvFields(header);
+  return records.map((line) => {
+    const fields = csvFields(line);
+    if (fields.length !== columns.length) {
+      throw new AnygrestError(400, 'PGRST102', 'All lines must have same number of fields');
+    }
+    return Object.fromEntries(columns.map((column, index) => [column, fields[index] === 'NULL' ? null : fields[index]]));
+  });
+}
+
+/** One CSV line's fields; a quoted field may hold a comma. */
+function csvFields(line: string): string[] {
+  const fields: string[] = [];
+  let current = '';
+  let quoted = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]!;
+    if (quoted) {
+      if (char === '"' && line[index + 1] === '"') {
+        current += '"';
+        index += 1;
+      } else if (char === '"') {
+        quoted = false;
+      } else {
+        current += char;
+      }
+    } else if (char === '"') {
+      quoted = true;
+    } else if (char === ',') {
+      fields.push(current);
+      current = '';
+    } else {
+      current += char;
+    }
+  }
+  fields.push(current);
+  return fields;
 }
 
 /**
@@ -1350,9 +1434,14 @@ function mutationResponse(
   status: number,
   mediaType: MediaType = 'json',
   written?: WriteResponse,
-  /** `true` for an insert, the one write whose bodiless answer is `201`. */
-  creates = false,
+  /**
+   * `true` for an insert, the one write whose bodiless answer is `201`; with
+   * `preserveBodilessHeaders` its headers are the ones this function builds,
+   * not the plan's (`Content-Range` for `count=`, an empty body).
+   */
+  options: { creates?: boolean; preserveBodilessHeaders?: boolean } = {},
 ): Response {
+  const creates = options.creates === true;
   const head = state.request.method.toUpperCase() === 'HEAD';
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const csv = mediaType === 'csv';
@@ -1367,10 +1456,23 @@ function mutationResponse(
   // A `PUT` decides its own status, headers and body (`write-read.ts`).
   if (written) {
     if (written.contentLocation) headers.set('content-location', written.contentLocation);
-    if (written.location) headers.set('location', written.location);
+    // A `headers-only` insert names its row from the `RETURNING` columns, the
+    // primary key kept even when the select leaves it out
+    // (`Query/Statements.hs:65-78`); a `PUT` needs no such column, its route
+    // already names the key.
+    const location = written.location;
+    if (location) headers.set('location', location);
     if (written.contentRange) headers.set('content-range', written.contentRange);
     if (written.preferenceApplied) headers.set('preference-applied', written.preferenceApplied);
-    if (!written.sendBody) return new Response(null, { status: written.status, headers });
+    if (!written.sendBody) {
+      if (options.preserveBodilessHeaders) {
+        if (prefer.count) headers.set('content-range', contentRangeH(1, 0, result.count ?? null));
+        headers.set('content-length', '0');
+        headers.delete('content-type');
+        return emptyResponse(201, headers);
+      }
+      return new Response(null, { status: written.status, headers });
+    }
     const payload = singular ? result.rows[0] : rows;
     const body = singular && mediaType === 'singular-json-strip' && payload !== undefined
       ? stripNulls(payload)

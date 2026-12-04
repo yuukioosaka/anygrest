@@ -950,7 +950,9 @@ describe('mutations', () => {
         prefer: 'resolution=ignore-duplicates,return=representation',
       }),
     });
-    assert.equal(ignored.status, 201);
+    // Nothing was written: the status follows what the statement did
+    // (`Response.hs:212-215`), like PostgREST.
+    assert.equal(ignored.status, 200);
     // SQLite cannot tell a skipped row from an upserted one without
     // `RETURNING`, and the skipped row is identified by `on_conflict=email`,
     // which the select does not carry: the representation falls back to the

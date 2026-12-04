@@ -111,8 +111,15 @@ export function parseRequest(
   // parser drops it so `Preference-Applied` is not echoed back.
   if (upper !== 'POST') mutationBase.prefer.resolution = null;
 
+  // `?columns=` names the columns the payload may write, in that order
+  // (`ApiRequest.hs` reads it for `POST` and `PATCH`), so every other key of the
+  // body is dropped before it reaches a statement.
+  const payloadColumns = upper === 'POST' || upper === 'PATCH'
+    ? payloadColumnNames(table, search.get('columns'), schema, upper === 'PATCH' ? body : undefined)
+    : null;
+
   if (upper === 'POST') {
-    const source = normalizeInsertBody(body);
+    const source = pickWriteColumns(normalizeInsertBody(body, prefer.missingIgnore ? 'ignore' : prefer.missing), payloadColumns);
     // `Prefer: ignore-missing`: a row is reduced to the columns the whole batch
     // carries, so a column only some rows name is left to its default.
     const rows = prefer.missingIgnore || prefer.missing === 'ignore' ? alignInsertColumns(source) : source;
@@ -120,7 +127,14 @@ export function parseRequest(
       query: null,
       // Columns written by the insert become the ones read back by the
       // representation (PostgREST puts them on the AST as `columns`).
-      mutation: { kind: 'insert', table, rows, base: { ...mutationBase, columns: insertColumns(rows) } },
+      mutation: {
+        kind: 'insert',
+        table,
+        rows,
+        // An empty payload still writes one row (of defaults): no column is
+        // known before the statement, so the written columns are read back.
+        base: { ...mutationBase, ...(rows.length > 0 ? { columns: insertColumns(rows) } : {}) },
+      },
       prefer,
       insertedColumns: insertColumns(source),
     };
@@ -128,7 +142,7 @@ export function parseRequest(
   if (upper === 'PATCH') {
     return {
       query: null,
-      mutation: { kind: 'update', table, patch: normalizePatchBody(body), base: mutationBase },
+      mutation: { kind: 'update', table, patch: pickPatchColumns(normalizePatchBody(body), payloadColumns), base: mutationBase },
       prefer,
     };
   }
@@ -1309,19 +1323,36 @@ function splitList(input: string): string[] {
     .filter((item) => item.length > 0);
 }
 
-function normalizeInsertBody(body: unknown): Record<string, unknown>[] {
+/**
+ * A write body as rows: one object, or an array of objects. Every row must
+ * carry the same keys (`PGRST102` "All object keys must match",
+ * `ApiRequest.hs` `pRequestSelect`), and a non-object element is the same
+ * error.
+ */
+function normalizeInsertBody(body: unknown, missing: string | undefined): Record<string, unknown>[] {
   const list = Array.isArray(body) ? body : [body];
-  if (list.length === 0) {
-    throw new Error('POST body must not be an empty array');
-  }
-  return list.map((row) => assertObject(row));
+  const rows = list.map((row) => assertObject(row));
+  assertSameKeys(rows, missing);
+  return rows;
 }
 
 function assertObject(value: unknown): Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new Error('request body must be a JSON object or an array of objects');
+    throw new AnygrestError(400, 'PGRST102', 'All object keys must match');
   }
   return value as Record<string, unknown>;
+}
+
+/** `missing=ignore` reconciles the keys before they are checked, so only the other modes need uniformity. */
+function assertSameKeys(rows: Record<string, unknown>[], missing: string | undefined): void {
+  if (rows.length <= 1 || missing === 'ignore') return;
+  const [first] = rows;
+  const keys = Object.keys(first!).sort().join('\u0000');
+  for (const row of rows) {
+    if (Object.keys(row).sort().join('\u0000') !== keys) {
+      throw new AnygrestError(400, 'PGRST102', 'All object keys must match');
+    }
+  }
 }
 
 function normalizePatchBody(body: unknown): Record<string, unknown> {
@@ -1344,6 +1375,68 @@ function alignInsertColumns(rows: Record<string, unknown>[]): Record<string, unk
     for (const key of [...shared]) if (!(key in row)) shared.delete(key);
   }
   return rows.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => shared.has(key))));
+}
+
+/**
+ * `?columns=` of an insert or an update (`ApiRequest.hs` `pRequestColumns`):
+ * the column names the payload may carry, or `null` when the parameter is
+ * absent (`*`, every column). A name the schema cache does not know is
+ * `PGRST204` (`Plan.hs:1141-1143` `resolveOrError`); the list is read after the
+ * relation was found, so a missing table keeps its own `PGRST205`
+ * (`InsertSpec.hs` "returns missing table error even if also has invalid
+ * ?columns"). A blank list is the parser's error, raised before anything else
+ * (`PGRST100`, `ApiRequest.hs` `pRequestColumns`).
+ */
+function payloadColumnNames(
+  table: string,
+  columns: string | null,
+  schema: Pick<SchemaCache, 'table'> | undefined,
+  body: unknown,
+): string[] | null {
+  if (columns === null) return null;
+  // The list is read like a select's: `*` is every column, and a blank entry is
+  // the parser's error (`field name (* or [a..z0..9_$])`).
+  const items = columns.split(',').map((name) => name.trim());
+  if (items.some((name) => name === '')) throw reportColumnsParseError(columns);
+  if (items.includes('*')) return null;
+  if (!schema) return items;
+  const meta = schema.table(table);
+  if (!meta) return items;
+  const known = new Set(meta.columns.map((column) => column.name));
+  for (const name of items) {
+    // `resolveOrError` (`Plan.hs:1141-1143`) reports every unknown name as a
+    // missing column of the schema cache.
+    if (!known.has(name)) throw AnygrestError.columnNotFound(table, name);
+  }
+  void body;
+  return items;
+}
+
+/**
+ * The `PGRST100` of an unreadable `?columns=`, with Haskell's parser message
+ * (`ApiRequest.hs` `pRequestColumns` reports the list it read, and the
+ * `megaparsec` error that stopped it).
+ */
+function reportColumnsParseError(text: string): QueryParseError {
+  const shown = text.trim() === '' ? '' : text;
+  return new QueryParseError(
+    `"failed to parse columns parameter (${shown})" (line 1, column 1)`,
+    400,
+    'PGRST100',
+    'unexpected end of input expecting field name (* or [a..z0..9_$])',
+  );
+}
+
+/** The payload rows kept to the `?columns=` names (`null` keeps everything). */
+function pickWriteColumns(rows: Record<string, unknown>[], columns: string[] | null): Record<string, unknown>[] {
+  if (!columns) return rows;
+  return rows.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => columns.includes(key))));
+}
+
+/** A `PATCH` body kept to the `?columns=` names (`null` keeps everything). */
+function pickPatchColumns(patch: Record<string, unknown>, columns: string[] | null): Record<string, unknown> {
+  if (!columns) return patch;
+  return Object.fromEntries(Object.entries(patch).filter(([key]) => columns.includes(key)));
 }
 
 /** Columns the insert writes, in the order they first appear. */
