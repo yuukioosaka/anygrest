@@ -4,6 +4,11 @@
 
 **Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
 
+> **Requires Node 22 or newer.** Anygrest 0.3.0 raises the floor from Node 20 so
+> the `tar@8` override that clears its install-time advisories can resolve.
+> npm's `engines` field only warns, so on Node 20 the package still installs
+> but `sqlite3` is silently dropped -- check `node -v` before upgrading.
+>
 > **Breaking changes in 0.2.0**: `anygrest.app` is no longer a Hono instance —
 > it is a plain `{ fetch(request) }` handler (also exposed as `anygrest.fetch`).
 > A Hono host must mount it by stripping the URL prefix instead of
