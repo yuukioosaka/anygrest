@@ -254,7 +254,7 @@ function sqlStateBody(
  * polynomially (CodeQL `js/polynomial-redos`).
  */
 const PERMISSION_DENIED =
-  /^permission denied for (table|sequence|function|schema|database|tablespace|type|language|large object|foreign-data wrapper|foreign server|column)\s+(\S[\s\S]*)$/i;
+  /^permission denied for (table|view|materialized view|sequence|function|schema|database|tablespace|type|language|large object|foreign-data wrapper|foreign server|column)\s+(\S[\s\S]*)$/i;
 
 function permissionTarget(message: string | undefined): string {
   const trimmed = message?.trim();
@@ -266,16 +266,18 @@ function permissionTarget(message: string | undefined): string {
 
 function constraint(state: string, message?: string, error?: DriverError): AnygrestError {
   const body = sqlStateBody(state, message);
-  // PostgreSQL's server message already names the constraint ("duplicate key
-  // value violates unique constraint "items_pkey"") and carries its DETAIL,
-  // which is what PostgREST sends verbatim (`Error.hs:490-520`).
-  const described = state === '23505' && error?.constraint !== undefined;
+  // `Error.hs:490-520` forwards a server error's own text: the constraint
+  // errors keep PostgreSQL's message (naming the column and the relation,
+  // `InsertSpec.hs:257`) and its DETAIL (`Failing row contains (null, foo).`,
+  // `Column ... is a generated column.`), which the drivers report once the
+  // statement is stripped.
+  const described = error?.constraint !== undefined;
   return new AnygrestError(
     sqlStateStatus(state),
     state,
     described ? stripStatement(message ?? body?.message ?? 'database error') : (body?.message ?? 'database error'),
     described ? stringOrNull(error?.detail) : (body?.details ?? null),
-    body?.hint ?? null,
+    body?.hint ?? engineText(error?.hint),
   );
 }
 

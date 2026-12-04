@@ -800,13 +800,17 @@ async function handleRequest(
         table,
         prefer: mutation.base.prefer,
         ...(mutation.base.onConflict ? { onConflict: mutation.base.onConflict } : {}),
-        outcome: { rows: result.rows, count: result.count ?? null, ...(result.created !== undefined ? { created: result.created } : {}) },
+        outcome: {
+          rows: result.rows,
+          count: result.count ?? null,
+          ...(result.created !== undefined ? { created: result.created } : {}),
+        },
         dialect: database.dialect,
         search,
       });
-      // A `headers-only` insert names its row from the `RETURNING` columns, the
-      // primary key kept even when the select leaves it out
-      // (`Query/Statements.hs:65-78`).
+      // The primary key identifies the row of a `Location` the select may
+      // have left out (`Query/Statements.hs:65-78`, `InsertSpec.hs`
+      // `should not throw and return location header when selecting without PK`).
       if (kind === 'insert' && mutation.base.prefer.returnPreference === 'headers-only' && !written.location) {
         return { ...written, location: insertLocation(table, result.rows, database.dialect) };
       }
@@ -818,10 +822,7 @@ async function handleRequest(
       created?: boolean;
     }): Response => {
       const written = writePlan(result, mutation.kind === 'replace' ? 'replace' : 'insert');
-      return mutationResponse(state, result, mutation.base.prefer, written.status, responseMediaType(state), written, {
-        creates: true,
-        preserveBodilessHeaders: mutation.base.prefer.returnPreference === undefined,
-      });
+      return mutationResponse(state, result, responseMediaType(state), written);
     };
 
     // A read of the written rows is planned with the write's statement (the
@@ -858,9 +859,19 @@ async function handleRequest(
           mutation.base.prefer,
           // `Prefer: handling`/`max-affected` until g6 parses them.
           state.request.headers.get('prefer'),
+          Object.keys(mutation.patch ?? {}),
         ),
       );
-      return mutationResponse(state, result, mutation.base.prefer, 200, responseMediaType(state));
+      const written = writeResponse({
+        kind: 'update',
+        table,
+        prefer: mutation.base.prefer,
+        // A patch that names no column selects `WHERE false` (`QueryBuilder.hs:181-196`).
+        ...(Object.keys(mutation.patch ?? {}).length > 0 ? {} : { wroteColumns: false }),
+        outcome: { rows: result.rows, count: result.count ?? null },
+        dialect: database.dialect,
+      });
+      return mutationResponse(state, result, responseMediaType(state), written);
     }
 
     if (mutation.kind === 'replace') {
@@ -888,7 +899,14 @@ async function handleRequest(
         state.request.headers.get('prefer'),
       ),
     );
-    return mutationResponse(state, result, mutation.base.prefer, 200, responseMediaType(state));
+    const written = writeResponse({
+      kind: 'delete',
+      table,
+      prefer: mutation.base.prefer,
+      outcome: { rows: result.rows, count: result.count ?? null },
+      dialect: database.dialect,
+    });
+    return mutationResponse(state, result, responseMediaType(state), written);
   } catch (error) {
     // A `400` from `parseRequest` is a failure of the `parse` phase, and the
     // transaction never opened, so the header reports `jwt, parse` only
@@ -1421,116 +1439,51 @@ function readResponse(
   return head ? headResponse(response) : response;
 }
 
+/**
+ * The answer of a mutation, from what the write layer decided (`write-read.ts`
+ * `WriteResponse`: status, `Content-Range`, `Preference-Applied`, `Location`).
+ * PostgREST builds it per mutation kind in `Response.hs` (`actionResponse`,
+ * `Response.hs:88-215`).
+ */
 function mutationResponse(
   state: RequestState,
   result: { rows: Record<string, unknown>[]; count: number | null },
-  prefer: {
-    returnRepresentation: boolean;
-    count: 'exact' | 'planned' | 'estimated' | null;
-    resolution?: 'merge-duplicates' | 'ignore-duplicates' | null;
-    returnPreference?: 'minimal' | 'representation' | 'headers-only' | null;
-    missingPreference?: 'default' | 'null' | 'ignore' | null;
-  },
-  status: number,
-  mediaType: MediaType = 'json',
-  written?: WriteResponse,
-  /**
-   * `true` for an insert, the one write whose bodiless answer is `201`; with
-   * `preserveBodilessHeaders` its headers are the ones this function builds,
-   * not the plan's (`Content-Range` for `count=`, an empty body).
-   */
-  options: { creates?: boolean; preserveBodilessHeaders?: boolean } = {},
+  mediaType: MediaType,
+  written: WriteResponse,
 ): Response {
-  const creates = options.creates === true;
   const head = state.request.method.toUpperCase() === 'HEAD';
   const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const csv = mediaType === 'csv';
   // `nulls=stripped` drops every `null` field of the written rows too
   // (`NullsStripSpec.hs`).
   const rows = mediaType === 'array-json-strip' ? (stripNulls(result.rows) as Record<string, unknown>[]) : result.rows;
-  // Without a representation an insert is `201` and every other write is `204`
-  // (`Response.hs:106-178`).
-  const bodilessStatus = creates ? 201 : 204;
-  // The answer keeps the negotiated type even when no representation is sent.
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
-  // A `PUT` decides its own status, headers and body (`write-read.ts`).
-  if (written) {
-    if (written.contentLocation) headers.set('content-location', written.contentLocation);
-    // A `headers-only` insert names its row from the `RETURNING` columns, the
-    // primary key kept even when the select leaves it out
-    // (`Query/Statements.hs:65-78`); a `PUT` needs no such column, its route
-    // already names the key.
-    const location = written.location;
-    if (location) headers.set('location', location);
-    if (written.contentRange) headers.set('content-range', written.contentRange);
-    if (written.preferenceApplied) headers.set('preference-applied', written.preferenceApplied);
-    if (!written.sendBody) {
-      if (options.preserveBodilessHeaders) {
-        if (prefer.count) headers.set('content-range', contentRangeH(1, 0, result.count ?? null));
-        headers.set('content-length', '0');
-        headers.delete('content-type');
-        return emptyResponse(201, headers);
-      }
-      return new Response(null, { status: written.status, headers });
-    }
-    const payload = singular ? result.rows[0] : rows;
-    const body = singular && mediaType === 'singular-json-strip' && payload !== undefined
-      ? stripNulls(payload)
-      : payload;
-    const response = csv
-      ? csvResponse(result.rows, { status: written.status, headers })
-      : jsonResponse(body ?? null, { status: written.status, headers });
-    return head ? headResponse(response) : response;
-  }
-  if (prefer.count) {
-    // PostgREST gives an insert an empty range `1 0` (`Response.hs:106-110`) and
-    // an update or a delete the written rows `0 (n-1)` (`Response.hs:120-124`);
-    // `contentRangeH` renders either with `*` when the total is unknown.
-    const lower = creates ? 1 : 0;
-    const upper = creates ? 0 : result.rows.length - 1;
-    headers.set('content-range', contentRangeH(lower, upper, result.count ?? null));
-  }
-  // The values keep the order `prefAppliedHeader` lists them in
-  // (`Preferences.hs:174-192`): `resolution=`, `missing=`, `return=`,
-  // `count=`, `tx=`.
-  const parts: string[] = [];
-  if (prefer.resolution) parts.push(`resolution=${prefer.resolution}`);
-  if (prefer.missingPreference) parts.push(`missing=${prefer.missingPreference}`);
-  // `return=minimal` is echoed like any other accepted representation
-  // (`Preferences.hs` `responsePreferences`, `InsertSpec.hs:72-83`).
-  if (prefer.returnPreference) parts.push(`return=${prefer.returnPreference}`);
-  if (prefer.count) parts.push(`count=${prefer.count}`);
-  if (state.vars.txApplied) parts.push(`tx=${state.vars.txApplied}`);
-  if (parts.length > 0) headers.set('preference-applied', parts.join(', '));
-
-  // PostgREST reads a singular `Accept` after the write too and answers with
-  // the single written row (`PGRST116` when there is none, `PGRST116` when
-  // several), even without `Prefer: return=representation`. A `text/csv`
-  // `Accept` renders the written rows as CSV.
-  let response: Response;
-  if (!singular && !prefer.returnRepresentation) {
-    // Without a representation the status is not the caller's `status`: an
-    // insert is `201` (`Response.hs:106-115`), while an update, a delete and a
-    // `PUT` upsert are `204` (`Response.hs:140-178`). No body means no
-    // `Content-Type`; the `Content-Range` counted above is still sent.
+  if (written.contentLocation) headers.set('content-location', written.contentLocation);
+  if (written.location) headers.set('location', written.location);
+  if (written.contentRange) headers.set('content-range', written.contentRange);
+  if (written.preferenceApplied) headers.set('preference-applied', written.preferenceApplied);
+  // A bodiless answer carries no `Content-Type`. An insert answers with an
+  // explicit `Content-Length: 0` and every other write omits it, as their
+  // `Response.hs` arms do.
+  if (!written.sendBody) {
     headers.delete('content-type');
-    // PostgREST answers an empty `201` with an explicit `0` length and plain
-    // bodiless header (`Response.hs:106-115`), and adds no length to a `204`.
-    if (bodilessStatus === 201) headers.set('content-length', '0');
-    response = emptyResponse(bodilessStatus, headers);
-  } else if (singular) {
+    if (written.status === 201) headers.set('content-length', '0');
+    return head ? headResponse(emptyResponse(written.status, headers)) : emptyResponse(written.status, headers);
+  }
+  let response: Response;
+  if (singular) {
     response = result.rows.length === 0
       ? jsonResponse(singularNoRows(), { status: 406, headers })
       : result.rows.length > 1
         ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
         : jsonResponse(
             mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
-            { status, headers },
+            { status: written.status, headers },
           );
   } else {
     response = csv
-      ? csvResponse(result.rows, { status, headers })
-      : jsonResponse(rows, { status, headers });
+      ? csvResponse(result.rows, { status: written.status, headers })
+      : jsonResponse(rows, { status: written.status, headers });
   }
   return head ? headResponse(response) : response;
 }

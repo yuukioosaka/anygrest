@@ -179,11 +179,15 @@ describe('Prefer: count=planned|estimated produces a real count (P2)', () => {
       body: JSON.stringify({ title: 'patched' }),
     });
     assert.equal(patched.status, 204);
-    assert.equal(patched.headers.get('content-range'), '*/*');
+    // A bodiless update still names the rows it matched
+    // (Response.hs:127-133), so a requested count is not wasted.
+    assert.equal(patched.headers.get('content-range'), '0-1/2');
 
     const deleted = await request('/posts?published=eq.0', { method: 'DELETE', headers: { prefer: 'count=estimated' } });
     assert.equal(deleted.status, 204);
-    assert.equal(deleted.headers.get('content-range'), '*/*');
+    // A delete is `contentRangeH 1 0` (Response.hs:166-170): the star range
+    // over the count it did request.
+    assert.equal(deleted.headers.get('content-range'), '*/1');
   });
 });
 

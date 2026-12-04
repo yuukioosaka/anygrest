@@ -62,7 +62,10 @@ describe('framework adapters (mounted under a prefix)', () => {
       }),
     );
     assert.equal(deleted.status, 200);
-    assert.equal(deleted.headers.get('content-range'), '0-0/1');
+    // A delete lowers the range on `1 0` (Response.hs:168), so it is always a
+    // star over the count it asked for (DeleteSpec.hs "returns the deleted item
+    // and count if requested").
+    assert.equal(deleted.headers.get('content-range'), '*/1');
   });
 
   it('serves the OpenAPI document at the mount root', async () => {

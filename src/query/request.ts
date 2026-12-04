@@ -119,10 +119,17 @@ export function parseRequest(
     : null;
 
   if (upper === 'POST') {
-    const source = pickWriteColumns(normalizeInsertBody(body, prefer.missingIgnore ? 'ignore' : prefer.missing), payloadColumns);
+    const source = pickWriteColumns(
+      normalizeInsertBody(body, prefer.missingIgnore || payloadColumns ? 'ignore' : prefer.missing),
+      payloadColumns,
+    );
     // `Prefer: ignore-missing`: a row is reduced to the columns the whole batch
     // carries, so a column only some rows name is left to its default.
-    const rows = prefer.missingIgnore || prefer.missing === 'ignore' ? alignInsertColumns(source) : source;
+    // `?columns=` with `Prefer: missing=default` applies the column defaults
+    // of the omitted columns (`applyDefaults`); the keys may then differ.
+    const rows = !payloadColumns && (prefer.missingIgnore || prefer.missing === 'ignore')
+      ? alignInsertColumns(source)
+      : source;
     return {
       query: null,
       // Columns written by the insert become the ones read back by the
@@ -133,7 +140,10 @@ export function parseRequest(
         rows,
         // An empty payload still writes one row (of defaults): no column is
         // known before the statement, so the written columns are read back.
-        base: { ...mutationBase, ...(rows.length > 0 ? { columns: insertColumns(rows) } : {}) },
+        base: {
+          ...mutationBase,
+          ...(rows.length > 0 ? { columns: insertColumns(rows), insertedColumns: insertColumns(rows) } : {}),
+        },
       },
       prefer,
       insertedColumns: insertColumns(source),
@@ -142,7 +152,12 @@ export function parseRequest(
   if (upper === 'PATCH') {
     return {
       query: null,
-      mutation: { kind: 'update', table, patch: pickPatchColumns(normalizePatchBody(body), payloadColumns), base: mutationBase },
+      mutation: {
+        kind: 'update',
+        table,
+        patch: pickPatchColumns(normalizePatchBody(body), payloadColumns),
+        base: { ...mutationBase, ...(payloadColumns ? { columns: payloadColumns } : {}) },
+      },
       prefer,
     };
   }
@@ -1238,6 +1253,13 @@ export interface MutationBase {
   offset?: number;
   onConflict?: string[];
   columns?: string[];
+  /**
+   * The columns the payload names (payloadAttributes, Payload.hs:48-53),
+   * kept apart from columns, which a `?columns=` request replaces with the
+   * list it names: a PUT reports the insert through its conflict target, not
+   * through the payload.
+   */
+  insertedColumns?: string[];
   embeddings: EmbeddedControl[];
   prefer: ReturnType<typeof parsePrefer>;
 }

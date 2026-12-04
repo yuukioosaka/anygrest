@@ -128,8 +128,11 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
  * - insert-or-replace: none (`Response.hs:148-164` sends no `Content-Range`).
  */
 function contentRangeHeader(input: WriteResponseInput): string | null {
-  const count = input.prefer.count;
-  if (count === null || count === 'planned') return null;
+  // The header is sent on every insert, update and delete, whether or not a
+  // count was asked for (`Response.hs:109,132,168` put `contentRangeH` in the
+  // header list unconditionally). Only its total is gated: `shouldCount` leaves
+  // it out for `count=planned` and for no preference at all, which
+  // `outcome.count` being `null` already says.
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
   // An insert counts its returned rows (`contentRangeH 1 0` of the body);
@@ -139,6 +142,11 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
     const returned = input.outcome.rows.length;
     return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
   }
+  // A delete is `contentRangeH 1 0` (`Response.hs:168`): `fromInRange` is
+  // `1 <= 0`, so the range is a star whatever the body returned
+  // (`DeleteSpec.hs:26,35,52`). An update is `0 (total-1)`, which names the
+  // rows it wrote.
+  if (input.kind === 'delete') return `*/${total === null ? '*' : total}`;
   if (input.wroteColumns === false) return `*/${total === null ? '*' : total}`;
   const returned = Math.max(input.outcome.rows.length, total ?? 0);
   return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
@@ -238,15 +246,20 @@ function preferenceAppliedHeader(input: WriteResponseInput): string | null {
     && (input.table.primaryKey.length > 0 || (input.onConflict?.length ?? 0) > 0);
   if (resolutionApplies) parts.push(`resolution=${prefer.resolution}`);
 
-  const representation = representationOf(prefer);
-  // A `PUT` reads no `return=` (`Response.hs:148-164`): its status decides.
-  if (input.kind === 'replace') {
-    if (prefer.returnPreference) parts.push(`return=${prefer.returnPreference}`);
-  } else if (representation !== 'minimal') {
-    parts.push(`return=${representation === 'full' ? 'representation' : 'headers-only'}`);
-  } else {
-    parts.push('return=minimal');
+  // `missing=` reaches the header for an insert or an update when it was sent
+  // (`Response.hs:291-294`).
+  if ((input.kind === 'insert' || input.kind === 'update') && prefer.missingPreference !== undefined) {
+    parts.push(`missing=${prefer.missing}`);
   }
+  // `responsePreferences` keeps `preferRepresentation` for every mutation
+  // (`Response.hs:287-289`), a `PUT` included. What is echoed is what was
+  // asked for: an explicit `return=minimal` is named
+  // (`UpdateSpec.hs` "gives a 204 when using return=minimal"), and a request
+  // that sent no `return=` at all names nothing.
+  const representation = representationOf(prefer);
+  if (representation === 'full') parts.push('return=representation');
+  else if (representation === 'headers-only') parts.push('return=headers-only');
+  else if (prefer.returnMinimal) parts.push('return=minimal');
   if (prefer.count) parts.push(`count=${prefer.count}`);
   if (prefer.transaction) parts.push(`tx=${prefer.transaction}`);
   if (prefer.handling) parts.push(`handling=${prefer.handling}`);

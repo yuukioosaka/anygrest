@@ -869,13 +869,16 @@ describe('mutations', () => {
       headers: { 'content-type': 'application/json', prefer: 'count=exact' },
     });
     assert.equal(update.status, 204);
-    assert.equal(update.headers.get('content-range'), '*/1');
+    // An update pages over the rows it wrote (Response.hs:128-133).
+    assert.equal(update.headers.get('content-range'), '0-0/1');
 
     const remove = await request('/users?email=eq.count-me@example.com', {
       method: 'DELETE',
       headers: { prefer: 'count=exact' },
     });
     assert.equal(remove.status, 204);
+    // A delete is `contentRangeH 1 0` (Response.hs:166-170): the range is
+    // always a star, whatever the body returned.
     assert.equal(remove.headers.get('content-range'), '*/1');
   });
 
@@ -953,11 +956,9 @@ describe('mutations', () => {
     // Nothing was written: the status follows what the statement did
     // (`Response.hs:212-215`), like PostgREST.
     assert.equal(ignored.status, 200);
-    // SQLite cannot tell a skipped row from an upserted one without
-    // `RETURNING`, and the skipped row is identified by `on_conflict=email`,
-    // which the select does not carry: the representation falls back to the
-    // payload row, as PostgREST's `locationF`/insert CTE does.
-    assert.deepEqual(ignored.body, [{ name: 'Duplicate', email: 'upsert@example.com' }]);
+    // The rows the statement skipped are not in the representation
+    // (`Response.hs` reads it back through `pgrst.inserted`).
+    assert.deepEqual(ignored.body, []);
 
     const unchanged = await request('/users?email=eq.upsert@example.com&select=name');
     assert.deepEqual(unchanged.body, [{ name: 'After' }]);
