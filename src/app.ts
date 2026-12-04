@@ -283,7 +283,7 @@ export async function createAnygrest(
       );
     return withRequestContext(database.knex, session, context, run, {
       rollback,
-      deferredConstraints: dialectRunsTransactions(database.dialect),
+      deferredConstraints: dialectChecksDeferred(database.dialect),
       // A `42501` is 401 for an anonymous request and 403 for an authenticated
       // one (`Error.hs:583-586` reads the request's role), so the transaction
       // scope is where the status is decided.
@@ -961,9 +961,13 @@ export function applyTransactionPreference(
   return { rollback: rollbackAll };
 }
 
-/** `true` for the engines whose requests run inside a transaction they end. */
-function dialectRunsTransactions(dialect: Dialect): boolean {
-  return dialect !== 'sqlite';
+/**
+ * `true` for the engines that check a deferred constraint at `SET CONSTRAINTS
+ * ALL IMMEDIATE`. CockroachDB answers "unimplemented: this syntax" to it, so
+ * the check is only asked for where it exists.
+ */
+function dialectChecksDeferred(dialect: Dialect): boolean {
+  return dialect === 'postgres';
 }
 
 /**
