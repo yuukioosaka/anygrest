@@ -1,0 +1,691 @@
+{
+  "generatedAt": "2026-12-04T22:16:51.446Z",
+  "features": [
+    {
+      "group": "Reads",
+      "feature": "select columns and aliases"
+    },
+    {
+      "group": "Reads",
+      "feature": "filter, order, limit"
+    },
+    {
+      "group": "Reads",
+      "feature": "embed a related table"
+    },
+    {
+      "group": "Reads",
+      "feature": "reverse embed (parent -> children)"
+    },
+    {
+      "group": "Reads",
+      "feature": "ilike (case-insensitive LIKE)"
+    },
+    {
+      "group": "Reads",
+      "feature": "is null"
+    },
+    {
+      "group": "Reads",
+      "feature": "in list"
+    },
+    {
+      "group": "Reads",
+      "feature": "(any) / (all) quantifier",
+      "note": "compiles to = ANY(array); no array type on the other engines"
+    },
+    {
+      "group": "Reads",
+      "feature": "JSON path filter",
+      "note": "jsonb column exists in the PostgreSQL fixture only"
+    },
+    {
+      "group": "Reads",
+      "feature": "type cast (::text)",
+      "note": "PostgreSQL cast syntax; other engines reject it"
+    },
+    {
+      "group": "Operators",
+      "feature": "match / imatch (regex)",
+      "note": "PostgreSQL ~, MySQL/MariaDB REGEXP"
+    },
+    {
+      "group": "Operators",
+      "feature": "fts / plfts (full-text search)",
+      "note": "PostgreSQL / CockroachDB only"
+    },
+    {
+      "group": "Operators",
+      "feature": "cs (array contains)",
+      "note": "needs a PostgreSQL array/jsonb column"
+    },
+    {
+      "group": "Operators",
+      "feature": "adj (range adjacent)",
+      "note": "needs a PostgreSQL range column/operand"
+    },
+    {
+      "group": "Writes",
+      "feature": "insert with representation"
+    },
+    {
+      "group": "Writes",
+      "feature": "patch with filters"
+    },
+    {
+      "group": "Writes",
+      "feature": "upsert (merge-duplicates)",
+      "note": "no upsert on MSSQL / Oracle"
+    },
+    {
+      "group": "Writes",
+      "feature": "delete with filters"
+    },
+    {
+      "group": "Metadata",
+      "feature": "OpenAPI document at /"
+    },
+    {
+      "group": "Metadata",
+      "feature": "routines (RPC)",
+      "note": "introspected on the PostgreSQL family only; CockroachDB has routines but no `a := 1` named-argument syntax"
+    },
+    {
+      "group": "Metadata",
+      "feature": "set-returning routine",
+      "note": "routine is RPC to a table type, PostgreSQL family only"
+    }
+  ],
+  "engines": [
+    "PostgreSQL",
+    "CockroachDB",
+    "MySQL",
+    "MariaDB",
+    "MSSQL",
+    "Oracle"
+  ],
+  "cells": {
+    "Reads\u0000select columns and aliases": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000filter, order, limit": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000embed a related table": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000reverse embed (parent -> children)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000ilike (case-insensitive LIKE)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000is null": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000in list": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000(any) / (all) quantifier": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'eq(any)' operator is not supported by mysql"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'eq(any)' operator is not supported by mariadb"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'eq(any)' operator is not supported by mssql"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'eq(any)' operator is not supported by oracle"
+      }
+    },
+    "Reads\u0000JSON path filter": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      }
+    },
+    "Reads\u0000type cast (::text)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      }
+    },
+    "Operators\u0000match / imatch (regex)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'match' operator is not supported by mssql"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'match' operator is not supported by oracle"
+      }
+    },
+    "Operators\u0000fts / plfts (full-text search)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'fts' operator is not supported by mysql"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'fts' operator is not supported by mariadb"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'fts' operator is not supported by mssql"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST100: the 'fts' operator is not supported by oracle"
+      }
+    },
+    "Operators\u0000cs (array contains)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 500,
+        "detail": "PGRST500: Internal server error"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'nums' column of 'compat_types' in the schema cache"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'nums' column of 'compat_types' in the schema cache"
+      }
+    },
+    "Operators\u0000adj (range adjacent)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+      }
+    },
+    "Writes\u0000insert with representation": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 201
+      }
+    },
+    "Writes\u0000patch with filters": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Writes\u0000upsert (merge-duplicates)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "42703: column \"id\" does not exist"
+      }
+    },
+    "Writes\u0000delete with filters": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Metadata\u0000OpenAPI document at /": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Metadata\u0000routines (RPC)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "unsupported",
+        "status": 400,
+        "detail": "42601: at or near \":\": syntax error"
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.add(a, b) in the schema cache"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.add(a, b) in the schema cache"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.add(a, b) in the schema cache"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function APP.add(a, b) in the schema cache"
+      }
+    },
+    "Metadata\u0000set-returning routine": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 404,
+        "detail": "PGRST202: Could not find the function APP.published_posts without parameters in the schema cache"
+      }
+    }
+  }
+}

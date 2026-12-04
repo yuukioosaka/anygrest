@@ -784,7 +784,7 @@ async function readEntity(
     ...(options.extraColumns ?? []).filter((column) => columns.has(column) && !isProjected(table, select, column)),
   ];
   const hidden = new Set(required);
-  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema)));
+  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema), database.dialect));
   // A select carrying an aggregate is a grouped read: every projected column
   // without an aggregate is a group key (`Query/SqlFragment.hs` `pgFmtGroup`),
   // and an aggregate over an empty relation is one row of NULLs.
@@ -801,7 +801,7 @@ async function readEntity(
     : [];
   if (grouping.length > 0) {
     const extra = unprojectedGroupKeys(select, grouping);
-    if (extra.length > 0) qb.select(buildSelectList(table, extra, knex, undefined, required, false, columnFormatter(schema)));
+    if (extra.length > 0) qb.select(buildSelectList(table, extra, knex, undefined, required, false, columnFormatter(schema), database.dialect));
     qb.groupBy(grouping);
   }
   // A filter written against a spread's own name (`processes=is.null`) belongs
@@ -1669,7 +1669,7 @@ async function embedRelation(
   if (relation.spread === true) relation = { ...relation, children: spreadStar(relation, childTable) };
   const childSelect = relation.children;
   const childQuery = knex(childTable.name).select(
-    buildSelectList(childTable, childSelect, knex, undefined, childRequired, false, columnFormatter(schema)),
+    buildSelectList(childTable, childSelect, knex, undefined, childRequired, false, columnFormatter(schema), database.dialect),
   );
   // Every join filters the related rows in its own query, as PostgREST's
   // `LEFT JOIN … ON` does (`QueryBuilder.hs:85-129`): the engine compares the
@@ -2144,7 +2144,7 @@ async function embedCounts(
   const projectKey = !aggregated.some((node) => !node.aggregate && node.column === childKey);
   const selectList: Array<string | KnexInstance.Raw> = [
     knex.raw('count(*) as ??', ['anygrest_count']),
-    ...buildSelectList(childTable, aggregated, knex, undefined, [], false, columnFormatter(schema)),
+    ...buildSelectList(childTable, aggregated, knex, undefined, [], false, columnFormatter(schema), database.dialect),
     ...(projectKey ? [knex.raw('??', [key])] : []),
   ];
   const countQuery = knex(childTable.name).select(selectList);
@@ -2182,7 +2182,7 @@ async function embedCounts(
   if (nested.length > 0) {
     const childRequired = [...requiredJoinKeys(schema, childTable, nested)];
     const nestedQuery = knex(childTable.name).select(
-      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true, columnFormatter(schema)),
+      buildSelectList(childTable, nested, knex, undefined, [childKey, ...childRequired], true, columnFormatter(schema), database.dialect),
     );
     applyFilters(nestedQuery, filters, tableFilterOptions(database, childTable, schema));
     const nestedRows = (await nestedQuery) as Record<string, unknown>[];

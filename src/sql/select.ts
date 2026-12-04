@@ -273,22 +273,34 @@ function renamedProjection(name: string, list: Array<string | KnexInstance.Raw>)
 }
 
 /**
- * Renders the JSON access of a column (`data->>name`). PostgreSQL, MySQL /
- * MariaDB, SQL Server and Oracle all accept `->` / `->>`, so no dialect
- * rewriting is needed. SQLite has the operators but not for this purpose (its
- * `->` is a pointer access), so the engine reports it.
+ * Renders the JSON access of a column (`data->>name`).
+ *
+ * PostgreSQL, MySQL, SQL Server and Oracle accept `->` / `->>`. SQLite and
+ * MariaDB do not: SQLite's `->` is a pointer operator that only takes array
+ * indexes, and MariaDB gained `->` but not `->>` (11.4 answers `ERROR 1064` on
+ * it), so both go through `JSON_EXTRACT` -- unquoted for the text form, since
+ * `JSON_EXTRACT` alone yields a JSON string rather than its contents.
  */
-export function jsonExpression(knex: KnexInstance, source: string, path: JsonPath): string {
+export function jsonExpression(
+  knex: KnexInstance,
+  source: string,
+  path: JsonPath,
+  dialectHint?: string,
+): string {
   // `source` is already quoted by the caller unless it is qualified.
-  const arrow = path.kind === 'text' ? '->>' : '->';
   const key = path.key.replace(/'/g, "''");
-  const text = `${source} ${arrow} '${key}'`;
+  // `knex.client.dialect` is plain `mysql` even on MariaDB, so a caller that
+  // knows the real engine passes it; otherwise the knex name is all there is.
+  const dialect = dialectHint ?? knexDialect(knex);
   if (isSqlite(knex)) {
-    // SQLite has `->` / `->>`, but its `->` is a pointer operator that only
-    // accepts JSON array indexes, so both forms go through `json_extract`.
     return `json_extract(${source}, '$.${key}')`;
   }
-  return text;
+  if (dialect === 'mariadb') {
+    const extracted = `json_extract(${source}, '$.${key}')`;
+    return path.kind === 'text' ? `json_unquote(${extracted})` : extracted;
+  }
+  const arrow = path.kind === 'text' ? '->>' : '->';
+  return `${source} ${arrow} '${key}'`;
 }
 
 function isSqlite(knex: KnexInstance): boolean {
@@ -437,6 +449,7 @@ function aggregateItem(
   node: ColumnNode,
   prefix: string | undefined,
   looseCase: boolean,
+  dialect?: string,
 ): KnexInstance.Raw {
   const name = node.alias || node.aggregate!;
   const fn = node.aggregate!;
@@ -450,7 +463,7 @@ function aggregateItem(
   const column = findColumn(table, node.column, looseCase);
   const source = prefix ? `${prefix}.${column.name}` : column.name;
   let expression = knex.client.wrapIdentifier(source, {}) as string;
-  if (node.jsonPath) expression = `(${jsonExpression(knex, source, node.jsonPath)})`;
+  if (node.jsonPath) expression = `(${jsonExpression(knex, source, node.jsonPath, dialect)})`;
   // A cast written before the aggregate (`x::int.sum()`) converts the value the
   // aggregate reads; the one after it (`sum()::text`) converts its result.
   if (node.inputCast) expression = `CAST(${expression} AS ${node.inputCast})`;
@@ -470,10 +483,15 @@ export function buildSelectList(
    * to the projected value like `Query/SqlFragment.hs` `pgFmtTableCoerce`.
    */
   formatter?: (column: ColumnMeta) => string | null,
+  /**
+   * The engine `knex` is connected to. `knex.client.dialect` cannot tell
+   * MariaDB from MySQL, and the two disagree on the JSON arrow operators.
+   */
+  dialect?: string,
 ): Array<string | KnexInstance.Raw> {
   const list: Array<string | KnexInstance.Raw> = [];
   const seen = new Set<string>();
-  const looseCase = isCaseInsensitive(knexDialect(knex));
+  const looseCase = isCaseInsensitive(dialect ?? knexDialect(knex));
   const wantsAllColumns =
     select.length === 0 ||
     select.some((node) => node.kind === 'column' && node.column === '*');
@@ -489,7 +507,7 @@ export function buildSelectList(
       if (node.kind !== 'column' || node.column === '*') continue;
       if (node.aggregate) {
         if (ignoreAggregates) continue;
-        list.push(aggregateItem(knex, table, node, prefix, looseCase));
+        list.push(aggregateItem(knex, table, node, prefix, looseCase, dialect));
         continue;
       }
       // A name with a `.` is a computed column looked up by its whole written
@@ -533,7 +551,7 @@ export function buildSelectList(
         // `name`) and always aliases it: the expression has no usable name. A
         // name already taken is qualified (`name_1`) instead of being dropped,
         // so `select=note,data->>note` keeps both values.
-        const expression = jsonExpression(knex, source, node.jsonPath);
+        const expression = jsonExpression(knex, source, node.jsonPath, dialect);
         const name = duplicateTarget ? uniqueAlias(target, list) : target;
         list.push(knex.raw('?? as ??', [knex.raw(expression), name]));
         continue;

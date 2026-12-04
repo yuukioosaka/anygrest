@@ -279,7 +279,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   const expression = computed
     ? `(${computed})`
     : condition.jsonPath
-      ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath)
+      ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath, options.dialect)
       : placeholder(options, column);
   const cast = condition.cast ? castExpression(options.knex, expression, condition.cast) : expression;
   // The value a comparison is made with: a domain column's text parser, applied

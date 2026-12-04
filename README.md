@@ -166,6 +166,8 @@ Every engine is driven through Knex; pass the driver name from `connectDatabase(
 | Amazon Redshift | `redshift` | `pg` | `SET SESSION AUTHORIZATION` (superuser) | temp table `anygrest_ctx` | [sql/redshift.sql](sql/redshift.sql) |
 | SQLite | `sqlite` | `sqlite3` | — | — | no variables: JWT context is not stored |
 
+What actually works on each of these — measured by running real requests against live servers — is in [docs/compatibility.md](docs/compatibility.md). Regenerate it with `npm run compat:probe` after bringing the stack up with `npm run test:integration`.
+
 ```ts
 import { connectDatabase } from 'anygrest';
 

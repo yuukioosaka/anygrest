@@ -5,6 +5,7 @@ import { dialectCapabilities, dialectFamily, isCockroach, normalizeDialect, type
 import { sessionFor, supportsSessionContext } from '../src/db/session.ts';
 import { parseFilters } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
+import { jsonExpression } from '../src/sql/select.ts';
 
 const CLIENTS: Record<Dialect, string> = {
   sqlite: 'sqlite3',
@@ -179,5 +180,30 @@ describe('session context support', () => {
     assert.equal(sessionFor('mssql').scope, 'connection');
     assert.equal(sessionFor('oracle').scope, 'session');
     assert.equal(sessionFor('redshift').scope, 'session');
+  });
+});
+
+describe('JSON path rendering', () => {
+  const path = { kind: 'text' as const, key: 'city' };
+
+  it('uses the arrow operators where the engine has them', () => {
+    for (const dialect of ['postgres', 'cockroachdb', 'mysql', 'mssql', 'oracle'] as const) {
+      assert.equal(jsonExpression(client(dialect), 'data', path, dialect), "data ->> 'city'");
+    }
+  });
+
+  it('routes MariaDB through JSON_EXTRACT, which has no ->> (11.4: ERROR 1064)', () => {
+    assert.equal(jsonExpression(client('mariadb'), 'data', path, 'mariadb'), "json_unquote(json_extract(data, '$.city'))");
+  });
+
+  it('routes SQLite through JSON_EXTRACT, whose -> is a pointer operator', () => {
+    assert.equal(jsonExpression(client('sqlite'), 'data', path, 'sqlite'), "json_extract(data, '$.city')");
+  });
+
+  it('keeps the JSON (non-text) form unquoted on MariaDB', () => {
+    assert.equal(
+      jsonExpression(client('mariadb'), 'data', { kind: 'json', key: 'city' }, 'mariadb'),
+      "json_extract(data, '$.city')",
+    );
   });
 });
