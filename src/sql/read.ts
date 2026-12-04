@@ -740,10 +740,12 @@ async function readEntity(
   const filters = filterForEntity(resolve(options.filters), columns);
 
   let count: number | null = null;
-  // `count=exact|planned|estimated` all report a total: PostgREST's planner
-  // estimate is a lower bound anygrest cannot get portably, so the exact count
-  // is answered (PostgREST's `count=estimated` is exact below `max-rows` too,
-  // `Preferences.hs:240-250`; only the value differs, never its absence).
+  // Every `count=` reports a total, but by a different route: `exact` and
+  // `estimated` run the count CTE (`countF`, `Query/SqlFragment.hs:522-525`,
+  // gated by `shouldCount`), while `planned` reads the planner's own row
+  // estimate from `EXPLAIN` on the count query (`shouldExplainCount`,
+  // `Query.hs:63`). That estimate is not portable, so the exact count stands
+  // in for it; only the value differs, never its presence (RangeSpec.hs:368).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
     applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
@@ -783,9 +785,6 @@ async function readEntity(
     if (extra.length > 0) qb.select(buildSelectList(table, extra, knex, undefined, required, false, columnFormatter(schema)));
     qb.groupBy(grouping);
   }
-  // A filter written against a spread's own name (`processes=is.null`) belongs
-  // to the spread, not to this table: it decides which parents the spread keeps
-  // (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
   // A filter written against a spread's own name (`processes=is.null`) belongs
   // to the spread, not to this table: it decides which parents the spread keeps
   // (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
