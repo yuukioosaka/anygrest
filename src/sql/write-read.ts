@@ -142,12 +142,12 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
     const returned = input.outcome.rows.length;
     return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
   }
-  if (input.wroteColumns === false) return `*/${total === null ? '*' : total}`;
   // A delete is `contentRangeH 1 0` (`Response.hs:168`): `fromInRange` is
   // `1 <= 0`, so the range is a star whatever the body returned
   // (`DeleteSpec.hs:26,35,52`). An update is `0 (total-1)`, which names the
   // rows it wrote.
   if (input.kind === 'delete') return `*/${total === null ? '*' : total}`;
+  if (input.wroteColumns === false) return `*/${total === null ? '*' : total}`;
   const returned = Math.max(input.outcome.rows.length, total ?? 0);
   return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
 }
