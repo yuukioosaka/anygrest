@@ -41,7 +41,7 @@ describe('write response decisions', () => {
     }
   });
 
-  it('answers 200 with the written row and 0-0/1 on a merge-duplicates update (P4)', () => {
+  it('answers 200 with the written row and a star range on a merge-duplicates update (P4)', () => {
     const response = writeResponse({
       kind: 'insert',
       table,
@@ -51,7 +51,7 @@ describe('write response decisions', () => {
       dialect: 'sqlite',
     });
     assert.equal(response.status, 200);
-    assert.equal(response.contentRange, '0-0/1');
+    assert.equal(response.contentRange, '*/1');
     assert.equal(response.preferenceApplied, 'resolution=merge-duplicates, return=representation, count=exact');
   });
 

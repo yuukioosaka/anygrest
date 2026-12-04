@@ -12,6 +12,7 @@ import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
 import { findFilteredRelation, missingRelationHint } from '../sql/read.js';
+import { DEFAULT_VALUE, fillPayloadColumns } from '../sql/write.js';
 import {
   embeddedParams,
   isControlKey,
@@ -125,11 +126,12 @@ export function parseRequest(
     );
     // `Prefer: ignore-missing`: a row is reduced to the columns the whole batch
     // carries, so a column only some rows name is left to its default.
-    // `?columns=` with `Prefer: missing=default` applies the column defaults
-    // of the omitted columns (`applyDefaults`); the keys may then differ.
-    const rows = !payloadColumns && (prefer.missingIgnore || prefer.missing === 'ignore')
+    // `?columns=` with `Prefer: missing=default` writes the column default
+    // of every column a row omits (`applyDefaults`).
+    const filled = payloadColumns ? fillPayloadColumns(source, payloadColumns, prefer.missing) : null;
+    const rows = filled ?? (!payloadColumns && (prefer.missingIgnore || prefer.missing === 'ignore')
       ? alignInsertColumns(source)
-      : source;
+      : source);
     return {
       query: null,
       // Columns written by the insert become the ones read back by the

@@ -78,13 +78,13 @@ describe('write representation path', () => {
     ]);
   });
 
-  it('reports a merge-duplicates update as 200 with 0-0/1 (P4)', async () => {
+  it('reports a merge-duplicates update as 200 with a star range (P4)', async () => {
     await setup();
     const { headers } = await write('/users?on_conflict=id', 'POST', {
       body: { id: 2, name: 'Alan Again', email: 'alan@example.com' },
       prefer: 'resolution=merge-duplicates,return=representation,count=exact',
     });
-    assert.equal(headers.get('content-range'), '0-0/1');
+    assert.equal(headers.get('content-range'), '*/1');
     assert.equal(
       headers.get('preference-applied'),
       'resolution=merge-duplicates, return=representation, count=exact',
