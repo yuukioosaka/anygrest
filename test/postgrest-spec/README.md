@@ -66,6 +66,22 @@ This file is load-bearing for many examples, so when a large number of
 *unrelated* ordering examples fail at once, check that `_heap_order.sql` ran
 before suspecting a server regression.
 
+### Collation
+
+Upstream creates its database with `initdb --no-locale`, i.e. the `C` collation
+(`nix/tools/withTools.nix:85`). The specs order *text*, so the collation decides
+the result: under `C`, `README.md` sorts before `autoexec.bat`, and `xyyx`
+before `xYYx`. On a database created with `en_US.utf8` both comparisons invert,
+so the ordering examples in `QuerySpec` fail with the expected rows in the
+wrong order. Nothing in anygrest can compensate: PostgREST emits the same
+`ORDER BY` and lets the database decide.
+
+Run the suite against a `C`-collation database:
+
+```sql
+CREATE DATABASE postgrest_c TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C' ENCODING 'UTF8';
+```
+
 ## Endpoint
 
 `examples/postgrest-spec/server.ts` configures anygrest the way

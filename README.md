@@ -439,9 +439,12 @@ would work there because it only runs on PostgreSQL.
 - **`match` / `imatch` are PostgreSQL (`~` / `~*`) and MySQL/MariaDB
   (`REGEXP`).** **ENGINE**: SQLite, MSSQL and Oracle have no equivalent operator
   in the spelling PostgREST emits, so they answer `400`.
-- **Text ordering follows the database's collation.** A `text/csv` export therefore
-  sorts differently from the spec fixture's `en_US.utf8` on a server configured
-  otherwise. This is the database's property, not a translation.
+- **Text ordering follows the database's collation.** PostgREST's own suite runs on
+  `initdb --no-locale` (the `C` collation, `nix/tools/withTools.nix:85`), where
+  `README.md` sorts before `autoexec.bat` and `xyyx` before `xYYx`. On a
+  database created with, say, `en_US.utf8` both orders invert and the suite's
+  `text/csv` and embed-`order` examples fail. This is the database's property,
+  not a translation: point the spec run at a `C`-collation database.
 
 ### Schema and metadata
 
