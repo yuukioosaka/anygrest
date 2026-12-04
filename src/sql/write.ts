@@ -107,6 +107,12 @@ export async function insertRows(
   // (`default`) leaves it out so the engine's `DEFAULT` applies (the constant
   // defaults are filled in for an upsert, which needs its target columns);
   // `null` sends `NULL`; `ignore` only keeps the columns every row carries.
+  // The explicit write columns of the statement: `?columns=` when given, the
+  // payload's keys otherwise (`ListColumn`s, `QueryBuilder.hs:127-144`). A
+  // resolution writes every column of its conflict target and inserts the
+  // payload's own keys, so it keeps the latter (`Plan.hs` `mutatePlan`).
+  let columns = query.columns ?? [];
+  let existingColumns = [...new Set(prepared.flatMap((row) => Object.keys(row)))];
   const missing = prefer.missing ?? query.missing ?? 'default';
   const written = prepared.map((row) => withMissing(table, row, missing));
   const wantsRepresentation = prefer.returnRepresentation;
@@ -133,15 +139,21 @@ export async function insertRows(
   // On a PK-less table `RETURNING` is the only way to the written rows: no key
   // reads them back.
   let returnedRows: Record<string, unknown>[] | null = null;
-
+  // A resolution on a PK-less table inserts plainly (`upsertWithoutTarget`): the
+  // rows its `RETURNING` reported are the representation.
+  let upsertRowsReturned: Record<string, unknown>[] | null = null;
+  let upsertWithoutTargetQuery = false;
   try {
     if (prefer.resolution) {
+      columns = existingColumns;
       const upsert = await upsertRows(ctx, table, written, prefer, query.onConflict ?? table.primaryKey, missing);
       insertedKeys = upsert.keys;
       insertedTuples = upsert.tuples;
       conflictTarget = upsert.targets;
       targetTuples = upsert.tuples;
       writtenCount = upsert.written;
+      upsertWithoutTargetQuery = upsert.targets.length === 0;
+      if (primaryKeys(table).length === 0) upsertRowsReturned = upsert.values;
       const resolutionCreated: boolean = upsert.created !== undefined ? upsert.created : false;
       upsertCreated = resolutionCreated;
     } else if (supportsReturning(database)) {
@@ -152,6 +164,8 @@ export async function insertRows(
       // A composite key needs every column, not only the first.
       insertedTuples = tuplesOf(returned.rows, keys).filter((tuple) => tuple.some((value) => value !== undefined));
       insertedKeys = primaryKeys(table).length > 1 ? [] : extractKeys(returned.rows, keys);
+      // An empty payload writes one row of defaults; on a PK-less table that is
+      // the one write `RETURNING` cannot report (`returningBatch` skips it).
       writtenCount = returned.written;
       wroteUnreported = returned.rows.length === 0 && returned.written > 0;
       if (primaryKeys(table).length === 0) returnedRows = returned.rows;
@@ -172,12 +186,31 @@ export async function insertRows(
         insertedTuples = insertedKeys.map((key) => [key]);
       }
     }
+    // `?columns=` names the columns the body may write; the ones the insert
+    // did not list take their default once its rows exist (`applyDefs`).
+    if (columns.length > 0 && prefer.resolution === null) {
+      const identity = primaryKeys(table);
+      const filled = await fillPlannedDefaults(
+        database,
+        table,
+        columns.filter((column) => !existingColumns.includes(column)),
+        keyFilter(table, insertedTuples, identity),
+      );
+      if (filled !== null) writtenCount = filled;
+    }
   } catch (error) {
     throw translateDbError(error, database.dialect);
   }
   const total = writtenCount ?? insertedTuples.length;
-  let created = wroteUnreported || total > 0;
-  if (prefer.resolution !== null) {
+  // `isInsertIfGTZero` (`Response.hs:105-113`): `201` when the insert
+  // wrote a row, `200` when a `merge-duplicates` upsert wrote none; an insert
+  // that writes nothing (an empty payload, `ON CONFLICT DO NOTHING`) is still
+  // `201`.
+  // An empty payload is not a write of nothing: PostgREST does not consult
+  // `response_inserted` for it and answers `201` (`Response.hs:105-113`
+  // `Nothing -> status201`), even though the default row it inserts is counted.
+  let created = wroteUnreported || total > 0 || rows.every((row) => Object.keys(row).length === 0);
+  if (prefer.resolution === 'merge-duplicates' && rows.length > 0) {
     created = upsertCreated;
   }
 
@@ -185,24 +218,30 @@ export async function insertRows(
   // `return=representation`) is the number of rows written; when it is unknown
   // the total is left out (`*`, as PostgREST does without the count).
   if (!wantsRepresentation) {
-    return { rows: [], count: prefer.count === 'exact' ? total : null, created };
+    return { rows: [], count: countsTotal(prefer) ? total : null, created };
   }
-  // A resolution that wrote nothing (every row was skipped) has no rows to
-  // return; `ignore-duplicates` on existing rows returns them, as they stand.
-  if (prefer.resolution && total === 0 && prefer.resolution !== 'ignore-duplicates') {
-    return { rows: [], count: prefer.count === 'exact' ? 0 : null, created };
+  // A resolution that wrote nothing has no rows to return: an empty payload, an
+  // `ignore-duplicates` `DO NOTHING` of every row (`succeeds if not a single
+  // resource is created`, `UpsertSpec.hs:362-374`), while a `merge-duplicates`
+  // row that only updates is read back (`Response.hs:115-123`).
+  if (prefer.resolution === 'ignore-duplicates' && total === 0) {
+    return { rows: [], count: countsTotal(prefer) ? 0 : null, created };
+  }
+  if (!upsertWithoutTargetQuery && total === 0) {
+    return { rows: [], count: countsTotal(prefer) ? 0 : null, created };
   }
 
   assertSelectedEmbeds(ctx.schema, table, query.select);
-  if (primaryKeys(table).length === 0 && returnedRows) {
+  if (primaryKeys(table).length === 0 && (returnedRows || upsertRowsReturned)) {
     // A PK-less table has no key to read the written rows back by; the rows the
-    // engine returned are the representation, shaped by the request's select.
+    // statement returned are the representation, shaped by the request's select.
     // No key column can be added for a `PUT`, whose route (`?a=eq.x`) filters
     // the table the response is read from.
-    const shaped = returnedRows.map((row) => (query.select && query.select.length > 0
+    const source = upsertRowsReturned ?? returnedRows ?? [];
+    const shaped = source.map((row) => (query.select && query.select.length > 0
       ? shapeSelected(row, query.select, new Set())
       : pickSelected(row, query.select)));
-    return { rows: shaped, count: prefer.count === 'exact' ? total : null, created };
+    return { rows: shaped, count: countsTotal(prefer) ? total : null, created };
   }
   // The representation is identified by the whole conflict target (every
   // `on_conflict=` column, or every primary key column): PostgREST merges on
@@ -214,17 +253,9 @@ export async function insertRows(
   // insert's result set, so the representation keeps the payload's order
   // (`QueryBuilder.hs:60-82`).
   const tuplesByIdentity = targetTuples && targetTuples.length > 0 ? targetTuples : insertedTuples;
-  let keyFilters = keyFilter(table, tuplesByIdentity, keyColumns);
-  // `ignore-duplicates` does not report which payload rows it skipped, so a row
-  // without its key in the payload is read back by the key it matched
-  // (`affected_rows_f` is a count of the rows the `INSERT` reported, unlike
-  // `merge-duplicates`, whose `UPDATE` reports the matched rows).
-  if (prefer.resolution === 'ignore-duplicates' && keyFilters) {
-    const matched = await matchedTupleFilter(ctx, table, written, keyColumns);
-    if (matched) keyFilters = keyFilters ? { kind: 'logic', operator: 'and', negated: false, children: [keyFilters, matched] } : matched;
-  }
+  const keyFilters = keyFilter(table, tuplesByIdentity, keyColumns);
   if (!keyFilters) {
-    return { rows: [], count: prefer.count === 'exact' ? 0 : null, created };
+    return { rows: [], count: countsTotal(prefer) ? 0 : null, created };
   }
   const identity = new Map<string, number>();
   tuplesByIdentity.forEach((tuple, index) => {
@@ -278,6 +309,83 @@ export async function insertRows(
     serialized[name] = serializeValue(column, value);
   }
   return { rows: [serialized], count: selected.count, created };
+}
+
+/**
+ * The explicit write columns of a statement: the `?columns=` list when the
+ * request gave one (`pRequestColumns`), the payload's keys otherwise. The order
+ * follows the request.
+ */
+function statementColumns(list: string[], rows: Record<string, unknown>[]): string[] {
+  const present = new Set<string>();
+  for (const row of rows) for (const key of Object.keys(row)) present.add(key);
+  const named = list.filter((key) => present.has(key));
+  const rest = rows.flatMap((row) => Object.keys(row)).filter((key) => !list.includes(key));
+  return [...named, ...new Set(rest)];
+}
+
+/**
+ * `Prefer: missing=default` with `?columns=`: the columns of the list a row of
+ * the payload leaves out take their column default (`applyDefaults`,
+ * `Plan.hs:1150-1151`, `fromJsonBodyF`'s `defsJsonb`, `Query/SqlFragment.hs:341-352`).
+ * The default is the column's own default, a domain's default (the type is
+ * resolved through `search_path`, `public` first as the spec connection runs),
+ * or `NULL`. The payload rows are not extended (their keys stay the payload's);
+ * the statement lists the columns instead (`fillPlannedDefaults`).
+ */
+function withPlannedDefaults(
+  table: TableMeta,
+  query: QueryAST,
+  patch: Record<string, unknown>,
+  prefer: PreferOptions,
+): Record<string, unknown> {
+  const values = sanitizeWriteValues(table, patch);
+  if (!query.columns?.length || prefer.missing !== 'default') return values;
+  const filled = { ...values };
+  for (const column of table.columns) {
+    if (!query.columns.includes(column.name) || Object.hasOwn(filled, column.name)) continue;
+    filled[column.name] = plannedDefault(column);
+  }
+  return filled;
+}
+
+/** The default a missing column takes (`NULL` when it declares none). */
+function plannedDefault(column: TableMeta['columns'][number]): unknown {
+  const declared = column.defaultValue;
+  if (declared === null || declared === undefined) return null;
+  const literal = defaultLiteral(declared);
+  return literal === undefined ? { sql: String(declared) } : literal;
+}
+
+/**
+ * Writes the columns of a `?columns=` list the payload leaves out with their
+ * default, in one statement of its own rather than one per row (`INSERT INTO t
+ * (id) SELECT 窶ｦ DEFAULT`, the effect of `fromJsonBodyF`'s `defsJsonb`,
+ * `Query/SqlFragment.hs:341-352`): the insert lists the payload's columns and
+ * `keyFilters` names the rows it wrote, which this `UPDATE` fills. `NULL` when
+ * nothing is left out.
+ */
+async function fillPlannedDefaults(
+  database: DatabaseClient,
+  table: TableMeta,
+  columns: string[],
+  keyFilters: FilterNode | null,
+): Promise<number | null> {
+  if (!keyFilters) return null;
+  const values: Record<string, unknown> = {};
+  for (const name of columns) {
+    const column = table.columns.find((candidate) => candidate.name === name);
+    if (!column) continue;
+    const value = plannedDefault(column);
+    if (value !== null && typeof value === 'object' && 'sql' in value) {
+      throw new Error('expression defaults are not supported by fillPlannedDefaults');
+    }
+    values[column.name] = value;
+  }
+  if (Object.keys(values).length === 0) return null;
+  const qb = database.knex(table.name).update(values);
+  applyFilters(qb, keyFilters, tableFilterOptions(database, table));
+  return Number(await qb) || 0;
 }
 
 /**
@@ -396,6 +504,15 @@ function decideCreated(prefer: PreferOptions, written: number, absent: number): 
   if (prefer.resolution === null) return written > 0;
   return absent > 0;
 }
+/**
+ * Whether the response reports a total row count (`Preferences.hs:245-247`
+ * `shouldCount`): `count=exact` and `count=estimated` do, `count=planned`
+ * does not, and neither does sending no preference at all.
+ */
+function countsTotal(prefer: PreferOptions): boolean {
+  return prefer.count === 'exact' || prefer.count === 'estimated';
+}
+
 function rsResult(count: number | null): number {
   return count === null ? 0 : count;
 }
@@ -422,57 +539,6 @@ async function upsertWithoutTarget(
     written: returned.written,
     created: returned.written > 0,
   };
-}
-
-/**
- * The rows whose conflict target values another column would change: a
- * `merge-duplicates` row whose key the payload leaves out matched through one of
- * its other unique columns, which the conflict resolution then rewrote. Such a
- * row is found by the payload's values of those columns, before the statement
- * runs (`EXCLUDED` is no longer the payload afterwards).
- */
-async function matchedTupleFilter(
-  ctx: WriteContext,
-  table: TableMeta,
-  rows: Record<string, unknown>[],
-  targets: string[],
-): Promise<FilterNode | null> {
-  const { database } = ctx;
-  const unique = table.columns
-    .filter((column) => !targets.includes(column.name))
-    .filter((column) => column.isUnique || column.isPrimaryKey)
-    .map((column) => column.name);
-  if (unique.length === 0) return null;
-  const found: FilterNode[] = [];
-  for (const row of rows) {
-    const values = unique.filter((column) => row[column] !== undefined && row[column] !== null);
-    if (values.length === 0) continue;
-    const qb = database.knex(table.name).select(targets);
-    for (const column of values) qb.where(column, row[column] as never);
-    const list = (await qb) as Array<Record<string, unknown>>;
-    for (const matched of list) {
-      const tuple = targets.map((column) => matched[column]);
-      if (tuple.some((value) => value === undefined || value === null)) continue;
-      const filter = keyFilter(table, [tuple], targets);
-      if (filter) found.push(filter);
-    }
-  }
-  if (found.length === 0) return null;
-  return found.length === 1 ? found[0]! : { kind: 'logic', operator: 'or', negated: false, children: found };
-}
-
-/**
- * The row as it stands after its own statement: a column the payload left out
- * (a key written by a default or a trigger) is read from what the statement
- * returned, so the row can be found by its target values afterwards.
- */
-function writtenTargets(row: Record<string, unknown>, keys: string[], written: Record<string, unknown> | undefined): Record<string, unknown> {
-  const filled = { ...row };
-  for (const key of keys) {
-    const value = written?.[key];
-    if (filled[key] === undefined && value !== undefined) filled[key] = value;
-  }
-  return filled;
 }
 
 /**
@@ -666,6 +732,13 @@ function upsertWithOnConflict(
       const tuples = returned.length > 0 ? tuplesOf(returned, targets) : tuplesOf(rows, targets);
       return { targets, keys: extractKeys(returned, returningColumnsForUpsert), tuples, values: returned, written };
     }
+    // A `DO NOTHING` row reports nothing, so the rows `RETURNING` did report are
+    // the ones the statement inserted (`affected_rows_f`,
+    // `QueryBuilder.hs:143-153`): the representation is built from them alone
+    // (`UpsertSpec.hs:216-231`).
+    if (action === 'do nothing') {
+      return { targets, keys: extractKeys(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written: returned.length };
+    }
     // `MERGE` engines return nothing; the rows are then read back by their
     // conflict target, and every payload row is assumed written.
     if (returned.length === 0) {
@@ -832,16 +905,22 @@ export async function updateRows(
   // `Prefer: handling`/`max-affected` are delivered by g6 on `PreferOptions`;
   // the raw header is read here until app.ts passes them.
   preferHeader: string | null = null,
+  // The columns the payload named (`insertColumns`); a patch that names none is
+  // PostgREST's `null uCols`.
+  patchColumns: string[] = Object.keys(patch),
 ): Promise<MutationResult> {
   assertWritable(table, 'update', allowOf(ctx, table));
   const { database } = ctx;
   const columns = table.columns.map((column) => column.name);
-  const values = sanitizeWriteValues(table, patch);
+  // `?columns=` with `Prefer: missing=default` applies the defaults of the
+  // named columns the payload leaves out (`applyDefs`, `Plan.hs:1150-1151`);
+  // they join the SET clause with their own default value.
+  const values = withPlannedDefaults(table, query, patch, prefer);
   // No columns is no statement: PostgREST selects the (empty) result set from
   // the table instead, answering `204` (or an empty `return=representation`
   // body) with the count of the rows the request matched
   // (`QueryBuilder.hs:679-694`).
-  if (Object.keys(values).length === 0) {
+  if (patchColumns.length === 0) {
     return updateWithoutColumns(ctx, table, query, prefer);
   }
 
@@ -865,6 +944,11 @@ export async function updateRows(
       const qb = database.knex(table.name);
       applyFilters(qb, filters, selectionOptions);
       whereSelection(qb, predicate);
+      // The rows the filter matched before the statement. UPDATE writes the ones
+      // that also satisfy the payload (`fromJsonBodyF`, `QueryBuilder.hs:162-180`,
+      // re-selects the CTE), so a matched row it leaves out is a row the
+      // statement's result set drops, and the total is 0 rather than its size.
+      const matched = selection ? selection.rows.length : await countMatching(ctx, table, filters, predicate);
       const result = await returningUpdate(database, qb, values, columns.length > 0 ? columns : ['*']);
       // `RETURNING` reads the columns as text (see `applyPostgresTextParsers`),
       // so the values are converted like a read's before they are rendered.
@@ -882,14 +966,13 @@ export async function updateRows(
       const wantsWholeRow = selectedColumns(query.select).length === 0;
       const complete = wantsWholeRow
         || selectedColumns(query.select).every((node) => projected.has(node.alias || node.column));
-      if (!keyColumn || complete) {
-        return { rows: selected, count: prefer.count === 'exact' ? result.length : null };
-      }
+      const count = result.length < matched ? 0 : result.length;
+      if (!keyColumn || complete) return { rows: selected, count };
       const updated = result
         .map((row) => row[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
-      return { rows: read.rows, count: prefer.count === 'exact' ? read.count ?? result.length : null };
+      return { rows: read.rows, count: read.count ?? count };
     }
 
     // Engines without `RETURNING` re-read the updated rows by the keys that
@@ -907,7 +990,7 @@ export async function updateRows(
     }
     await qb;
 
-    if (!wantsRepresentation) return { rows: [], count: prefer.count === 'exact' ? affectedKeys.length : null };
+    if (!wantsRepresentation) return { rows: [], count: affectedKeys.length };
     return readReturnedRows(ctx, table, query, affectedKeys);
   } catch (error) {
     throw translateWriteError(error, database.dialect);
@@ -921,9 +1004,9 @@ async function updateWithoutColumns(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
-  const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
-  const count = prefer.count === 'exact' ? await countMatching(ctx, table, filters, null) : null;
-  return { rows: [], count };
+  // The statement is `SELECT … FROM t WHERE false` (QueryBuilder.hs), so
+  // the rows it matches are unknown: the range is `*/*`.
+  return { rows: [], count: null };
 }
 
 /**
@@ -1239,11 +1322,11 @@ async function returningInsert(
     return results;
   }
 
-  const entry = Object.entries(rows[0] ?? {});
-  if (entry.length === 0) {
+  if (rows.length === 0 || rows.every((row) => Object.keys(row).length === 0)) {
     const raw = await database.knex.raw(`insert into ${name} default values returning ${returning}`);
     return unwrapReturning(raw);
   }
+  const entry = Object.entries(rows[0] ?? {});
 
   // A domain column whose type has a `json -> <domain>` representation is
   // written through it (`pgFmtCoerceNamed`, `Query/SqlFragment.hs:299-301`):
@@ -1286,7 +1369,7 @@ async function returningBatch(
   columns: string[],
   schema: SchemaCache,
 ): Promise<{ rows: Record<string, unknown>[]; written: number }> {
-  const written = rows.filter((row) => Object.keys(row).length > 0).length;
+  const written = rows.reduce<number>((count, row) => count + (Object.keys(row).length > 0 ? 1 : 0), 0);
   if (database.dialect === 'oracle') {
     const returned: Record<string, unknown>[] = [];
     for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns, schema)));
@@ -1589,18 +1672,24 @@ async function awaitWithCount(
   taskCount: number,
   selection: RowSelection | null = null,
 ): Promise<MutationResult> {
-  if (prefer.count !== 'exact') return { rows: deleted, count: null };
+  // The total is reported only when the request asked for one
+  // (`Preferences.hs:245-247` `shouldCount`); otherwise the response leaves it
+  // out and `Content-Range` renders the star total (`DeleteSpec.hs:52`).
+  const reportTotal = countsTotal(prefer);
   // A bounded deletion affects exactly the rows of its selection.
-  if (selection) return { rows: deleted, count: selection.rows.length };
+  if (selection) return { rows: deleted, count: reportTotal ? selection.rows.length : null };
   // Without a representation no rows are read back, and the driver's
   // affected-row count is the total.
-  if (!wantsRepresentation) return { rows: deleted, count: taskCount };
-  if (deleted.length > 0 || primaryKeys(table).length === 0) return { rows: deleted, count: deleted.length };
+  if (!wantsRepresentation) return { rows: deleted, count: reportTotal ? taskCount : null };
+  if (deleted.length > 0 || primaryKeys(table).length === 0) {
+    return { rows: deleted, count: reportTotal ? deleted.length : null };
+  }
   const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
   const qb = ctx.database.knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
   applyFilters(qb, filters, tableFilterOptions(ctx.database, table));
   const [row] = await qb;
-  return { rows: deleted, count: Number((row && (caseInsensitiveKeys(row) as { c?: number | string }).c) ?? 0) };
+  const found = Number((row && (caseInsensitiveKeys(row) as { c?: number | string }).c) ?? 0);
+  return { rows: deleted, count: reportTotal ? found : null };
 }
 
 async function readReturnedRows(
