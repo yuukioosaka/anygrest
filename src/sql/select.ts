@@ -1,4 +1,5 @@
 import type { Knex as KnexInstance } from 'knex';
+import { defineSafeProperty } from '../db/knex.js';
 import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import { isCaseInsensitive } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
@@ -637,7 +638,7 @@ export function shapeSelectOrder(
     // never numbers or qualifies it, so `id,id` is one key and a JSON tail that
     // collides with a column is shadowed rather than renamed.
     if (Object.hasOwn(ordered, name)) continue;
-    ordered[name] = row[source];
+    defineSafeProperty(ordered, name, row[source]);
   }
   return ordered;
 }

@@ -381,7 +381,7 @@ npm run test:integration # live databases from test/integration/docker-compose.y
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
-- **test** — `npm ci`, `npm run build`, `npm run typecheck`, `npm test` on Node 20 and 22.
+- **test** — `npm ci`, `npm run build`, `npm run typecheck`, `npm test` on Node 22 and 24.
 - **integration** — brings up all six databases with `docker compose`, seeds them and runs `npm run test:integration`.
 
 The build comes before the typecheck because `test/frameworks.test.ts` and the
@@ -392,6 +392,21 @@ which resolves to `dist/`; the workflow creates those links with `ln -s`.
 checks that the tag matches `package.json`, re-runs build, typecheck and the
 unit tests, then `npm publish --provenance`. Publishing needs an `NPM_TOKEN`
 repository secret.
+
+`package.json` and every `examples/*/package.json` pin `tar` to `^8.0.0` under
+`overrides.sqlite3`. `tar` reaches the tree only through `sqlite3`, whose 7.x
+transitive copy carries every outstanding advisory, while the fixed line is
+`tar@8` — a major npm will not cross on its own. Scoping the override to
+`sqlite3` leaves any other consumer free to keep the major it declares.
+
+`tar@8` declares `engines: node >=22`, so the override raises this package's
+floor to Node 22 as well (`engines`, the CI matrix and the release workflow).
+Leaving Node 20 in the matrix does not degrade gracefully: `sqlite3` is an
+`optionalDependencies` entry, so when npm cannot satisfy the overridden
+`tar`'s engine it drops the whole `sqlite3` subtree without failing the
+install, and every test that opens an in-memory database then dies with
+`Cannot find module 'sqlite3'`. Raising the floor is the price of the fix;
+`npm audit` reports no vulnerability with the override in place.
 
 The PostgREST `QuerySpec` suite is deliberately not part of CI: it needs a
 built upstream PostgREST and a database the fixtures are loaded into.

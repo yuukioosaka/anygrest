@@ -20,7 +20,7 @@
  * SQLite has no variables and is therefore not supported.
  */
 import type { Knex } from 'knex';
-import { dialectFamily, isCockroach, type Dialect, type DialectInfo } from './knex.js';
+import { defineSafeProperty, dialectFamily, isCockroach, type Dialect, type DialectInfo } from './knex.js';
 
 /** Dialects that can hold request context (everything but SQLite). */
 export const SESSION_CONTEXT_DIALECTS: readonly Dialect[] = [
@@ -498,7 +498,7 @@ function stringifyJson(value: unknown): string {
 
 function lowercaseKeys(headers: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [key, value] of Object.entries(headers)) out[key.toLowerCase()] = value;
+  for (const [key, value] of Object.entries(headers)) defineSafeProperty(out, key.toLowerCase(), value);
   return out;
 }
 
@@ -513,9 +513,9 @@ export function parseCookies(headers: Record<string, string>): Record<string, st
     const name = part.slice(0, index).trim();
     if (!name) continue;
     try {
-      cookies[name] = decodeURIComponent(part.slice(index + 1).trim());
+      defineSafeProperty(cookies, name, decodeURIComponent(part.slice(index + 1).trim()));
     } catch {
-      cookies[name] = part.slice(index + 1).trim();
+      defineSafeProperty(cookies, name, part.slice(index + 1).trim());
     }
   }
   return cookies;

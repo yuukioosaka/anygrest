@@ -1,4 +1,4 @@
-import type { DialectInfo } from '../db/knex.js';
+import { defineSafeProperty, type DialectInfo } from '../db/knex.js';
 import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
 
 /**
@@ -115,7 +115,7 @@ export function serializerFor(
       const kind = kinds.get(name.toLowerCase());
       if (kind === undefined) continue;
       const converted = convert(kind, value);
-      if (converted !== value) row[name] = converted;
+      if (converted !== value) defineSafeProperty(row, name, converted);
     }
   };
 }

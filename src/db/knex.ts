@@ -9,6 +9,38 @@ import { Pool } from 'pg';
  * `cockroachdb` and `redshift` are aliases for `postgres` (same wire protocol,
  * with a few capability differences, see `dialectCapabilities`).
  */
+
+/**
+ * Writes `key` on `target` as an own data property, never through the prototype
+ * chain (`js/prototype-polluting-assignment`).
+ *
+ * A column, alias, JSON leaf, aggregate or header name is chosen by the request
+ * and written onto an object built for the response: `target[key] = value`
+ * would reach the setter `Object.prototype.__proto__` and swap that object's
+ * (and so every plain object's) prototype for the value the request rendered
+ * there, and could shadow `constructor`/`prototype` for code that reads them off
+ * a row (`js/prototype-polluting-assignment`). PostgREST renders own fields
+ * only: its encoder walks a `Value` and never writes into a JS object, which is
+ * what `defineProperty` produces.
+ *
+ * No name reachable through a request is lost by writing it as an own key: a
+ * PostgreSQL identifier is at most 63 bytes of `NAMEDATALEN` and the parser
+ * reads `__proto__` as an ordinary identifier, yet a row that carries that name
+ * already answers the accessor rather than the column when read back (`o[name]`
+ * with `name === "__proto__"`), so the two spellings are indistinguishable to
+ * every consumer of the payload.
+ */
+export function defineSafeProperty(target: object, key: string, value: unknown): void {
+  // An inherited accessor (a base class's `__proto__` setter) runs even when
+  // `defineProperty` has just added the property, because it lands on the
+  // existing one; making `key` an own data property first makes the write a
+  // plain [[Set]] that never consults the prototype.
+  if (!Object.hasOwn(target, key)) {
+    Object.defineProperty(target, key, { value: undefined, writable: true, enumerable: true, configurable: true });
+  }
+  Reflect.set(target, key, value);
+}
+
 export type Dialect =
   | 'sqlite'
   | 'postgres'
@@ -309,7 +341,7 @@ export function caseInsensitiveKeys(value: unknown): unknown {
   if (value && typeof value === 'object' && !(value instanceof Date) && !Buffer.isBuffer(value)) {
     const out: Record<string, unknown> = {};
     for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      out[key.toLowerCase()] = caseInsensitiveKeys(entry);
+      defineSafeProperty(out, key.toLowerCase(), caseInsensitiveKeys(entry));
     }
     return out;
   }
