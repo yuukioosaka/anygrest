@@ -2502,7 +2502,10 @@ export function parsePrefer(
     count: null,
     missing: 'default',
     resolution: null,
-    handling: 'lenient',
+    // Left unset until the client sends it: `Preference-Applied` only names
+    // `handling=` when it was asked for (`Preferences.hs:75,92`: `Nothing`
+    // when absent, `Just Lenient` when sent). Enforcement treats an absent
+    // value as the lenient default.
   };
 
   if (!header) return prefer;

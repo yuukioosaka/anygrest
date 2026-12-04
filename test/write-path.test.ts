@@ -50,7 +50,14 @@ async function write(
   const outcome = method === 'PUT'
     ? await replaceRows(ctx, table, rows, query, prefer)
     : await insertRows(ctx, table, rows, query, prefer);
-  const response = writeResponse({ kind: method === 'PUT' ? 'replace' : 'insert', table, prefer: prefer as never, outcome, dialect: 'sqlite' });
+  const response = writeResponse({
+    kind: method === 'PUT' ? 'replace' : 'insert',
+    table,
+    prefer: prefer as never,
+    outcome,
+    ...(outcome.created !== undefined ? { created: outcome.created } : {}),
+    dialect: 'sqlite',
+  });
   return { status: response.status, headers: new Headers(Object.fromEntries(Object.entries({
     'preference-applied': response.preferenceApplied,
     location: response.location,
@@ -80,7 +87,7 @@ describe('write representation path', () => {
     assert.equal(headers.get('content-range'), '0-0/1');
     assert.equal(
       headers.get('preference-applied'),
-      'resolution=merge-duplicates, return=representation, count=exact, handling=lenient',
+      'resolution=merge-duplicates, return=representation, count=exact',
     );
   });
 

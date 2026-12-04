@@ -43,6 +43,7 @@ interface UpsertWritten {
   tuples: unknown[][];
   values: Record<string, unknown>[];
   written: number;
+  created?: boolean;
 }
 
 export interface WriteContext {
@@ -122,7 +123,7 @@ export async function insertRows(
   // not written), which is what `Content-Range` counts.
   let writtenCount: number | null = null;
   // A `resolution=` upsert that inserted, which decides the status (`201`).
-  let upsertCreated = false;
+  let upsertCreated = true;
   // The conflict target columns (`?on_conflict=`, or the primary key), and the
   // values of every row the request touched, which read the representation back
   // (a skipped `ignore-duplicates` row has no key of its own: its conflict
@@ -135,13 +136,14 @@ export async function insertRows(
 
   try {
     if (prefer.resolution) {
-      const upsert = await upsertRows(database, table, written, prefer, query.onConflict, missing);
+      const upsert = await upsertRows(ctx, table, written, prefer, query.onConflict ?? table.primaryKey, missing);
       insertedKeys = upsert.keys;
       insertedTuples = upsert.tuples;
       conflictTarget = upsert.targets;
       targetTuples = upsert.tuples;
-      upsertCreated = upsert.created;
       writtenCount = upsert.written;
+      const resolutionCreated: boolean = upsert.created !== undefined ? upsert.created : false;
+      upsertCreated = resolutionCreated;
     } else if (supportsReturning(database)) {
       // The keys the rows were written with (or the whole row, on a PK-less
       // table) come back from `RETURNING`, which the count uses too.
@@ -174,7 +176,10 @@ export async function insertRows(
     throw translateDbError(error, database.dialect);
   }
   const total = writtenCount ?? insertedTuples.length;
-  const created = prefer.resolution ? upsertCreated : wroteUnreported || total > 0;
+  let created = wroteUnreported || total > 0;
+  if (prefer.resolution !== null) {
+    created = upsertCreated;
+  }
 
   // The count of a representation-less write (a `204`, or an insert without
   // `return=representation`) is the number of rows written; when it is unknown
@@ -191,12 +196,13 @@ export async function insertRows(
   assertSelectedEmbeds(ctx.schema, table, query.select);
   if (primaryKeys(table).length === 0 && returnedRows) {
     // A PK-less table has no key to read the written rows back by; the rows the
-    // engine returned are the representation, narrowed to the request's select.
-    return {
-      rows: returnedRows.map((row) => pickSelected(row, query.select)),
-      count: prefer.count === 'exact' ? total : null,
-      created,
-    };
+    // engine returned are the representation, shaped by the request's select.
+    // No key column can be added for a `PUT`, whose route (`?a=eq.x`) filters
+    // the table the response is read from.
+    const shaped = returnedRows.map((row) => (query.select && query.select.length > 0
+      ? shapeSelected(row, query.select, new Set())
+      : pickSelected(row, query.select)));
+    return { rows: shaped, count: prefer.count === 'exact' ? total : null, created };
   }
   // The representation is identified by the whole conflict target (every
   // `on_conflict=` column, or every primary key column): PostgREST merges on
@@ -204,18 +210,32 @@ export async function insertRows(
   // composite key reads by all of its columns.
   const keyColumns = conflictTarget.length > 0 ? conflictTarget : primaryKeys(table);
   // A resolution reads its rows back by the conflict target of the payload; an
-  // insert by the keys the engine reported.
-  const keyFilters = targetTuples && targetTuples.length > 0
-    ? keyFilter(table, targetTuples, keyColumns)
-    : keyFilter(table, insertedTuples, keyColumns);
+  // insert by the keys the engine reported. `$1` is the first row of the
+  // insert's result set, so the representation keeps the payload's order
+  // (`QueryBuilder.hs:60-82`).
+  const tuplesByIdentity = targetTuples && targetTuples.length > 0 ? targetTuples : insertedTuples;
+  let keyFilters = keyFilter(table, tuplesByIdentity, keyColumns);
+  // `ignore-duplicates` does not report which payload rows it skipped, so a row
+  // without its key in the payload is read back by the key it matched
+  // (`affected_rows_f` is a count of the rows the `INSERT` reported, unlike
+  // `merge-duplicates`, whose `UPDATE` reports the matched rows).
+  if (prefer.resolution === 'ignore-duplicates' && keyFilters) {
+    const matched = await matchedTupleFilter(ctx, table, written, keyColumns);
+    if (matched) keyFilters = keyFilters ? { kind: 'logic', operator: 'and', negated: false, children: [keyFilters, matched] } : matched;
+  }
   if (!keyFilters) {
     return { rows: [], count: prefer.count === 'exact' ? 0 : null, created };
   }
+  const identity = new Map<string, number>();
+  tuplesByIdentity.forEach((tuple, index) => {
+    const key = JSON.stringify(tuple.map((value) => String(value)));
+    if (!identity.has(key)) identity.set(key, index);
+  });
   const selected = await executeRead(
     database,
     ctx.schema,
     table.name,
-    { ...query, filters: null, orders: query.orders },
+    { ...query, filters: null, orders: [] },
     {
       filters: keyFilters,
       // Only the rows written are returned; the request's paging does not apply.
@@ -228,6 +248,17 @@ export async function insertRows(
     },
   );
 
+  // The rows come back in the payload's order: the order of the insert's
+  // result set (`locationF` reads its first row).
+  const ordered = prefer.resolution ? [...selected.rows].sort((left, right) => {
+    const rank = (row: Record<string, unknown>): number => {
+      const tuple = tuplesByIdentity.find((candidate) => keyColumns.every((column, index) => String(candidate[index]) === String(valueOf(row, column))));
+      const key = JSON.stringify((tuple ?? keyColumns.map((column) => valueOf(row, column))).map((value) => String(value)));
+      return identity.get(key) ?? identity.size;
+    };
+    return rank(left) - rank(right);
+  }) : selected.rows;
+  selected.rows.splice(0, selected.rows.length, ...ordered);
   // The `Location` names the created row, which PostgREST takes from the payload
   // (`locationF` reads the first row of the inserted CTE): a single-row request
   // whose select omits the key still gets one.
@@ -288,22 +319,44 @@ function rowCovers(row: Record<string, unknown>, columns: string[]): boolean {
  * updated an existing one).
  */
 async function upsertRows(
-  database: DatabaseClient,
+  ctx: WriteContext,
   table: TableMeta,
   rows: Record<string, unknown>[],
   prefer: PreferOptions,
   onConflict: string[] | undefined,
   missing: 'default' | 'null' | 'ignore',
 ): Promise<UpsertWritten & { created: boolean }> {
-  if (rows.length === 0) throw AnygrestError.badRequest('Insert body must not be empty');
+  const { database } = ctx;
+  // An empty payload creates nothing; the response is the (empty) result of
+  // the resolution's read (`UpsertSpec.hs` "succeeds when the payload has no
+  // elements").
+  if (rows.length === 0) return { targets: [], keys: [], tuples: [], values: [], written: 0, created: false };
   const targets = upsertTargets(table, onConflict, Object.keys(rows[0]!));
-  if (targets.length === 0) {
-    throw AnygrestError.badRequest(
-      `Insert with resolution requires a unique key on '${table.name}'`,
-      'Specify the conflict target with the on_conflict parameter',
-    );
-  }
+  // `upsertTargets` drops a target column a row omits (the clause matches on
+  // the values it has), but a row can only be found again by its whole key: the
+  // targets used to look rows up are the requested ones, when every row carries
+  // them (`QueryBuilder.hs:644-668` builds the clause from `onConflict`).
+  const shared = rows.reduce<string[]>(
+    (common, row) => common.filter((name) => Object.prototype.hasOwnProperty.call(row, name)),
+    Object.keys(rows[0]!),
+  );
+  const requested = onConflict ?? table.primaryKey;
+  const resolved = requested.length > 0 && requested.every((key) => shared.includes(key))
+    ? requested
+    : targets;
+  targets.splice(0, targets.length, ...resolved);
+  // Without a key to conflict on there is nothing to resolve: the request is a
+  // plain insert that ignores the preference (`UpsertSpec.hs` "succeeds and
+  // ignores the Prefer: resolution header ... if the table has no PK").
+  if (targets.length === 0) return upsertWithoutTarget(ctx, table, rows);
 
+  // PostgREST answers `201` for a create and `200` for an update
+  // (`Response.hs:115-123`), which is decided by whether the conflict target
+  // matched a stored row *before* the statement ran: asking afterwards sees the
+  // row the resolution just wrote. The targets are probed first, on the same
+  // transaction, so the two cannot straddle a concurrent write either.
+  const absent = rows.length;
+  const stored = await probeTargets(prefer, database, table, rows, targets, missing);
   const result = await (async () => {
     switch (database.dialect) {
       case 'postgres':
@@ -318,19 +371,112 @@ async function upsertRows(
         return upsertWithMerge(database, table, rows, prefer, targets, missing);
     }
   })();
-  // PostgREST reports the update of an existing row as `200` and a create as
-  // `201` (`Response.hs:115-123`): `RETURNING` reports an updated row too, so
-  // the rows that already existed are counted.
-  let inserted = prefer.resolution === 'ignore-duplicates' ? result.written > 0 : result.written >= rows.length;
-  if (prefer.resolution === 'merge-duplicates') {
-    const matched = await countsTargets(database, table, rows, targets, missing);
-    if (matched !== null) inserted = matched < rows.length;
-  }
-  return { ...result, created: inserted };
+  const answer: UpsertWritten & { created: boolean } = { ...result } as UpsertWritten & { created: boolean };
+  // Without a preference every row is an insert; with one, a create is a row
+  // the targets did not match beforehand.
+  answer.created = prefer.resolution === null ? result.written > 0 : decideCreated(prefer, result.written, absent - (stored ?? 0));
+  return answer;
+}
+
+/** Counts the rows a resolution finds stored, or `null` when it cannot tell. */
+async function probeTargets(
+  prefer: PreferOptions,
+  database: DatabaseClient,
+  table: TableMeta,
+  rows: Record<string, unknown>[],
+  targets: string[],
+  missing: Missing,
+): Promise<number | null> {
+  if (prefer.resolution === null) return null;
+  return countsTargets(database, table, rows, targets, missing);
+}
+
+/** PostgREST answers `201` for a create and `200` for an update. */
+function decideCreated(prefer: PreferOptions, written: number, absent: number): boolean {
+  if (prefer.resolution === null) return written > 0;
+  return absent > 0;
+}
+function rsResult(count: number | null): number {
+  return count === null ? 0 : count;
 }
 
 /**
- * How many rows of an upsert already exist (the match the engine resolves the
+ * A `resolution=` insert on a table with no key to conflict on: PostgREST plans
+ * it as a plain insert (`Plan.hs` `confCols` is empty, and the `ON CONFLICT`
+ * clause is then left out, `QueryBuilder.hs:644-668`), so every row is created.
+ */
+async function upsertWithoutTarget(
+  ctx: WriteContext,
+  table: TableMeta,
+  rows: Record<string, unknown>[],
+): Promise<UpsertWritten & { created: boolean }> {
+  const { database } = ctx;
+  const keys = primaryKeys(table);
+  const returned = await returningBatch(database, table, rows, returningColumns(table), ctx.schema);
+  const insertedRows = returned.rows;
+  return {
+    targets: [],
+    keys: keys.length > 0 ? extractKeys(insertedRows, keys) : [],
+    tuples: [],
+    values: insertedRows,
+    written: returned.written,
+    created: returned.written > 0,
+  };
+}
+
+/**
+ * The rows whose conflict target values another column would change: a
+ * `merge-duplicates` row whose key the payload leaves out matched through one of
+ * its other unique columns, which the conflict resolution then rewrote. Such a
+ * row is found by the payload's values of those columns, before the statement
+ * runs (`EXCLUDED` is no longer the payload afterwards).
+ */
+async function matchedTupleFilter(
+  ctx: WriteContext,
+  table: TableMeta,
+  rows: Record<string, unknown>[],
+  targets: string[],
+): Promise<FilterNode | null> {
+  const { database } = ctx;
+  const unique = table.columns
+    .filter((column) => !targets.includes(column.name))
+    .filter((column) => column.isUnique || column.isPrimaryKey)
+    .map((column) => column.name);
+  if (unique.length === 0) return null;
+  const found: FilterNode[] = [];
+  for (const row of rows) {
+    const values = unique.filter((column) => row[column] !== undefined && row[column] !== null);
+    if (values.length === 0) continue;
+    const qb = database.knex(table.name).select(targets);
+    for (const column of values) qb.where(column, row[column] as never);
+    const list = (await qb) as Array<Record<string, unknown>>;
+    for (const matched of list) {
+      const tuple = targets.map((column) => matched[column]);
+      if (tuple.some((value) => value === undefined || value === null)) continue;
+      const filter = keyFilter(table, [tuple], targets);
+      if (filter) found.push(filter);
+    }
+  }
+  if (found.length === 0) return null;
+  return found.length === 1 ? found[0]! : { kind: 'logic', operator: 'or', negated: false, children: found };
+}
+
+/**
+ * The row as it stands after its own statement: a column the payload left out
+ * (a key written by a default or a trigger) is read from what the statement
+ * returned, so the row can be found by its target values afterwards.
+ */
+function writtenTargets(row: Record<string, unknown>, keys: string[], written: Record<string, unknown> | undefined): Record<string, unknown> {
+  const filled = { ...row };
+  for (const key of keys) {
+    const value = written?.[key];
+    if (filled[key] === undefined && value !== undefined) filled[key] = value;
+  }
+  return filled;
+}
+
+/**
+ * How many rows of an upsert exist now (the match the engine resolved the
  * conflict with). `null` when the target values cannot be compared (a
  * `missing=null` row set `NULL`, which a unique index never matches).
  */
@@ -348,14 +494,17 @@ async function countsTargets(
       if (missing === 'default') return null;
       continue;
     }
-    const qb = database.knex(table.name).count<Array<Record<string, unknown>>>({ c: '*' });
-    for (const [index, target] of targets.entries()) qb.where(target, values[index] as never);
+    const where = targets.map((target) => [wrap(database, target), ' = ?'].join('')).join(' and ');
+    const probe = database.knex(table.name).whereRaw(where, values as never).count<Array<Record<string, unknown>>>({ cnt: '*' });
     // Knex types the non-`pg` drivers' result as one aggregate row, while
     // SQLite really answers a list of them.
-    const found = (await qb) as unknown;
+    const found = (await probe) as unknown;
     const first = Array.isArray(found) ? (found as Array<Record<string, unknown>>)[0] : (found as Record<string, unknown>);
-    const count = first ? (caseInsensitiveKeys(first) as { c?: number | string }) : undefined;
-    if (Number(count?.c ?? 0) > 0) matched += 1;
+    const count = first ? (caseInsensitiveKeys(first) as { cnt?: number | string }) : undefined;
+    const seen = Number(count?.cnt ?? 0);
+    if (seen > 0) {
+      matched = matched + 1;
+    }
   }
   return matched;
 }
@@ -384,17 +533,16 @@ function upsertTargets(table: TableMeta, onConflict: string[] | undefined, colum
 }
 
 /**
- * Applies `Prefer: missing=` to a row: `default` fills the constant defaults in
- * (an upsert may be identified by such a column, which the payload alone does
- * not carry), `null` sets the omitted columns to `NULL`, and `ignore` is
- * handled by `alignColumns`.
+ * Applies `Prefer: missing=` to a row: `default` leaves the omitted columns to
+ * their table default (PostgREST sends only the payload's keys), `null` sets
+ * them to `NULL`, and `ignore` is handled by `alignColumns`.
  */
 function withMissing(
   table: TableMeta,
   row: Record<string, unknown>,
   missing: Missing,
 ): Record<string, unknown> {
-  if (missing === 'default') return withDefaultLiterals(table, row);
+  if (missing === 'default') return row;
   if (missing === 'ignore') return row;
   const filled = { ...row };
   for (const column of table.columns) {
@@ -523,7 +671,8 @@ function upsertWithOnConflict(
     if (returned.length === 0) {
       return { targets, keys: [], tuples: tuplesOf(rows, targets), values: [], written: rows.length };
     }
-    return { targets, keys: extractKeys(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written: returned.length };
+    const written = returned.length > 0 ? returned.length : rows.length;
+    return { targets, keys: extractKeys(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written };
   });
 }
 
@@ -688,8 +837,12 @@ export async function updateRows(
   const { database } = ctx;
   const columns = table.columns.map((column) => column.name);
   const values = sanitizeWriteValues(table, patch);
+  // No columns is no statement: PostgREST selects the (empty) result set from
+  // the table instead, answering `204` (or an empty `return=representation`
+  // body) with the count of the rows the request matched
+  // (`QueryBuilder.hs:679-694`).
   if (Object.keys(values).length === 0) {
-    throw AnygrestError.badRequest('PATCH body must contain at least one column');
+    return updateWithoutColumns(ctx, table, query, prefer);
   }
 
   const filterColumns = new Set(columns);
@@ -761,6 +914,18 @@ export async function updateRows(
   }
 }
 
+/** The answer of a `PATCH` that names no column (see `updateRows`). */
+async function updateWithoutColumns(
+  ctx: WriteContext,
+  table: TableMeta,
+  query: QueryAST,
+  prefer: PreferOptions,
+): Promise<MutationResult> {
+  const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
+  const count = prefer.count === 'exact' ? await countMatching(ctx, table, filters, null) : null;
+  return { rows: [], count };
+}
+
 /**
  * Insert-or-replace (`PUT`, PostgREST's `MutationSingleUpsert`,
  * `Plan.hs:1104-1133`): the row is inserted, or the row its primary key
@@ -787,32 +952,31 @@ export async function replaceRows(
   assertReplaceRequest(table, query, rows);
   const request: QueryAST = { ...query, onConflict: primaryKeys(table) };
   const single = rows.slice(0, 1);
-  // Whether the row already existed decides `201` (inserted) from `200`
-  // (replaced); the resolution's own guess compares payload values, which a
-  // changed column defeats, so the row is looked up by its key.
-  const existed = await rowExists(ctx, table, single[0] ?? {});
-  const outcome = await insertRows(ctx, table, single, request, { ...prefer, resolution: 'merge-duplicates' });
-  return { ...outcome, created: !existed };
+  // A `?select=` that leaves out the key still gets a `Location` when the row
+  // was inserted (`InsertSpec.hs` "should not throw and return location header
+  // when selecting without PK"); the extras are dropped from the body again.
+  const columns = (query.select ?? []).filter((node) => node.kind === 'column');
+  const star = columns.length === 0 || columns.some((node) => node.column === '*');
+  const selected = new Set(keysOf(query.select));
+  const idColumns = table.primaryKey.filter((key) => !selected.has(key));
+  const select = columns.length > 0
+    ? [...columns, ...idColumns.map((column) => ({ kind: 'column' as const, column, alias: column }))]
+    : query.select;
+  const outcome = await insertRows(ctx, table, single, {
+    ...request,
+    ...(select ? { select } : {}),
+  }, { ...prefer, resolution: 'merge-duplicates' });
+  const keep = star || columns.length === 0
+    ? outcome.rows
+    : outcome.rows.map((row) => Object.fromEntries(Object.entries(row).filter(([name]) => selected.has(name))));
+  return { ...outcome, rows: keep, created: outcome.created === true };
 }
 
-/** `true` when a row with the payload's primary key values is stored. */
-async function rowExists(
-  ctx: WriteContext,
-  table: TableMeta,
-  row: Record<string, unknown>,
-): Promise<boolean> {
-  const keys = primaryKeys(table);
-  if (keys.length === 0 || row === undefined) return false;
-  const qb = ctx.database.knex(table.name).count<Array<Record<string, unknown>>>({ c: '*' });
-  for (const key of keys) {
-    const value = Object.entries(row).find(([name]) => name === key)?.[1];
-    if (value === undefined || value === null) return false;
-    qb.where(key, value as never);
-  }
-  const found = (await qb) as unknown;
-  const first = Array.isArray(found) ? (found as Array<Record<string, unknown>>)[0] : (found as Record<string, unknown>);
-  const count = first ? (caseInsensitiveKeys(first) as { c?: number | string }) : undefined;
-  return Number(count?.c ?? 0) > 0;
+/** The output names of a select (an alias, or the column's own), without `*`. */
+function keysOf(select: SelectNode[] | undefined): string[] {
+  return (select ?? [])
+    .filter((node): node is ColumnNode => node.kind === 'column' && node.column !== '*')
+    .map((node) => node.alias || node.column);
 }
 
 /**
@@ -1478,7 +1642,14 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
         `Could not find the '${assertIdentifier(key)}' column of '${table.name}' in the schema cache`,
       );
     }
-    if (column.isGenerated && value === undefined) continue;
+    // A generated column cannot be written: the engine refuses a non-default
+    // value (`428C9`, `InsertSpec.hs` "fails with a good error message on
+    // generated always columns"), and a sent `null`/missing key writes nothing
+    // so the default applies.
+    if (column.isGenerated) {
+      if (value !== null && value !== undefined) output[column.name] = value;
+      continue;
+    }
     if (/date|time/i.test(column.dataType) && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
       output[column.name] = new Date(value);
       continue;

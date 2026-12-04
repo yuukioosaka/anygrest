@@ -327,12 +327,12 @@ export interface PreferOptions {
    */
   transaction?: 'commit' | 'rollback';
   /**
-   * `handling=` (`Preferences.hs:137`), default `lenient` when not sent.
-   * PostgREST only *rejects* invalid preferences when `handling=strict` is
-   * sent (`ApiRequest.hs:122`); whether strict is treated as the effective
-   * default for errors is the request layer's decision.
+   * `handling=` (`Preferences.hs:137`) as sent, left unset when the header
+   * omitted it. PostgREST only *rejects* invalid preferences when
+   * `handling=strict` is sent (`ApiRequest.hs:122`), so an unset value is the
+   * lenient default; it only reaches `Preference-Applied` when asked for.
    */
-  handling: 'strict' | 'lenient';
+  handling?: 'strict' | 'lenient';
   /**
    * Tokens of the `Prefer` header PostgREST does not accept, so a `400
    * PGRST122` can be raised under `handling=strict` (`Preferences.hs:235-238`,
