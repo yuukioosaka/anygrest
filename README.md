@@ -66,7 +66,7 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 ## What you get
 
-| | |
+| METHOD | FEATURE  |
 | --- | --- |
 | `GET /:table` | Rows as a JSON array, with `Content-Range` on every response. The total is `*` (unknown) unless the request asks for it with `Prefer: count=exact`. `Range: 0-9` pages like `limit`/`offset`; with a known total, a page shorter than it is `206 Partial Content` and a range past it is `416`. `Accept: application/vnd.pgrst.object+json` returns a single object. |
 | `POST /:table` | Insert one row or an array. Returns `201` + rows with `Prefer: return=representation`, otherwise `204`. |
