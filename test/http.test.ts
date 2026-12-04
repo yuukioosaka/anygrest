@@ -593,10 +593,13 @@ describe('Accept negotiation and CSV (H-1)', () => {
     assert.match(first ?? '', /,/);
   });
 
-  it('answers 406 for CSV on a routine, which only produces JSON', async () => {
+  // An unknown routine is `PGRST202` whatever the `Accept`: PostgREST resolves
+  // the routine before it negotiates the content type
+  // (`callReadPlan`/`Plan.hs:230-238` runs before `negotiateContent`).
+  it('answers 202 for an unknown routine even with text/csv', async () => {
     const response = await request('/rpc/none', { headers: { accept: 'text/csv' } });
-    assert.equal(response.status, 406);
-    assert.equal((await body(response)).code, 'PGRST107');
+    assert.equal(response.status, 404);
+    assert.equal((await body(response)).code, 'PGRST202');
   });
 });
 

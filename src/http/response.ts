@@ -296,7 +296,11 @@ export type MediaType =
   | 'singular-json'
   | 'singular-json-strip'
   | 'array-json-strip'
-  | 'csv';
+  | 'csv'
+  /** A routine's own `text`/`xml`/`bytea` value, returned as the body itself. */
+  | 'text'
+  | 'xml'
+  | 'octet-stream';
 
 export const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8';
 export const JSON_STRIP_CONTENT_TYPE = 'application/vnd.pgrst.array+json;nulls=stripped; charset=utf-8';
@@ -313,6 +317,12 @@ export function contentTypeOf(mediaType: MediaType): string {
       return JSON_STRIP_CONTENT_TYPE;
     case 'csv':
       return CSV_CONTENT_TYPE;
+    case 'text':
+      return 'text/plain; charset=utf-8';
+    case 'xml':
+      return 'text/xml; charset=utf-8';
+    case 'octet-stream':
+      return 'application/octet-stream';
     default:
       return 'application/json; charset=utf-8';
   }
@@ -348,6 +358,21 @@ export function negotiateMediaType(
   throw unsupportedAccept(entries);
 }
 
+/**
+ * The media type an `Accept` names, whatever it is: `null` when it names none.
+ * A routine that answers its own `text`/`xml`/`bytea` value is negotiated
+ * against the media type of its return type (`SchemaCache.hs:996-1002`
+ * `initialMediaHandlers`), so the `Accept` is decoded before choosing.
+ */
+export function acceptMediaType(accept: string | null): MediaType | null {
+  for (const entry of parseHttpAccept(accept)) {
+    const type = decodeMediaType(entry);
+    if (type !== null) return type;
+  }
+  return null;
+}
+
+
 /** The media types a table endpoint produces: JSON in both shapes, and CSV. */
 export const JSON_MEDIA_TYPES: readonly MediaType[] = [
   'json',
@@ -357,12 +382,21 @@ export const JSON_MEDIA_TYPES: readonly MediaType[] = [
   'csv',
 ];
 
-/** The media types an `/rpc` call produces: its body is a JSON document. */
+/**
+ * The media types an `/rpc` call produces. A call's rows are a JSON document
+ * (`application/json` and the PGRST vendor types of `initialMediaHandlers`,
+ * `SchemaCache.hs:1006-1012`) or CSV; a routine that returns `text`, `xml` or
+ * `bytea` answers the raw value in its own type (`Plan/Negotiate.hs`).
+ */
 export const SCALAR_MEDIA_TYPES: readonly MediaType[] = [
   'json',
   'singular-json',
   'singular-json-strip',
   'array-json-strip',
+  'csv',
+  'text',
+  'xml',
+  'octet-stream',
 ];
 
 /** The `406 PGRST107` of an `Accept` nothing matches (`Error.hs:104,184`). */
@@ -398,6 +432,17 @@ function decodeMediaType(entry: string): MediaType | null {
   const [type] = entry.split(';');
   const [mainType, subType] = (type ?? '').trim().toLowerCase().split('/');
   if (subType === undefined) return null;
+  // `decodeMediaType` (`MediaType.hs:151-186`): the media types a routine or
+  // relation can produce with their own content (`text/plain`, `text/xml`,
+  // `application/octet-stream`) come back as themselves.
+  switch (`${mainType}/${subType}`) {
+    case 'text/plain':
+      return 'text';
+    case 'text/xml':
+      return 'xml';
+    case 'application/octet-stream':
+      return 'octet-stream';
+  }
   const stripped = isStripped(entry);
   switch (`${mainType}/${subType}`) {
     case 'application/json':
@@ -628,4 +673,17 @@ export function contentRangeH(lower: number, upper: number, total: number | null
   const rangeString = fromInRange ? `${lower}-${upper}` : '*';
   const totalString = total === null ? '*' : String(total);
   return `${rangeString}/${totalString}`;
+}
+
+/**
+ * `rangeStatusHeader` (`RangeQuery.hs:96-111`, PostgREST 12.1+) over the whole
+ * result: the page starts at the request's offset (`vTopLevelRange`,
+ * `ApiRequest.hs:262-273`), and a page that is not the whole set is a `206`.
+ * Unlike a table read, the total passed here is the one `count=` reported or, a
+ * routine being called as a whole, the number of rows it returned
+ * (`Response.hs` `CallReadPlan`), so `rows <= total` always holds.
+ */
+export function wholeRangeStatus(lower: number, rows: number, total: number | null): ReadStatus {
+  const contentRange = contentRangeH(lower, lower + rows - 1, total);
+  return rows < (total ?? rows) ? { status: 206, contentRange, lower } : { status: 200, contentRange, lower };
 }

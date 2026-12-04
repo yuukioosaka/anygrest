@@ -40,6 +40,11 @@ export interface RpcResult {
   setScalar?: boolean;
   /** `true` for a `void` function (204, no body). */
   void: boolean;
+  /**
+   * The media type of the value when the routine answers it as itself: the
+   * `text`, `xml` or `bytea` of its return type (`SchemaCache.hs:996-1002`).
+   */
+  media?: 'text' | 'xml' | 'octet-stream';
   /** How many rows the call produced (the total for `Prefer: count=`). */
   total: number | null;
 }
@@ -111,7 +116,17 @@ export async function callFunction(
   }
   const match = resolveFunction(schema, name, args, upper);
 
-  const table = returnTable(schema, match.fn);
+  // `RETURNS record` with no OUT parameters names no relation: its row shape is
+  // unknown until it runs, so the call is read as one JSON value
+  // (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`).
+  const table = match.fn.returnsRecord ? undefined : returnTable(schema, match.fn);
+  // `funcReturnsVoid`: a `void` routine answers 204 with no body (`Response.hs`
+  // `CallReadPlan`), so its result is never read as rows.
+  if ((match.fn.returnType ?? '').toLowerCase() === 'void') {
+    const call = buildCall(database, match, schema.schema, 't', true);
+    await database.knex.raw(call.sql, call.bindings as never[]);
+    return { rows: [], scalar: false, void: true, total: null };
+  }
   // A scalar is returned as one `pgrst_scalar` column (`QueryBuilder.hs:195-196`),
   // which the read path can filter, order and paginate but not project from.
   const scalarResult = !table;
@@ -140,13 +155,11 @@ export async function callFunction(
 
   const call = buildCall(database, match, schema.schema, pseudo ? SCALAR_COLUMN : 't', !pseudo && !table);
   const single = options.object === true; // `Accept: application/vnd.pgrst.object+json`
-  const isVoid = (match.fn.returnType ?? '').toLowerCase() === 'void';
 
   try {
-    if (!table || isVoid) {
+    if (!table) {
       if (!pseudo) {
         const rows = await rawCall(database, call);
-        if (isVoid) return { rows: [], scalar: false, void: true, total: null };
         // A composite-returning function yields no row when it returns NULL
         // (RpcSpec.hs): a singular request needs one row to coerce, and a
         // set-returning one has an empty result.
@@ -166,7 +179,14 @@ export async function callFunction(
             `The result contains ${found.length} rows`,
           );
         }
-        return { rows: found.slice(0, 1), scalar: true, void: false, total: found.length };
+        const media = scalarMediaType(match.fn);
+        return {
+          rows: found.slice(0, 1),
+          scalar: true,
+          void: false,
+          ...(media !== undefined ? { media } : {}),
+          total: found.length,
+        };
       }
       const result = await readCall(
         database,
@@ -182,11 +202,13 @@ export async function callFunction(
         },
         scalarTable(match.fn),
       );
+      const media = scalarMediaType(match.fn);
       return {
         rows: result.rows.map((row) => scalarRow(row)),
         scalar: true,
         setScalar: true,
         void: false,
+        ...(media !== undefined ? { media } : {}),
         total: result.count ?? null,
       };
     }
@@ -245,6 +267,38 @@ function requestArguments(
   return { query: parsed, body: bodyArguments(raw, media), media, method };
 }
 
+/** A call whose row is its OUT/INOUT parameters results in a single object, not a set (`QueryBuilder.hs:240`). */
+export function outParamTable(fn: FunctionMeta): {
+  name: string;
+  columns: Array<{ name: string; dataType?: string }>;
+  setReturning: boolean;
+  singleObject: true;
+} | undefined {
+  if (!fn.outParam || fn.setReturning || (fn.tableColumns ?? []).length === 0) return undefined;
+  return {
+    name: fn.name,
+    columns: (fn.tableColumns ?? []).map((column, index) => ({
+      name: column.name ?? `column${index + 1}`,
+      dataType: catalogTypeName(column.type),
+    })),
+    setReturning: false,
+    singleObject: true,
+  };
+}
+
+/**
+ * The columns of an OUT/INOUT call, read from `pg_proc`: PostgREST plans the
+ * call over `relIdentifier` of the return type, which is where a computed
+ * column of the returned table is found (`Plan.hs:238`).
+ */
+export function outParamWithComputed<T extends { name: string }>(
+  table: T,
+  schema: Pick<SchemaCache, 'table'>,
+): T & { computedColumns?: ComputedColumnMeta[] } {
+  const computed = schema.table(table.name)?.computedColumns;
+  return computed ? { ...table, computedColumns: computed } : table;
+}
+
 /** `pgrst_scalar` — the column a scalar/`SETOF scalar` result is returned as. */
 export const SCALAR_COLUMN = 'pgrst_scalar';
 
@@ -277,7 +331,26 @@ function catalogTypeName(formatted: string): string {
   return array ? `${mapped}[]` : mapped;
 }
 
-/** The single-column table a `SETOF <scalar>` result is read as. */function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: string }>; setReturning: boolean } {
+/**
+ * The media type of a routine's value when it is the body itself: `text`,
+ * `xml` and `bytea` are served as `text/plain`, `text/xml` and
+ * `application/octet-stream` (`decodeMediaType`, `MediaType.hs:151-186`).
+ */
+function scalarMediaType(fn: FunctionMeta): 'text' | 'xml' | 'octet-stream' | undefined {
+  switch ((fn.returnType ?? '').toLowerCase()) {
+    case 'text':
+      return 'text';
+    case 'xml':
+      return 'xml';
+    case 'bytea':
+      return 'octet-stream';
+    default:
+      return undefined;
+  }
+}
+
+/** The single-column table a `SETOF <scalar>` result is read as. */
+function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: string }>; setReturning: boolean } {
   return { name: fn.name, columns: [{ name: SCALAR_COLUMN }], setReturning: fn.setReturning };
 }
 
@@ -321,14 +394,19 @@ function returnTable(
   // `schema.table` when the schema is not on it.
   const name = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
   const table = schema.table(name);
-  return table
-    ? {
-        name: table.name ?? name,
-        columns: table.columns,
-        computedColumns: table.computedColumns ?? [],
-        setReturning: fn.setReturning,
-      }
-    : undefined;
+  if (table) {
+    return {
+      name: table.name ?? name,
+      columns: table.columns,
+      computedColumns: table.computedColumns ?? [],
+      setReturning: fn.setReturning,
+    };
+  }
+  // An OUT/INOUT routine (`single_out_param`, `many_inout_params`) has no
+  // relation of its own: its row is the OUT columns (`QueryBuilder.hs:195-196`
+  // reads `pgrst_call.*`), which `pg_proc` reports as `tableColumns`.
+  const out = outParamTable(fn);
+  return out ? outParamWithComputed(out, schema) : undefined;
 }
 
 /** The PostgreSQL type of every argument, for the OpenAPI document. */

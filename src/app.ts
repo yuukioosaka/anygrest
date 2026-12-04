@@ -34,7 +34,6 @@ import {
   SINGULAR_JSON_CONTENT_TYPE,
   TABLE_ALLOW,
   contentLocation,
-  contentRangeH,
   contentTypeOf,
   csvResponse,
   emptyResponse,
@@ -50,6 +49,8 @@ import {
   parseRangeHeader,
   rangeStatus,
   rpcAllow,
+  acceptMediaType,
+  wholeRangeStatus,
   serverTimings,
   tableAllow,
   JSON_MEDIA_TYPES,
@@ -1049,12 +1050,27 @@ async function handleRpc(
   const preferHeader = parsePrefer(state.request.headers.get('prefer'), {
     allowTxOverride: state.vars.txAllowOverride !== false,
   });
-  // A routine answers JSON only; an `Accept` naming any other type is a `406`
-  // (`Plan/Negotiate.hs`, `SchemaCache.hs:1005-1013`).
-  const mediaType = negotiateMediaType(state.request.headers.get('accept'), SCALAR_MEDIA_TYPES);
-  const singular = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
+  // A call answers JSON, and CSV once it yields rows (`Plan/Negotiate.hs`); a
+  // routine whose return type is `text`, `xml` or `bytea` also offers that type
+  // as itself (`SchemaCache.hs:996-1002`). The return type is only known after
+  // the call, so the `Accept` is negotiated once its result is in.
+  const accept = state.request.headers.get('accept');
+  // `vnd.pgrst.object+json` is a singular result whatever the routine returns.
+  const wantsObject = (() => {
+    try {
+      const type = acceptMediaType(accept);
+      return type === 'singular-json' || type === 'singular-json-strip';
+    } catch {
+      return false;
+    }
+  })();
   const text = method === 'POST' ? await state.request.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
+  // `vTopLevelRange` is the `Range`/`limit`/`offset` intersection of a `GET`
+  // (`ApiRequest.hs:230-246`); a routine's rows are paged by it exactly like a
+  // table's, and the header carries its offset (`Response.hs` `CallReadPlan`).
+  const range = parseRangeHeader(state.request);
+  const window = pageWindow(range, routineNumber(search, 'limit'), routineNumber(search, 'offset'));
   markPhase(state, 'parse');
   markPhase(state, 'plan');
   if (preferHeader.count) state.vars.countApplied = preferHeader.count;
@@ -1064,32 +1080,71 @@ async function handleRpc(
     ...(contentType !== null ? { contentType } : {}),
     ...(text !== null ? { text } : {}),
     ...(preferHeader ? { count: preferHeader.count } : {}),
-    ...(singular ? { object: true } : {}),
+    ...(wantsObject ? { object: true } : {}),
+    ...(window.offset !== 0 ? { offset: window.offset } : {}),
+    ...(window.limit !== undefined ? { limit: window.limit } : {}),
   }));
 
+  const mediaType = negotiateMediaType(
+    accept,
+    result.media === undefined ? SCALAR_MEDIA_TYPES : [result.media, ...SCALAR_MEDIA_TYPES],
+  );
+  // The routine answers its own `text`, `xml` or `bytea` value when its return
+  // type offers that media type and the `Accept` names it
+  // (`SchemaCache.hs:996-1002`, `Plan/Negotiate.hs:140-152`).
+  const raw = result.media !== undefined && mediaType === result.media;
   // A function result is answered like a read (`Response.hs` `CallReadPlan`).
-  // `Content-Range` and the status come from `RangeQuery.rangeStatusHeader`
-  // (`RangeQuery.hs:96-111`): the page's own row count is the total, so a page
-  // that is shorter than that total is a `206` and anything else is a `200`.
-  // The `count=` total is a separate value that only fills in the denominator
-  // of `Content-Range`, and only when the request asked to count
-  // (`Response.hs:109`; `RpcSpec.hs:125-145` expects `0-0/1` with a `200`).
-  const start = Number(search.get('offset') ?? 0);
-  const pageTotal = result.rows.length;
+  // The `count=` total only fills the denominator of `Content-Range`, and only
+  // when the request asked to count (`Response.hs:109`; `RpcSpec.hs:125-145`
+  // expects `0-0/1` with a `200`). A page that is shorter than the whole set is
+  // a `206` (`RangeQuery.hs:96-111`).
   const denominator = preferHeader?.count ? (result.total ?? null) : null;
-  const contentRange = contentRangeH(start, start + pageTotal - 1, denominator);
-  // `lower + queryTotal - 1 < total` is exactly `start + pageTotal < total`.
-  const total = denominator ?? pageTotal;
-  const status = !result.scalar && start + pageTotal < total ? 206 : 200;
+  const { status, contentRange } = wholeRangeStatus(window.offset, result.rows.length, denominator);
   const headers = new Headers({
     'content-type': contentTypeOf(mediaType),
     'content-range': contentRange,
   });
+  headers.set('content-location', contentLocation(url.pathname, url.searchParams));
+  if (raw) {
+    const body = rawResponse(result.rows, mediaType);
+    return method === 'HEAD' ? headResponse(body) : body;
+  }
   const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
   // A routine's body is a JSON document too, so `nulls=stripped` applies.
   const stripped = mediaType === 'array-json-strip' || mediaType === 'singular-json-strip';
-  const response = jsonResponse(stripped ? stripNulls(payload) : payload, { status, headers });
+  const response =
+    mediaType === 'csv'
+      ? csvResponse(result.rows, { status, headers })
+      : jsonResponse(stripped ? stripNulls(payload) : payload, { status, headers });
   return method === 'HEAD' ? headResponse(response) : response;
+}
+
+/**
+ * The body of a routine that returns its value as itself: the scalar's text, or
+ * its bytes for `application/octet-stream`. An empty result answers no body at
+ * all, like the `null` of a scalar call (`Response.hs` `CallReadPlan`).
+ */
+function rawResponse(rows: ReadonlyArray<Record<string, unknown>>, mediaType: MediaType): Response {
+  const value = rows.length === 0 ? undefined : scalarValue(rows[0]);
+  const text = value === undefined || value === null ? '' : typeof value === 'string' ? value : String(value);
+  const bytes =
+    mediaType === 'octet-stream'
+      ? Uint8Array.from(Buffer.from(text, 'utf8'))
+      : new TextEncoder().encode(text);
+  const headers = new Headers({ 'content-type': contentTypeOf(mediaType), 'content-length': String(bytes.byteLength) });
+  return new Response(bytes, { status: 200, headers });
+}
+
+/**
+ * The `limit`/`offset` of a routine's query string. A malformed one is
+ * `PGRST100` (`QueryParams.hs`), which `callFunction` would reject anyway; the
+ * page window only needs a usable one, so an unparsable value is ignored here.
+ */
+function routineNumber(search: URLSearchParams, name: 'limit' | 'offset'): number | undefined {
+  const raw = search.get(name);
+  if (raw === null || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : undefined;
 }
 
 /** The `Allow` methods of a table route; any other method is a `PGRST117`. */

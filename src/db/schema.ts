@@ -164,11 +164,28 @@ export interface FunctionMeta {
   /** `proargdefaults` presence, i.e. the trailing arguments may be omitted. */
   hasDefaults: boolean;
   /**
+   * `pronargs - pronargdefaults`: how many leading arguments must be given.
+   * Every one of them is required, the rest have a default (`Plan.hs:316-325`
+   * `matchesParams` partitions the parameters by `ppReq`).
+   */
+  requiredCount: number;
+  /**
    * The columns of a `RETURNS TABLE(...)` function, read from
    * `proargmodes`/`proallargtypes`. Its row type is the anonymous
    * `pg_catalog.record`, so these are the only place its columns are known.
    */
   tableColumns?: Array<{ name: string | null; type: string }>;
+  /**
+   * The declared spelling of every parameter, in `proargnames` order (positional
+   * parameters first, then OUT/INOUT ones). Only set when it differs from the
+   * lower-case `arguments`, so a quoted parameter (`"fullName"`) is passed to the
+   * routine as written (`QueryBuilder.hs:229` `pgFmtIdent (ppName a)`).
+   */
+  rawArgumentNames?: Array<string | null>;
+  /** `RETURNS record`/`SETOF record` with no OUT parameters: the row shape is unknown up front. */
+  returnsRecord?: boolean;
+  /** The routine declares an OUT or INOUT parameter (`proargmodes` holds `o`/`b`). */
+  outParam?: boolean;
 }
 
 /**
@@ -815,18 +832,25 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
     allArgumentTypes: unknown;
     argumentModes: unknown;
     allArgumentNames: unknown;
+    allArgumentNamesRaw: unknown;
     returnType: string;
     setReturning: unknown;
+    returnsRecord: unknown;
+    outParam: unknown;
     composite: unknown;
     volatility: string;
     variadic: unknown;
     defaults: unknown;
+    requiredCount: unknown;
   }>(db, PG_FUNCTIONS_SQL, [functionSchemas(options)]);
 
   for (const row of rows) {
     const name = String(row.name).toLowerCase();
     const names = toArray(row.argumentNames);
+    const rawNames = rawArgumentNames(row.allArgumentNamesRaw);
     const types = toArray(row.argumentTypes);
+    const returnsRecord = toBool(row.returnsRecord);
+    const outParam = toBool(row.outParam);
     const meta: FunctionMeta = {
       name,
       arguments: types.map((type, index) => ({
@@ -839,7 +863,15 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
       volatile: String(row.volatility) === 'v',
       variadic: toBool(row.variadic),
       hasDefaults: toBool(row.defaults),
+      requiredCount: Number(row.requiredCount ?? 0),
+      ...(returnsRecord ? { returnsRecord: true } : {}),
+      ...(outParam ? { outParam: true } : {}),
     };
+    // The declared spelling of each IN parameter, which `arguments` lost to
+    // lower case (`Plan.hs` calls a routine with the names as written).
+    if (rawNames.some((raw, index) => raw !== null && raw !== names[index])) {
+      meta.rawArgumentNames = rawNames.map((raw) => (raw === null ? null : String(raw)));
+    }
     const tableColumns = tableColumnsOf(row);
     if (tableColumns.length > 0) meta.tableColumns = tableColumns;
     const list = functions.get(name) ?? [];
@@ -896,6 +928,7 @@ const PG_SCOPE = `COALESCE(NULLIF(?, '')::text, current_schema())`;
  */
 const PG_FUNCTIONS_SQL = `
   SELECT p.proname AS "name",
+         p.proargnames AS "allArgumentNamesRaw",
          ARRAY(SELECT x FROM unnest(p.proargnames) WITH ORDINALITY AS t(x, i) WHERE x IS NOT NULL ORDER BY i) AS "argumentNames",
          ARRAY(SELECT format_type(t, NULL) FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
          ARRAY(SELECT format_type(t, NULL) FROM unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])) t) AS "allArgumentTypes",
@@ -904,13 +937,16 @@ const PG_FUNCTIONS_SQL = `
          p.prorettype AS "returnTypeOid",
          format_type(p.prorettype, NULL) AS "returnType",
          p.proretset AS "setReturning",
+         p.prorettype = 'pg_catalog.record'::regtype AS "returnsRecord",
+         COALESCE(p.proargmodes::text[], ARRAY[]::text[]) && ARRAY['o', 'b']::text[] AS "outParam",
          ((p.prorettype IN (SELECT oid FROM pg_type WHERE typtype IN ('c', 'p'))
            AND p.prorettype <> 'pg_catalog.record'::regtype)
            OR (p.proargmodes IS NOT NULL
              AND p.proargmodes && ARRAY['o', 'b']::"char"[])) AS "composite",
          p.provolatile AS "volatility",
          p.provariadic <> 0 AS "variadic",
-         p.pronargdefaults > 0 AS "defaults"
+         p.pronargdefaults > 0 AS "defaults",
+         GREATEST(p.pronargs - p.pronargdefaults, 0) AS "requiredCount"
   FROM pg_proc p
   JOIN pg_namespace n ON n.oid = p.pronamespace
   WHERE n.nspname = ANY(COALESCE(NULLIF(?::text[], ARRAY[]::text[]), ARRAY[current_schema()::text]))
@@ -918,6 +954,15 @@ const PG_FUNCTIONS_SQL = `
     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
   ORDER BY p.proname
 `;
+
+/**
+ * `proargnames` verbatim, so every position (including an unnamed argument, a
+ * `NULL` slot) is addressable. `toArray` drops empty items.
+ */
+function rawArgumentNames(value: unknown): Array<string | null> {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => (item === null || item === '' ? null : String(item)));
+}
 
 function toArray(value: unknown): unknown[] {
   if (Array.isArray(value)) return value;
