@@ -43,7 +43,7 @@
     "dev:postgrest-spec": "tsx examples/postgrest-spec/server.ts"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "overrides": {
     "sqlite3": {
