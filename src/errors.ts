@@ -264,15 +264,24 @@ function permissionTarget(message: string | undefined): string {
   return `permission denied for ${match[1]!.toLowerCase()} ${match[2]!}`;
 }
 
-function constraint(state: string, message?: string): AnygrestError {
+function constraint(state: string, message?: string, error?: DriverError): AnygrestError {
   const body = sqlStateBody(state, message);
+  // PostgreSQL's server message already names the constraint ("duplicate key
+  // value violates unique constraint "items_pkey"") and carries its DETAIL,
+  // which is what PostgREST sends verbatim (`Error.hs:490-520`).
+  const described = state === '23505' && error?.constraint !== undefined;
   return new AnygrestError(
     sqlStateStatus(state),
     state,
-    body?.message ?? 'database error',
-    body?.details ?? null,
+    described ? stripStatement(message ?? body?.message ?? 'database error') : (body?.message ?? 'database error'),
+    described ? stringOrNull(error?.detail) : (body?.details ?? null),
     body?.hint ?? null,
   );
+}
+
+/** A driver's detail field as text, or `null`. */
+function stringOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.length > 0 ? value : null;
 }
 
 /**
@@ -314,7 +323,10 @@ function engineText(...values: unknown[]): string | null {
 export function stripStatement(message: string): string {
   const marker = message.indexOf(' - ');
   if (marker === -1) return message;
-  if (/\b(?:select|insert|update|delete|with)\b/i.test(message.slice(0, marker))) {
+  // `SET CONSTRAINTS ALL IMMEDIATE` is the statement anygrest ends a
+  // transaction with, and PostgreSQL puts it in front of the deferred check it
+  // raises then ("SET CONSTRAINTS ALL IMMEDIATE - duplicate key ...").
+  if (/\b(?:select|insert|update|delete|with|set)\b/i.test(message.slice(0, marker))) {
     return message.slice(marker + 3);
   }
   return message;
@@ -444,7 +456,7 @@ export function translateDbError(
     // own `message`/`details`/`hint` (`Error.hs:490-520`), minus the statement
     // the driver put in front of it.
     if (!sqlStateBody(state)) return engineFailure(state, err, stripStatement(message));
-    return constraint(state, stripStatement(message));
+    return constraint(state, stripStatement(message), err);
   }
 
   // MySQL/MariaDB legacy `errno` values with a unique PostgREST equivalent.

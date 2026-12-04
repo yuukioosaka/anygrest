@@ -145,6 +145,15 @@ export function csvResponse(rows: ReadonlyArray<Record<string, unknown>>, init: 
 }
 
 /**
+ * A bodiless answer (`Response.hs` `contentLengthHeader`): the headers are the
+ * response's own, so a write can state the `Content-Length: 0` an empty `201`
+ * carries, which a `Response` built from a null body never reports.
+ */
+export function emptyResponse(status: number, headers: Headers): Response {
+  return new Response(null, { status, headers });
+}
+
+/**
  * The same body, status and headers without the body: a `HEAD` answer repeats
  * the headers of the `GET` it mirrors, except `Content-Length` and the framing
  * headers, which describe a payload that is not sent (PostgREST answers a

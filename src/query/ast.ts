@@ -323,7 +323,7 @@ export interface PreferOptions {
   /**
    * `tx=` (`Preferences.hs` `PreferTransaction`). With `db-tx-rollback-all`
    * set, only `commit` keeps the request's write (`MainTx.hs`
-   * `rollbackRequested`).
+   * `rollbackRequested`); left unset when `db-tx-allow-override` is off.
    */
   transaction?: 'commit' | 'rollback';
   /**

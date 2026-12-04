@@ -37,6 +37,7 @@ import {
   contentRangeH,
   contentTypeOf,
   csvResponse,
+  emptyResponse,
   finish,
   headResponse,
   infoResponse,
@@ -142,6 +143,13 @@ export interface AnygrestOptions {
    * `rollbackRequested`).
    */
   txRollbackAll?: boolean;
+  /**
+   * Honour `Prefer: tx=commit` / `Prefer: tx=rollback` (PostgREST
+   * `db-tx-allow-override`, default `true`). With it off, `tx=` is not a
+   * preference at all: it is neither applied nor echoed back, and only
+   * `txRollbackAll` decides (`Preferences.hs` `fromHeaders`).
+   */
+  txAllowOverride?: boolean;
   /** Called for every request; return `false` to reject with 401. */
   authenticate?: (request: Request) => boolean | Promise<boolean>;
   /**
@@ -193,6 +201,12 @@ interface RequestState extends RouterRequest {
     timings?: Partial<Record<ServerTimingPhase, number>>;
     /** Roll the request's transaction back instead of committing it. */
     rollback?: boolean;
+    /** The `tx=` preference the request applied, for `Preference-Applied`. */
+    txApplied?: 'commit' | 'rollback';
+    /** The `count=` preference the request applied, for `Preference-Applied`. */
+    countApplied?: 'exact' | 'planned' | 'estimated';
+    /** `db-tx-allow-override`: whether `Prefer: tx=` is read for this request. */
+    txAllowOverride?: boolean;
     /** `server-timing-enabled=false`: record no phase. */
     timingsDisabled?: boolean;
     /** Whether the request addresses the root (`/`), which is not a resource. */
@@ -259,19 +273,21 @@ export async function createAnygrest(
   ): Promise<T> => timed(state, 'transaction', async () => {
     if (!session) return work(database);
     const context = buildRequestContext(state, options.jwt);
-    return withRequestContext(database.knex, session, context, (trx) =>
+    const run = (trx: DbHandle['knex']): Promise<T> =>
       withDebugTrace(trx, options.debug === true, () =>
         // The hook runs inside the request's role, so a request that has none
         // (no `jwt`, or a JWT server without `db-anon-role`) skips it.
         withPreRequest(trx, database.dialect, options.preRequest, context.role !== undefined, () =>
           work({ knex: trx, dialect: database.dialect }),
         ),
-      ),
-      { rollback },
+      );
+    return withRequestContext(database.knex, session, context, run, {
+      rollback,
+      deferredConstraints: dialectChecksDeferred(database.dialect),
       // A `42501` is 401 for an anonymous request and 403 for an authenticated
       // one (`Error.hs:583-586` reads the request's role), so the transaction
       // scope is where the status is decided.
-    ).catch((error: unknown) => {
+    }).catch((error: unknown) => {
       throw unauthorizedWhenAnonymous(state, error);
     });
   });
@@ -342,11 +358,13 @@ export async function createAnygrest(
         state.vars.claimsRole = hasBearer(c.request) && claims.role !== options.jwt.anonymousRole ? 'authenticated' : 'anonymous';
       }
       state.vars.schemaName = schema.schema;
-      // `db-tx-rollback-all`: a request keeps its write only when it asked to
-      // commit (`MainTx.hs:164-169` `rollbackRequested`).
-      if (options.txRollbackAll) {
-        state.vars.rollback = parsePrefer(c.request.headers.get('prefer')).transaction !== 'commit';
-      }
+      // `db-tx-rollback-all` / `db-tx-allow-override` (`MainTx.hs:164-171`
+      // `rollbackRequested`, `Preferences.hs` `fromHeaders`): a request keeps its
+      // write when it asked to commit, or only when `txRollbackAll` is off.
+      const tx = applyTransactionPreference(options, c.request.headers.get('prefer'));
+      state.vars.rollback = tx.rollback;
+      if (tx.applied) state.vars.txApplied = tx.applied;
+      state.vars.txAllowOverride = options.txAllowOverride !== false;
       return true;
     },
     // Middleware 2: a CORS preflight is answered before the request reaches a
@@ -408,7 +426,8 @@ export async function createAnygrest(
       // recorded so far (`ServerTimingSpec.hs:157-164`).
       if (outcome?.failed !== true) markPhase(state, 'response');
       const serverTiming = serverTimings(state.vars.timings ?? {});
-      return finish(c.request, response, protocol(state), {
+      const applied = preferenceApplied(response, { tx: state.vars.txApplied, count: state.vars.countApplied });
+      return finish(c.request, applied, protocol(state), {
         ...(serverTiming.length > 0 ? { serverTiming } : {}),
       });
     },
@@ -681,6 +700,7 @@ async function handleRequest(
 ): Promise<Response> {
   const table = schema.table(tableName);
   const method = state.request.method.toUpperCase();
+  const preferOptions = { allowTxOverride: options.txAllowOverride !== false };
 
   if (method === 'OPTIONS') {
     // A table `OPTIONS` reads no arguments, so its `parse` phase is only the
@@ -704,7 +724,7 @@ async function handleRequest(
   try {
     if (method === 'GET' || method === 'HEAD') {
       assertProfile(state.request.headers, schema.schema, 'accept-profile');
-      const query = parseReadQuery(tableName, search, state.request.headers, schema);
+      const query = parseReadQuery(tableName, search, state.request.headers, schema, preferOptions);
       rejectInvalidPreferences(query);
       // With `url-use-legacy-target-names` off, naming an aliased embed by its
       // relation name is `PGRST108` (`Plan.hs:1105-1108` `findLegacyUsage`).
@@ -718,6 +738,7 @@ async function handleRequest(
       const paged = range.lower !== null || query.limit !== undefined || query.offset !== undefined;
       const window = pageWindow(range, query.limit, query.offset);
       markPhase(state, 'parse');
+      if (query.count) state.vars.countApplied = query.count;
       return inTransaction(state, async (handle) => {
         markPhase(state, 'plan');
         markPhase(state, 'transaction');
@@ -738,7 +759,7 @@ async function handleRequest(
 
     assertProfile(state.request.headers, schema.schema, 'content-profile');
     const body = await readJsonBody(state);
-    const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema);
+    const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema, preferOptions);
     if (!mutation) {
       throw methodNotAllowed(state.request, tableAllow(schema, tableName));
     }
@@ -765,23 +786,49 @@ async function handleRequest(
     // needs no transaction of its own before its statement runs.
     markPhase(state, 'plan');
 
+    const write = <T>(statement: (handle: DbHandle) => Promise<T>): Promise<T> => inTransaction(state, statement);
+
+    const insertResponse = (result: {
+      rows: Record<string, unknown>[];
+      count: number | null;
+      created?: boolean;
+    }): Response => mutationResponse(
+      state,
+      result,
+      mutation.base.prefer,
+      mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201,
+      responseMediaType(state),
+      undefined,
+      true,
+    );
+
+    // A read of the written rows is planned with the write's statement (the
+    // checks after it, `MainTx.hs` `resultSteps`), so it rejects the
+    // preferences it does not apply, like any read does.
+    if (state.request.headers.get('prefer')) {
+      const accepted = parsePrefer(state.request.headers.get('prefer'), {
+        allowTxOverride: state.vars.txAllowOverride !== false,
+      });
+      rejectInvalidPreferences(accepted);
+    }
+
     if (mutation.kind === 'insert') {
-      const result = await inTransaction(state, (handle) =>
-        insertRows(
+      const prepare = async (handle: DbHandle): Promise<Response> => {
+        const result = await insertRows(
           { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
           table,
           mutation.rows ?? [],
           query,
           mutation.base.prefer,
-        ),
-      );
-      const status = mutation.base.prefer.resolution === 'merge-duplicates' ? 200 : 201;
-      return mutationResponse(state, result, mutation.base.prefer, status, responseMediaType(state), undefined, true);
+        );
+        return insertResponse(result);
+      };
+      return inTransaction(state, prepare);
     }
 
     if (mutation.kind === 'update') {
-      const result = await inTransaction(state, (handle) =>
-        updateRows(
+      const result = await write(
+        (handle: DbHandle) => updateRows(
           { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
           table,
           mutation.patch ?? {},
@@ -795,8 +842,8 @@ async function handleRequest(
     }
 
     if (mutation.kind === 'replace') {
-      const result = await inTransaction(state, (handle) =>
-        replaceRows(
+      const result = await write(
+        (handle: DbHandle) => replaceRows(
           { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
           table,
           mutation.rows ?? [],
@@ -806,7 +853,7 @@ async function handleRequest(
       );
       // `201` when the row was inserted, `200` when it replaced one
       // (`Response.hs:148-164`, the `PUT` arm).
-      const written = writeResponse({
+      const response = writeResponse({
         kind: 'replace',
         table,
         prefer: mutation.base.prefer,
@@ -814,11 +861,11 @@ async function handleRequest(
         dialect: database.dialect,
         search,
       });
-      return mutationResponse(state, result, mutation.base.prefer, written.status, responseMediaType(state), written);
+      return mutationResponse(state, result, mutation.base.prefer, response.status, responseMediaType(state), response);
     }
 
-    const result = await inTransaction(state, (handle) =>
-      deleteRows(
+    const result = await write(
+      (handle: DbHandle) => deleteRows(
         { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
         table,
         query,
@@ -857,6 +904,70 @@ function rejectInvalidPreferences(prefer: { handling?: 'strict' | 'lenient'; inv
     'Invalid preferences given with handling=strict',
     `Invalid preferences: ${prefer.invalidPreferences.join(', ')}`,
   );
+}
+
+/**
+ * `Preference-Applied` (`Preferences.hs:174-192` `prefAppliedHeader`), in the
+ * order the header lists its values, for one this code did not need to build
+ * itself: `count=` and `tx=` a read or a routine call applied. A
+ * write builds its own (`write-read.ts`). Nothing is applied to an error,
+ * which answers before the transaction's preference is reached.
+ */
+function preferenceApplied(
+  response: Response,
+  applied: { tx?: 'commit' | 'rollback'; count?: string },
+): Response {
+  if (response.status >= 400) return response;
+  const parts: string[] = [];
+  // `count` precedes `tx` in PostgREST's order (`Preferences.hs:180-186`).
+  if (applied.count) parts.push(`count=${applied.count}`);
+  if (applied.tx) parts.push(`tx=${applied.tx}`);
+  // A write already stated every preference it applied, `tx=` among them, so
+  // only a value it did not report is appended here.
+  const existing = response.headers.get('preference-applied') ?? '';
+  const missing = parts.filter((part) => !existing.split(',').some((each) => each.trim() === part));
+  if (missing.length === 0) return response;
+  const add = (headers: Headers): void => {
+    const current = headers.get('preference-applied');
+    headers.set('preference-applied', current ? `${current}, ${missing.join(', ')}` : missing.join(', '));
+  };
+  // A saved response forgets its headers, so an empty body has to be saved too.
+  if (response.body === null) {
+    const headers = new Headers(response.headers);
+    add(headers);
+    return emptyResponse(response.status, headers);
+  }
+  const headers = new Headers(response.headers);
+  add(headers);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+/**
+ * How the request's transaction ends (`MainTx.hs:164-171` `rollbackRequested`):
+ * `tx=rollback` aborts it, `tx=commit` keeps it, and without either only
+ * `db-tx-rollback-all` decides. `db-tx-allow-override` off makes `tx=` no
+ * preference at all (`Preferences.hs` `fromHeaders`), so neither the decision
+ * nor `Preference-Applied` sees it. A failed request always aborts, whatever
+ * this says.
+ */
+export function applyTransactionPreference(
+  options: Pick<AnygrestOptions, 'txRollbackAll' | 'txAllowOverride'>,
+  preferHeader: string | null | undefined,
+): { rollback: boolean; applied?: 'commit' | 'rollback' } {
+  const rollbackAll = options.txRollbackAll === true;
+  const tx = parsePrefer(preferHeader, { allowTxOverride: options.txAllowOverride !== false }).transaction;
+  if (tx === 'rollback') return { rollback: true, applied: tx };
+  if (tx === 'commit') return { rollback: false, applied: tx };
+  return { rollback: rollbackAll };
+}
+
+/**
+ * `true` for the engines that check a deferred constraint at `SET CONSTRAINTS
+ * ALL IMMEDIATE`. CockroachDB answers "unimplemented: this syntax" to it, so
+ * the check is only asked for where it exists.
+ */
+function dialectChecksDeferred(dialect: Dialect): boolean {
+  return dialect === 'postgres';
 }
 
 /**
@@ -903,7 +1014,9 @@ async function handleRpc(
   // A routine call takes a JSON, form-urlencoded or bare text body
   // (`callFunction` parses all three), so the raw text is passed through.
   const contentType = state.request.headers.get('content-type');
-  const preferHeader = parsePrefer(state.request.headers.get('prefer'));
+  const preferHeader = parsePrefer(state.request.headers.get('prefer'), {
+    allowTxOverride: state.vars.txAllowOverride !== false,
+  });
   // A routine answers JSON only; an `Accept` naming any other type is a `406`
   // (`Plan/Negotiate.hs`, `SchemaCache.hs:1005-1013`).
   const mediaType = negotiateMediaType(state.request.headers.get('accept'), SCALAR_MEDIA_TYPES);
@@ -912,6 +1025,7 @@ async function handleRpc(
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
   markPhase(state, 'parse');
   markPhase(state, 'plan');
+  if (preferHeader.count) state.vars.countApplied = preferHeader.count;
   // A routine call is `ActRoutine`, which is always a database action
   // (`Plan.hs:191-198` `actionPlan`).
   const result = await inTransaction(state, (handle) => callFunction(handle, schema, name, search, body, method, {
@@ -1230,6 +1344,8 @@ function mutationResponse(
     returnRepresentation: boolean;
     count: 'exact' | 'planned' | 'estimated' | null;
     resolution?: 'merge-duplicates' | 'ignore-duplicates' | null;
+    returnPreference?: 'minimal' | 'representation' | 'headers-only' | null;
+    missingPreference?: 'default' | 'null' | 'ignore' | null;
   },
   status: number,
   mediaType: MediaType = 'json',
@@ -1272,17 +1388,18 @@ function mutationResponse(
     const upper = creates ? 0 : result.rows.length - 1;
     headers.set('content-range', contentRangeH(lower, upper, result.count ?? null));
   }
+  // The values keep the order `prefAppliedHeader` lists them in
+  // (`Preferences.hs:174-192`): `resolution=`, `missing=`, `return=`,
+  // `count=`, `tx=`.
+  const parts: string[] = [];
+  if (prefer.resolution) parts.push(`resolution=${prefer.resolution}`);
+  if (prefer.missingPreference) parts.push(`missing=${prefer.missingPreference}`);
   // `return=minimal` is echoed like any other accepted representation
   // (`Preferences.hs` `responsePreferences`, `InsertSpec.hs:72-83`).
-  if (prefer.returnRepresentation) headers.set('preference-applied', 'return=representation');
-  else if (bodilessStatus === 201 || bodilessStatus === 204) headers.set('preference-applied', 'return=minimal');
-  if (prefer.resolution) {
-    // PostgREST lists the resolved preference first:
-    // `resolution=merge-duplicates, return=representation`.
-    const applied = `resolution=${prefer.resolution}`;
-    const current = headers.get('preference-applied');
-    headers.set('preference-applied', current ? `${applied}, ${current}` : applied);
-  }
+  if (prefer.returnPreference) parts.push(`return=${prefer.returnPreference}`);
+  if (prefer.count) parts.push(`count=${prefer.count}`);
+  if (state.vars.txApplied) parts.push(`tx=${state.vars.txApplied}`);
+  if (parts.length > 0) headers.set('preference-applied', parts.join(', '));
 
   // PostgREST reads a singular `Accept` after the write too and answers with
   // the single written row (`PGRST116` when there is none, `PGRST116` when
@@ -1295,9 +1412,10 @@ function mutationResponse(
     // `PUT` upsert are `204` (`Response.hs:140-178`). No body means no
     // `Content-Type`; the `Content-Range` counted above is still sent.
     headers.delete('content-type');
-    // An empty write still states its length (`InsertSpec.hs:877-890`).
-    headers.set('content-length', '0');
-    response = new Response(null, { status: bodilessStatus, headers });
+    // PostgREST answers an empty `201` with an explicit `0` length and plain
+    // bodiless header (`Response.hs:106-115`), and adds no length to a `204`.
+    if (bodilessStatus === 201) headers.set('content-length', '0');
+    response = emptyResponse(bodilessStatus, headers);
   } else if (singular) {
     response = result.rows.length === 0
       ? jsonResponse(singularNoRows(), { status: 406, headers })

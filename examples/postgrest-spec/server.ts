@@ -72,10 +72,13 @@ const anygrest: Anygrest = await createAnygrest(
       : {}),
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
-    // `db-write-tx-rollback-all`: every request's transaction is rolled back
-    // unless it asked to commit (`MainTx.hs` `rollbackRequested`), which is how
-    // the suite runs a write spec without the fixtures drifting.
+    // `db-tx-rollback-all`: every request's transaction is rolled back unless
+    // it asked to commit (`MainTx.hs` `rollbackRequested`), which is how the
+    // suite runs a write spec without the fixtures drifting.
     ...(process.env.PGRST_DB_TX_ROLLBACK_ALL === 'true' ? { txRollbackAll: true } : {}),
+    // `db-tx-allow-override`: off, `Prefer: tx=` is ignored (`Preferences.hs`
+    // `fromHeaders`). `RollbackDisallowedSpec` and `RollbackForcedSpec` run it so.
+    ...(process.env.PGRST_DB_TX_ALLOW_OVERRIDE === 'false' ? { txAllowOverride: false } : {}),
     // `db-schemas`: the schema `/` and `Accept-Profile` address. It also becomes
     // the transaction's `search_path` (`db-schemas` + `db-extra-search-path`),
     // which is why statements must not quote the schema into the relation name

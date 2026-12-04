@@ -2488,8 +2488,13 @@ const PREFER_PREFIXES = ['timezone=', 'max-affected='];
  *   PostgREST rejects invalid preferences unless `handling=lenient` was sent
  *   (`ApiRequest.hs:122`, strict by default), so an unsent `handling` means
  *   strict.
+ * - with `db-tx-allow-override` off, `tx=` is not read at all
+ *   (`Preferences.hs:135`), though it stays an accepted token.
  */
-export function parsePrefer(header: string | null | undefined): PreferOptions {
+export function parsePrefer(
+  header: string | null | undefined,
+  options: { allowTxOverride?: boolean } = {},
+): PreferOptions {
   const prefer: PreferOptions = {
     returnRepresentation: false,
     returnMinimal: false,
@@ -2502,7 +2507,7 @@ export function parsePrefer(header: string | null | undefined): PreferOptions {
 
   if (!header) return prefer;
 
-  const seen = new Set<PreferField>();
+  const seen = new Set<string>();
   const invalid: string[] = [];
   let maxAffectedSeen = false;
 
@@ -2522,20 +2527,25 @@ export function parsePrefer(header: string | null | undefined): PreferOptions {
     const equals = part.indexOf('=');
     const key = equals === -1 ? '' : part.slice(0, equals);
     const value = equals === -1 ? '' : part.slice(equals + 1);
+    // `tx=` is not read at all with `db-tx-allow-override` off, but it is
+    // still an accepted token (`Preferences.hs:135`).
     const accepted = Object.hasOwn(PREFER_VALUES, key)
       ? (PREFER_VALUES[key as PreferField] as readonly string[])
       : null;
+    // `missing=ignore` is not PostgREST's accepted set (`Preferences.hs:145`),
+    // but an existing anygrest client uses it to align a batch; it is applied
+    // anyway (and still reported, so strict mode can refuse it).
     if (accepted === null || !accepted.includes(value)) {
       invalid.push(part);
-      // `missing=ignore` is not PostgREST's accepted set (`Preferences.hs:145`),
-      // but an existing anygrest client uses it to align a batch; it is applied
-      // anyway (and still reported, so strict mode can refuse it).
       if (key === 'missing' && value === 'ignore') applyPrefer(prefer, 'missing', value);
       continue;
     }
-    // A second occurrence of a preference is dropped, not an error.
-    if (seen.has(key as PreferField)) continue;
-    seen.add(key as PreferField);
+    // Only the first occurrence of a preference is used, even one this code
+    // does not apply (`Preferences.hs:96-101`), so `tx=commit, tx=rollback`
+    // followed by `tx=rollback` is still `commit`.
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (key === 'tx' && options.allowTxOverride === false) continue;
     applyPrefer(prefer, key as PreferField, value);
   }
 

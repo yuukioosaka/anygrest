@@ -1,4 +1,4 @@
-import { caseInsensitiveKeys, type DbHandle as DatabaseClient } from '../db/knex.js';
+import { caseInsensitiveKeys, type DbHandle, type Database as DatabaseClient } from '../db/knex.js';
 import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
@@ -468,6 +468,14 @@ function upsertWithOnConflict(
     .join(', ');
   const conflict = targets.map((target) => wrap(database, target)).join(', ');
   const action = prefer.resolution === 'ignore-duplicates' ? 'do nothing' : 'do update set';
+  // The `insert` arm filters by its primary key (`QueryBuilder.hs:645-668`), so
+  // a `do nothing` row is only written when it holds the row's own key: a batch
+  // may carry the next free key while the row it means already exists.
+  const keyColumns = primaryKeys(table);
+  const needsKeyFilter = action === 'do nothing'
+    && !sqlite
+    && keyColumns.length > 0
+    && !keyColumns.some((key) => targets.includes(key));
 
   return runPerRow(database, rows, (row) => {
     const entry = Object.entries(row);
@@ -488,8 +496,17 @@ function upsertWithOnConflict(
       if (assignments.length === 0) statement = `insert into ${name} (${columns}) values (${values}) on conflict (${conflict}) do nothing`;
       else statement += ` ${assignments.join(', ')}`;
     }
+    const binds = entry.map(([, value]) => value);
+    if (needsKeyFilter) {
+      const present = keyColumns.filter((key) => row[key] !== undefined);
+      if (present.length > 0) {
+        const matches = present.map((key) => `${wrap(database, key)} = anygrest_existing.${wrap(database, key)}`);
+        binds.push(...present.map((key) => row[key]));
+        statement += ` where exists (select 1 from ${name} anygrest_existing where ${matches.join(' and ')})`;
+      }
+    }
     statement += ` returning ${returning}`;
-    return { sql: statement, binds: entry.map(([, value]) => value) };
+    return { sql: statement, binds };
   }).then(async (results): Promise<UpsertWritten> => {
     if (results.length === 0) return { targets, keys: [], tuples: [], values: [], written: 0 };
     const returned = results.flatMap((result) => unwrapReturning(result));

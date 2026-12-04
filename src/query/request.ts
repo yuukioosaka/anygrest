@@ -3,6 +3,7 @@ import type {
   ColumnNode,
   FilterNode,
   LogicGroup,
+  PreferOptions,
   QueryAST,
   RelationNode,
   SelectNode,
@@ -25,6 +26,9 @@ import {
   validateFilters,
 } from './parser.js';
 import type { FilterSchema, ParseOptions } from './parser.js';
+
+/** What `parsePrefer` reads beyond the header (`db-tx-allow-override`). */
+type PreferOptions0 = { allowTxOverride?: boolean };
 
 /**
  * The path of a request exactly as it was sent, still percent-encoded.
@@ -88,13 +92,15 @@ export function parseRequest(
   headers: Headers,
   body: unknown,
   schema?: SchemaCache,
+  /** `db-tx-allow-override`: whether `Prefer: tx=` is read at all. */
+  options: PreferOptions0 = {},
 ): { query: QueryAST | null; mutation: MutationRequest | null; prefer: ReturnType<typeof parsePrefer>; insertedColumns?: string[] } {
-  const prefer = parsePrefer(preferHeaderValue(headers));
+  const prefer = parsePrefer(preferHeaderValue(headers), options);
   const upper = method.toUpperCase();
 
   if (upper === 'GET' || upper === 'HEAD') {
     return {
-      query: parseReadQuery(table, search, headers, schema),
+      query: parseReadQuery(table, search, headers, schema, options),
       mutation: null,
       prefer,
     };
@@ -147,6 +153,7 @@ export function parseReadQuery(  table: string,
   search: URLSearchParams,
   headers?: Headers,
   schema?: Pick<SchemaCache, "table" | "key">,
+  preferOptions: PreferOptions0 = {},
 ): QueryAST {
   const { options, applyControls } = selectOptions(table, schema);
   // A control of an aliased embed (`the_tasks.order` on `the_tasks:tasks`) is
@@ -182,7 +189,7 @@ export function parseReadQuery(  table: string,
   // After the selects are parsed, so a term is matched against real columns
   // (a logic term naming an embed column is that embed's, not this table's).
   applyLogicGroups(query.select, embeddings, schema, search);
-  const prefer = parsePrefer(preferHeaderValue(headers));
+  const prefer = parsePrefer(preferHeaderValue(headers), preferOptions);
   const withCount = prefer.count ? { ...query, count: prefer.count } : query;
   const { filters: ambient, logic: ambientLogic, paths: ambientPaths } = parseAmbientFiltersWithLogic(
     search,

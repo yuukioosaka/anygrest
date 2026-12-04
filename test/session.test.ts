@@ -207,9 +207,6 @@ describe('withRequestContext', () => {
       this.calls.push(sql.replace(/\s+/g, ' ').trim());
       return [];
     }
-    isCompleted(): boolean {
-      return this.completed;
-    }
     async commit(): Promise<void> {
       this.completed = true;
       this.calls.push('COMMIT');
@@ -218,10 +215,25 @@ describe('withRequestContext', () => {
       this.completed = true;
       this.calls.push('ROLLBACK');
     }
+    isCompleted(): boolean {
+      return this.completed;
+    }
   }
 
+  /**
+   * The request opens a connection of its own and runs its transaction on it,
+   * so the driver states the `BEGIN` and the end there.
+   */
   function fakeKnex(trx: FakeTransaction): Knex {
-    return { transaction: async () => trx } as unknown as Knex;
+    const client = {
+      acquireConnection: async () => ({ connection: true }),
+      releaseConnection: async () => undefined,
+    };
+    const transaction = async (_container: undefined, config: { connection: unknown }) => {
+      assert.ok(config.connection, "the transaction runs on the request's own connection");
+      return trx;
+    };
+    return { client, transaction } as unknown as Knex;
   }
 
   it('commits when the handler succeeds, after clearing connection state', async () => {
@@ -232,11 +244,12 @@ describe('withRequestContext', () => {
       return 42;
     });
     assert.equal(result, 42);
-    // The variables must be cleared before the connection returns to the pool.
+    // The variables must be cleared before the connection returns to the pool,
+    // and the transaction ends after that.
     const lines = trx.calls;
-    assert.equal(lines.length, 3);
+    assert.match(lines[0] ?? '', /SET @jwt_claims/);
     assert.match(lines[1] ?? '', /SET @jwt_claims = NULL/);
-    assert.equal(lines[2], 'COMMIT');
+    assert.equal(lines[2], "COMMIT");
   });
 
   it('rolls back and still clears connection state when the handler throws', async () => {

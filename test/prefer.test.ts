@@ -5,7 +5,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, it } from 'node:test';
-import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
+import { applyTransactionPreference, createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -111,6 +111,34 @@ describe('parsePrefer (P5, P7)', () => {
     assert.equal(prefer.count, 'estimated');
     assert.equal(prefer.resolution, 'ignore-duplicates');
     assert.equal(prefer.handling, 'lenient');
+  });
+});
+
+describe('Prefer: tx=commit|rollback decides the transaction end (RollbackSpec.hs)', () => {
+  // `MainTx.hs:164-171` `rollbackRequested`: `tx=rollback` aborts, `tx=commit`
+  // keeps the request, and without either only `db-tx-rollback-all` decides.
+  // `db-tx-allow-override` off makes `tx=` no preference at all.
+  const allowed = { txRollbackAll: false, txAllowOverride: true };
+  const disallowed = { txRollbackAll: false, txAllowOverride: false };
+  const forced = { txRollbackAll: true, txAllowOverride: false };
+
+  it('rolls back only when the server is forced to or the request asks', () => {
+    assert.deepEqual(applyTransactionPreference(allowed, undefined), { rollback: false });
+    assert.deepEqual(applyTransactionPreference(allowed, 'tx=commit'), { rollback: false, applied: 'commit' });
+    assert.deepEqual(applyTransactionPreference(allowed, 'tx=rollback'), { rollback: true, applied: 'rollback' });
+
+    assert.deepEqual(applyTransactionPreference(disallowed, undefined), { rollback: false });
+    assert.deepEqual(applyTransactionPreference(disallowed, 'tx=commit'), { rollback: false });
+    assert.deepEqual(applyTransactionPreference(disallowed, 'tx=rollback'), { rollback: false });
+
+    assert.deepEqual(applyTransactionPreference(forced, undefined), { rollback: true });
+    assert.deepEqual(applyTransactionPreference(forced, 'tx=commit'), { rollback: true });
+    assert.deepEqual(applyTransactionPreference(forced, 'tx=rollback'), { rollback: true });
+  });
+
+  it('reads only the first tx= and the one that is accepted', () => {
+    assert.equal(parsePrefer('tx=commit, tx=rollback').transaction, 'commit');
+    assert.equal(parsePrefer('tx=rollback', { allowTxOverride: false }).transaction, undefined);
   });
 });
 
