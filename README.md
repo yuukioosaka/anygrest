@@ -78,6 +78,11 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 ### Query syntax
 
+The full grammar — operators, embedded resources, aggregates and the `Prefer`
+headers — is documented upstream in the
+[PostgREST API reference](https://docs.postgrest.org/en/v17/references/api/tables_views.html);
+anygrest accepts the same syntax. The summary below is what most requests need.
+
 ```
 ?select=id,name,posts(title,comments(*))          # columns, aliases (alias:col), embedded relations
 ?select=*,author:users(name)
