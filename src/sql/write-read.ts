@@ -121,10 +121,13 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
 /**
  * `Content-Range` (`RangeQuery.hs:contentRangeH`, `Preferences.hs:shouldCount`):
  * only for `count=exact|estimated`, never for `count=planned`.
- * - insert: the returned rows over the rows written (`Response.hs:108-110` is
- *   `contentRangeH 1 0`: an empty range, unless the body has rows) — `0-0/1`
- *   for one returned row, or a star over the count when none is;
- * - update / delete: the returned rows over the rows written;
+ * - insert: `contentRangeH 1 0` with the written rows as its total
+ *   (`Response.hs:108-110`): `fromInRange` is `1 <= 0`, so the range is always
+ *   a star, whatever the body returned;
+ * - delete: `contentRangeH 1 0` of the deleted rows (`Response.hs:168`), a star
+ *   range too;
+ * - update: the rows it wrote (`0 (total-1)`, `Response.hs:132`), or a star
+ *   range when its patch names no column;
  * - insert-or-replace: none (`Response.hs:148-164` sends no `Content-Range`).
  */
 function contentRangeHeader(input: WriteResponseInput): string | null {
@@ -135,18 +138,14 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
   // `outcome.count` being `null` already says.
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
-  // An insert counts its returned rows (`contentRangeH 1 0` of the body);
-  // an update counts the rows it touched, which a patch of no column leaves
-  // as the total alone (the select reads no row: `QueryBuilder.hs:679-694`).
-  if (input.kind === 'insert') {
-    const returned = input.outcome.rows.length;
-    return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
-  }
-  // A delete is `contentRangeH 1 0` (`Response.hs:168`): `fromInRange` is
-  // `1 <= 0`, so the range is a star whatever the body returned
+  // An insert is `contentRangeH 1 0` (`Response.hs:108-110`): `fromInRange` is
+  // `1 <= 0`, so the range is a star whatever the body returned, including an
+  // insert whose `?columns=` list makes the rows read back. A delete is
+  // `contentRangeH 1 0` too (`Response.hs:168`) and for the same reason
   // (`DeleteSpec.hs:26,35,52`). An update is `0 (total-1)`, which names the
-  // rows it wrote.
-  if (input.kind === 'delete') return `*/${total === null ? '*' : total}`;
+  // rows it wrote; a patch of no column leaves it the total alone, since the
+  // select reads no row (`QueryBuilder.hs:679-694`).
+  if (input.kind === 'insert' || input.kind === 'delete') return `*/${total === null ? '*' : total}`;
   if (input.wroteColumns === false) return `*/${total === null ? '*' : total}`;
   const returned = Math.max(input.outcome.rows.length, total ?? 0);
   return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;

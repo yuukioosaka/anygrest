@@ -93,6 +93,78 @@ function assertWritable(
   );
 }
 
+/**
+ * The value `fillPayloadColumns` gives a column a row of a `?columns=` insert
+ * leaves out. PostgREST names the column and binds `DEFAULT`
+ * (`fromJsonBodyF`, `Query/SqlFragment.hs:341-352`, `unknownLiteral`'s
+ * `DEFAULT`), which the statement renders as the keyword, so the write layers
+ * treat the column as omitted (see `rawQuery`).
+ */
+export const DEFAULT_VALUE: Record<symbol, unknown> = Object.freeze({ [Symbol.for('anygrest.default')]: -1 });
+
+/** `true` when a payload value is the `DEFAULT` placeholder. */
+export function isDefaultValue(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  const key = Object.getOwnPropertySymbols(value)[0];
+  return key !== undefined
+    && key === Symbol.for('anygrest.default')
+    && (value as Record<symbol, unknown>)[key] === -1;
+}
+
+/**
+ * `Prefer: missing=default` with `?columns=`: the columns the payload leaves
+ * out take their defaults, while a column a row sends, `NULL` included, keeps
+ * its value (`applyDefaults`, `Plan.hs:1150-1151`, `fromJsonBodyF`'s
+ * `defsJsonb`, `Query/SqlFragment.hs:341-352`). The keys may then differ, so
+ * the batch is not reduced to the columns every row carries.
+ */
+export function fillPayloadColumns(
+  rows: Record<string, unknown>[],
+  columns: string[],
+  missing: string | undefined,
+): Record<string, unknown>[] | null {
+  if (missing !== 'default') return null;
+  return rows.map((row) => {
+    const filled = { ...row };
+    for (const name of columns) {
+      if (!Object.hasOwn(filled, name)) filled[name] = DEFAULT_VALUE;
+    }
+    return filled;
+  });
+}
+
+/** The `DEFAULT` keyword a `?columns=` insert binds for a column a row omits. */
+const UNBOUND_DEFAULT = { unboundDefault: true } as const;
+
+/**
+ * The constant default of a column (`NULL` when it declares none, or when its
+ * default is an expression).
+ */
+function constantDefault(table: TableMeta, name: string): unknown {
+  const column = table.columns.find((candidate) => candidate.name === name);
+  if (!column) return undefined;
+  const literal = defaultLiteral(column.defaultValue);
+  return literal === undefined ? null : literal;
+}
+
+/**
+ * `?columns=` on an engine without `RETURNING`: the `DEFAULT` of a column a row
+ * leaves out becomes the column's constant default, which the statement binds
+ * as a value.
+ */
+function resolveDefaults(
+  database: DatabaseClient,
+  table: TableMeta,
+  row: Record<string, unknown>,
+): Record<string, unknown> {
+  if (supportsReturning(database) || !Object.values(row).some(isDefaultValue)) return row;
+  const values: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(row)) {
+    values[name] = isDefaultValue(value) ? constantDefault(table, name) : value;
+  }
+  return values;
+}
+
 export async function insertRows(
   ctx: WriteContext,
   table: TableMeta,
@@ -102,7 +174,11 @@ export async function insertRows(
 ): Promise<MutationResult> {
   assertWritable(table, 'insert', allowOf(ctx, table));
   const { database } = ctx;
-  const prepared = rows.map((row) => sanitizeWriteValues(table, row));
+  // A `?columns=` row leaves the columns it omits to their defaults; the
+  // statement renders the `DEFAULT` it binds as the keyword (see
+  // `fillPayloadColumns`). The engines without a `RETURNING` write the
+  // constant default as the value instead (`resolveDefaults`).
+  const prepared = rows.map((row) => resolveDefaults(database, table, sanitizeWriteValues(table, row)));
   // `Prefer: missing=` decides what a row omitting a column writes. The default
   // (`default`) leaves it out so the engine's `DEFAULT` applies (the constant
   // defaults are filled in for an upsert, which needs its target columns);
@@ -112,11 +188,13 @@ export async function insertRows(
   // resolution writes every column of its conflict target and inserts the
   // payload's own keys, so it keeps the latter (`Plan.hs` `mutatePlan`).
   let columns = query.columns ?? [];
+  // The columns the payload names, a `DEFAULT` one included: they are the
+  // written columns of the statement (`insertedColumns`, `Payload.hs:48-53`).
   let existingColumns = [...new Set(prepared.flatMap((row) => Object.keys(row)))];
   const missing = prefer.missing ?? query.missing ?? 'default';
   const written = prepared.map((row) => withMissing(table, row, missing));
   const wantsRepresentation = prefer.returnRepresentation;
-  const batch = written;
+  const batch = existingColumns;
 
   // The keys the engine reported: one scalar per row for a single-column key,
   // one tuple of every key column for a composite key.
@@ -186,9 +264,11 @@ export async function insertRows(
         insertedTuples = insertedKeys.map((key) => [key]);
       }
     }
-    // `?columns=` names the columns the body may write; the ones the insert
-    // did not list take their default once its rows exist (`applyDefs`).
-    if (columns.length > 0 && prefer.resolution === null) {
+    // A resolution inserts its `DEFAULT` values with the statement, which
+    // `ON CONFLICT` cannot (`fromJsonBodyF` reads them back, the effect of
+    // `applyDefs`, `Plan.hs:1150-1151`): the columns it leaves out take their
+    // default once its rows exist. A plain insert writes the keyword itself.
+    if (columns.length > 0 && prefer.resolution !== null) {
       const identity = primaryKeys(table);
       const filled = await fillPlannedDefaults(
         database,
@@ -1326,8 +1406,6 @@ async function returningInsert(
     const raw = await database.knex.raw(`insert into ${name} default values returning ${returning}`);
     return unwrapReturning(raw);
   }
-  const entry = Object.entries(rows[0] ?? {});
-
   // A domain column whose type has a `json -> <domain>` representation is
   // written through it (`pgFmtCoerceNamed`, `Query/SqlFragment.hs:299-301`):
   // `fmt(<json>)`, so a body value is accepted in the JSON form the response
@@ -1335,22 +1413,29 @@ async function returningInsert(
   // input syntax. PostgREST hands the parser the whole row as one JSON
   // document; a single value is the same thing JSON-encoded, so the bound
   // parameter is the value's JSON text. Every other column binds unchanged.
-  const placeholders = entry.map(([key]) => {
+  // A row may omit a column another row of the batch sends, so the placeholder
+  // list the values are flattened against is the batch's.
+  const batchEntry = [...new Set(rows.flatMap((row) => Object.keys(row)))];
+  const placeholders = batchEntry.map((key) => {
     const column = table.columns.find((candidate) => candidate.name === key);
     const parser = column ? schema.jsonParser(column) : null;
     return parser ? `${parser}(CAST(? AS json))` : '?';
   });
-  const isParser = entry.map(([key]) => {
+  const isParser = batchEntry.map((key) => {
     const column = table.columns.find((candidate) => candidate.name === key);
     return column !== undefined && schema.jsonParser(column) !== null;
   });
   const rowSql = `(${placeholders.join(', ')})`;
   const values = rows.flatMap((row) =>
-    entry.map(([key], index) => (isParser[index] ? JSON.stringify(row[key] ?? null) : (row[key] ?? null))),
+    batchEntry.map((key, index) => {
+      const value = row[key];
+      if (isDefaultValue(value)) return UNBOUND_DEFAULT;
+      return isParser[index] ? JSON.stringify(value ?? null) : (value ?? null);
+    }),
   );
   const raw = await rawQuery(
     database,
-    `insert into ${name} (${entry.map(([key]) => wrap(database, key)).join(', ')}) values ${rows.map(() => rowSql).join(', ')} returning ${returning}`,
+    `insert into ${name} (${batchEntry.map((key) => wrap(database, key)).join(', ')}) values ${rows.map(() => rowSql).join(', ')} returning ${returning}`,
     values,
   );
   return unwrapReturning(raw);
@@ -1391,7 +1476,27 @@ async function returningUpdate(
   return unwrapReturning(raw);
 }
 
+/**
+ * Replaces the bind of an omitted `?columns=` column with the `DEFAULT`
+ * keyword: PostgREST calls the insert's function with `DEFAULT`, which
+ * `Query/SqlFragment.hs:341-352` renders as the keyword, not as a value.
+ */
+function renderDefaults(sql: string, bindings: unknown[]): { sql: string; bindings: unknown[] } {
+  if (!bindings.some((binding) => binding === UNBOUND_DEFAULT)) return { sql, bindings };
+  const parts = sql.split('?');
+  let rendered = parts[0] ?? '';
+  const kept: unknown[] = [];
+  for (let index = 0; index < bindings.length; index++) {
+    const binding = bindings[index];
+    rendered += binding === UNBOUND_DEFAULT ? 'DEFAULT' : '?';
+    if (binding !== UNBOUND_DEFAULT) kept.push(binding);
+    rendered += parts[index + 1] ?? '';
+  }
+  return { sql: rendered, bindings: kept };
+}
+
 function rawQuery(database: DatabaseClient, sql: string, bindings: unknown[]): Promise<unknown> {
+  ({ sql, bindings } = renderDefaults(sql, bindings));
   return database.knex.raw(sql, bindings as Array<string | number | boolean | null>) as Promise<unknown>;
 }
 
@@ -1718,6 +1823,26 @@ async function readReturnedRows(
 function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Record<string, unknown> {
   const output: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
+    // A column the row leaves to its default (`fillPayloadColumns`) stays in
+    // the statement as the `DEFAULT` keyword.
+    if (isDefaultValue(value)) {
+      const named = table.columns.find((candidate) => candidate.name === key) ?? table.columns.find(
+        (candidate) => candidate.name.toLowerCase() === key.toLowerCase(),
+      );
+      // A generated column has no default of its own to apply: the statement
+      // omits it and the engine generates it (`fromJsonBodyF` sends `DEFAULT`
+      // only for the columns `applyDefaults` names, `Plan.hs:1150-1151`).
+      if (named?.isGenerated) continue;
+      if (!named) {
+        throw new AnygrestError(
+          400,
+          'PGRST204',
+          `Could not find the '${assertIdentifier(key)}' column of '${table.name}' in the schema cache`,
+        );
+      }
+      output[named.name] = value;
+      continue;
+    }
     // The payload names a column as the client writes it, which on an engine
     // that folds identifiers (`isCaseInsensitive`) may differ in case from the
     // catalog's spelling: Oracle reports `OWNER` for a request's `owner`.
