@@ -37,8 +37,9 @@ export function errorResponseInit(
     ...(error.statusText === undefined ? {} : { statusText: error.statusText }),
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      // `Proxy-Status: PostgREST; error=<code>` (`Error.hs:88-90`): every error
-      // response names the PostgREST code it answers with.
+      // `Proxy-Status: PostgREST; error=<code>` (`Error.hs:83-90`): every
+      // answer `errorResponseFor` builds carries it, a `5xx` with a status
+      // line as well as a `4xx`.
       'proxy-status': `PostgREST; error=${error.errorCode()}`,
       ...error.headers,
     },

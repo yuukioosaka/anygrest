@@ -102,6 +102,10 @@ const DDL = `
     language sql stable as $$ select * from ${SCHEMA}.tasks where tasks.id = task_row.id $$;
   create function ${SCHEMA}.echo(text) returns text language sql immutable as $$ select $1 $$;
   create function ${SCHEMA}.take_json(json) returns json language sql immutable as $$ select $1 $$;
+  -- A RETURNS TABLE routine reports the anonymous record type, the same as a
+  -- bare RETURNS record; only its OUT arguments say it has a shape.
+  create function ${SCHEMA}.table_row() returns table (id integer, label text)
+    language sql stable as $$ select 1, 'one'::text $$;
 `;
 
 if (!URL) {
@@ -352,6 +356,17 @@ if (!URL) {
         { object: true },
       );
       assert.deepEqual(singular.rows, [{ id: 2 }]);
+    });
+
+    // `SchemaCache.hs:407-410` counts a `t,b,o` argument mode as a composite
+    // row, so a `RETURNS TABLE` routine is read as rows even though its return
+    // type is the anonymous `pg_catalog.record`. Reading it as an unknown
+    // `record` lost every column and answered `[{}]` (`reveal_big_jwt` in
+    // `AuthSpec`).
+    it('reads a RETURNS TABLE routine as the columns it declares (K4)', async () => {
+      const found = await request('/rpc/table_row');
+      assert.equal(found.status, 200);
+      assert.deepEqual(found.body, [{ id: 1, label: 'one' }]);
     });
 
     // A composite sent through the JSON-body path (`id := pgrst_body."id"`,
