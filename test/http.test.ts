@@ -386,12 +386,20 @@ describe('JSON bodies carry the charset and a byte Content-Length (H9)', () => {
   const byteLength = (text: string): number => Buffer.byteLength(text, 'utf8');
 
   it('sends application/json; charset=utf-8 on a read and the OpenAPI document (H9)', async () => {
-    for (const path of ['/posts?select=id,title&order=id', '/']) {
-      const response = await request(path);
-      assert.equal(response.status, 200, path);
-      assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8', path);
-      await response.text();
-    }
+    const read = await request('/posts?select=id,title&order=id');
+    assert.equal(read.status, 200, '/posts');
+    assert.equal(read.headers.get('content-type'), 'application/json; charset=utf-8', '/posts');
+    await read.text();
+
+    // The document carries its own type (`Response.hs:217` sends `MTOpenAPI`).
+    const document = await request('/');
+    assert.equal(document.status, 200, '/');
+    assert.equal(
+      document.headers.get('content-type'),
+      'application/openapi+json; charset=utf-8',
+      '/',
+    );
+    await document.text();
   });
 
   it('sets Content-Length to the number of body bytes for a multi-byte payload (H9)', async () => {

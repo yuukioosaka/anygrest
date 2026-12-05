@@ -318,7 +318,12 @@ export type MediaType =
   /** A routine's own `text`/`xml`/`bytea` value, returned as the body itself. */
   | 'text'
   | 'xml'
-  | 'octet-stream';
+  | 'octet-stream'
+  /**
+   * The OpenAPI document `GET /` serves (`MediaType.hs` `MTOpenAPI`): the root
+   * answers `application/openapi+json` whatever `Accept` carried.
+   */
+  | 'openapi';
 
 export const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8';
 export const JSON_STRIP_CONTENT_TYPE = 'application/vnd.pgrst.array+json;nulls=stripped; charset=utf-8';
@@ -341,6 +346,8 @@ export function contentTypeOf(mediaType: MediaType): string {
       return 'text/xml; charset=utf-8';
     case 'octet-stream':
       return 'application/octet-stream';
+    case 'openapi':
+      return 'application/openapi+json; charset=utf-8';
     default:
       return 'application/json; charset=utf-8';
   }
@@ -463,6 +470,9 @@ function decodeMediaType(entry: string): MediaType | null {
   }
   const stripped = isStripped(entry);
   switch (`${mainType}/${subType}`) {
+    case 'application/openapi+json':
+    case 'application/openapi':
+      return 'openapi';
     case 'application/json':
     case 'application/vnd.pgrst.array+json':
     case 'application/vnd.pgrst.array':

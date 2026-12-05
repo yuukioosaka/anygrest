@@ -80,7 +80,7 @@ describe('routing: the root', () => {
   it('serves the OpenAPI document at /', async () => {
     const { status, body } = await call('/');
     assert.equal(status, 200);
-    assert.equal(body.openapi, '3.0.3');
+    assert.equal(body.swagger, '2.0');
   });
 
   // The router matches strictly, exactly like Hono: `//` is an empty first
@@ -100,7 +100,7 @@ describe('routing: the root', () => {
   it('accepts an empty path as the root', async () => {
     const { status, body } = await call('');
     assert.equal(status, 200);
-    assert.equal(body.openapi, '3.0.3');
+    assert.equal(body.swagger, '2.0');
   });
 
   it('does not route //posts as a table (it is a deeper path)', async () => {
@@ -303,8 +303,8 @@ describe('routing: schemas (db-schemas)', () => {
     );
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('content-profile'), 'main');
-    const document = (await response.json()) as { components: { schemas: Record<string, unknown> } };
-    assert.ok(document.components.schemas.posts, 'the served schema is described');
+    const document = (await response.json()) as { definitions: Record<string, unknown> };
+    assert.ok(document.definitions.posts, 'the served schema is described');
   });
 
   it('refuses a profile the server does not expose with PGRST106', async () => {
