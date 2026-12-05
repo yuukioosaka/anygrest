@@ -1,7 +1,8 @@
 import type { Knex as KnexInstance } from 'knex';
 import { caseInsensitiveKeys, defineSafeProperty, type DbHandle as DatabaseClient } from '../db/knex.js';
-import type { RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
+import type { LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
+import type { MediaType } from '../http/response.js';
 import type {
   ColumnNode,
   ConditionNode,
@@ -156,6 +157,101 @@ interface EntityOptions {
  * resolved level by level, so the number of queries is proportional to the
  * number of relation edges rather than the number of rows (no N+1).
  */
+/**
+ * The one-row statement a custom media handler reads
+ * (`Query/SqlFragment.hs:627-635` `handlerF`): `SELECT <handler>(<subquery>)`,
+ * where the subquery reads the relation — its filters, order, `limit` and
+ * `offset` — with every column projected, the default select PostgREST plans
+ * before it negotiates (`Plan.hs:219-249`).
+ *
+ * A builtin handler (the `geojson`/`csv`/`json` ones `SchemaCache.hs` adds) is
+ * not reachable here: it renders the builtin way, never through an aggregate.
+ */
+export function handlerStatement(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  relation: string,
+  /** The handler function, already quoted and schema-qualified (`fromQi`). */
+  handlerSql: string,
+  query: QueryAST,
+  /** Which builtin rendering the handler expands to, or a custom aggregate. */
+  handler: { builtin: LegacyHandler['kind']; anyElement?: boolean } = { builtin: 'aggregate' },
+): { sql: string; bindings: never[] } {
+  const { knex } = database;
+  const table = schema.table(relation);
+  if (!table) throw AnygrestError.notFound(relation, schema.schema);
+  const filters = query.filters
+    ? filterForEntity(resolvePlaceholder(query.filters), new Set(table.columns.map((column) => column.name)))
+    : null;
+  // The projection the request asked for: a handler over a relation's rows
+  // aggregates whatever the select yields (`handlerF` wraps the plan's own
+  // select, `Query/SqlFragment.hs:627-635`), so `select=id,name` gives the
+  // two-column composite.
+  const quote = (name: string): string => String(knex.client.wrapIdentifier(name, {}));
+  const inner = knex(table.name).select(
+    buildSelectList(table, query.select, knex, undefined, [], false, columnFormatter(schema), database.dialect),
+  );
+  applyFilters(inner, filters, tableFilterOptions(database, table, schema));
+  applyOrders(database, table, inner, query.orders);
+  if (query.limit !== undefined) inner.limit(query.limit);
+  if (query.offset !== undefined) inner.offset(query.offset);
+  // `sourceCTE`: the aggregate reads the page from a `pgrst_source` CTE, not a
+  // subquery, so its row type is the relation's own.
+  const page = inner.toSQL();
+  const sql =
+    `WITH pgrst_source AS (${page.sql}) ` +
+    `SELECT ${handlerExpression(handlerSql, table, schema.schema, quote, handler.builtin, handler.anyElement === true)} ` +
+    `FROM pgrst_source AS _postgrest_t`;
+  return { sql, bindings: page.bindings as never[] };
+}
+
+/**
+ * The aggregate call a handler expands to (`handlerF`, `Query/SqlFragment.hs:183-215`).
+ *
+ * - `application/geo+json` builds a `FeatureCollection` from the rows with
+ *   PostGIS' `ST_AsGeoJSON`.
+ * - `text/csv` writes the header from the first row and the body with
+ *   `COPY … CSV`, which is what `asCsvF` composes.
+ * - `application/json` and the wildcard collect the rows with `json_agg`, the
+ *   same document the builtin JSON rendering produces.
+ * - Anything else is the custom aggregate: the row as its relation's composite
+ *   type (`test.tsv_agg(_postgrest_t::test.projects)`), or `_postgrest_t`
+ *   itself for a handler over `anyelement` (`customFuncF`).
+ */
+function handlerExpression(
+  handlerSql: string,
+  table: TableMeta,
+  relationSchema: string,
+  quote: (name: string) => string,
+  handler: LegacyHandler['kind'],
+  anyElement = false,
+): string {
+  const builtin = handler === 'aggregate' ? undefined : handler;
+  if (builtin === 'geojson') {
+    return "json_build_object('type', 'FeatureCollection', 'features', coalesce(json_agg(ST_AsGeoJSON(_postgrest_t)::json), '[]'))";
+  }
+  if (builtin === 'csv') {
+    // `asCsvF`: the header is the keys of the first row (empty when there is
+    // none), the body each row's own composite text without its parentheses.
+    const header =
+      "(SELECT coalesce(string_agg(a.k, ','), '') FROM (SELECT json_object_keys(r)::text AS k FROM (SELECT row_to_json(hh) AS r FROM pgrst_source AS hh LIMIT 1) AS s) AS a)";
+    const body =
+      "coalesce(string_agg(substring(_postgrest_t::text, 2, length(_postgrest_t::text) - 2), chr(10)), '')";
+    return `${header} || chr(10) || ${body}`;
+  }
+  if (builtin === 'json') {
+    return "coalesce(json_agg(_postgrest_t), '[]')";
+  }
+  // `customFuncF` (`Query/SqlFragment.hs:250-252`): an `anyelement` aggregate
+  // takes the row itself, a relation-typed one the row cast to its type. The
+  // result is read as text so the domain's own spelling reaches the body byte
+  // for byte instead of being re-encoded from a parsed value.
+  const call = anyElement
+    ? `${handlerSql}(_postgrest_t)`
+    : `${handlerSql}(_postgrest_t::${quote(relationSchema)}.${quote(table.name)})`;
+  return `(${call})::text`;
+}
+
 export async function executeRead(
   database: DatabaseClient,
   schema: SchemaCache,
