@@ -1,8 +1,0 @@
-spec(embed-disambig): keep an embed written under a column name
-
-A select that keeps a join key as its own column (`parent(*)` on
-`family_tree`) repeats the key as the embed's value, so the serializer must
-not convert the shape the embed wrote. A `bytea` Buffer is still a driver
-value and converts as before.
-
-Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
