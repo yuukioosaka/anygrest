@@ -1,2 +1,0 @@
-anygrest (postgres, schema test) on http://localhost:4324
-  anon: curl "http://localhost:4324/authors?select=id,name"
