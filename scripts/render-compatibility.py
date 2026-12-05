@@ -10,6 +10,9 @@ import os
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MATRIX = os.path.join(ROOT, "docs", "compat-matrix.json")
 OUT = os.path.join(ROOT, "docs", "compatibility.md")
+README = os.path.join(ROOT, "README.md")
+START = "<!-- compat-matrix:start -->"
+END = "<!-- compat-matrix:end -->"
 
 
 def cell(c):
@@ -37,6 +40,49 @@ def detail(c):
     if c["status"] == 500:
         return "statement emitted, engine rejects it"
     return text[:60]
+
+
+def table(data, engines, features):
+    """The feature matrix, without the grouping rows the full document uses."""
+    lines = []
+    lines.append("| | " + " | ".join(engines) + " |")
+    lines.append("| --- | " + " | ".join(":---:" for _ in engines) + " |")
+    last = None
+    for f in features:
+        if f["group"] != last:
+            last = f["group"]
+            lines.append("| **" + last + "** | " + " | ".join("" for _ in engines) + " |")
+        row = data["cells"][f["group"] + "\u0000" + f["feature"]]
+        lines.append("| " + f["feature"] + " | " + " | ".join(cell(row[e]) for e in engines) + " |")
+    return lines
+
+
+def write_readme(data):
+    """
+    Splices the matrix into README.md between its markers. The block is
+    generated so the summary a reader sees first cannot drift from the probe.
+    """
+    if not os.path.exists(README):
+        return
+    text = io.open(README, encoding="utf-8").read()
+    start = text.find(START)
+    end = text.find(END)
+    if start < 0 or end < 0 or end < start:
+        print("README.md has no compat-matrix markers; skipping")
+        return
+
+    body = [
+        "",
+        "Measured on " + data["generatedAt"][:10] + "; `yes` means a real request returned a successful response.",
+        "The reasons behind every `no`, and how to regenerate this table, are in",
+        "[docs/compatibility.md](docs/compatibility.md).",
+        "",
+    ]
+    body.extend(table(data, data["engines"], data["features"]))
+    body.append("")
+    block = START + "\n" + "\n".join(body) + "\n" + END
+    io.open(README, "w", encoding="utf-8", newline="\n").write(text[:start] + block + text[end + len(END):])
+    print("wrote", README)
 
 
 def main():
@@ -104,6 +150,7 @@ def main():
 
     io.open(OUT, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
     print("wrote", OUT)
+    write_readme(data)
 
 
 main()
