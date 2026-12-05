@@ -23,15 +23,23 @@ function client(dialect: Dialect): Knex {
   return knex({ client: CLIENTS[dialect] as string, useNullAsDefault: true } as Knex.Config);
 }
 
+function compile(
+  dialect: Dialect,
+  query: string,
+  options: { columnType?: (column: string) => string | undefined } = {},
+): { sql: string; bindings: readonly unknown[] } {
+  const db = client(dialect);
+  const qb = db('posts').select('*');
+  applyFilters(qb, parseFilters(new URLSearchParams(query)), { dialect, knex: db, ...options });
+  return qb.toSQL().toNative();
+}
+
 function build(
   dialect: Dialect,
   query: string,
   options: { columnType?: (column: string) => string | undefined } = {},
 ): string {
-  const db = client(dialect);
-  const qb = db('posts').select('*');
-  applyFilters(qb, parseFilters(new URLSearchParams(query)), { dialect, knex: db, ...options });
-  return qb.toSQL().toNative().sql;
+  return compile(dialect, query, options).sql;
 }
 
 describe('dialect normalization', () => {
@@ -157,10 +165,88 @@ describe('`any` / `all` quantifiers', () => {
   });
 
   it('rejects comparison quantifiers on engines without ANY / ALL', () => {
-    for (const dialect of ['sqlite', 'mysql', 'mssql', 'oracle'] as Dialect[]) {
+    for (const dialect of ['sqlite', 'mysql', 'mariadb', 'mssql', 'oracle'] as Dialect[]) {
       assert.throws(() => build(dialect, 'id=eq(any).{3}'), /not supported by/);
+      // The unquantified regex gained a portable rendering, but a quantified
+      // one is still an array operation; it must not silently drop the filter.
       assert.throws(() => build(dialect, 'name=match(any).{a}'), /not supported by/);
+      assert.throws(() => build(dialect, 'name=imatch(all).{a}'), /not supported by/);
     }
+  });
+});
+
+describe('regex match / imatch rendering', () => {
+  it('keeps ~ / ~* on the PostgreSQL family', () => {
+    for (const dialect of ['postgres', 'cockroachdb', 'redshift'] as const) {
+      assert.match(build(dialect, 'title=match.%5Ex'), /"title" ~ \$\d+/, dialect);
+      assert.match(build(dialect, 'title=imatch.%5EX'), /"title" ~\* \$\d+/, dialect);
+    }
+  });
+
+  it('writes the case explicitly on MySQL, whose default collation is case-insensitive', () => {
+    // `title REGEXP ?` follows utf8mb4_0900_ai_ci, so it would make `match` as
+    // loose as `imatch`; REGEXP_LIKE takes the flag as a literal.
+    assert.match(build('mysql', 'title=match.%5Ex'), /REGEXP_LIKE\(`title`, \?, 'c'\)/);
+    assert.match(build('mysql', 'title=imatch.%5EX'), /REGEXP_LIKE\(`title`, \?, 'i'\)/);
+  });
+
+  it('uses REGEXP BINARY / the inline (?i) flag on MariaDB, which has no REGEXP_LIKE', () => {
+    assert.match(build('mariadb', 'title=match.%5Ex'), /`title` REGEXP BINARY \?/);
+    assert.match(build('mariadb', 'title=imatch.%5EX'), /`title` REGEXP CONCAT\(\?, \?\)/);
+    // The inline flag is a bindable value, so a literal `?` never reaches the SQL.
+    assert.deepEqual(compile('mariadb', 'title=imatch.%5EX').bindings, ['(?i)', '^X']);
+  });
+
+  it('re-wraps the predicate for not.* without losing a binding', () => {
+    for (const dialect of ['postgres', 'mysql', 'mariadb', 'mssql', 'oracle'] as const) {
+      const { sql, bindings } = compile(dialect, 'title=not.imatch.%5EX');
+      assert.match(sql, /not \(/i, dialect);
+      assert.ok(bindings.includes('^X'), dialect);
+    }
+    // MariaDB binds the inline flag as a second value; a literal `?` would be
+    // counted again on this re-wrap and throw before reaching the engine.
+    assert.deepEqual(compile('mariadb', 'title=not.imatch.%5EX').bindings, ['(?i)', '^X']);
+  });
+
+  it('uses REGEXP_LIKE on SQL Server 2025 and Oracle 23', () => {
+    assert.match(build('mssql', 'title=match.%5Ex'), /REGEXP_LIKE\(\[title\], @p0\)/);
+    assert.match(build('mssql', 'title=imatch.%5EX'), /REGEXP_LIKE\(\[title\], @p0, 'i'\)/);
+    assert.match(build('oracle', 'title=match.%5Ex'), /REGEXP_LIKE\("title", :1\)/);
+    assert.match(build('oracle', 'title=imatch.%5EX'), /REGEXP_LIKE\("title", :1, 'i'\)/);
+  });
+
+  it('renders match and imatch differently wherever REGEXP follows the collation', () => {
+    for (const dialect of ['mysql', 'mariadb', 'mssql', 'oracle'] as const) {
+      assert.notEqual(build(dialect, 'title=match.%5Ex'), build(dialect, 'title=imatch.%5Ex'), dialect);
+    }
+  });
+
+  it('binds the pattern and keeps a cast in the predicate', () => {
+    const pattern = "^x' OR 1=1 --";
+    for (const dialect of ['postgres', 'mysql', 'mariadb', 'mssql', 'oracle'] as const) {
+      const { sql, bindings } = compile(dialect, `title=match.${encodeURIComponent(pattern)}`);
+      assert.deepEqual(bindings, [pattern], dialect);
+      assert.ok(!sql.includes('1=1'), `${dialect} must not put the pattern in the SQL text`);
+    }
+
+    assert.match(
+      build('mssql', 'title::text=match.%5Ex'),
+      /REGEXP_LIKE\(CAST\(\[title\] AS nvarchar\(max\)\), @p0\)/,
+    );
+    assert.match(
+      build('oracle', 'title::text=imatch.%5EX'),
+      /REGEXP_LIKE\(CAST\("title" AS varchar2\(4000\)\), :1, 'i'\)/,
+    );
+    assert.match(build('mysql', 'title::text=match.%5Ex'), /REGEXP_LIKE\(CAST\(`title` AS char\), \?, 'c'\)/);
+    assert.match(
+      build('mariadb', 'title::text=imatch.%5EX'),
+      /CAST\(`title` AS char\) REGEXP CONCAT\(\?, \?\)/,
+    );
+  });
+
+  it('still refuses regex on SQLite, which has neither an operator nor a function', () => {
+    assert.throws(() => build('sqlite', 'title=match.x'), /not supported by sqlite/);
+    assert.throws(() => build('sqlite', 'title=imatch.x'), /not supported by sqlite/);
   });
 });
 

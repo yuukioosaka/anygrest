@@ -164,6 +164,12 @@ interface Probe {
    * is issued (measured by the fixture setup: the routine cannot exist there).
    */
   unhostable?: (pb: EngineProbe) => string | undefined;
+  /**
+   * Predicate on the parsed 2xx body. A probe whose answer is a specific row
+   * uses it so a 2xx carrying the wrong rows is not recorded as a working
+   * feature (which a status-only check cannot see).
+   */
+  check?: (body: unknown) => boolean;
   /** Short note shown next to the cell. */
   note?: string;
 }
@@ -231,9 +237,16 @@ const probes: Probe[] = [
   {
     group: 'Operators',
     feature: 'match / imatch (regex)',
-    request: { path: '/users?name=match.%5EAda' },
+    // The filters AND together, and the row only survives when `match` is
+    // case-sensitive (`^Ada`) and `imatch` is not (`^ADA`, with the lower-case
+    // spelling excluded by `not.match`). One request therefore measures both
+    // operators instead of passing when the two are silently the same.
+    request: {
+      path: '/users?select=name&name=match.%5EAda&name=imatch.%5EADA&name=not.match.%5EADA',
+    },
+    check: (body) => JSON.stringify(body) === JSON.stringify([{ name: 'Ada Lovelace' }]),
     expectedWhenUnsupported: 'error',
-    note: 'PostgreSQL ~, MySQL/MariaDB REGEXP',
+    note: "PostgreSQL ~ / ~*, MySQL REGEXP_LIKE(..., 'c' / 'i'), MariaDB REGEXP BINARY / CONCAT('(?i)', ...), SQL Server 2025 and Oracle 23 REGEXP_LIKE",
   },
   {
     group: 'Operators',
@@ -366,7 +379,17 @@ async function runProbe(
   }
   const text = await response.text();
 
-  if (response.ok) return { outcome: 'ok', status: response.status };
+  if (response.ok) {
+    if (!probe.check) return { outcome: 'ok', status: response.status };
+    let body: unknown;
+    try {
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      return { outcome: 'unexpected', status: response.status, detail: `unparseable body: ${text.slice(0, 120)}` };
+    }
+    if (probe.check(body)) return { outcome: 'ok', status: response.status };
+    return { outcome: 'unexpected', status: response.status, detail: `wrong rows: ${text.slice(0, 120)}` };
+  }
 
   // A 2xx was expected; anything else is a failure. Whether it is a *known*
   // limitation depends on the probe: one marked as unsupported-expected is
