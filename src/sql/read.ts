@@ -1482,8 +1482,7 @@ async function embedJunction(
     relation.orders ?? [],
     childTable.columns.map((column) => column.name),
     relation.children,
-  );
-  const orderAlias = (column: string): string => `${ORDER_COLUMN_PREFIX}${column}`;
+  );  const orderAlias = (column: string): string => `${ORDER_COLUMN_PREFIX}${column}`;
   const orderChildren: SelectNode[] = orderColumns.length
     ? [...relation.children, ...orderColumns.map((column): ColumnNode => ({ kind: 'column', column, alias: orderAlias(column) }))]
     : relation.children;
@@ -1859,7 +1858,15 @@ async function embedRelation(
     return embedJunction(database, schema, parentTable, parents, relation, constraints, emptyEmbed, owners);
   }
 
-  const childTable = schema.table(relation.table);
+  // The embedded table is the one the relation points at: a written name that is
+  // also a table of its own (`client`, alongside the `client` foreign key) still
+  // names the relationship when the cache resolves it (`Plan.hs` `findRel` looks
+  // the relation up first and the table only when no relation matches).
+  const childTable =
+    relationMeta !== undefined && relationMeta.meta.junction === undefined
+      ? (schema.table(relationMeta.forward ? relationMeta.meta.targetTable : relationMeta.meta.sourceTable) ??
+        schema.table(relation.table))
+      : schema.table(relation.table);
   // An embed listed after a column of this table names the relation that column
   // keys: a one-to-one pair lists the foreign key on the side holding it and the
   // primary key on the other (`country?select=capital_country_id_fkey(name)`,
@@ -1914,7 +1921,7 @@ async function embedRelation(
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
     (childTable && m2mReference?.meta.junction === undefined
-      ? schema.plainReference(parentTable.name, relation.table, relation.hints)
+      ? schema.plainReference(parentTable.name, relation.table, relation.hints, relation.alias)
       : undefined) ??
     m2mReference ??
     schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
@@ -1958,16 +1965,13 @@ async function embedRelation(
   const childColumn = isForward ? meta.targetColumn : meta.sourceColumn;
   const childKey = childColumn;
   // `!one` / `!many` win over the inferred direction (PostgREST lets a request
-  // force the shape of the embed).
-  // A self reference is written by its key column (the many-to-one view) or by
-  // its table name (the one-to-many view), which is the only thing that tells
-  // the two lists apart (`relation.alias` is the written name).
+  // force the shape of the embed). A self reference has both sides on the same
+  // table, so its side comes from the resolved direction, which reads the
+  // written name (`SchemaCache.reference`).
   let isSingle =
-    meta.sourceTable === meta.targetTable
-      ? relation.alias !== meta.targetTable
-      : relation.cardinality !== undefined
-        ? relation.cardinality === 'one'
-        : isForward || meta.cardinality === 'one';
+    relation.cardinality !== undefined
+      ? relation.cardinality === 'one'
+      : isForward || meta.cardinality === 'one';
   const isSingleRow = isSingle && !emptyEmbed;
   if (parents.length === 0) return null;
 
@@ -1975,11 +1979,8 @@ async function embedRelation(
   // own columns and does not depend on the embed being read as one row or many.
   const isSpread = relation.spread === true;
   const parentValues = uniqueValues(parents, parentKey);
-  // A one-to-many view of a self reference lists rows keyed by the column the
-  // key points at, not by the key column itself.
-  const selfOneToMany = meta.sourceTable === meta.targetTable;
   if (parentValues.length === 0) {
-    for (const parent of parents) setOwn(parent, relation.alias, isSingle && !selfOneToMany ? null : []);
+    for (const parent of parents) setOwn(parent, relation.alias, isSingle ? null : []);
     return null;
   }
 
@@ -1987,8 +1988,17 @@ async function embedRelation(
   const keys = childTable.columns.map((column) => column.name);
   // A spread collects its rows by the parent's own column, so that column is
   // projected under its own name instead of the child key's name it would
-  // otherwise be merged into.
-  const childHiddenKeys = [childKey, parentKey].filter((key) => keys.includes(key));
+  // otherwise be merged into. A key the select names -- an explicit column
+  // (`parent(*)` on `family_tree`) or a star, which keeps every column of the
+  // row -- stays visible.
+  const starSelect = relation.children.some((node) => node.kind === 'column' && node.column === '*');
+  const childHiddenKeys = starSelect
+    ? []
+    : [childKey, parentKey].filter(
+        (key) =>
+          keys.includes(key) &&
+          !relation.children.some((node) => node.kind === 'column' && (node.alias ?? node.column) === key),
+      );
 
   // A filter written against the spread's own name (`processes=is.null`) is
   // not a condition on the related rows: it decides the parent by whether it
@@ -2057,7 +2067,11 @@ async function embedRelation(
         // child read here is the parent's own table.
         (meta.columns ?? []).map((pair) => (isForward ? pair : { column: pair.foreignColumn, foreignColumn: pair.column }))
       : (meta.columns ?? []);
-  const compositeKeys = null as unknown as Array<{ column: string; foreignColumn: string }> | null;
+  // A key of more than one column joins on all of them: `sourcePairs` holds a
+  // many-to-many pair's whole join condition on one side and a junction's
+  // inner embed keeps the related table's own key, so the side this table
+  // stands on is the one to join by (`Plan.hs` `getJoinConditions`).
+  const compositeKeys = junctionPairs.length > 1 ? junctionPairs : null;
   // A composite key joins on every column of the pair, so the values it reads
   // are the parent's own columns: `column` for a plain foreign key (the source
   // side), and the side of the pair this table stands on for a many-to-many
@@ -2308,11 +2322,7 @@ async function embedRelation(
     ? groupByRows(children, parentKey, childKey)
     : compositeKeys
       ? groupByRows(children, stitchKeys!)
-      : // A self reference's one-to-many view keys the child by the column the
-        // key points at, which need not be the name the parent carries it under.
-        meta.sourceTable === meta.targetTable
-          ? groupByRows(children, parentKey)
-          : groupByRows(children, parentKey, childKey);
+      : groupByRows(children, parentKey, childKey);
   // A `(*)` embed is an expanded select of the child table (`Plan.hs`
   // `expandStars`), so the child's own values become their JSON form under the
   // same serializer a top-level read uses: `id` is an int8 and stays the JSON
@@ -2465,7 +2475,7 @@ async function embedRelation(
       }
       continue;
     }
-    const matches = grouped.get(stitchKeys || meta.sourceTable !== meta.targetTable ? key : String(rowValue(parent, childKey))) ?? [];
+    const matches = grouped.get(key) ?? [];
     if (isSingle) {
       const match = matches[0];
       setOwn(parent, relation.alias, match ? shaped.get(match) ?? null : null);

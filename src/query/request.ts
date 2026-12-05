@@ -305,9 +305,19 @@ function missingEmbedOf(
   for (const node of nodes) {
     if (node.kind !== 'relation') continue;
     const resolution = relationNameResolution(schema, parent, node.table);
-    const related = schema.table(node.table) !== undefined
-      ? resolvesToTable(parent, node.table, schema) ? node.table : undefined
-      : resolution?.table;
+    // A written name that names a foreign key of the parent (`client`, next to
+    // the `client` foreign key) resolves to that key's far table even when a
+    // table of the same name exists: `Plan.hs` `findRel` looks the relation up
+    // before the table.
+    const related =
+      resolution?.table ??
+      (() => {
+        const own = [...parent.forward, ...parent.reverse].find(
+          (rel) => rel.junction === undefined && rel.name === node.table,
+        );
+        return own === undefined ? undefined : parent.forward.includes(own) ? own.targetTable : own.sourceTable;
+      })() ??
+      (schema.table(node.table) !== undefined && resolvesToTable(parent, node.table, schema) ? node.table : undefined);
     if (related === undefined) return node.table;
     const child = schema.table(related);
     const nested = child ? missingEmbedOf(child, node.children, schema) : undefined;

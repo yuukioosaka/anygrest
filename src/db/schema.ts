@@ -412,7 +412,14 @@ export class SchemaCache {
       // column of the parent (`country?select=name,id(name)`) names a key the
       // parent holds, so the hints select on the parent itself.
       const hinted = this.hintedReference(table, alias, hints, embed) ?? this.hintedReference(table, table.name, hints, embed);
-      return hinted ? override(hinted) : undefined;
+      if (!hinted) return undefined;
+      // The second lookup matches on the parent's own name (a key written as a
+      // column); the written name is still the one that decides a self
+      // reference's side, so it is applied here.
+      return override({
+        meta: hinted.meta,
+        forward: isForwardReference(table, hinted.meta, embed ?? alias),
+      });
     }
 
     // `Plan.hs:645-730` `findRel`: an unqualified embed takes every relation
@@ -448,38 +455,50 @@ export class SchemaCache {
     });
     if (matched.length === 0) return undefined;
     // A junction's two key directions derive the same pair, once per direction
-    // (`addM2MRels`); an unqualified embed names one relationship, not two.
-    const distinct = [...new Map(matched.map((rel) => [pairIdentity(rel), rel])).values()];
+    // (`addM2MRels`); an unqualified embed names one relationship, not two. A
+    // self reference lists the same key in both `forward` and `reverse`, and
+    // the forward row is the one that starts here, so it is kept.
+    const distinct = [
+      ...new Map(
+        [...matched].reverse().map((rel) => [pairIdentity(rel), rel]),
+      ).values(),
+    ];
     if (distinct.length > 1) throw ambiguousRelationError(this, table, alias, distinct.sort(byConstraintOrder));
     const meta = distinct[0]!;
     // The one-to-many view of a self reference is the inverse row, not the
-    // relation itself.
+    // relation itself. The name that decides it is the one the request wrote
+    // (`parent(*)` on `family_tree` is `embed`, `alias` is the table it names).
     return override({
       meta,
-      forward: !this.isInverseSelfReference(meta, alias) && isForwardReference(table, meta, alias),
+      forward: isForwardReference(table, meta, embed ?? alias),
     });
   }
 
-
-  /**
-   * Whether a self reference reached by its table name is the one-to-many row.
-   * The same object is the many-to-one row of the same table (relTable), so
-   * only the written name tells the two apart.
-   */
-  private isInverseSelfReference(rel: RelationMeta, alias: string): boolean {
-    return rel.sourceTable === rel.targetTable && alias === rel.targetTable;
-  }
 
   /**
    * The plain one-to-many/many-to-one relations of a table, ignoring the
    * many-to-many pairs. An explicit hint that names an edge of a junction table
    * still embeds the intermediate table, like PostgREST's `!<fk>` hints.
    */
-  plainReference(tableName: string, alias: string, hints: readonly string[] = []): RelationReference | undefined {
+  plainReference(
+    tableName: string,
+    alias: string,
+    hints: readonly string[] = [],
+    /** The name the request wrote, when it differs from the table it names. */
+    embed?: string,
+  ): RelationReference | undefined {
     const table = this.tables.get(tableName);
     if (!table) return undefined;
     const matches = (rel: RelationMeta): boolean =>
-      (rel.targetTable === alias || rel.sourceTable === alias) && rel.junction === undefined;
+      rel.junction === undefined &&
+      (rel.targetTable === alias ||
+        rel.sourceTable === alias ||
+        // A self reference is named by its key column too (`family_tree?select=id,parent(*)`).
+        (rel.sourceTable === rel.targetTable &&
+          rel.sourceTable === tableName &&
+          (rel.sourceColumn === alias ||
+            rel.name === alias ||
+            (rel.columns ?? []).some((key) => key.column === alias || key.foreignColumn === alias))));
     const hint = hints.length > 0 ? hints[hints.length - 1] : undefined;
     const hintTable = hint !== undefined ? this.table(hint) : undefined;
     // A hint naming the intermediate table of a many-to-many pair replaces the
@@ -493,6 +512,13 @@ export class SchemaCache {
     // table, the constraint, or a single key column.
     const names = (rel: RelationMeta): boolean => {
       if (hint === undefined || !eligible(rel)) return false;
+      // A self reference's far table is its own, so the written name is its key
+      // (or the table itself) rather than the far table (`Plan.hs:683-694`).
+      if (rel.sourceTable === rel.targetTable) {
+        if (rel.name === hint) return true;
+        if (hint === rel.sourceColumn || hint === rel.targetColumn) return true;
+        return (rel.columns ?? []).some((pair) => pair.column === hint || pair.foreignColumn === hint);
+      }
       if (farTable(table, rel) !== alias) return false;
       if (rel.name === hint) return true;
       const columns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
@@ -524,7 +550,13 @@ export class SchemaCache {
       // hint leaves the embed unresolved rather than picking a key at random.
       (hint === undefined ? relations.find(eligible) : undefined);
     if (!meta) return undefined;
-    return { meta, forward: isForwardReference(table, meta, alias) };
+    // A self reference is the many-to-one view only when the written name is the
+    // key it follows; an alias (`children:family_tree!parent`) asks for the
+    // inverse, one-to-many view (`Plan.hs` `relIsToOne`).
+    return {
+      meta,
+      forward: isForwardReference(table, meta, embed ?? alias),
+    };
   }
 
   /**
@@ -563,6 +595,25 @@ export class SchemaCache {
     // matching `main_jobs` too).
     const pairs = candidates.filter((rel) => rel.junction !== undefined);
     if (pairs.length > 1) candidates.splice(0, candidates.length, ...pairs);
+    // A pair is listed from both ends and, for a two-key junction, twice per
+    // end; an embed carries one of each, so the fold is by pair and direction.
+    const folded = candidates.filter(
+      (candidate, index) =>
+        candidates.findIndex(
+          (other) =>
+            pairIdentity(other) === pairIdentity(candidate) &&
+            other.sourceTable === candidate.sourceTable &&
+            other.targetTable === candidate.targetTable,
+        ) === index,
+    );
+    candidates.splice(0, candidates.length, ...folded);
+    // The pair is also listed from the far end; an embed of the pair starts at
+    // this table, so those readings are not candidates (`relTable` is an
+    // embed's origin). Only apply that when it leaves a single candidate.
+    if (candidates.length > 1) {
+      const own = candidates.filter((rel) => rel.sourceTable === table.name);
+      if (own.length === 1) candidates.splice(0, candidates.length, own[0]!);
+    }
     if (candidates.length === 0) {
       throw new AnygrestError(
         400,
@@ -588,7 +639,11 @@ export class SchemaCache {
     );
     if (unique.length === 1) {
       const meta = unique[0]!;
-      return { meta, forward: isForwardReference(table, meta, alias) };
+      // A self reference started by a hint follows the foreign key the hint
+      // names only when the written name is that key too: an alias
+      // (`children:family_tree!parent`) asks for the inverse, one-to-many view.
+      // `alias` is the table the embed names, `embed` the name it wrote.
+      return { meta, forward: isForwardReference(table, meta, embed ?? alias) };
     }
     throw new AnygrestError(
       400,
@@ -1049,7 +1104,16 @@ function isOwnColumn(table: TableMeta, name: string): boolean {
 }
 
 function isForwardReference(table: TableMeta, meta: RelationMeta, alias: string): boolean {
-  if (meta.junction === undefined) return table.forward.includes(meta);
+  if (meta.junction === undefined) {
+    // A self reference lists the same key object in both lists (`addInverseRels`
+    // keeps one row), so its direction is the written name's: the key column is
+    // the many-to-one view (`Plan.hs` `relIsToOne`).
+    if (meta.sourceTable === meta.targetTable) {
+      const keyColumns = meta.columns ?? [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
+      return alias === meta.sourceColumn || alias === meta.name || keyColumns.some((pair) => pair.column === alias);
+    }
+    return table.forward.includes(meta);
+  }
   // A pair starts from its junction (`addM2MRels`), so the table whose own key
   // is the junction's first one lists it as a forward relation.
   return isForwardRelation(table, meta);
@@ -1710,6 +1774,15 @@ function addManyToManyRelations(tables: Map<string, TableMeta>): void {
     else byTable.set(relation.sourceTable, [relation]);
   }
 
+  /**
+   * How many pairs `addM2MRels` derives over a junction: one per unordered
+   * couple of distinct keys, so two keys give one pair and four give six.
+   */
+  const pairsOver = (name: string): number => {
+    const keys = (byTable.get(name) ?? []).length;
+    return (keys * (keys - 1)) / 2;
+  };
+
   const added: Array<{ source: TableMeta; target: TableMeta; relation: RelationMeta }> = [];
   for (const first of foreignKeys) {
     const junction = tables.get(first.sourceTable);
@@ -1792,6 +1865,7 @@ function addManyToManyRelations(tables: Map<string, TableMeta>): void {
               targetColumns: reachedSecond.columns,
               sourcePairs: reachedFirst.columns,
               targetPairs: reachedSecond.columns,
+              pairCount: pairsOver(junction.name),
             },
             sortOrder: 9_000_000 + junction.forward.indexOf(first) * 1_000 + junction.forward.indexOf(second),
           },
@@ -1818,7 +1892,7 @@ function addManyToManyRelations(tables: Map<string, TableMeta>): void {
             targetColumns: relationPairs(second),
             sourcePairs: relationPairs(first),
             targetPairs: relationPairs(second),
-            pairCount: (byTable.get(junction.name) ?? []).length,
+            pairCount: pairsOver(junction.name),
           },
           // `addM2MRels` derives the pairs from its `rels` list, the junction's
           // own keys in the introspected order (`fold $ HM.lookup jt1
@@ -1833,28 +1907,33 @@ function addManyToManyRelations(tables: Map<string, TableMeta>): void {
   // Each table gets the pair it starts from as a forward relation
   // (`<table>?select=*,<related>(*)`), which is what upstream's `addM2MRels`
   // adds, and its mirror -- the same relationship read from the other table --
-  // as the reverse relation `addInverseRels` adds for every many-to-one. Two
-  // rows per table keeps the keys the pair starts from (`junColsSource`) and
-  // the keys it is read by (`junColsTarget`) apart.
+  // as the reverse relation `addInverseRels` adds for every many-to-one.
+  // `addM2MRels` derives a two-key junction's pair from both directions, so the
+  // same pair arrives twice; a forward list holds one row per pair, while the
+  // reverse list keeps the pair and its mirror apart.
+  const listed = (rows: RelationMeta[], candidate: RelationMeta): boolean =>
+    rows.some(
+      (row) =>
+        row.junction?.table === candidate.junction?.table &&
+        row.sourceTable === candidate.sourceTable &&
+        row.targetTable === candidate.targetTable &&
+        pairIdentity(row) === pairIdentity(candidate),
+    );
   for (const { source, target, relation } of added) {
     const inverse = inversePair(relation);
-    source.forward.push(relation);
-    source.reverse.push(relation);
-    target.forward.push(inverse);
-    target.reverse.push(inverse);
+    // The forward list names the pair once, whichever direction derived it.
+    if (!source.forward.some((row) => pairIdentity(row) === pairIdentity(relation))) source.forward.push(relation);
+    if (!target.forward.some((row) => pairIdentity(row) === pairIdentity(inverse))) target.forward.push(inverse);
+    if (!listed(source.reverse, relation)) source.reverse.push(relation);
+    if (!listed(target.reverse, inverse)) target.reverse.push(inverse);
   }
 
-  // The loop above derives the same pair from both directions of a two-key
-  // junction, so a table that holds the pair lists it twice: once starting from
-  // it and once as a reverse relation naming the other table as its source.
+  // The reverse side of a pair names the table it starts from, so each table
+  // also lists the same pair read from the other end.
   for (const { source, target, relation } of added) {
     const inverse = inversePair(relation);
-    if (!source.reverse.includes(inverse) && !source.reverse.some((rel) => rel.junction?.table === relation.junction?.table && rel.sourceTable === target.name)) {
-      source.reverse.push(inverse);
-    }
-    if (!target.reverse.includes(relation) && !target.reverse.some((rel) => rel.junction?.table === relation.junction?.table && rel.sourceTable === source.name)) {
-      target.reverse.push(relation);
-    }
+    if (!listed(source.reverse, inverse)) source.reverse.push(inverse);
+    if (!listed(target.reverse, relation)) target.reverse.push(relation);
   }
 }
 
@@ -1890,6 +1969,7 @@ function inversePair(relation: RelationMeta): RelationMeta {
       targetColumns: junction.sourceColumns,
       sourcePairs: junction.targetPairs,
       targetPairs: junction.sourcePairs,
+      ...(junction.pairCount === undefined ? {} : { pairCount: junction.pairCount }),
     },
   };
 }

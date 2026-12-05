@@ -356,7 +356,7 @@ describe('many-to-many over composite foreign keys', () => {
 
   it('embeds the pair in the reverse direction', async () => {
     const { status, body } = await fetch(
-      '/files?project_id=eq.2&select=project_id,filename,tasks(user_id,id)',
+      '/files?project_id=eq.2&select=project_id,filename,tasks(user_id,id)&order=filename',
     );
     assert.equal(status, 200);
     assert.deepEqual(body, [

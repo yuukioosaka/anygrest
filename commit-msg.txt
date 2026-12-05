@@ -1,0 +1,24 @@
+spec(embed-disambig): resolve self references by their written name
+
+`reference`, `plainReference` and `hintedReference` all decide a self
+reference's side from the name the request wrote (the key column is the
+many-to-one view, anything else the one-to-many one); `read.ts` no longer
+special-cases the direction by table or alias.
+
+- `plainReference` accepts the written name so an alias
+  (`children:family_tree!parent`) resolves to the inverse view, and a self
+  reference is reachable by its key column.
+- an embed whose name is also a table (`client`, next to the `client` foreign
+  key) resolves through the relationship first, and `childTable`/the missing
+  embed check follow it.
+- a composite key joins on every column of the pair: `compositeKeys` was a
+  `null` stub, so a junction's inner embed joined on the first column only.
+- a key the select writes itself (a star, or `parent(*)`) stays visible, so a
+  recursive self reference renders `"parent": null` instead of dropping it.
+- `contentLocation` percent-encodes the filter it echoes (a non-ASCII value
+  threw while setting the header).
+
+EmbedDisambiguationSpec 56 -> 38 failures; SingularSpec 2, InsertSpec 6,
+UpsertSpec 12, AggregateFunctionsSpec 82/14 unchanged.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
