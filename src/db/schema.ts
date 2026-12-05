@@ -1780,22 +1780,14 @@ const PG_BASE_TYPES_SQL = `
   WHERE d.typbasetype = 0
 `;
 
-
-const PG_ENUM_LABELS_SQL = `
-  SELECT t.typname AS "name",
-         array_agg(e.enumlabel ORDER BY e.enumsortorder) AS "labels"
-  FROM pg_type t
-  JOIN pg_enum e ON e.enumtypid = t.oid
-  GROUP BY t.typname
-`;
-
 /**
  * The `pg_type` of every column (PostgreSQL family): the declared type name
  * without modifiers (`format`) and, for an enum, its labels (`enum`). It is the
  * OpenAPI document's `format` / `enum` (`Response/OpenAPI.hs` `makeProperty`);
  * kept apart from the column query so that an engine without `pg_enum` still
  * introspects.
- */const PG_TYPE_INFO_SQL = `
+ */
+const PG_TYPE_INFO_SQL = `
   SELECT c.relname AS "table",
          a.attname AS "name",
          CASE
@@ -1827,7 +1819,8 @@ function arrayLabels(value: unknown): string[] {
   return inner === '' ? [] : inner.split(',').map((label) => label.replace(/^"|"$/g, ''));
 }
 
-function pgKind(relkind: unknown): RelationKind {  switch (String(relkind)) {
+function pgKind(relkind: unknown): RelationKind {
+  switch (String(relkind)) {
     case 'v':
       return 'view';
     case 'm':
