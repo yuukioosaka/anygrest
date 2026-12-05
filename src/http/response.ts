@@ -103,11 +103,20 @@ export const SINGULAR_JSON_CONTENT_TYPE = 'application/vnd.pgrst.object+json; ch
  * (`text/plain; charset=UTF-8`), so a string would lose the JSON media type and
  * its charset.
  */
-export function jsonResponse(value: unknown, init: { status: number; headers?: HeadersInit }): Response {
+export function jsonResponse(
+  value: unknown,
+  init: { status: number; headers?: HeadersInit; statusText?: string },
+): Response {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   const headers = new Headers(init.headers);
   headers.set('content-length', String(bytes.byteLength));
-  return new Response(bytes, { status: init.status, headers });
+  // A custom `RAISE sqlstate 'PGRST'` may name its own status text
+  // (`status_text`, `Error.hs:482-490`).
+  return new Response(bytes, {
+    status: init.status,
+    ...(init.statusText === undefined ? {} : { statusText: init.statusText }),
+    headers,
+  });
 }
 
 /**
