@@ -354,6 +354,13 @@ export interface PreferOptions {
    * that type, even when the routine declares several.
    */
   singleObject?: boolean;
+  /**
+   * `Accept: application/vnd.pgrst.object+json` on a write (with or without
+   * `nulls=stripped`): `ApiRequest.hs` derives `pMedia` from `Accept`, and
+   * `MainTx.hs:140-145` fails every write whose query total is not 1. Kept on
+   * the parsed preferences so `write-read.ts` `assertSingular` enforces it.
+   */
+  acceptSingular?: 'singular' | 'singular-strip';
   /** `db-max-rows` from the server options (not a header preference). */
   maxRows?: number;
 }

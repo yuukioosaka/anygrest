@@ -244,11 +244,17 @@ export async function callFunction(
       table,
       schema,
     );
+    // A table-returning call yields rows of its row type whether or not the
+    // request is singular: the singular shape (`Response.hs` `CallReadPlan` with
+    // a singular `pMedia`) is one object of that row, not a bare scalar, so the
+    // orchestrator answers `rows`, not `scalar` (`SingularSpec.hs` "returns a
+    // single object for json proc"). The singular 406 is decided on the rows
+    // the call yielded (`MainTx.hs:140-145`), which is what `total` carries here.
     return {
       rows: result.rows,
-      scalar: single,
+      scalar: false,
       void: false,
-      total: options.count ? result.count : (result.count ?? null),
+      total: options.count ? result.count : result.rows.length,
     };
   } catch (error) {
     if (error instanceof AnygrestError) throw error;

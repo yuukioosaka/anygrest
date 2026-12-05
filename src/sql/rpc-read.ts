@@ -707,6 +707,47 @@ export interface ProjectionItem {
 /** The derived-table alias the call result is read under (`readCall`). */
 export const RPC_TABLE = 'anygrest_rpc';
 
+/** The `count(*) over ()` column a singular call's page carries. */
+const TOTAL_COLUMN = 'pgrst_total';
+
+/**
+ * The name of the body's one row in a body-sourced call: a `WITH` entry of the
+ * call's derived table, which the call's `LATERAL` reference reads its
+ * arguments from (`QueryBuilder.hs` `callProc`).
+ */
+const BODY_TABLE = 'pgrst_payload';
+
+/**
+ * The fields of a PostgreSQL composite in its text form (`(1,"Windows 7",1)`),
+ * named in the order of the call's return type. A quoted field is the value
+ * itself (`""` unescapes to `"`), an unquoted empty one is `null`.
+ */
+function decodeComposite(text: unknown, columns: ReadonlyArray<{ name: string }>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (typeof text !== 'string' || text.length < 2 || !text.startsWith('(')) return out;
+  const fields: Array<string | null> = [];
+  let value = '';
+  let quoted = false;
+  for (let index = 1; index < text.length - 1; index++) {
+    const char = text[index]!;
+    if (quoted) {
+      if (char === '\\') value += text[++index] ?? '';
+      else if (char === '"') quoted = false;
+      else value += char;
+    } else if (char === '"') {
+      quoted = true;
+    } else if (char === ',') {
+      fields.push(value === '' ? null : value);
+      value = '';
+    } else {
+      value += char;
+    }
+  }
+  fields.push(value === '' ? null : value);
+  for (const [index, column] of columns.entries()) out[column.name] = fields[index] ?? null;
+  return out;
+}
+
 /**
  * The columns a result `select` projects over the derived table. Throws the
  * PostgREST `42703` body for an unknown column, and a `400` when the function
@@ -970,19 +1011,30 @@ export function buildCall(
     const fields = params
       .filter((param) => param.name !== null && match.named.has(param.name) && validatedType(param.type) !== null)
       .map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`);
-    const json = jsonBodyText(match.named);
     if (fields.length === params.length) {
-      const named = params.map((param) =>
-        positional
-          ? `pgrst_body.${quote(param.name!)}`
-          : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := pgrst_body.${quote(param.name!)}`,
-      );
+      const named = (table: string): string =>
+        params
+          .map((param) =>
+            positional
+              ? `${table}.${quote(param.name!)}`
+              : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ${table}.${quote(param.name!)}`,
+          )
+          .join(', ');
+      const json = jsonBodyText(match.named);
+      const record = (table: string): string => `json_to_record(?::json) as ${table}(${fields.join(', ')})`;
+      if (value) {
+        return {
+          sql: `select (${invoked(named('pgrst_body'))}) as ${from} from ${record('pgrst_body')}`,
+          bindings: [json],
+        };
+      }
+      // The call's row is the row PostgREST reads: its arguments are in scope
+      // here for the `:=` reference, and a read that names an argument
+      // (`getproject?select=id`) is answered from the call's own column.
       return {
-        sql: value
-          ? `select (${invoked(named.join(', '))}) as ${from} from` +
-            ` json_to_record(?::json) as pgrst_body(${fields.join(', ')})`
-          : `select * from json_to_record(?::json) as pgrst_body(${fields.join(', ')})` +
-            `, lateral ${name}(${named.join(', ')}) ${from}`,
+        sql:
+          `with ${BODY_TABLE} as (select * from ${record(BODY_TABLE)}) ` +
+          `select ${from}.* from ${BODY_TABLE}, lateral ${name}(${named(BODY_TABLE)}) ${from}`,
         bindings: [json],
       };
     }
@@ -1113,6 +1165,8 @@ export interface RpcReadOptions {
 export interface RpcReadResult {
   rows: Record<string, unknown>[];
   count: number | null;
+  /** Every row the filters select, whatever the request's `limit` (a singular bound). */
+  total: number;
 }
 
 /**
@@ -1175,25 +1229,33 @@ export async function readCall(
   const alias = table?.singleObject === true ? 'pgrst_call' : RPC_TABLE;
   // Oracle takes no `AS` before a table alias.
   const asAlias = dialectFamily(database.dialect) === 'oracle' ? '??' : 'as ??';
-  const source =
-    table?.singleObject === true
-      ? knex.raw(`(${call.sql})`, call.bindings as import('knex').Knex.RawBinding[])
-      : knex.raw(`(${call.sql}) ${asAlias}`, [...(call.bindings as import('knex').Knex.RawBinding[]), alias]);
+  // A body-sourced call reads its own row, named by the `LATERAL` alias, which
+  // is the row PostgREST's `pgrst_source` holds: the JSON body supplies the
+  // arguments, not extra columns of the result.
+  const inner = call.sql;
+  const source = table?.singleObject === true
+    ? knex.raw(`(${inner})`, call.bindings as import('knex').Knex.RawBinding[])
+    : knex.raw(`(${inner}) ${asAlias}`, [...(call.bindings as import('knex').Knex.RawBinding[]), alias]);
   const readOptions = { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) };
 
   let count: number | null = null;
-  if (options.count) {
-    const countQuery = knex.from(source).count<Array<Record<string, unknown>>>({ c: '*' });
-    applyFilters(countQuery, options.filters, readOptions);
-    const [raw] = await countQuery;
-    const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
-    count = Number(row?.c ?? 0);
-  }
-
+  if (options.count) count = await countCallRows(database, source, options.filters, readOptions);
   const projection = rpcProjection(table, options.select, schema, alias, database.dialect);
   const qb = knex.from(source);
   if (projection.length === 0) qb.select('*');
   else for (const item of projection) qb.select(selectionOf(knex, item));
+  // A singular request is answered from a page of at most two rows, so the
+  // total of the whole set is counted in the same statement: PostgREST's count
+  // over `pgrst_source` (`Query/SqlFragment.hs` `countF`), which is what the
+  // `406` reports when the row set is not exactly one
+  // (`SingularSpec.hs` "fails for multiple rows" expects all 5, not the 2 the
+  // page holds). A call that results in a single object is the call's own row
+  // (`pgrst_call`), read as one row already.
+  const windowTotal = options.single === true && table?.singleObject !== true;
+  const oneRow = options.single === true || table?.singleObject === true;
+  if (windowTotal && !projection.some((item) => item.aggregate)) {
+    qb.select(knex.raw('count(*) over () as ??', [TOTAL_COLUMN]));
+  }
 
   // A select carrying an aggregate over the call's rows is a grouped read, like
   // the same select on a table (`Query/SqlFragment.hs` `pgFmtGroup`).
@@ -1204,7 +1266,6 @@ export async function readCall(
   // limit is applied after the filters, like the entity read path does. A call
   // that results in a single object (a composite, an OUT/INOUT row) is read
   // the same way (`QueryBuilder.hs:240`).
-  const oneRow = options.single || table?.singleObject === true;
   if (oneRow && options.limit === undefined) qb.limit(2);
 
   applyFilters(qb, options.filters, readOptions);
@@ -1228,15 +1289,38 @@ export async function readCall(
   const found = table?.setReturning ?? false
     ? rows
     : rows.filter((row) => Object.values(row).some((value) => value !== null && value !== undefined));
-  if (options.single && found.length !== 1) {
+  // A body-sourced call is read as its own row (`pgrst_row`), which is the
+  // object PostgREST's `pgrst_source` holds; a relation read answers its
+  // columns as they were selected.
+  const single = table?.singleObject === true;
+  // The count column of the page is not a field of the call's row.
+  const total = windowTotal && rows.length > 0 && TOTAL_COLUMN in rows[0]!
+    ? Number(rows[0]![TOTAL_COLUMN])
+    : found.length;
+  for (const row of rows) delete row[TOTAL_COLUMN];
+  if (options.single && total !== 1) {
     throw new AnygrestError(
       406,
       'PGRST116',
       'Cannot coerce the result to a single JSON object',
-      `The result contains ${found.length} rows`,
+      `The result contains ${total} rows`,
     );
   }
-  return { rows: oneRow ? found.slice(0, 1) : found, count };
+  return { rows: oneRow ? found.slice(0, 1) : found, count, total };
+}
+
+/** How many rows the filters select over the call's result. */
+async function countCallRows(
+  database: DbHandle,
+  source: import('knex').Knex.Raw,
+  filters: FilterNode | null,
+  readOptions: ApplyFiltersOptions,
+): Promise<number> {
+  const countQuery = database.knex.from(source).count<Array<Record<string, unknown>>>({ c: '*' });
+  applyFilters(countQuery, filters, readOptions);
+  const [raw] = await countQuery;
+  const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
+  return Number(row?.c ?? 0);
 }
 /**
  * One selected column of the result (`pgFmtAs`/`pgFmtSelectItem` in
@@ -1252,10 +1336,11 @@ function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('k
     const expression = computedExpression(knex, undefined, { name: row }, item.computed);
     return knex.raw('?? as ??', [knex.raw(expression), item.as]);
   }
-  if (item.aggregate) return knex.raw(`??(??) as ??`, [knex.raw(item.aggregate), item.column, item.as]);
-  if (!item.single) return knex.raw('?? as ??', [item.column, item.as]);
-  if (item.scalar) return knex.raw('?? as "t"', [item.column]);
-  return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [item.column, item.column, item.as]);
+  const column = item.column;
+  if (item.aggregate) return knex.raw(`??(??) as ??`, [knex.raw(item.aggregate), column, item.as]);
+  if (!item.single) return knex.raw('?? as ??', [column, item.as]);
+  if (item.scalar) return knex.raw('?? as "t"', [column]);
+  return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [column, column, item.as]);
 }
 
 /**

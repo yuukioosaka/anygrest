@@ -6,7 +6,7 @@ import { applyFilters, filterForEntity, tableFilterOptions } from './filters.js'
 import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
-import { assertReplaceRequest } from './write-read.js';
+import { assertReplaceRequest, assertSingular } from './write-read.js';
 import { tuplesOf, valueOf } from './values.js';
 import {
   needsRowSelection,
@@ -339,6 +339,9 @@ export async function insertRows(
   // The count of a representation-less write (a `204`, or an insert without
   // `return=representation`) is the number of rows written; when it is unknown
   // the total is left out (`*`, as PostgREST does without the count).
+  // A singular request fails on any count but 1, whatever `return=` asks for,
+  // so the check runs before the representation is chosen (`MainTx.hs:140-145`).
+  assertSingular(prefer, total);
   if (!wantsRepresentation) {
     // A `return=headers-only` insert still names its key in the `Location`,
     // which is the first row of the statement's result set
@@ -1135,12 +1138,17 @@ export async function updateRows(
       const complete = wantsWholeRow
         || (!wantsEmbed && selectedColumns(query.select).every((node) => projected.has(node.alias || node.column)));
       const count = result.length < matched ? 0 : result.length;
+      // A singular request fails on any count but 1, before the row is turned
+      // into a representation (`MainTx.hs:140-145`).
+      assertSingular(prefer, count);
       if (!keyColumn || complete) return { rows: selected, count };
       const updated = result
         .map((row) => row[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
-      return { rows: read.rows, count: read.count ?? count };
+      const readCount = read.count ?? count;
+      assertSingular(prefer, readCount);
+      return { rows: read.rows, count: readCount };
     }
 
     // Engines without `RETURNING` re-read the updated rows by the keys that
@@ -1156,9 +1164,18 @@ export async function updateRows(
     if (keys.length > 0 && affectedKeys.length > 0) {
       qb.whereIn(keys[0]!, affectedKeys);
     }
-    await runUpdate(database, qb, values);
+    const updated = await runUpdate(database, qb, values);
 
-    if (!wantsRepresentation) return { rows: [], count: affectedKeys.length };
+    // The count of the rows the statement touched: the selection when the
+    // request bounded it, otherwise the key list, or the driver's affected-row
+    // count (a table without a primary key has no key list to read back).
+    const affected = selection ? selection.rows.length : Math.max(affectedKeys.length, updated);
+    if (!wantsRepresentation) {
+      // A singular request fails on any count but 1, even without a body
+      // (`MainTx.hs:140-145`, "raises an error regardless of return=minimal").
+      assertSingular(prefer, affected);
+      return { rows: [], count: affected };
+    }
     return readReturnedRows(ctx, table, query, affectedKeys);
   } catch (error) {
     throw translateWriteError(error, database.dialect);
@@ -1172,6 +1189,12 @@ async function updateWithoutColumns(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
+  // A singular request still fails unless exactly one row matched; the select
+  // writes nothing, so the filter's count is the query total (`MainTx.hs:140-145`).
+  assertSingular(
+    prefer,
+    await countMatching(ctx, table, filterForEntity(query.filters, new Set(table.columns.map((column) => column.name))), null),
+  );
   // The statement is `SELECT … FROM t WHERE false` (QueryBuilder.hs), so
   // the rows it matches are unknown: the range is `*/*`.
   return { rows: [], count: null };
@@ -1280,6 +1303,14 @@ export async function deleteRows(
     // The driver's affected-row count (`RETURNING` is not usable here without a
     // result set), used when every row of the table was deleted.
     const taskCount = Math.max(0, Number(await qb) || 0);
+
+    // Every branch below then turns the count into an answer; a singular
+    // request fails unless it is exactly 1, however `return=` is set
+    // (`MainTx.hs:140-145`). The rows the statement touched are the driver's
+    // count (or the selection's), which is the number of rows it deleted: a
+    // count of the filters after the statement cannot see them any more.
+    const matched = selection ? selection.rows.length : taskCount;
+    assertSingular(prefer, matched);
 
     return awaitWithCount(ctx, table, query, deleted, prefer, wantsRepresentation, taskCount, selection);
   } catch (error) {
@@ -1398,6 +1429,10 @@ async function insertStatements(
   table: TableMeta,
   rows: Record<string, unknown>[],
 ): Promise<unknown> {
+  // An empty array is no row, not a row of defaults (`SqlFragment.hs:362-367`
+  // `fromJsonBodyF` reads an array body through `json_to_recordset`, which
+  // yields no row for `[]`; only the `{}` object form yields the one row).
+  if (rows.length === 0) return [];
   const keys = primaryKeys(table);
   if (database.dialect === 'mssql' && keys.length > 0) {
     const qb = database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows).returning(keys);
@@ -1428,6 +1463,8 @@ async function oracleInserts(
 ): Promise<unknown> {
   const name = wrap(database, table.name);
   const results: unknown[] = [];
+  // An empty array is no row (`SqlFragment.hs:362-367`), never `default values`.
+  if (rows.length === 0) return results;
   for (const row of rows) {
     const entry = Object.entries(row);
     const columns = entry.map(([key]) => wrap(database, key)).join(', ');
@@ -1521,6 +1558,9 @@ async function returningInsert(
   const name = wrap(database, table.name);
   const returning = columns.map((column) => wrap(database, column)).join(', ');
 
+  // An empty array is no row, not `insert … default values` (`SqlFragment.hs:362-367`).
+  if (rows.length === 0) return [];
+
   if (database.dialect === 'oracle') {
     // No multi-row VALUES: one statement per row, first row only is returned.
     const results: Record<string, unknown>[] = [];
@@ -1538,10 +1578,8 @@ async function returningInsert(
     return results;
   }
 
-  // A payload of no rows writes nothing: `every` is vacuously true on it, so
-  // the empty-object path below must not take it (`InsertSpec.hs` "returns
-  // empty array when no items inserted").
-  if (rows.length === 0) return [];
+  // An empty payload writes nothing, so the empty-object path below cannot
+  // take it (`InsertSpec.hs` "returns empty array when no items inserted").
   if (rows.every((row) => Object.keys(row).length === 0)) {
     // `json_to_record('{}')` names no column and still yields one row, which is
     // how PostgREST inserts an empty object (`fromJsonBodyF`'s
@@ -1713,13 +1751,16 @@ async function runUpdate(
   database: DatabaseClient,
   qb: Parameters<typeof applyFilters>[0],
   values: Record<string, unknown>,
-): Promise<void> {
+): Promise<number> {
   if (!Object.values(values).some(isExpressionDefault)) {
-    await qb;
-    return;
+    return Number(await qb) || 0;
   }
   const { sql, bindings } = qb.update(values).toSQL();
-  await rawQuery(database, sql, bindings as unknown[]);
+  const result = await rawQuery(database, sql, bindings as unknown[]);
+  // `knex.raw` answers `[rows, fields]`; a driver may also expose `rowCount`.
+  const first = Array.isArray(result) ? (result[0] as unknown) : undefined;
+  const count = Array.isArray(first) ? first.length : Number((result as { rowCount?: number })?.rowCount ?? 0);
+  return count;
 }
 
 /**

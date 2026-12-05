@@ -23,6 +23,32 @@ export type Representation = 'full' | 'headers-only' | 'minimal';
  */
 export type WritePreferences = PreferOptions;
 
+/**
+ * `Error.hs:190,211` `SingularityError n`: a `vnd.pgrst.object` request whose
+ * result does not hold exactly one row (the `406 PGRST116` body).
+ */
+export function singularityError(rows: number): AnygrestError {
+  return new AnygrestError(
+    406,
+    'PGRST116',
+    'Cannot coerce the result to a single JSON object',
+    `The result contains ${rows} rows`,
+  );
+}
+
+/**
+ * `MainTx.hs:140-145`: a singular request whose query total is not 1 fails
+ * after its main statement, which aborts the transaction. Every write applies
+ * this check -- `MutationCreate`, `MutationUpdate` and `MutationDelete` alike
+ * and whatever `return=` asks for (`SingularSpec.hs` "raises an error
+ * regardless of return=minimal"), before the row count is turned into a style
+ * of answer.
+ */
+export function assertSingular(prefer: WritePreferences, rows: number): void {
+  const singular = prefer.acceptSingular === 'singular' || prefer.acceptSingular === 'singular-strip';
+  if (singular && rows !== 1) throw singularityError(rows);
+}
+
 /** The value `Prefer: return=` asked for. */
 export function representationOf(prefer: WritePreferences): Representation {
   if (prefer.returnRepresentation) return 'full';
