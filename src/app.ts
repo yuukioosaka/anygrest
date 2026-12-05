@@ -91,7 +91,7 @@ import { executeRead, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
 import { deleteRows, insertRows, replaceRows, updateRows } from './sql/write.js';
-import { insertLocation, writeResponse, type WriteResponse } from './sql/write-read.js';
+import { insertLocation, singularityError, writeResponse, type WriteResponse } from './sql/write-read.js';
 
 /** JWT authentication settings (the subset of PostgREST's auth options). */
 export interface JwtOptions {
@@ -952,6 +952,19 @@ async function handleRequest(
     if (!mutation) {
       throw methodNotAllowed(state.request, tableAllow(schema, tableName));
     }
+    // `ApiRequest.hs` reads `pMedia` from the request's `Accept` and
+    // `MainTx.hs:140-145` fails a write whose query total is not 1; the write
+    // layer enforces it (`write-read.ts` `assertSingular`) in every branch,
+    // `return=minimal` included.
+    try {
+      const accept = acceptMediaType(state.request.headers.get('accept'));
+      if (accept === 'singular-json' || accept === 'singular-json-strip') {
+        mutation.base.prefer.acceptSingular = accept === 'singular-json-strip' ? 'singular-strip' : 'singular';
+      }
+    } catch {
+      // An unacceptable `Accept` is a `406 PGRST107` that `responseMediaType`
+      // raises once the write is done; the singular check is skipped here.
+    }
     rejectInvalidPreferences(mutation.base.prefer);
     markPhase(state, 'parse');
 
@@ -1298,6 +1311,14 @@ async function handleRpc(
     const headers = new Headers({ 'content-location': contentLocation(url.pathname, url.searchParams) });
     return new Response(null, { status: 204, headers });
   }
+  // `MainTx.hs:140-145` (`CallReadPlan`): a singular request whose query total
+  // is not 1 fails, whatever the routine returns. `callFunction` already
+  // enforces it for the composite and set-returning paths; the derived-table
+  // (column-returning) shape read the filters before this check existed, so it
+  // is repeated here on the call's own total.
+  if (wantsObject && result.scalar !== true && result.rows.length > 1) {
+    throw singularityError(result.rows.length);
+  }
   // The routine answers its own `text`, `xml` or `bytea` value when its return
   // type offers that media type and the `Accept` names it
   // (`SchemaCache.hs:996-1002`, `Plan/Negotiate.hs:140-152`).
@@ -1318,9 +1339,19 @@ async function handleRpc(
     const body = rawResponse(result.rows, mediaType);
     return method === 'HEAD' ? headResponse(body) : body;
   }
-  const payload = result.scalar ? scalarValue(result.rows[0]) : result.rows;
   // A routine's body is a JSON document too, so `nulls=stripped` applies.
   const stripped = mediaType === 'array-json-strip' || mediaType === 'singular-json-strip';
+  // A singular request renders the call's row as one object, not an array,
+  // except a scalar routine, whose one value is the document (`Response.hs`
+  // `CallReadPlan`, `SingularSpec.hs` "returns a single object for json proc");
+  // the 406 for any other row count comes from `callFunction`
+  // (`MainTx.hs:140-145`).
+  const singularOutput = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
+  const payload = result.scalar
+    ? scalarValue(result.rows[0])
+    : singularOutput
+      ? (result.rows[0] ?? null)
+      : result.rows;
   const response =
     mediaType === 'csv'
       ? csvResponse(result.rows, { status, headers })
@@ -1839,21 +1870,11 @@ function mutationResponse(
 }
 
 function singularNoRows(): Record<string, unknown> {
-  return {
-    code: 'PGRST116',
-    details: 'The result contains 0 rows',
-    hint: null,
-    message: 'Cannot coerce the result to a single JSON object',
-  };
+  return { ...singularityError(0).toJSON() };
 }
 
 function singularMultiple(rows: number): Record<string, unknown> {
-  return {
-    code: 'PGRST116',
-    details: `The result contains ${rows} rows`,
-    hint: null,
-    message: 'Cannot coerce the result to a single JSON object',
-  };
+  return { ...singularityError(rows).toJSON() };
 }
 
 /**
