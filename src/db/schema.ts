@@ -246,6 +246,13 @@ export class SchemaCache {
     readonly dialectName: Dialect = typeof dialect === 'string'
       ? dialect
       : ((dialect as unknown as { dialect: Dialect }).dialect ?? 'postgres'),
+    /**
+     * The aggregates that render a relation or a scalar as a custom media type
+     * (`dbMediaHandlers`, `SchemaCache.hs:996-1080`). Every engine starts from
+     * `initialMediaHandlers`, so the builtin types resolve even where no
+     * catalogue can add a custom one.
+     */
+    readonly mediaHandlers: readonly MediaHandlerMeta[] = INITIAL_MEDIA_HANDLERS,
   ) {
     this.schema = schema;
     // The map is keyed with `key()`; `name` is the spelling the request sees.
@@ -764,7 +771,16 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   }
 
   const dialectName = typeof dialect === 'string' ? dialect : (dialect as { dialect: Dialect }).dialect;
-  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options), raw.representations, dialectName);
+  return new SchemaCache(
+    db,
+    dialect,
+    tables,
+    functions,
+    servedSchema(dialect, options),
+    raw.representations,
+    dialectName,
+    raw.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
+  );
 }
 
 /**
@@ -1534,6 +1550,50 @@ interface RawRelation {
 }
 
 /**
+ * How an aggregate renders a relation or a routine's result (`MediaHandler`,
+ * `Catalog/Routine.hs:96-107`). A custom handler calls the aggregate's state
+ * function with the relation's row (or the scalar) and its transition state;
+ * the three builtins are the ones `SchemaCache.hs:996-1020` adds to every
+ * relation.
+ */
+export type LegacyHandler =
+  | { kind: 'aggregate'; schema: string; name: string }
+  | { kind: 'geojson' }
+  | { kind: 'csv' }
+  | { kind: 'json' };
+
+/** The handler a media type resolves to before it is rendered. */
+export interface MediaHandlerMeta {
+  /**
+   * `RelIdentifier` of the handler: the relation's `reltype` name, `anyelement`
+   * (`RelAnyElement`), or — for a function handler — the scalar type the
+   * routine returns (`SchemaCache.hs:1064-1080`).
+   */
+  target: { relation?: string; anyElement?: true; type?: string };
+  /**
+   * The routine a wildcard-domain handler belongs to
+   * (`SchemaCache.hs:1064-1080`): its key is `(RelId <routine>, MTAny)`, so the
+   * routine name is what the wildcard probe looks up.
+   */
+  function?: string;
+  /** Set when the handler's domain is the wildcard `*` + `/` + `*`. */
+  wildcard?: true;
+  /** Set on the `initialMediaHandlers` entries, which render the builtin way. */
+  initial?: true;
+  /**
+   * The handler's domain is built on `jsonb`, so its value is written in the
+   * `jsonb` binary representation and the body starts with its version byte
+   * (`\x01`, the `SOH` of PostgREST's custom media output).
+   */
+  jsonbBody?: true;
+  /** The media type as `decodeMediaType` reads the domain name. */
+  media: string;
+  handler: LegacyHandler;
+  /** `not proretset`: set on the function handlers of the union's second arm. */
+  scalarFunction?: boolean;
+}
+
+/**
  * One entry of the data representation map (`Catalog/Representations.hs`
  * `DataRepresentation`): an `IMPLICIT` cast function from `sourceType` to
  * `targetType`. Both are `format_type` names (`color`, `json`, `"text/csv"`).
@@ -1563,6 +1623,8 @@ interface RawSchema {
   baseTypes?: Map<string, string>;
   /** Computed columns of each relation, keyed by relation name. */
   computedColumns?: Map<string, ComputedColumnMeta[]>;
+  /** MySQL: no aggregates as media handlers, so this stays unset. */
+  mediaHandlers?: MediaHandlerMeta[];
 }
 
 /**
@@ -1903,6 +1965,164 @@ const PG_DATA_REPRESENTATIONS_SQL = `
     )
   ORDER BY 1, 2, 3
 `;
+/*
+ * The media handlers: the aggregates whose state type is a domain named after
+ * a media type (`mediaHandlers`, `SchemaCache.hs:996-1080`). The first arm is
+ * an aggregate over a relation's row type (or `anyelement`), the second a plain
+ * function over a scalar type, which is what a routine returning the domain
+ * as itself is rendered with — the aggregated scalar call `f(sum(_t))`.
+ *
+ * The state type is decoded from the domain name, with the `*` + `/` + `*`
+ * domain (PostgREST's wildcard) rendered as `application/octet-stream` the way
+ * the upstream SQL resolves it, and `application/geo+json` as the builtin
+ * GeoJSON handler (`initialMediaHandlers`, `SchemaCache.hs:1020-1028`).
+ *
+ * The schema is written into the SQL rather than bound: knex' client-side
+ * formatter miscounts placeholders in a query that begins with `WITH`, and the
+ * driver's own parser then rejects the statement.
+ */
+const PG_MEDIA_HANDLERS_SQL = (schema: string): string => `
+  WITH schema_oids AS (
+    SELECT oid FROM pg_namespace WHERE nspname = '${schema.replace(/'/g, "''")}'
+  ),
+  all_relations AS (
+    SELECT reltype
+    FROM pg_class
+    WHERE relkind IN ('v','r','m','f','p') AND relnamespace IN (SELECT oid FROM schema_oids)
+    UNION
+    SELECT oid
+    FROM pg_type
+    WHERE typname = 'anyelement'
+  ),
+  media_types AS MATERIALIZED (
+    SELECT t.oid,
+           lower(t.typname) AS typname,
+           CASE t.typname
+             WHEN '*/*' THEN 'application/octet-stream'
+             ELSE t.typname
+           END AS resolved_media_type,
+           -- A handler over a jsonb domain answers the jsonb binary
+           -- representation, whose version byte PostgREST writes as the body's
+           -- first byte.
+           (b.typname = 'jsonb') AS jsonb_body
+    FROM pg_type t
+    JOIN pg_type b ON t.typbasetype = b.oid
+    WHERE t.typbasetype <> 0
+      AND (t.typname ~* '^[A-Za-z0-9.-]+/[A-Za-z0-9.+-]+$' OR t.typname = '*/*')
+  )
+  SELECT
+    proc_schema.nspname AS "handlerSchema",
+    proc.proname AS "handlerName",
+    NULL::text AS "returnType",
+    arg_name.typname::text AS "targetName",
+    (arg_name.typname = 'anyelement') AS "anyElement",
+    media_types.typname AS "media",
+    media_types.resolved_media_type AS "resolvedMedia",
+    media_types.jsonb_body AS "jsonbBody",
+    false AS "scalarFunction"
+  FROM media_types
+    JOIN pg_proc proc ON proc.prorettype = media_types.oid
+    JOIN pg_namespace proc_schema ON proc_schema.oid = proc.pronamespace
+    JOIN pg_aggregate agg ON agg.aggfnoid = proc.oid
+    JOIN pg_type arg_name ON arg_name.oid = proc.proargtypes[0]
+  WHERE proc.pronamespace IN (SELECT oid FROM schema_oids)
+    AND proc.pronargs = 1
+    AND arg_name.oid IN (SELECT reltype FROM all_relations)
+  UNION ALL
+  SELECT
+    pro_sch.nspname AS "handlerSchema",
+    proname AS "handlerName",
+    mtype.typname::text AS "returnType",
+    mtype.typname::text AS "targetName",
+    false AS "anyElement",
+    mtype.typname AS "media",
+    mtype.resolved_media_type AS "resolvedMedia",
+    mtype.jsonb_body AS "jsonbBody",
+    true AS "scalarFunction"
+  FROM pg_proc proc
+    JOIN pg_namespace pro_sch ON pro_sch.oid = proc.pronamespace
+    JOIN media_types mtype ON proc.prorettype = mtype.oid
+  WHERE proc.pronamespace IN (SELECT oid FROM schema_oids)
+    AND NOT proretset
+    AND prokind = 'f'
+`;
+
+/**
+ * The handlers every schema has before its own are read (`initialMediaHandlers`,
+ * `SchemaCache.hs:1005-1015`): JSON in its object and array shapes, CSV and
+ * GeoJSON, all keyed on `anyelement` so any relation or routine reaches them.
+ * A custom handler of the same media type overrides one of these.
+ */
+const INITIAL_MEDIA_HANDLERS: readonly MediaHandlerMeta[] = [
+  { target: { anyElement: true }, media: 'application/json', handler: { kind: 'json' }, initial: true },
+  // `(RelAnyElement, MTAny) → (BuiltinOvAggJson, MTApplicationJSON)`
+  // (`SchemaCache.hs:1005-1012`): the wildcard resolves to JSON, not the
+  // generic byte stream a `*` + `/` + `*` domain of a schema aggregate resolves
+  // to, so its handler is the builtin one.
+  { target: { anyElement: true }, media: 'application/octet-stream', handler: { kind: 'json' }, wildcard: true, initial: true },
+  { target: { anyElement: true }, media: 'text/csv', handler: { kind: 'csv' }, initial: true },
+  { target: { anyElement: true }, media: 'application/geo+json', handler: { kind: 'geojson' }, initial: true },
+];
+
+/**
+ * `HM.union mHdlers initialMediaHandlers` (`SchemaCache.hs:152`): the initial
+ * handlers first, so a custom handler for the same `(target, media)` key wins.
+ */
+function mergeMediaHandlers(
+  initial: readonly MediaHandlerMeta[],
+  custom: readonly MediaHandlerMeta[],
+): MediaHandlerMeta[] {
+  const keyed = new Map<string, MediaHandlerMeta>();
+  const add = (handler: MediaHandlerMeta): void => {
+    const target =
+      handler.wildcard === true && handler.function !== undefined
+        ? `w:${handler.function}`
+        : handler.target.relation !== undefined
+          ? `r:${handler.target.relation}`
+          : handler.target.type !== undefined
+            ? `t:${handler.target.type}`
+            : '*';
+    keyed.set(`${target} ${handler.media}`, handler);
+  };
+  // `HM.union` is left-biased, so the custom handlers go in last and replace
+  // the initial one of the same key.
+  for (const handler of initial) add(handler);
+  for (const handler of custom) add(handler);
+  return [...keyed.values()];
+}
+
+/** One row of {@link PG_MEDIA_HANDLERS_SQL} as a handler the negotiator can use. */
+function mediaHandlerOf(row: Record<string, unknown>): MediaHandlerMeta {
+  const media = String(row.media);
+  const resolved = String(row.resolvedMedia);
+  // Every row of `PG_MEDIA_HANDLERS_SQL` comes from a real aggregate, so it is
+  // always the custom one: the builtin renderings are the
+  // `INITIAL_MEDIA_HANDLERS` entries, which have no catalogue row.
+  const handler: LegacyHandler = {
+    kind: 'aggregate',
+    schema: String(row.handlerSchema),
+    name: String(row.handlerName),
+  };
+  const targetName = String(row.targetName);
+  const target: MediaHandlerMeta['target'] =
+    row.anyElement === true
+      ? { anyElement: true }
+      : row.scalarFunction === true
+        ? { type: String(row.returnType) }
+        : // A relation's `reltype` carries the table's name, as `reltype::regtype` spells it.
+          { relation: targetName };
+  return {
+    target,
+    media,
+    handler,
+    ...(media === '*/*' ? { wildcard: true as const } : {}),
+    ...(row.jsonbBody === true ? { jsonbBody: true as const } : {}),
+    ...(row.scalarFunction === true
+      ? { scalarFunction: true, function: String(row.handlerName) }
+      : {}),
+  };
+}
+
 async function readPostgresSchema(
   db: Knex,
   options: { cockroach?: boolean; schema?: string } = {},
@@ -1953,6 +2173,18 @@ async function readPostgresSchema(
   const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
   const baseTypes = new Map(baseTypeRows.map((row) => [String(row.name), String(row.baseType)] as const));
   const computedColumns = await readComputedColumns(db, schema, options.cockroach === true);
+  // CockroachDB does not implement every `pg_aggregate` column this reads; a
+  // failed read there leaves the builtin handlers alone, not the whole cache.
+  let mediaHandlers: MediaHandlerMeta[] = [...INITIAL_MEDIA_HANDLERS];
+  try {
+    // A custom handler replaces the initial one of its media type.
+    mediaHandlers = mergeMediaHandlers(
+      INITIAL_MEDIA_HANDLERS,
+      (await queryRows<Record<string, unknown>>(db, PG_MEDIA_HANDLERS_SQL(schema))).map(mediaHandlerOf),
+    );
+  } catch (error) {
+    if (!options.cockroach) throw error;
+  }
   const rawSchema = buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
@@ -1960,6 +2192,7 @@ async function readPostgresSchema(
     representations,
     baseTypes,
     computedColumns,
+    mediaHandlers,
   );
   // The OpenAPI `format` / `enum` of each column (`pg_type`); a failure here
   // (an engine without `pg_enum`, privileges) only costs the document, never
@@ -2377,6 +2610,7 @@ function buildRawSchema(
   representations?: Map<string, DataRepresentation>,
   baseTypes: Map<string, string> = new Map(),
   computedColumns: Map<string, ComputedColumnMeta[]> = new Map(),
+  mediaHandlers: MediaHandlerMeta[] = [],
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -2405,6 +2639,7 @@ function buildRawSchema(
     baseTypes,
     computedColumns,
     ...(representations ? { representations } : {}),
+    ...(mediaHandlers.length > 0 ? { mediaHandlers } : {}),
   };
 }
 

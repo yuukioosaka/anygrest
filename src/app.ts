@@ -19,7 +19,13 @@ import {
 } from './auth/jwt.js';
 import { defineSafeProperty, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
-import { DEFAULT_SCHEMA, introspectSchema, type SchemaCache, type TableMeta } from './db/schema.js';
+import {
+  DEFAULT_SCHEMA,
+  introspectSchema,
+  type LegacyHandler,
+  type SchemaCache,
+  type TableMeta,
+} from './db/schema.js';
 import {
   parseCookies,
   sessionFor,
@@ -49,6 +55,7 @@ import {
   contentLocation,
   contentTypeOf,
   csvResponse,
+  customHandlerOf,
   emptyResponse,
   finish,
   headResponse,
@@ -56,6 +63,7 @@ import {
   jsonResponse,
   isPreflight,
   methodNotAllowed,
+  negotiateHandler,
   negotiateMediaType,
   negotiatedByProfile,
   pageWindow,
@@ -68,7 +76,7 @@ import {
   readOnlyAllow,
   tableAllow,
   JSON_MEDIA_TYPES,
-  SCALAR_MEDIA_TYPES,
+  sameMediaType,
   stripNulls,
   type CorsOptions,
   type MediaType,
@@ -99,7 +107,7 @@ import {
   rawRequestPath,
   searchParamsOf,
 } from './query/request.js';
-import { executeRead, type ReadResult } from './sql/read.js';
+import { executeRead, handlerStatement, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { assertIdentifier } from './sql/select.js';
 import { deleteRows, insertRows, replaceRows, updateRows } from './sql/write.js';
@@ -1088,10 +1096,18 @@ async function handleRequest(
           ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
           ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
         });
-        return readResponse(state, result, window.offset, paged, method === 'HEAD', {
-          legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
-          useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
-        });
+        return readResponse(
+          state,
+          result,
+          window.offset,
+          paged,
+          method === 'HEAD',
+          { database: handle, schema, query, search },
+          {
+            legacyNames: legacyTargetNames(query.select, query.embeddings ?? []),
+            useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
+          },
+        );
       });
     }
 
@@ -1448,16 +1464,28 @@ async function handleRpc(
     ...(window.limit !== undefined ? { limit: window.limit } : {}),
   }));
 
-  const mediaType = negotiateMediaType(
-    accept,
-    result.media === undefined ? SCALAR_MEDIA_TYPES : [result.media, ...SCALAR_MEDIA_TYPES],
-  );
+  // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
+  // its rows under the relation they are read from, a scalar under the domain
+  // type it returns. A composite result answers rows, so it only offers JSON,
+  // CSV and its relation's handlers — the raw types are the scalar's
+  // (`SchemaCache.hs:996-1060`, `Plan.hs:230-249`).
+  const mediaType = negotiateHandler(accept, schema, {
+    ...(result.negotiation?.relation !== undefined ? { relation: result.negotiation.relation } : {}),
+    ...(result.scalar && result.setScalar !== true && result.negotiation?.returnType !== undefined
+      ? { returnType: result.negotiation.returnType, function: name }
+      : {}),
+    defaultSelect: result.negotiation?.defaultSelect !== false,
+  });
   // `funcReturnsVoid`: a `void` routine answers `204` with no body and no
   // `Content-Type` (`Response.hs` `CallReadPlan` → `204`), which the spec's
   // `reset_sequence` helpers assert (`InsertSpec.hs:225-235`).
   if (result.void) {
     const headers = new Headers({ 'content-location': contentLocation(url.pathname, url.searchParams) });
     return new Response(null, { status: 204, headers });
+  }
+  if (mediaType === null) {
+    const entries = (accept ?? '').split(',').map((entry) => entry.trim()).filter((entry) => entry !== '');
+    throw AnygrestError.unsupportedMediaType(entries.length === 0 ? ['*/*'] : entries);
   }
   // `MainTx.hs:140-145` (`CallReadPlan`): a singular request whose query total
   // is not 1 fails, whatever the routine returns. `callFunction` already
@@ -1469,8 +1497,14 @@ async function handleRpc(
   }
   // The routine answers its own `text`, `xml` or `bytea` value when its return
   // type offers that media type and the `Accept` names it
-  // (`SchemaCache.hs:996-1002`, `Plan/Negotiate.hs:140-152`).
-  const raw = result.media !== undefined && mediaType === result.media;
+  // (`SchemaCache.hs:996-1002`, `Plan/Negotiate.hs:140-152`). A
+  // `setof <domain>` has no such handler — the function-handler arm is
+  // `NOT proretset` (`SchemaCache.hs:1064-1080`) — so its rows stay JSON and
+  // `text/plain` is a `406`.
+  const raw =
+    result.media !== undefined &&
+    result.setScalar !== true &&
+    sameMediaType(mediaType, { other: result.media });
   // A function result is answered like a read (`Response.hs` `CallReadPlan`).
   // The `count=` total only fills the denominator of `Content-Range`, and only
   // when the request asked to count (`Response.hs:109`; `RpcSpec.hs:125-145`
@@ -1483,28 +1517,134 @@ async function handleRpc(
     'content-range': contentRange,
   });
   headers.set('content-location', contentLocation(url.pathname, url.searchParams));
+  // A custom handler renders the whole result set, so it needs the rows of the
+  // query — a scalar call has none to aggregate (`handlerF`,
+  // `Query/SqlFragment.hs:627-635`).
+  const relation = result.negotiation?.relation;
+  const handled =
+    relation !== undefined &&
+    (typeof mediaType === 'object' || mediaType === 'json' || mediaType === 'csv' || mediaType === 'geojson')
+      ? customHandlerOf(schema, relation, mediaType)
+      : undefined;
+  let response: Response;
   if (raw) {
-    const body = rawResponse(result.rows, mediaType);
-    return method === 'HEAD' ? headResponse(body) : body;
+    response = rawResponse(result.rows, mediaType);
+  } else if (handled !== undefined) {
+    response = await customHandlerResponse(
+      database,
+      schema,
+      relation!,
+      handled.handler,
+      url.searchParams,
+      mediaType,
+      headers,
+      handled.anyElement,
+      handled.jsonbBody,
+    );
+  } else if (typeof mediaType === 'object') {
+    throw AnygrestError.unsupportedMediaType([contentTypeOf(mediaType)]);
+  } else {
+    // A routine's body is a JSON document too, so `nulls=stripped` applies.
+    const stripped = mediaType === 'array-json-strip' || mediaType === 'singular-json-strip';
+    // A singular request renders the call's row as one object, not an array,
+    // except a scalar routine, whose one value is the document (`Response.hs`
+    // `CallReadPlan`, `SingularSpec.hs` "returns a single object for json proc");
+    // the 406 for any other row count comes from `callFunction`
+    // (`MainTx.hs:140-145`).
+    const singularOutput = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
+    const payload = result.scalar
+      ? scalarValue(result.rows[0])
+      : singularOutput
+        ? (result.rows[0] ?? null)
+        : result.rows;
+    response =
+      mediaType === 'csv'
+        ? csvResponse(result.rows, { status, headers })
+        : jsonResponse(stripped ? stripNulls(payload) : payload, { status, headers });
   }
-  // A routine's body is a JSON document too, so `nulls=stripped` applies.
-  const stripped = mediaType === 'array-json-strip' || mediaType === 'singular-json-strip';
-  // A singular request renders the call's row as one object, not an array,
-  // except a scalar routine, whose one value is the document (`Response.hs`
-  // `CallReadPlan`, `SingularSpec.hs` "returns a single object for json proc");
-  // the 406 for any other row count comes from `callFunction`
-  // (`MainTx.hs:140-145`).
-  const singularOutput = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
-  const payload = result.scalar
-    ? scalarValue(result.rows[0])
-    : singularOutput
-      ? (result.rows[0] ?? null)
-      : result.rows;
-  const response =
-    mediaType === 'csv'
-      ? csvResponse(result.rows, { status, headers })
-      : jsonResponse(stripped ? stripNulls(payload) : payload, { status, headers });
   return method === 'HEAD' ? headResponse(response) : response;
+}
+
+/**
+ * The statement a custom handler runs (`handlerF`,
+ * `Query/SqlFragment.hs:627-635`): the request's own query of the relation,
+ * aggregated by the handler's state function. The function is called
+ * schema-qualified (`fromQi`) so it resolves inside the transaction's
+ * `search_path`; a builtin handler never reaches here.
+ */
+function customHandlerStatement(
+  database: DbHandle,
+  schema: SchemaCache,
+  relation: string,
+  handler: LegacyHandler,
+  search: URLSearchParams,
+  anyElement = false,
+): { sql: string; bindings: never[] } {
+  const query = parseReadQuery(relation, search, undefined, schema);
+  const quote = (name: string): string => String(database.knex.client.wrapIdentifier(name, {}));
+  const handlerSql =
+    handler.kind === 'json' || handler.kind === 'csv' || handler.kind === 'geojson' ? '' : `${quote(handler.schema)}.${quote(handler.name)}`;
+  return handlerStatement(database, schema, relation, handlerSql, query, {
+    builtin: handler.kind,
+    anyElement,
+  });
+}
+
+/**
+ * The body of a relation rendered by an aggregate (`handlerF`,
+ * `Query/SqlFragment.hs:627-635`): `SELECT <handler>(<relation>)` over the rows
+ * of the same query the request reads (`Plan.hs` `ReadPlan`), so the filters
+ * and the page apply. An empty result renders nothing, like the `string_agg`
+ * of no row.
+ */
+function customHandlerResponse(
+  database: DbHandle,
+  schema: SchemaCache,
+  relation: string,
+  handler: LegacyHandler,
+  search: URLSearchParams,
+  mediaType: MediaType,
+  headers: Headers,
+  anyElement = false,
+  jsonbBody = false,
+): Promise<Response> {
+  const compiled = customHandlerStatement(database, schema, relation, handler, search, anyElement);
+  return Promise.resolve(database.knex.raw(compiled.sql, compiled.bindings) as unknown).then((result) => {
+    // `db.raw` resolves to the driver's result, whose `rows` hold the one row
+    // the aggregate produced; a driver that answers the rows themselves is
+    // flattened to the same shape.
+    const answer = result as { rows?: unknown[] } | unknown[];
+    const rows = (Array.isArray(answer) ? answer : (answer.rows ?? [])) as unknown[];
+    const flat = rows.flat() as unknown[];
+    const first = flat[0];
+    const raw = Array.isArray(first) ? first[0] : typeof first === 'object' && first !== null
+      ? Object.values(first as Record<string, unknown>)[0]
+      : first;
+    // The driver hands a `bytea` over as a `Buffer`, a domain it does not know
+    // as hex text, and a byte array as a list of numbers.
+    const hex = typeof raw === 'string' && raw.startsWith('\\x') ? raw.slice(2) : null;
+    const body: Uint8Array<ArrayBuffer> =
+      raw === undefined || raw === null
+        ? new Uint8Array(0)
+        : hex !== null
+          ? Uint8Array.from(Buffer.from(hex, 'hex'))
+          : typeof raw === 'string'
+            ? new TextEncoder().encode(raw)
+            : ArrayBuffer.isView(raw)
+              ? Uint8Array.from(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength))
+              : Array.isArray(raw) && raw.every((byte) => typeof byte === 'number')
+                ? Uint8Array.from(raw as number[])
+                : typeof raw === 'object'
+                  ? // A `json`-typed aggregate result: the driver parsed it.
+                    new TextEncoder().encode(JSON.stringify(raw))
+                  : new TextEncoder().encode(String(raw));
+    // A handler over a `jsonb` domain answers the `jsonb` binary
+    // representation, whose version byte PostgREST writes out as the body's
+    // first byte (`\x01`, the `SOH` the custom media specs expect).
+    const bodyBytes = jsonbBody ? Uint8Array.from([1, ...body]) : body;
+    headers.set('content-length', String(bodyBytes.byteLength));
+    return new Response(bodyBytes, { status: 200, headers });
+  });
 }
 
 /**
@@ -1514,11 +1654,16 @@ async function handleRpc(
  */
 function rawResponse(rows: ReadonlyArray<Record<string, unknown>>, mediaType: MediaType): Response {
   const value = rows.length === 0 ? undefined : scalarValue(rows[0]);
+  // A `bytea` reaches the driver as hex text (`\x616e79`) for a domain the
+  // driver does not know, so it is decoded back to its bytes.
+  const hex = typeof value === 'string' && value.startsWith('\\x') ? value.slice(2) : null;
   const text = value === undefined || value === null ? '' : typeof value === 'string' ? value : String(value);
   const bytes =
-    mediaType === 'octet-stream'
-      ? Uint8Array.from(Buffer.from(text, 'utf8'))
-      : new TextEncoder().encode(text);
+    hex !== null
+      ? Uint8Array.from(Buffer.from(hex, 'hex'))
+      : typeof mediaType === 'object' && mediaType.other === 'application/octet-stream'
+        ? Uint8Array.from(Buffer.from(text, 'utf8'))
+        : new TextEncoder().encode(text);
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType), 'content-length': String(bytes.byteLength) });
   return new Response(bytes, { status: 200, headers });
 }
@@ -1922,19 +2067,78 @@ function exposedSchemas(options: AnygrestOptions): string[] {
   return names.length > 0 ? names : [DEFAULT_SCHEMA];
 }
 
+/**
+ * `hasDefaultSelect` (`Plan.hs:257-259`): a custom handler renders the whole
+ * result set, so PostgREST only offers one when the projection is every column.
+ */
+function isDefaultSelect(query: QueryAST): boolean {
+  const select = query.select;
+  if (select.length === 0) return true;
+  if (select.length > 1) return false;
+  const node = select[0];
+  return node?.kind === 'column' && node.column === '*';
+}
+
 function readResponse(
   state: RequestState,
   result: ReadResult,
   offset: number,
   partial: boolean,
   head: boolean,
+  /** The relation, its read and handlers a custom body is rendered with (`handlerF`). */
+  custom: {
+    database: DbHandle;
+    schema: SchemaCache;
+    query: QueryAST;
+    search: URLSearchParams;
+  },
   legacy?: { legacyNames: Array<{ written: string; alias: string }>; useLegacyTargetNames: boolean },
-): Response {
-  // `Accept` decides the shape of a read (`Plan/Negotiate.hs`): JSON or one
-  // object, and a table read may also be `text/csv` (`Query/SqlFragment.hs:208`,
-  // the CSV handler `SchemaCache.hs:1005-1013` adds to every relation). No
+): Response | Promise<Response> {
+  // `Accept` decides the shape of a read (`Plan/Negotiate.hs:56-85`): JSON or
+  // one object, and a relation read may also be `text/csv` or any media type
+  // of an aggregate over its row type (`SchemaCache.hs:996-1060`). No
   // acceptable type is a `406 PGRST107`.
-  const mediaType = responseMediaType(state);
+  const mediaType = negotiateHandler(state.request.headers.get('accept'), custom.schema, {
+    relation: custom.query.table,
+    // `hasDefaultSelect rPlan` (`Plan.hs:257-259`): a custom aggregate is only
+    // offered when the projection covers the whole result set.
+    defaultSelect: isDefaultSelect(custom.query),
+  });
+  if (mediaType === null) {
+    const entries = (state.request.headers.get('accept') ?? '')
+      .split(',')
+      .map((entry) => entry.trim())
+      .filter((entry) => entry !== '');
+    throw AnygrestError.unsupportedMediaType(entries.length === 0 ? ['*/*'] : entries);
+  }
+  // A custom handler renders the whole result, so its response is built by the
+  // handler query instead of the rows this read already fetched. GeoJSON is
+  // included because a schema may override the builtin one for a relation
+  // (`dbMediaHandlers`, `SchemaCache.hs:996-1080`).
+  const handler =
+    typeof mediaType === 'object' || mediaType === 'json' || mediaType === 'csv' || mediaType === 'geojson'
+      ? customHandlerOf(custom.schema, custom.query.table, mediaType)
+      : undefined;
+  if (handler !== undefined) {
+    const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });
+    const { status, contentRange } = rangeStatus(offset, result.rows.length, result.count, partial);
+    headers.set('content-range', contentRange);
+    const url = new URL(state.request.url);
+    headers.set('content-location', contentLocation(url.pathname, url.searchParams));
+    return Promise.resolve(
+      customHandlerResponse(
+        custom.database,
+        custom.schema,
+        custom.query.table,
+        handler.handler,
+        custom.search,
+        mediaType,
+        headers,
+        handler.anyElement,
+        handler.jsonbBody,
+      ),
+    ).then((response) => (head ? headResponse(response) : response));
+  }
   const single = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
   const csv = mediaType === 'csv';
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType) });

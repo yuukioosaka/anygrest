@@ -45,7 +45,14 @@ export interface RpcResult {
    * The media type of the value when the routine answers it as itself: the
    * `text`, `xml` or `bytea` of its return type (`SchemaCache.hs:996-1002`).
    */
-  media?: 'text' | 'xml' | 'octet-stream';
+  media?: string;
+  /**
+   * How `Plan/Negotiate.hs` sees the call's result: the relation its rows are
+   * read from (`relIdentifier`), the scalar type it returns (a handler over
+   * that type renders `f(sum(...))`), and whether the select is the default
+   * one — a custom aggregate needs it to cover the whole result set.
+   */
+  negotiation?: { relation?: string; returnType?: string; defaultSelect: boolean };
   /** How many rows the call produced (the total for `Prefer: count=`). */
   total: number | null;
 }
@@ -142,6 +149,15 @@ export async function callFunction(
   // which the read path can filter, order and paginate but not project from.
   const scalarResult = !table;
   const pseudo = scalarResult && match.fn.setReturning ? SCALAR_COLUMN : undefined;
+  // The select PostgREST negotiates against is the plan's, which is the default
+  // `*` unless the request names other columns (`hasDefaultSelect`,
+  // `Plan.hs:257-259`).
+  const selectText = (query.get('select') ?? '').trim();
+  const negotiation: RpcResult['negotiation'] = {
+    ...(table ? { relation: table.name } : {}),
+    ...(scalarResult ? { returnType: catalogTypeName(match.fn.returnType) } : {}),
+    defaultSelect: selectText === '' || selectText === '*',
+  };
   const controls = args.query;
   if (args.body.filters) {
     controls.filters = controls.filters
@@ -196,6 +212,7 @@ export async function callFunction(
           scalar: true,
           void: false,
           ...(media !== undefined ? { media } : {}),
+          negotiation,
           total: found.length,
         };
       }
@@ -220,6 +237,7 @@ export async function callFunction(
         setScalar: true,
         void: false,
         ...(media !== undefined ? { media } : {}),
+        negotiation,
         total: result.count ?? null,
       };
     }
@@ -254,6 +272,7 @@ export async function callFunction(
       rows: result.rows,
       scalar: false,
       void: false,
+      negotiation,
       total: options.count ? result.count : result.rows.length,
     };
   } catch (error) {
@@ -353,14 +372,30 @@ function catalogTypeName(formatted: string): string {
  * `xml` and `bytea` are served as `text/plain`, `text/xml` and
  * `application/octet-stream` (`decodeMediaType`, `MediaType.hs:151-186`).
  */
-function scalarMediaType(fn: FunctionMeta): 'text' | 'xml' | 'octet-stream' | undefined {
-  switch ((fn.returnType ?? '').toLowerCase()) {
+function scalarMediaType(fn: FunctionMeta): string | undefined {
+  // `NOT proretset` (`SchemaCache.hs:1064-1080`): a `setof <domain>` has no
+  // handler over its domain, so its rows are negotiated as JSON only.
+  if (fn.setReturning) return undefined;
+  const returnType = (fn.returnType ?? '')
+    .toLowerCase()
+    .replace(/\[.*\]$/, '')
+    .replace(/^(?:"[^"]+"|[a-z_][a-z0-9_$]*)\./, '')
+    .replace(/^"(.*)"$/, '$1');
+  // A routine whose return type names a media type (`image/png`,
+  // `application/vnd.twkb`, `*` + `/` + `*`) answers its value in that type
+  // (`decodeMediaType`, `MediaType.hs:151-186`; `SchemaCache.hs:1064-1080`
+  // keys the handler on the type itself).
+  if (/^[a-z0-9.*+-]+\/[a-z0-9.*+-]+$/.test(returnType)) return returnType === '*/*' ? 'application/octet-stream' : returnType;
+  switch (returnType) {
     case 'text':
-      return 'text';
+    case 'text/plain':
+      return 'text/plain';
     case 'xml':
-      return 'xml';
+    case 'text/xml':
+      return 'text/xml';
     case 'bytea':
-      return 'octet-stream';
+    case 'application/octet-stream':
+      return 'application/octet-stream';
     default:
       return undefined;
   }
