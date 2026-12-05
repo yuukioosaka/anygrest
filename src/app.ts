@@ -625,7 +625,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, database, schemaFor(state), routine, protocol(state), inTransaction);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -1406,7 +1406,6 @@ async function rpcBody(contentType: string | null, text: string | null): Promise
  */
 async function handleRpc(
   state: RequestState,
-  database: DbHandle,
   schema: SchemaCache,
   name: string,
   protocol: ProtocolOptions,
@@ -1530,16 +1529,21 @@ async function handleRpc(
   if (raw) {
     response = rawResponse(result.rows, mediaType);
   } else if (handled !== undefined) {
-    response = await customHandlerResponse(
-      database,
-      schema,
-      relation!,
-      handled.handler,
-      url.searchParams,
-      mediaType,
-      headers,
-      handled.anyElement,
-      handled.jsonbBody,
+    // The handler's own statement runs against the served schema, whose domain
+    // names its body references resolve only while the schema is on
+    // `search_path` — so it runs in a request transaction like the call did.
+    response = await inTransaction(state, (handle) =>
+      customHandlerResponse(
+        handle,
+        schema,
+        relation!,
+        handled.handler,
+        url.searchParams,
+        mediaType,
+        headers,
+        handled.anyElement,
+        handled.jsonbBody,
+      ),
     );
   } else if (typeof mediaType === 'object') {
     throw AnygrestError.unsupportedMediaType([contentTypeOf(mediaType)]);
