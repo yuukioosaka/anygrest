@@ -3,7 +3,7 @@ import { defineSafeProperty } from '../db/knex.js';
 import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import { isCaseInsensitive } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
-import type { ColumnNode, JsonPath, SelectNode } from '../query/ast.js';
+import type { ColumnNode, JsonPath, RelationNode, SelectNode } from '../query/ast.js';
 
 /**
  * A column name as it can reach the engine.
@@ -649,12 +649,16 @@ function projected(
 ): string | KnexInstance.Raw {
   const source = prefix ? `${prefix}.${column.name}` : column.name;
   const formatterFunction = formatter?.(column) ?? null;
-  if (formatterFunction) return knex.raw(`${formatterFunction}(??) as ??`, [knex.raw(source), name]);
+  // A qualified name is two identifiers, each quoted separately (`"a"."b"`);
+  // wrapping the whole dotted string would quote it as one name.
+  const quoted = prefix
+    ? `${wrapIdentifier(knex, prefix)}.${wrapIdentifier(knex, column.name)}`
+    : wrapIdentifier(knex, source);
+  if (formatterFunction) return knex.raw(`${formatterFunction}(${quoted}) as ??`, [name]);
   // The column is always one identifier: it is quoted here rather than left as
   // a bare string, because Knex reads a bare `a.b` as the qualified name `b`
   // of `a`, and a column really called `a.dotted.column` must stay one name.
   // It is returned as raw SQL, since a string would be quoted a second time.
-  const quoted = wrapIdentifier(knex, source);
   return name === column.name ? knex.raw(quoted) : knex.raw(`${quoted} as ??`, [name]);
 }
 
@@ -717,6 +721,13 @@ export function buildSelectList(
    * MariaDB from MySQL, and the two disagree on the JSON arrow operators.
    */
   dialect?: string,
+  /** The table an aggregate reads its column from, when the select hoisted one from a spread. */
+  aggregateTable?: TableMeta,
+  /**
+   * Qualifier for the hoisted spread's plain columns (`budget_categories.`), so
+   * the grouped read names them in the joined relation.
+   */
+  hoistedPrefix?: string,
 ): Array<string | KnexInstance.Raw> {
   const list: Array<string | KnexInstance.Raw> = [];
   const seen = new Set<string>();
@@ -736,9 +747,11 @@ export function buildSelectList(
       if (node.kind !== 'column' || node.column === '*') continue;
       if (node.aggregate) {
         if (ignoreAggregates) continue;
-        list.push(aggregateItem(knex, table, node, prefix, looseCase, dialect));
-        continue;
-      }
+        // A hoisted spread aggregate reads its own table's column, qualified by
+        // the joined relation (`read.ts` `hoistedSpread`).
+        const source = node.hoisted === true && aggregateTable ? aggregateTable : table;
+        list.push(aggregateItem(knex, source, node, node.hoisted === true ? prefix : undefined, looseCase, dialect));
+        continue;      }
       // A name with a `.` is a computed column looked up by its whole written
       // name (`Plan.hs:336-344` `resolveTableFieldName`), never a stored one.
       const wanted = node.qualifiedName ?? node.column;
@@ -748,6 +761,19 @@ export function buildSelectList(
       // row type's functions.
       const stored = !node.qualifiedName && isStoredColumn(table, node.column, looseCase);
       const computed = stored ? undefined : findComputedColumn(table, wanted);
+      // A hoisted spread's plain column belongs to the joined relation, which
+      // this select list was built for (`hoistedPrefix`): it is projected
+      // qualified (`budget_categories.budget_owner`) so the group key and the
+      // lifted output name both resolve there. The column is this table's own,
+      // so `stored` is true here; the prefix decides where it is read from.
+      if (hoistedPrefix !== undefined) {
+        list.push(knex.raw(`?? as ??`, [knex.raw(`${hoistedPrefix}${node.column}`), node.alias || node.column]));
+        continue;
+      }
+      // An aggregate reads the table passed for it (`aggregateTable`), which is
+      // another table's when a spread hoisted the aggregate but this level
+      // projects the join key: a name this table lacks is left to the engine
+      // (`42703`), as PostgREST lets the engine answer it.
       if (!stored && !computed) {
         const written = node.qualifiedName ? node.column : requestName(node.column);
         throw new AnygrestError(400, '42703', `column ${table.name}.${written} does not exist`);
@@ -853,6 +879,20 @@ export function buildSelectList(
 }
 
 /**
+ * The names a spread lifts onto its parent row, in request order. A nested
+ * spread inside it lifts onto the same row, so its names travel with them
+ * (`...child_entities(a,...entities(b))` answers `a` and `b` side by side).
+ */
+function liftedBySpread(relation: RelationNode): string[] {
+  const names: string[] = relation.children.flatMap((node): string[] => {
+    if (node.kind === 'relation') return node.spread === true ? liftedBySpread(node) : [];
+    if (node.column === '*') return [];
+    return [node.alias || node.jsonPath?.key || node.aggregate || node.column];
+  });
+  return [...new Set(names)];
+}
+
+/**
  * Puts a fetched row into the order the select asked for.
  *
  * The select list keeps every requested value under a unique alias, so a column
@@ -862,7 +902,12 @@ export function buildSelectList(
  * keeps both the column and the JSON value (the later one qualified as
  * `note_1`, since JSON object keys are unique).
  *
- * `*` selects and aggregate selects return the row as fetched.
+ * `*` selects and aggregate selects return the row as fetched; a spread's
+ * lifted names are placed where the request wrote the spread, since PostgREST
+ * emits the hoisted items at that position (`AggregateFunctionsSpec.hs`,
+ * "supports aggregates from a spread relationships grouped by spreaded fields
+ * from other relationships": `...process_costs(cost.sum())` then
+ * `...process_categories(name)` answers `name` before `sum`).
  */
 export function shapeSelectOrder(
   row: Record<string, unknown>,
@@ -873,7 +918,16 @@ export function shapeSelectOrder(
   }
   const ordered: Record<string, unknown> = {};
   for (const node of select) {
-    if (node.kind !== 'column') continue;
+    if (node.kind !== 'column') {
+      // A spread's lifted names sit where the request wrote the spread.
+      if (node.kind === 'relation' && node.spread === true) {
+        for (const name of liftedBySpread(node)) {
+          if (!(name in row) || Object.hasOwn(ordered, name)) continue;
+          defineSafeProperty(ordered, name, row[name]);
+        }
+      }
+      continue;
+    }
     const name = node.alias || (node.aggregate ? node.aggregate : node.jsonPath?.key || node.column);
     // A selected item is fetched under `name` itself: a plain column keeps its
     // own name, an alias is its `AS`, and a cast is given `AS <name>` (see

@@ -47,6 +47,12 @@ export interface ColumnNode {
    * the whole written name (`Plan.hs:336-344`), never a stored column.
    */
   qualifiedName?: string;
+  /**
+   * A to-one spread's field, hoisted onto the level that splits its parent rows
+   * (`Plan.hs` `hoistSpreadAggFunctions`). It aggregates the spread's own
+   * related table, which that level joins, not the level's table.
+   */
+  hoisted?: true;
 }
 
 export interface RelationNode {

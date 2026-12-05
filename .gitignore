@@ -6,3 +6,4 @@ dist/
 test-results/
 nul
 .local/
+test/postgrest-spec/start-worker.ps1
