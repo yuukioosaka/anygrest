@@ -97,9 +97,10 @@ describe('PostgREST auth defaults', () => {
       const { fetch } = await api({ secret: 'potato' }, 'anon');
       const response = await fetch('http://localhost/posts?select=id', bearer(unsigned({ role: 'owner' })));
       assert.equal(response.status, 401);
+      // `ErrorSpec.hs:203-211` pins jose's `BadAlgorithm` detail for `alg: none`.
       assert.deepEqual(await body(response), {
         code: 'PGRST301',
-        details: "The expected 'alg' was not found in the JWT header",
+        details: "JWT is unsecured but expected 'alg' was not 'none'",
         hint: null,
         message: 'Wrong or unsupported encoding algorithm',
       });

@@ -429,6 +429,23 @@ function withPlannedDefaults(
   return filled;
 }
 
+/**
+ * A column default that is an expression (`now()`, `nextval(…)`) rather than a
+ * constant. It cannot be bound as a value, so it is written into the statement
+ * as SQL — the same way `UNBOUND_DEFAULT` becomes the `DEFAULT` keyword.
+ */
+interface ExpressionDefault {
+  sql: string;
+}
+
+/** `true` when `value` is an expression default rather than a client value. */
+function isExpressionDefault(value: unknown): value is ExpressionDefault {
+  return typeof value === 'object'
+    && value !== null
+    && Object.keys(value).length === 1
+    && typeof (value as ExpressionDefault).sql === 'string';
+}
+
 /** The default a missing column takes (`NULL` when it declares none). */
 function plannedDefault(column: TableMeta['columns'][number]): unknown {
   const declared = column.defaultValue;
@@ -1045,9 +1062,9 @@ export async function updateRows(
       // `RETURNING` reads the columns as text (see `applyPostgresTextParsers`),
       // so the values are converted like a read's before they are rendered.
       for (const row of result) serializeWrittenRow(database, table, row);
-      // `RETURNING` cannot join the embeds, so relation columns of the select
-      // are validated and then dropped (PostgREST reads the row back and can
-      // join them; anygrest does not).
+      // `RETURNING` cannot join the embeds, so a select that names a relation
+      // is always served from a read-back of the updated rows, like a select
+      // naming a column `RETURNING` did not project.
       assertSelectedEmbeds(ctx.schema, table, query.select);
       const selected = result.map((row) => shapeSelected(row, query.select, new Set()));
       const keyColumn = primaryKeys(table)[0];
@@ -1056,8 +1073,9 @@ export async function updateRows(
       // without `RETURNING` do.
       const projected = new Set(selected.flatMap((row) => Object.keys(row)));
       const wantsWholeRow = selectedColumns(query.select).length === 0;
+      const wantsEmbed = (query.select ?? []).some((node) => node.kind !== 'column');
       const complete = wantsWholeRow
-        || selectedColumns(query.select).every((node) => projected.has(node.alias || node.column));
+        || (!wantsEmbed && selectedColumns(query.select).every((node) => projected.has(node.alias || node.column)));
       const count = result.length < matched ? 0 : result.length;
       if (!keyColumn || complete) return { rows: selected, count };
       const updated = result
@@ -1080,7 +1098,7 @@ export async function updateRows(
     if (keys.length > 0 && affectedKeys.length > 0) {
       qb.whereIn(keys[0]!, affectedKeys);
     }
-    await qb;
+    await runUpdate(database, qb, values);
 
     if (!wantsRepresentation) return { rows: [], count: affectedKeys.length };
     return readReturnedRows(ctx, table, query, affectedKeys);
@@ -1484,24 +1502,36 @@ async function returningUpdate(
 ): Promise<Record<string, unknown>[]> {
   const { sql, bindings } = qb.update(values).toSQL();
   const returning = columns.length === 1 && columns[0] === '*' ? '*' : columns.map((column) => wrap(database, column)).join(', ');
-  const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);
-  return unwrapReturning(raw);
+  const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);  return unwrapReturning(raw);
 }
 
 /**
  * Replaces the bind of an omitted `?columns=` column with the `DEFAULT`
  * keyword: PostgREST calls the insert's function with `DEFAULT`, which
  * `Query/SqlFragment.hs:341-352` renders as the keyword, not as a value.
+ *
+ * An expression default (`now()`, `nextval(…)`) is `DEFAULT (…)` upstream and
+ * is likewise inlined rather than bound — a bound one would be stored as text.
  */
 function renderDefaults(sql: string, bindings: unknown[]): { sql: string; bindings: unknown[] } {
-  if (!bindings.some((binding) => binding === UNBOUND_DEFAULT)) return { sql, bindings };
+  if (!bindings.some((binding) => binding === UNBOUND_DEFAULT || isExpressionDefault(binding))) {
+    return { sql, bindings };
+  }
   const parts = sql.split('?');
   let rendered = parts[0] ?? '';
   const kept: unknown[] = [];
   for (let index = 0; index < bindings.length; index++) {
     const binding = bindings[index];
-    rendered += binding === UNBOUND_DEFAULT ? 'DEFAULT' : '?';
-    if (binding !== UNBOUND_DEFAULT) kept.push(binding);
+    if (binding === UNBOUND_DEFAULT) {
+      rendered += 'DEFAULT';
+    } else if (isExpressionDefault(binding)) {
+      // An `UPDATE … SET` has no `DEFAULT (…)` form (`col = DEFAULT (0)` is a
+      // syntax error), so the expression stands in as the value itself.
+      rendered += `(${binding.sql})`;
+    } else {
+      rendered += '?';
+      kept.push(binding);
+    }
     rendered += parts[index + 1] ?? '';
   }
   return { sql: rendered, bindings: kept };
@@ -1510,6 +1540,26 @@ function renderDefaults(sql: string, bindings: unknown[]): { sql: string; bindin
 function rawQuery(database: DatabaseClient, sql: string, bindings: unknown[]): Promise<unknown> {
   ({ sql, bindings } = renderDefaults(sql, bindings));
   return database.knex.raw(sql, bindings as Array<string | number | boolean | null>) as Promise<unknown>;
+}
+
+/**
+ * Runs an `UPDATE` so that an expression default (see `plannedDefault`)
+ * renders as SQL instead of being bound: awaiting the builder directly would
+ * make Knex send `{ sql: 'now()' }` as a JSON object and store its text, which
+ * is what a `Prefer: missing=default` update used to do. `toSQL` is the only
+ * way to keep the filters Knex already compiled.
+ */
+async function runUpdate(
+  database: DatabaseClient,
+  qb: Parameters<typeof applyFilters>[0],
+  values: Record<string, unknown>,
+): Promise<void> {
+  if (!Object.values(values).some(isExpressionDefault)) {
+    await qb;
+    return;
+  }
+  const { sql, bindings } = qb.update(values).toSQL();
+  await rawQuery(database, sql, bindings as unknown[]);
 }
 
 /**

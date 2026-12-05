@@ -125,7 +125,12 @@ export async function callFunction(
   // `RETURNS record` with no OUT parameters names no relation: its row shape is
   // unknown until it runs, so the call is read as one JSON value
   // (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`).
-  const table = match.fn.returnsRecord ? undefined : returnTable(schema, match.fn);
+  // A `RETURNS TABLE(...)` routine has `pg_catalog.record` as its return type
+  // too, but `SchemaCache.hs:407-410` counts any `t,b,o` argument mode as a
+  // composite row: `reveal_big_jwt` would otherwise lose every column and
+  // answer an empty object.
+  const declaresRow = match.fn.returnsRecord === true && (match.fn.tableColumns ?? []).length === 0;
+  const table = declaresRow ? undefined : returnTable(schema, match.fn);
   // `funcReturnsVoid`: a `void` routine answers 204 with no body (`Response.hs`
   // `CallReadPlan`), so its result is never read as rows.
   if ((match.fn.returnType ?? '').toLowerCase() === 'void') {

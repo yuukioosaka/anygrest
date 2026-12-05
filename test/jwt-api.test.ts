@@ -177,4 +177,45 @@ describe('JWT authentication over SQLite', () => {
     );
     assert.equal(good.status, 200);
   });
+
+  it('answers a token outside the audience with 401 PGRST303, never a database 403 (ErrorSpec.hs:166-180)', async () => {
+    const strict = await createAnygrest(
+      { knex: db, dialect: 'sqlite' },
+      { jwt: { secret: 'potato', audience: 'anygrest', anonymousRole: 'anon' } },
+    );
+    const response = await strict.app.fetch(
+      new Request('http://localhost/posts?select=id', auth(token({ role: 'web_user', aud: 'other' }))),
+    );
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), {
+      code: 'PGRST303',
+      details: null,
+      hint: null,
+      message: 'JWT not in audience',
+    });
+    assert.equal(response.headers.get('proxy-status'), 'PostgREST; error=PGRST303');
+  });
+
+  it('sends Proxy-Status: PostgREST; error=<code> on every error (Error.hs:88-90)', async () => {
+    const response = await anygrest.app.fetch(new Request('http://localhost/no_such_table?select=id'));
+    assert.equal(response.status, 404);
+    assert.equal(response.headers.get('proxy-status'), 'PostgREST; error=PGRST205');
+    const invalidPath = await anygrest.app.fetch(new Request('http://localhost/a/b/c'));
+    assert.equal(invalidPath.status, 404);
+    assert.equal(invalidPath.headers.get('proxy-status'), 'PostgREST; error=PGRST125');
+  });
+
+  it("hides details and hint with client-error-verbosity 'minimal' (errorPayload)", async () => {
+    const minimal = await createAnygrest(
+      { knex: db, dialect: 'sqlite' },
+      { clientErrorVerbosity: 'minimal' },
+    );
+    const response = await minimal.app.fetch(new Request('http://localhost/no_such_table?select=id'));
+    assert.equal(response.status, 404);
+    // Only `code` and `message`, in that order (`ErrorPayload` `Minimal`).
+    assert.equal(
+      await response.text(),
+      '{"code":"PGRST205","message":"Could not find the table \'public.no_such_table\' in the schema cache"}',
+    );
+  });
 });

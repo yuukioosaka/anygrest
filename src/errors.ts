@@ -5,9 +5,45 @@ import { matchOracleColumn, oracleSqlState } from './errors/oracle.js';
 
 export interface ErrorBody {
   code: string;
-  details: string | null;
-  hint: string | null;
   message: string;
+  /** Absent at `minimal` verbosity; `null` when the error has none. */
+  details?: string | null;
+  hint?: string | null;
+}
+
+/**
+ * `client-error-verbosity` (`Config.hs` `Verbosity`): `minimal` sends only
+ * `code` and `message`; `normal`/`verbose` send all four keys. PostgREST only
+ * distinguishes the two, so `normal` shares `verbose`'s shape.
+ */
+export type ErrorVerbosity = 'minimal' | 'normal' | 'verbose';
+
+/** The upstream `Verbosity` value a configured name maps to. */
+export function errorVerbosity(value: ErrorVerbosity | string | undefined): ErrorVerbosity {
+  return value?.trim().toLowerCase() === 'minimal' ? 'minimal' : 'verbose';
+}
+
+/**
+ * How the HTTP layer renders an `AnygrestError` for a request, before its own
+ * finishing headers (`Error.hs:82-90` `errorResponseFor`). `minimal` is the
+ * `client-error-verbosity = minimal` body.
+ */
+export function errorResponseInit(
+  error: AnygrestError,
+  verbosity: ErrorVerbosity = 'verbose',
+): { status: number; statusText?: string; headers: HeadersInit } {
+  return {
+    status: error.status,
+    ...(error.statusText === undefined ? {} : { statusText: error.statusText }),
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      // `Proxy-Status: PostgREST; error=<code>` (`Error.hs:83-90`): every
+      // answer `errorResponseFor` builds carries it, a `5xx` with a status
+      // line as well as a `4xx`.
+      'proxy-status': `PostgREST; error=${error.errorCode()}`,
+      ...error.headers,
+    },
+  };
 }
 
 /** Errors that map directly onto a PostgREST-style JSON error response. */
@@ -48,13 +84,41 @@ export class AnygrestError extends Error {
    */
   origin?: 'hook';
 
-  toJSON(): ErrorBody {
-    return {
-      code: responseCode(this.code),
-      details: this.details,
-      hint: this.hint,
-      message: this.message,
-    };
+  /** Merged into the body first for a custom `PGRST` raise (see `toJSON`). */
+  customBody?: Record<string, unknown>;
+
+  /**
+   * The body/`Proxy-Status` code of a custom `PGRST` raise. It is the author's
+   * own string (`getCode`, `Error.hs:482-486`) and need not fit
+   * {@link responseCode}, so it replaces it.
+   */
+  customCode?: string;
+
+  /** The status line a `PGRST` raise asked for (`status_text` in its detail). */
+  statusText?: string;
+
+  /**
+   * The `code` the body carries (`ErrorBody`'s `code`). A `PGRST` raise sets it
+   * from the response object it was given (`Error.hs:482-490`), which is not
+   * necessarily a PostgREST code (`raise_sqlstate_test1` answers `123`).
+   */
+  ['errorCode'](): string {
+    return this.customCode ?? responseCode(this.code);
+  }
+
+  /** The error body at the configured verbosity (`errorPayload`). */
+  toJSON(verbosity: ErrorVerbosity = 'verbose'): ErrorBody {
+    const code = this.errorCode();
+    // `errorPayload` (`Error.hs:61-79`): `minimal` (`client-error-verbosity =
+    // minimal`) sends only `code` and `message`, in that order; otherwise
+    // `details` and `hint` follow, as `null` when the error has none. JSON
+    // preserves this insertion order.
+    if (verbosity === 'minimal') return { code, message: this.message } as ErrorBody;
+    const body = {} as ErrorBody;
+    // A custom `PGRST` raise answers with the body its author gave
+    // (`parseRaisePGRST`, `Error.hs:740-760`), whichever verbosity is set.
+    Object.assign(body, this.customBody ?? {}, { code, details: this.details, hint: this.hint, message: this.message });
+    return body;
   }
 
   /**
@@ -146,47 +210,63 @@ export function responseCode(code: string): string {
   return RESPONSE_CODE.test(code) ? code : 'PGRSTX00';
 }
 
-/** PostgreSQL SQLSTATE → HTTP status, mirroring PostgREST's `mapSQLtoHTTP`. */
-function sqlStateStatus(state: string): number {
+/**
+ * PostgreSQL SQLSTATE → HTTP status, a faithful port of PostgREST's
+ * `mapSQLtoHTTP` (`Error.hs:533-590`). The exact codes are matched before the
+ * class prefixes, in the same order, so `57P01` (503) wins over class `57`
+ * (500) and `25006` (405) over `25` (500).
+ *
+ * `message` feeds the two predicates the upstream function carries: `21000` is
+ * 500 unless pg-safeupdate refused ("requires a WHERE clause", 400) and `22023`
+ * is 401 when the role in the token does not exist. `authed` is whether the
+ * request ran as an authenticated role (`42501`: 401 for anonymous, 403
+ * otherwise); every other code ignores it. Anything else — a class PostgREST
+ * does not list, or an engine whose codes are not PostgreSQL's — is 400.
+ */
+export function sqlStateStatus(state: string, message = '', authed = true): number {
+  const head = state.slice(0, 2);
   switch (state) {
-    case '42703':
-      return 400;
     case '23503':
     case '23505':
       return 409;
     case '25006':
       return 405;
-    case '42883':
-    case '42P01':
-      return 404;
-    case '42501':
-      return 403;
+    case '21000':
+      return /requires a WHERE clause/.test(message) ? 400 : 500;
+    case '22023':
+      return /^role/.test(message) && /does not exist$/.test(message) ? 401 : 400;
+    case '53400':
+      return 500;
     case '57P01':
       return 503;
     case 'P0001':
       return 400;
-    // `Error.hs:542-580`: a server-side cardinality violation ("more than one
-    // row returned by a subquery") is 500, not a client error.
-    case '21000':
-      return 500;
+    case '42883':
+      // `xmlagg` called without `ORDER BY` is a client error, not a missing
+      // function (`Error.hs:575-579`).
+      return message.startsWith('function xmlagg(') ? 406 : 404;
+    case '42P01':
+      return 404;
     case '42P17':
       return 500;
-    // `22023`: a value the engine rejects is a client error; the role in the
-    // token not existing is `401` (`Error.hs:552-557`), handled below.
-    case '22023':
-      return 400;
+    case '42501':
+      return authed ? 403 : 401;
     default:
       break;
   }
-  switch (state.slice(0, 2)) {
+  // `PT<code>` is a custom `RAISE sqlstate` status: the digits are the HTTP
+  // status itself (`Error.hs:583`), e.g. `PT402` → 402.
+  if (/^PT\d+$/.test(state)) {
+    const status = Number(state.slice(2));
+    return status >= 100 && status <= 599 ? status : 500;
+  }
+  switch (head) {
     case '08':
     case '53':
       return 503;
+    case '09':
     case '0L':
     case '0P':
-    case '28':
-      return 403;
-    case '09':
     case '25':
     case '2D':
     case '38':
@@ -202,6 +282,8 @@ function sqlStateStatus(state: string): number {
     case 'P0':
     case 'XX':
       return 500;
+    case '28':
+      return 403;
     default:
       return 400;
   }
@@ -277,7 +359,7 @@ function constraint(state: string, message?: string, error?: DriverError): Anygr
   // statement is stripped.
   const described = error?.constraint !== undefined;
   return new AnygrestError(
-    sqlStateStatus(state),
+    sqlStateStatus(state, body?.message),
     state,
     described ? stripStatement(message ?? body?.message ?? 'database error') : (body?.message ?? 'database error'),
     described ? stringOrNull(error?.detail) : (body?.details ?? null),
@@ -301,13 +383,71 @@ function engineFailure(
   error: DriverError,
   message: string,
 ): AnygrestError {
-  // `22023` "role ... does not exist" is a bad credential, not a bad request.
-  const status =
-    state === '22023' && /^role\b/.test(message) && /does not exist$/.test(message)
-      ? 401
-      : sqlStateStatus(state);
+  // The status is `mapSQLtoHTTP`'s, including the `22023` "role ... does not
+  // exist" 401 and the `21000`/`42883` message predicates.
+  const status = sqlStateStatus(state, message);
   // `detail` is `pg`'s field; Oracle's driver reports `details`.
   return new AnygrestError(status, state, message, engineText(error.detail, error.details), engineText(error.hint));
+}
+
+/**
+ * `RAISE sqlstate 'PGRST'` with a JSON `message` (`{"code","message",…}`) and a
+ * JSON `detail` (`{"status","status_text","headers"}`), which lets a routine
+ * control the whole response (`Error.hs:471-490` `parseRaisePGRST`). The code,
+ * message, details and hint come from the object; the status and any extra
+ * headers from the detail. A body that does not parse is PostgREST's
+ * `PGRSTParseError` (500).
+ */
+function pgrstRaise(message: string, error: DriverError): AnygrestError {
+  let body: unknown;
+  let detail: unknown;
+  try {
+    // A driver prefixes its message with the statement (`select ... - {json}`).
+    body = JSON.parse(stripStatement(message));
+    const raw = firstText(error.detail, typeof error.details === 'string' ? error.details : undefined);
+    detail = raw === null ? undefined : JSON.parse(raw);
+  } catch {
+    return new AnygrestError(500, 'PGRSTX00', 'Parse error in RAISE sqlstate PGRST');
+  }
+  if (!isObject(body) || typeof body.code !== 'string' || typeof body.message !== 'string') {
+    return new AnygrestError(500, 'PGRSTX00', 'Parse error in RAISE sqlstate PGRST');
+  }
+  const info = isObject(detail) ? detail : {};
+  const status = typeof info.status === 'number' && Number.isFinite(info.status) ? info.status : 500;
+  const statusText = typeof info.status_text === 'string' ? stripHttpReason(info.status_text) : undefined;
+  const raised = new AnygrestError(
+    status,
+    body.code,
+    body.message,
+    body.details === undefined ? null : stringifyValue(body.details),
+    body.hint === undefined ? null : stringifyValue(body.hint),
+    headerRecord(info.headers),
+  );
+  raised.customBody = body;
+  raised.customCode = body.code;
+  if (statusText !== undefined) raised.statusText = statusText;
+  return raised;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** A raise body field kept as given: a string verbatim, a value as JSON text. */
+function stringifyValue(value: unknown): string | null {
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+function headerRecord(value: unknown): Record<string, string> {
+  if (!isObject(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [name, item] of Object.entries(value)) out[name] = String(item);
+  return out;
+}
+
+/** Node rejects a `statusText` outside latin-1; one it cannot send is dropped. */
+function stripHttpReason(text: string): string | undefined {
+  return /^[^\u0000-\u00ff]*$/.test(text) ? text : undefined;
 }
 
 /** A driver's `details`/`hint` as text (`detail` on `pg`, an object on Oracle). */
@@ -439,6 +579,9 @@ export function translateDbError(
           ? code
           : null;
   if (state) {
+    // A `RAISE sqlstate 'PGRST'` lets the routine shape the whole response
+    // (`Error.hs:471-490` `ServerError "PGRST"`), e.g. `raise_sqlstate_test1`.
+    if (state === 'PGRST') return pgrstRaise(message, err);
     // A column the schema cache does not know is PostgREST's `PGRST204`, not
     // the bare `42703` (`Error.hs:234,244,257`).
     if (state === '42703') {

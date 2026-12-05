@@ -11,6 +11,7 @@ import {
   JwtCache,
   requestRole,
   unauthorized,
+  validateClaims,
   type Claims,
   type JwtVerifier,
   type JwtVerifierOptions,
@@ -28,7 +29,7 @@ import {
   type DialectSession,
   type RequestContext,
 } from './db/session.js';
-import { AnygrestError, translateDbError } from './errors.js';
+import { AnygrestError, errorResponseInit, errorVerbosity, translateDbError, type ErrorVerbosity } from './errors.js';
 import {
   JSON_CONTENT_TYPE,
   SINGULAR_JSON_CONTENT_TYPE,
@@ -138,6 +139,12 @@ export interface AnygrestOptions {
    * `server-timing-enabled`, on by default).
    */
   serverTiming?: boolean;
+  /**
+   * `client-error-verbosity` (`Config.hs` `Verbosity`): `minimal` answers an
+   * error with only `code` and `message`, `normal`/`verbose` (the default)
+   * with `details` and `hint` as well.
+   */
+  clientErrorVerbosity?: ErrorVerbosity;
   /**
    * Roll every request's transaction back unless it asked for `Prefer:
    * tx=commit` (PostgREST `db-tx-rollback-all`). The suite runs its write
@@ -254,6 +261,8 @@ interface RequestState extends RouterRequest {
     timingsDisabled?: boolean;
     /** Whether the request addresses the root (`/`), which is not a resource. */
     root?: boolean;
+    /** `client-error-verbosity` (`Config.hs` `Verbosity`) for this server. */
+    errorVerbosity?: ErrorVerbosity;
   };
 }
 
@@ -369,6 +378,7 @@ export async function createAnygrest(
       const state = c as RequestState;
       state.vars = {};
       state.vars.dialect = database.dialect;
+      state.vars.errorVerbosity = errorVerbosity(options.clientErrorVerbosity);
       // `Server-Timing` phases (`Performance.hs` `Metric`): `jwt` is recorded by
       // the auth step, `parse` around request parsing, `plan` around building the
       // SQL and `transaction` around the database work, so an error still reports
@@ -456,7 +466,7 @@ export async function createAnygrest(
     async table(c) {
       const state = stateOf(c);
       const selected = selectedPathSegments(state.request, pathPrefix);
-      if (selected.length !== 1) return invalidPathResponse();
+      if (selected.length !== 1) return invalidPathResponse(state);
       // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
       // `getResource [table]`), see `requestPathSegments`.
       const table = selected[0]!;
@@ -465,7 +475,7 @@ export async function createAnygrest(
     async rpc(c) {
       const state = stateOf(c);
       const selected = selectedPathSegments(state.request, pathPrefix);
-      if (selected.length !== 2 || selected[0] !== 'rpc') return invalidPathResponse();
+      if (selected.length !== 2 || selected[0] !== 'rpc') return invalidPathResponse(state);
       const routine = selected[1]!;
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
@@ -511,7 +521,7 @@ export async function createAnygrest(
     // reaches this answer has a path `getResource` cannot serve — a
     // depth-2-or-greater path, the `_ -> Left InvalidResourcePath` case — and
     // it answers `PGRST125` (`Error.hs:124,171,198`).
-    notFound: invalidPathResponse,
+    notFound: (c) => invalidPathResponse(stateOf(c)),
     error: (c, error) => errorResponse(stateOf(c), error, options.debug === true),
     finish: (c, response, outcome) => {
       const state = stateOf(c);
@@ -646,11 +656,9 @@ function protocolFor(state: RequestState, schema: SchemaCache, options: Anygrest
  * depth-2-or-greater path, the `_ -> Left InvalidResourcePath` case — and it
  * answers `PGRST125` (`Error.hs:124,171,198`).
  */
-function invalidPathResponse(): Response {
-  return jsonResponse(
-    { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
-    { status: 404, headers: { 'content-type': JSON_CONTENT_TYPE } },
-  );
+function invalidPathResponse(state?: RequestState): Response {
+  const error = new AnygrestError(404, 'PGRST125', 'Invalid path specified in request URL');
+  return jsonResponse(error.toJSON(errorVerbosity(state?.vars.errorVerbosity)), errorResponseInit(error));
 }
 
 /**
@@ -1450,7 +1458,22 @@ function authenticateRequest(request: Request, jwt: JwtOptions | undefined, veri
   // names one. The exception is a legacy `required: false` server without a
   // key, whose requests keep the connecting role.
   if (!verifier && !jwt.anonymousRole) return claims;
+  // `jwt-aud`: a token whose `aud` does not include the configured audience is
+  // 401 PGRST303 (`Auth/Jwt.hs:75-89` `checkClaims`), checked before the role
+  // is resolved so an audience-less token never reaches the database.
+  rejectWrongAudience(claims, jwt.audience);
   return claimsWithRole(claims, requestRole(claims, jwt.roleClaimKey ?? '$.role', jwt.anonymousRole));
+}
+
+/**
+ * 401 PGRST303 "JWT not in audience" when a `jwt-aud` is configured and the
+ * token's `aud` is a string or an array that does not match it (`ErrorSpec.hs`
+ * expects 401, never a 403 from the database denying the role).
+ */
+function rejectWrongAudience(claims: Claims, audience: string | string[] | undefined): void {
+  if (audience === undefined) return;
+  const failure = validateClaims({ aud: claims.aud }, audience, Number.POSITIVE_INFINITY);
+  if (failure !== null) throw jwtRejected({ code: 'PGRST303', details: null, message: failure });
 }
 
 /**
@@ -1756,9 +1779,10 @@ function singularMultiple(rows: number): Record<string, unknown> {
  * denial asks the caller to authenticate when they could still do so.
  */
 function unauthorizedWhenAnonymous(state: RequestState, error: unknown): unknown {
-  if (!(error instanceof AnygrestError) || error.code !== '42501' || error.status !== 403) return error;
-  if (!isRequestRoleDenial(error)) return error;
-  return anonymousRequest(state) ? unauthorized(error) : error;
+  const raised = asPostgrestError(error);
+  if (raised === null || raised.code !== '42501' || raised.status !== 403) return error;
+  if (!isRequestRoleDenial(raised)) return error;
+  return anonymousRequest(state) ? unauthorized(raised) : error;
 }
 
 /**
@@ -1802,14 +1826,26 @@ function ranAsAnonymous(request: Request, claims: Claims, verifier: JwtVerifier 
 
 function errorResponse(state: RequestState, error: unknown, debug: boolean): Response {
   const request = state.request;
+  // `client-error-verbosity` (`Config.hs` `Verbosity`): `minimal` hides
+  // `details` and `hint` on every error, as `errorPayload` does.
+  const verbosity = errorVerbosity(state.vars.errorVerbosity);
   // The state exists from the first middleware on; a request that failed
   // before it (never the case today) still gets a response.
-  if (error instanceof AnygrestError) {
+  // The request transaction translates a driver failure before it leaves
+  // `inTransaction`, and `unauthorizedWhenAnonymous` turns an anonymous `42501`
+  // into a 401, so a PostgREST error class is decided by the shape it has, not
+  // by `instanceof` alone.
+  const raised = asPostgrestError(error);
+  if (raised !== null) {
+    // A `42501` is 401 for an anonymous request and 403 for an authenticated
+    // one (`Error.hs:583-586`); decided here, where the error is rendered, so
+    // it applies however the driver error reached this point.
     // `Allow` on a 405, `Content-Range` on a 416, `WWW-Authenticate` on a 401
-    // (PostgREST `Error.hs`); the headers are post-processed so the protocol
-    // layer (`Vary`, CORS) still merges into them.
-    const headers = new Headers({ 'content-type': JSON_CONTENT_TYPE, ...error.headers });
-    const response = jsonResponse(error.toJSON(), { status: error.status, headers });
+    // (PostgREST `Error.hs`), and `Proxy-Status: PostgREST; error=<code>` on
+    // every error (`Error.hs:88-90`); the headers are post-processed so the
+    // protocol layer (`Vary`, CORS) still merges into them.
+    const mapped = unauthorizedWhenAnonymous(state, raised) as AnygrestError;
+    const response = jsonResponse(mapped.toJSON(verbosity), errorResponseInit(mapped, verbosity));
     return request.method.toUpperCase() === 'HEAD' ? headResponse(response) : response;
   }
   // A query-string parse error carries PostgREST's own code and status
@@ -1817,8 +1853,10 @@ function errorResponse(state: RequestState, error: unknown, debug: boolean): Res
   // (`/rpc/:name` parses its parameters in `callFunction`).
   if (error instanceof QueryParseError || (error instanceof Error && error.name === 'QueryParseError')) {
     const parseError = error as QueryParseError;
-    const body = { code: parseError.code, details: parseError.details, hint: null, message: parseError.message };
-    return jsonResponse(body, { status: parseError.status, headers: { 'content-type': JSON_CONTENT_TYPE } });
+    // A parse error is an `AnygrestError` elsewhere, so it carries the same
+    // `Proxy-Status` and verbosity as one; `minimal` drops `details` too.
+    const parseFailure = new AnygrestError(parseError.status, parseError.code, parseError.message, parseError.details);
+    return jsonResponse(parseFailure.toJSON(verbosity), errorResponseInit(parseFailure, verbosity));
   }
   if (debug) console.error(error);
   // A driver failure that escaped a handler is translated like any other, so a
@@ -1826,15 +1864,30 @@ function errorResponse(state: RequestState, error: unknown, debug: boolean): Res
   // else is PostgREST's opaque 500 (`Error.hs:490-500`).
   const translated = isDbError(error) ? translateDbError(error, dialectOf(state)) : null;
   if (translated) {
-    return jsonResponse(translated.toJSON(), {
-      status: translated.status,
-      headers: { 'content-type': JSON_CONTENT_TYPE, ...translated.headers },
-    });
+    // `unauthorizedWhenAnonymous` also covers the failure that left a
+    // transaction already translated into an `AnygrestError`.
+    const mapped = unauthorizedWhenAnonymous(state, translated) as AnygrestError;
+    return jsonResponse(mapped.toJSON(verbosity), errorResponseInit(mapped, verbosity));
   }
-  return jsonResponse(
-    { code: 'PGRST500', details: null, hint: null, message: 'Internal server error' },
-    { status: 500, headers: { 'content-type': JSON_CONTENT_TYPE } },
-  );
+  const opaque = new AnygrestError(500, 'PGRST500', 'Internal server error');
+  return jsonResponse(opaque.toJSON(verbosity), errorResponseInit(opaque, verbosity));
+}
+
+/**
+ * An error rendered as a PostgREST body. It is an `AnygrestError` unless two
+ * copies of the module see different class objects, so a value that carries the
+ * class's body (a `code` and `status` and its `toJSON`) is accepted as well.
+ */
+function asPostgrestError(error: unknown): AnygrestError | null {
+  if (!error || typeof error !== 'object') return null;
+  const candidate = error as Partial<AnygrestError>;
+  if (typeof candidate.code !== 'string' || typeof candidate.status !== 'number') return null;
+  if (error instanceof AnygrestError || typeof candidate.toJSON === 'function') return candidate as AnygrestError;
+  // A copy from a second module instance still has the class's fields.
+  if (typeof candidate.errorCode !== 'function' || !('details' in candidate) || !('hint' in candidate)) return null;
+  return Object.assign(new AnygrestError(candidate.status, candidate.code, candidate.message ?? ''), candidate, {
+    message: candidate.message ?? '',
+  });
 }
 
 /** True for an error that came from a driver/knex, not from anygrest itself. */

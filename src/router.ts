@@ -134,7 +134,7 @@ async function route(c: RouterRequest, call: RouterCall): Promise<Response> {
   // A request that does not sit under the prefix is not routed at all: it is
   // not the path of this app, and `null` must not collapse into the root.
   const path = call.pathPrefix.length === 0 ? own : stripRoutePrefix(own, call.pathPrefix);
-  if (path === null) return call.notFound();
+  if (path === null) return call.notFound(c);
 
   // Middleware 2: a CORS preflight is answered before any route, so it never
   // 401s or 404s.
@@ -162,7 +162,7 @@ async function route(c: RouterRequest, call: RouterCall): Promise<Response> {
     return call.rootInfo(c);
   }
 
-  return call.notFound();
+  return call.notFound(c);
 }
 
 /** What the router needs from the app. */
@@ -179,7 +179,7 @@ interface RouterCall {
   openapi: boolean;
   /** Path segments every route sits under (`['rest', 'v1']`), empty by default. */
   pathPrefix: string[];
-  notFound: () => Response;
+  notFound: (c: RouterRequest) => Response;
   error: (c: RouterRequest, error: unknown) => Response;
   finish: (c: RouterRequest, response: Response, path?: { failed?: boolean }) => Response;
 }

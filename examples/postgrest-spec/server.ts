@@ -25,6 +25,7 @@
 import { serve } from '@hono/node-server';
 import { createAnygrest, type Anygrest } from '../../src/app.ts';
 import { connectDatabase } from '../../src/db/knex.ts';
+import type { ErrorVerbosity } from '../../src/errors.ts';
 
 const url =
   process.env.DATABASE_URL ??
@@ -69,6 +70,11 @@ const anygrest: Anygrest = await createAnygrest(
               .filter((origin) => origin !== ''),
           },
         }
+      : {}),
+    // `client-error-verbosity` (`PGRST_CLIENT_ERROR_VERBOSITY`); `verbose` is
+    // the default, which is also `normal`'s shape.
+    ...(process.env.PGRST_CLIENT_ERROR_VERBOSITY
+      ? { clientErrorVerbosity: process.env.PGRST_CLIENT_ERROR_VERBOSITY as ErrorVerbosity }
       : {}),
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
