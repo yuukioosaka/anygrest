@@ -108,7 +108,7 @@ export function parseRequest(
     };
   }
 
-  const mutationBase = parseMutationBase(search, prefer, table, schema, upper !== 'PATCH');
+  const mutationBase = parseMutationBase(search, prefer, table, schema, true);
   // `Prefer: resolution=...` only applies to inserts; on other methods the
   // parser drops it so `Preference-Applied` is not echoed back.
   if (upper !== 'POST') mutationBase.prefer.resolution = null;
@@ -610,8 +610,8 @@ function selectOptions(
         // (`BODY`), so the name is compared the way the cache keys tables.
         // Engines that fold identifiers report their columns upper-case
         // (Oracle's `BODY`), so the name is compared the way the cache keys tables.
-        isColumn: (name, column) =>
-          schema.table(name)?.columns.some((each) => schema.key(each.name) === schema.key(column)) ?? false,
+        isColumn: (tableName, column) =>
+          schema.table(tableName)?.columns.some((each) => schema.key(each.name) === schema.key(column)) ?? false,
         hasTable: (name) => schema.table(name) !== undefined,
         table,
         // `the_tasks.order` on `the_tasks:tasks` is a control of the alias,
@@ -1289,9 +1289,9 @@ function parseMutationBase(
   applyControls(select, embeddings);
   applyNestedControlFilters(select, embeddings, schema);
   applyLogicGroups(select, embeddings, schema);
-  // An update returns the written rows; a joined embed cannot be read back with
-  // `RETURNING`, so the select is restricted to plain columns (PostgREST reads
-  // the row back through a CTE and can join them).
+  // `RETURNING` cannot join an embed, but the write reads the row back by
+  // primary key when the select names one (`write.ts`), so every write kind
+  // keeps the relation columns of its select — as PostgREST does.
   if (!embeds) restrictToColumns(select);
 
   const limit = search.get('limit');
