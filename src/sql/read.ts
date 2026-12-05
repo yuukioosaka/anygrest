@@ -1988,17 +1988,11 @@ async function embedRelation(
   const keys = childTable.columns.map((column) => column.name);
   // A spread collects its rows by the parent's own column, so that column is
   // projected under its own name instead of the child key's name it would
-  // otherwise be merged into. A key the select names -- an explicit column
-  // (`parent(*)` on `family_tree`) or a star, which keeps every column of the
-  // row -- stays visible.
+  // otherwise be merged into. A star keeps it: `parent(*)` on `family_tree`
+  // writes the key's column, which renders as the embed's own value (an
+  // explicit `null` when the join matched no row).
   const starSelect = relation.children.some((node) => node.kind === 'column' && node.column === '*');
-  const childHiddenKeys = starSelect
-    ? []
-    : [childKey, parentKey].filter(
-        (key) =>
-          keys.includes(key) &&
-          !relation.children.some((node) => node.kind === 'column' && (node.alias ?? node.column) === key),
-      );
+  const childHiddenKeys = starSelect ? [] : [childKey, parentKey].filter((key) => keys.includes(key));
 
   // A filter written against the spread's own name (`processes=is.null`) is
   // not a condition on the related rows: it decides the parent by whether it
@@ -2477,8 +2471,7 @@ async function embedRelation(
     }
     const matches = grouped.get(key) ?? [];
     if (isSingle) {
-      const match = matches[0];
-      setOwn(parent, relation.alias, match ? shaped.get(match) ?? null : null);
+      setOwn(parent, relation.alias, matches[0] ? (shaped.get(matches[0]) ?? null) : null);
     } else {
       setOwn(parent, relation.alias, matches.map((match) => shaped.get(match) ?? {}));
     }

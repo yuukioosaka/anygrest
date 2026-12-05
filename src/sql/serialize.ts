@@ -112,6 +112,17 @@ function kindOf(dataType: string | undefined): Kind | null {
 /** Applies the conversion of one response's rows in place. */
 export type RowSerializer = (row: Record<string, unknown>) => void;
 
+/**
+ * Whether a value is already a shape of the response rather than a value the
+ * driver returned: a nested embed reads as an object or a list of them.
+ */
+function isEmbedValue(value: unknown): boolean {
+  if (Array.isArray(value)) return true;
+  if (value === null || typeof value !== 'object') return false;
+  // `bytea` comes back as a Buffer, which is a driver value, not an embed.
+  return !(value instanceof Uint8Array);
+}
+
 /** Leaves every row as the driver returned it. */
 const identity: RowSerializer = () => {};
 
@@ -168,6 +179,10 @@ export function serializerFor(
         kind = kinds.get(lower);
       }
       if (kind === undefined || kind === null) continue;
+      // An embed written under a column's name is already the response's shape;
+      // only a value still in the driver's form is converted (`bytea` is a
+      // Buffer, which is a driver value, not an embed).
+      if (isEmbedValue(value)) continue;
       const converted = convert(kind, value);
       if (converted !== value) defineSafeProperty(row, name, converted);
     }

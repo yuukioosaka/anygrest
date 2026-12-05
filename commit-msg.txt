@@ -1,10 +1,8 @@
-spec(embed-disambig): report ambiguous relationships in cache order
+spec(embed-disambig): keep an embed written under a column name
 
-`compressedRel` reads a reverse row backwards: it prints the origin table
-first and the key's own table second, and only a many-to-one view can be
-refined to one-to-one. `details` and `hint` list the one-to-many view before
-the many-to-one one, as `allM2OandO2ORels` derives them.
-
-EmbedDisambiguationSpec 36 -> 34 failures; guards unchanged.
+A select that keeps a join key as its own column (`parent(*)` on
+`family_tree`) repeats the key as the embed's value, so the serializer must
+not convert the shape the embed wrote. A `bytea` Buffer is still a driver
+value and converts as before.
 
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
