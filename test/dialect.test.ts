@@ -38,7 +38,8 @@ describe('dialect compilation', () => {
     assert.match(build('postgres', 'title=like(allof).{}'), /where \(1 = 1\)/i);
     assert.match(build('postgres', 'title=match.^a'), /"title" ~ \$1/i);
     assert.match(build('postgres', 'title=imatch.^a'), /"title" ~\* \$1/i);
-    assert.match(build('mysql', 'title=match.^a'), /`title` REGEXP \?/i);
+    assert.match(build('mysql', 'title=match.^a'), /REGEXP_LIKE\(`title`, \?, 'c'\)/i);
+    assert.match(build('mysql', 'title=imatch.^a'), /REGEXP_LIKE\(`title`, \?, 'i'\)/i);
     assert.match(build('postgres', 'id=isdistinct.1'), /"id" IS DISTINCT FROM \$1/i);
     assert.match(build('postgres', 'id=not.eq.1'), /not \("id" = \$1\)/i);
     assert.throws(() => build('sqlite', 'title=match.^a'), /not supported by sqlite/);

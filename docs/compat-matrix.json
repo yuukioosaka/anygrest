@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T04:35:46.737Z",
+  "generatedAt": "2026-12-05T05:16:21.987Z",
   "features": [
     {
       "group": "Reads",
@@ -47,7 +47,7 @@
     {
       "group": "Operators",
       "feature": "match / imatch (regex)",
-      "note": "PostgreSQL ~, MySQL/MariaDB REGEXP"
+      "note": "PostgreSQL ~ / ~*, MySQL REGEXP_LIKE(..., 'c' / 'i'), MariaDB REGEXP BINARY / CONCAT('(?i)', ...), SQL Server 2025 and Oracle 23 REGEXP_LIKE"
     },
     {
       "group": "Operators",
@@ -387,14 +387,12 @@
         "status": 200
       },
       "MSSQL": {
-        "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST100: the 'match' operator is not supported by mssql"
+        "outcome": "ok",
+        "status": 200
       },
       "Oracle": {
-        "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST100: the 'match' operator is not supported by oracle"
+        "outcome": "ok",
+        "status": 200
       }
     },
     "Operators\u0000fts / plfts (full-text search)": {

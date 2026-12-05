@@ -19,7 +19,7 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | JSON path filter | yes | yes | yes | yes | yes | yes |
 | type cast (::text) | yes | yes | yes | yes | yes | yes |
 | **Operators** |  |  |  |  |  |  |
-| match / imatch (regex) | yes | yes | yes | yes | no | no |
+| match / imatch (regex) | yes | yes | yes | yes | yes | yes |
 | fts / plfts (full-text search) | yes | yes | no | no | no | no |
 | cs (array contains) | yes | yes | no | no | no | no |
 | adj (range adjacent) | yes | no | no | no | no | no |
@@ -38,7 +38,6 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | feature | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :--- | :--- | :--- | :--- | :--- | :--- |
 | (any) / (all) quantifier |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
-| match / imatch (regex) |  |  |  |  | refused by the operator guard | refused by the operator guard |
 | fts / plfts (full-text search) |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
 | cs (array contains) |  |  | statement emitted, engine rejects it | statement emitted, engine rejects it | no such column on this engine | no such column on this engine |
 | adj (range adjacent) |  | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine |
@@ -49,7 +48,7 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 - **(any) / (all) quantifier** — compiles to = ANY(array); no array type on the other engines
 - **JSON path filter** — each engine reads the path with its own JSON reader
 - **type cast (::text)** — each engine compiles the cast to its own CAST(...) target type
-- **match / imatch (regex)** — PostgreSQL ~, MySQL/MariaDB REGEXP
+- **match / imatch (regex)** — PostgreSQL ~ / ~*, MySQL REGEXP_LIKE(..., 'c' / 'i'), MariaDB REGEXP BINARY / CONCAT('(?i)', ...), SQL Server 2025 and Oracle 23 REGEXP_LIKE
 - **fts / plfts (full-text search)** — PostgreSQL / CockroachDB only
 - **cs (array contains)** — needs a PostgreSQL array/jsonb column
 - **adj (range adjacent)** — needs a PostgreSQL range column/operand

@@ -441,11 +441,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       return;
     }
     case 'match':
-      qb.whereRaw(`${cast} ${regexpOperator(options.dialect, false)} ?`, [value as string]);
+    case 'imatch': {
+      const insensitive = operator === 'imatch';
+      qb.whereRaw(
+        regexpPredicate(cast, '?', options.dialect, insensitive),
+        regexpBindings(options.dialect, insensitive, value as string),
+      );
       return;
-    case 'imatch':
-      qb.whereRaw(`${cast} ${regexpOperator(options.dialect, true)} ?`, [value as string]);
-      return;
+    }
     case 'isdistinct':
       qb.whereRaw(`${cast} IS DISTINCT FROM ?`, [value as string]);
       return;
@@ -467,8 +470,9 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     case 'like(all)':
     case 'ilike(any)':
     case 'ilike(all)': {
-      // The comparison operators need an array, which the engines without one
-      // do not have; the pattern operators have a portable fallback below.
+      // A quantified `match` / `imatch` still needs an array, which the other
+      // engines do not have; only the `like` pattern quantifiers have the
+      // per-element fallback below.
       if (!nativeIlike(options.dialect) && !isPatternQuantifier(operator)) {
         throw AnygrestError.badRequest(
           `the '${operator}' operator is not supported by ${options.dialect}`,
@@ -659,18 +663,43 @@ function nativeIlike(dialect: Dialect): boolean {
 }
 
 /**
- * The regex match operator for the engine. PostgreSQL has `~` / `~*`; MySQL and
- * MariaDB only offer `REGEXP`, which is case-insensitive, so `match` there is
- * as loose as `imatch`. SQLite, MSSQL and Oracle have no operator, and SQLite's
- * driver cannot register a `regexp` function, so the filter is refused.
+ * The regex predicate for the engine, leaving the pattern (and MariaDB's inline
+ * flag) to placeholders.
+ *
+ * PostgreSQL compares with `~` / `~*`. MySQL and MariaDB match with `REGEXP`,
+ * which follows the collation — both default to a case-insensitive one — so
+ * neither form can be left to the collation. MySQL has `REGEXP_LIKE`, whose
+ * flags make the case explicit (`'c'` / `'i'`); MariaDB has no `REGEXP_LIKE`,
+ * so `match` uses `REGEXP BINARY` and `imatch` supplies PCRE's inline `(?i)`.
+ * SQL Server 2025 and Oracle 23 also have `REGEXP_LIKE`; its default is
+ * case-sensitive and `'i'` selects the other form. SQLite has no regex at all
+ * (its driver cannot register a `regexp` function), so it is refused.
  */
-function regexpOperator(dialect: Dialect, insensitive: boolean): string {
-  if (nativeIlike(dialect)) return insensitive ? '~*' : '~';
-  if (dialect === 'mysql' || dialect === 'mariadb') return 'REGEXP';
+function regexpPredicate(cast: string, placeholder: string, dialect: Dialect, insensitive: boolean): string {
+  if (nativeIlike(dialect)) return `${cast} ${insensitive ? '~*' : '~'} ${placeholder}`;
+  if (dialect === 'mysql') return `REGEXP_LIKE(${cast}, ${placeholder}, '${insensitive ? 'i' : 'c'}')`;
+  if (dialect === 'mariadb') {
+    return insensitive
+      ? `${cast} REGEXP CONCAT(?, ${placeholder})`
+      : `${cast} REGEXP BINARY ${placeholder}`;
+  }
+  if (dialect === 'mssql' || dialect === 'oracle') {
+    return `REGEXP_LIKE(${cast}, ${placeholder}${insensitive ? ", 'i'" : ''})`;
+  }
   throw AnygrestError.badRequest(
     `the '${insensitive ? 'imatch' : 'match'}' operator is not supported by ${dialect}`,
     'Use like / ilike on this engine',
   );
+}
+
+/**
+ * The values bound by `regexpPredicate`. MariaDB's `(?i)` flag is bound too: a
+ * literal `?` in the SQL text would be read as a positional placeholder by
+ * Knex — and counted again when the predicate is re-wrapped, as `not.match`
+ * does — so the flag and the pattern are both positional.
+ */
+function regexpBindings(dialect: Dialect, insensitive: boolean, value: string): string[] {
+  return dialect === 'mariadb' && insensitive ? ['(?i)', value] : [value];
 }
 
 /**
