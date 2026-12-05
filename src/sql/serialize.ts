@@ -48,15 +48,57 @@ const PG_ARRAY = /\[\]$/;
 /** A plain decimal, the only form `numeric` (and `int8`) is written in. */
 const PLAIN_DECIMAL = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
 
+/** Type aliases a cast writes (`int`, `varchar`, …) mapped onto the catalogue spelling. */
+const SPELLED_TYPE: Readonly<Record<string, string>> = {
+  int: 'integer',
+  int4: 'integer',
+  int2: 'smallint',
+  int8: 'bigint',
+  float4: 'real',
+  float8: 'double precision',
+  float: 'double precision',
+  decimal: 'numeric',
+  dec: 'numeric',
+  bool: 'boolean',
+  varchar: 'string',
+  char: 'string',
+  'character varying': 'string',
+  character: 'string',
+  bpchar: 'string',
+  timetz: 'time',
+  'time with time zone': 'time',
+  'time without time zone': 'time',
+  'timestamp with time zone': 'timestamp with time zone',
+  'timestamp without time zone': 'timestamp',
+  // A `::timestamptz` / `::timestamp` cast writes the short spelling, which is
+  // the long type of the catalogue.
+  timestamptz: 'timestamp with time zone',
+  timestamp: 'timestamp without time zone',
+  time: 'time',
+  // A plain string type, which is what a `text` cast yields.
+  string: 'text',
+};
+
 /** How one column's text value becomes the JSON value of the response. */
-type Kind = 'integer' | 'number' | 'temporal' | 'bytea' | 'array' | 'text';
+type Kind = 'integer' | 'number' | 'temporal' | 'bytea' | 'array' | 'text' | 'json';
 
 /** The conversion a column's type calls for, or `null` when the driver's value is already right. */
 function kindOf(dataType: string | undefined): Kind | null {
   const type = (dataType ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-  if (type === '') return null;
-  const isArray = PG_ARRAY.test(type);
-  const base = isArray ? type.replace(PG_ARRAY, '') : type;
+  // A cast target is a type name as the request wrote it (`pCast`,
+  // `QueryParams.hs`); a cast target and a catalogue type of the same type must
+  // map onto one kind.
+  const spelled = SPELLED_TYPE[type] ?? type;
+  if (spelled === '') return null;
+  const isArray = PG_ARRAY.test(spelled);
+  const base = isArray ? spelled.replace(PG_ARRAY, '') : spelled;
+  // A `json`/`jsonb` value is its own JSON text, which the driver does not
+  // parse: it is read back as the value it spells.
+  if (base === 'json' || base === 'jsonb') return 'json';
+  // `text` is not a catalogue type under that name, but it is what a cast
+  // (`id::text`) and a JSON path's text form (`data->>name`) hand over, and it
+  // is already the response's text.
+  if (base === 'text') return 'text';
   if (PG_INTEGRAL.test(base)) return isArray ? 'array' : 'integer';
   if (PG_NUMBER_TEXT.test(base)) return isArray ? 'array' : 'number';
   // An array of temporal or bytea values keeps the elements' own text form
@@ -104,16 +146,28 @@ export function serializerFor(
     const kind = kindOf(computed.returnType);
     if (kind) kinds.set(computed.name.toLowerCase(), kind);
   }
+  const columnKinds = new Map(kinds);
+  // An output name is compared without its case, like a column name (`Foo` and
+  // `foo` are one key of the response object).
   for (const [name, type] of projected ?? []) {
     const kind = kindOf(type);
-    if (kind) kinds.set(name, kind);
-    else kinds.delete(name);
+    if (kind) kinds.set(name.toLowerCase(), kind);
+    else kinds.delete(name.toLowerCase());
   }
-  if (kinds.size === 0) return identity;
+  const shapes = projected !== undefined && projected !== null
+    ? new Set([...projected.keys()].map((name) => name.toLowerCase()))
+    : null;
   return (row) => {
     for (const [name, value] of Object.entries(row)) {
-      const kind = kinds.get(name.toLowerCase());
-      if (kind === undefined) continue;
+      const lower = name.toLowerCase();
+      let kind: Kind | null | undefined;
+      if (shapes) {
+        if (shapes.has(lower)) kind = kinds.get(lower);
+        else kind = columnKinds.get(lower);
+      } else {
+        kind = kinds.get(lower);
+      }
+      if (kind === undefined || kind === null) continue;
       const converted = convert(kind, value);
       if (converted !== value) defineSafeProperty(row, name, converted);
     }
@@ -131,9 +185,15 @@ export function rowSerializer(
 
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */
 export function isPostgresFamily(dialect: DialectInfo): boolean {
-  const name = typeof dialect === 'string' ? dialect : dialect.dialect;
+  const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
   return name === 'postgres' || name === 'cockroachdb' || name === 'redshift'
     || (typeof dialect !== 'string' && dialect.cockroach === true);
+}
+
+/** A dialect name in the spelling of `db/knex.ts` (`postgres`, not `postgresql`). */
+function normalize(dialect: string): string {
+  const name = dialect.trim().toLowerCase();
+  return name === 'postgresql' || name === 'pg' ? 'postgres' : name;
 }
 
 /**
@@ -166,8 +226,15 @@ function convert(kind: Kind, value: unknown): unknown {
       // engine writes it (`{"2025-01-01 10:00:00+00"}`).
       return value;
     case 'text':
-      // `tsvector` / `tsquery` text; `null` stays `null`.
+      // `tsvector` / `tsquery` text and a cast value PostgreSQL already
+      // wrote; `null` stays `null`.
       return value === null || value === undefined ? value : String(value);
+    case 'json':
+      // A `json` value is text; a driver that already parsed it (a client anygrest
+      // did not configure) hands the JS value itself. A `jsonb` value
+      // PostgreSQL wrote unquoted (`1`, `{"d": [4, 5]}`) is a JSON number or
+      // object just as it is, whatever JS holds it as.
+      return typeof value === 'string' ? jsonValue(value) : value;
     case 'bytea':
       return byteaHex(value);
   }
@@ -218,6 +285,24 @@ function canonicalDecimal(text: string): string {
   const fraction = (match[3] ?? '').replace(/0+$/, '');
   if (fraction === '') return `${sign}${whole}`;
   return whole === '0' ? `${sign}0.${fraction}` : `${sign}${whole}.${fraction}`;
+}
+
+/**
+ * A value the query already wrote as JSON text (`('{"a":1}')::json`): it is
+ * read back as the value it spells, which is exactly what PostgreSQL embeds in
+ * the response.
+ */
+function jsonValue(value: unknown): unknown {
+  // The driver parses `json`; a `jsonb` column reaches here as its own text,
+  // so a quoted JSON string (`"escaped"`) is read as the string it holds.
+  if (typeof value !== 'string') return value;
+  // A bare JSON number, as JSONBQuerySpec.hs expects from a numeric jsonb.
+  if (/^-?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?$/.test(value)) return Number(value);
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return value;
+  }
 }
 
 /** `\x` + lower-case hex, PostgreSQL's `bytea_output = 'hex'` form. */

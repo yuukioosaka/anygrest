@@ -12,6 +12,7 @@ import type {
   RelationNode,
   SelectNode,
 } from '../query/ast.js';
+import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { relationNameResolution } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
@@ -23,9 +24,12 @@ import {
   columnFormatter,
   columnType,
   computedExpression,
+  findColumn,
   findComputedColumn,
   isComputedColumn,
   isProjectedColumn,
+  jsonColumnToJson,
+  jsonExpression,
   projectedTypes,
   shapeSelectOrder,
   splitAggregates,
@@ -622,7 +626,7 @@ function spreadColumnNames(relation: RelationNode): string[] {
   // `spreadStar`); a bare `*` left over names nothing.
   const names = relation.children
     .filter((node): node is ColumnNode => node.kind === 'column' && node.column !== '*')
-    .map((node) => node.alias || node.jsonPath?.key || node.column);
+    .map((node) => node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column));
   // A spread nested inside this one lifts onto the very row this one reads, so
   // its names travel with them (`...child_entities(a,...entities(b))` answers
   // `a` and `b` side by side, `SpreadQueriesSpec.hs`).
@@ -656,7 +660,7 @@ function reorderHoisted(
   for (const node of select) {
     const lifted = liftedBy.get(node);
     if (lifted) order.push(...lifted);
-    else if (node.kind === 'column') order.push(node.alias || node.jsonPath?.key || node.column);
+    else if (node.kind === 'column') order.push(node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column));
   }
   const rebuilt: Record<string, unknown> = {};
   for (const name of order) {
@@ -674,7 +678,7 @@ function reorderHoisted(
 /** The output names a spread's own items lift onto its parent's row. */
 function liftNames(relation: RelationNode): string[] {
   return relation.children.flatMap((node) =>
-    node.kind === 'column' ? [node.alias || node.jsonPath?.key || node.column] : [],
+    node.kind === 'column' ? [node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)] : [],
   );
 }
 
@@ -1157,7 +1161,7 @@ async function readEntity(
     // The key is only dropped when the request does not select it itself: it is
     // the parent's own column, added for the join.
     const requested = new Set(
-      select.flatMap((node) => (node.kind === 'column' ? [node.alias || node.jsonPath?.key || node.column] : [])),
+      select.flatMap((node) => (node.kind === 'column' ? [node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)] : [])),
     );
     for (const spread of hoisted) {
       const key = spread.local.slice(spread.local.indexOf('.') + 1);
@@ -1580,7 +1584,7 @@ function shapeTopLevel(
   const requested = new Set(
     select
       .filter((node): node is ColumnNode => node.kind === 'column')
-      .map((node) => node.alias || node.jsonPath?.key || node.column),
+      .map((node) => node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)),
   );
   // An embedded resource is not a hidden column: its key is part of the
   // response even when the select names it only through the relation node.
@@ -2640,7 +2644,7 @@ function shapeRow(
   const requested = new Set<string>();
   for (const node of relation.children) {
     if (node.kind !== 'column' || node.column === '*') continue;
-    requested.add(node.alias || node.jsonPath?.key || node.column);
+    requested.add(node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column));
   }
   const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
   // A nested spread lifts names derived from the child's own columns, which are
@@ -2767,8 +2771,34 @@ function applyOrders(
   const seen = new Set<string>();
   for (const order of orders) {
     if (order.foreignTable) continue;
-    if (seen.has(order.column)) continue;
-    seen.add(order.column);
+    const dedupe = order.jsonPath ? `${order.column}${JSON.stringify(order.jsonPath)}` : order.column;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    if (order.jsonPath) {
+      // `order=<column>->>key` sorts by the accessed value, compiled like a
+      // select's (`pgFmtField` over `otTerm`, `SqlFragment.hs:399`,
+      // `Plan.hs:878-882`): the path is the whole field, so a composite or an
+      // array column is wrapped in `to_jsonb` first (`Plan.hs:352-357`). That
+      // wrap also decides the order's type: the JSON text of an array sorts
+      // lexicographically like upstream (`[11]` before `[9]`), while the
+      // column's own array type compares by element.
+      const column = findColumn(table, order.column, false);
+      const jsonTarget = options.qualified?.get(order.column) ?? qualifier;
+      const source = jsonTarget ? `${jsonTarget}.${column.name}` : column.name;
+      const expression = jsonExpression(
+        database.knex,
+        (database.knex.client.wrapIdentifier as (value: string, orig?: (value: string) => string) => string)(
+          source,
+          (value: string) => `"${value.replace(/"/g, '""')}"`,
+        ),
+        order.jsonPath,
+        database.dialect,
+        jsonColumnToJson(column),
+      );
+      const direction = order.ascending ? 'asc' : 'desc';
+      qb.orderByRaw(`(${expression}) ${direction}${order.nulls ? ` nulls ${order.nulls}` : ''}`);
+      continue;
+    }
     const target = options.qualified?.get(order.column) ?? qualifier;
     const computed = isComputedColumn(table, order.column) ? findComputedColumn(table, order.column) : undefined;
     if (computed) {

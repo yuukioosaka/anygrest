@@ -4,7 +4,7 @@ import type { Dialect } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { ConditionNode, FilterNode } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { assertIdentifier, castExpression, computedExpression, columnType as selectColumnType, findComputedColumn, jsonExpression } from './select.js';
+import { assertIdentifier, castExpression, computedExpression, columnType as selectColumnType, findComputedColumn, jsonColumnToJson, jsonExpression } from './select.js';
 
 /**
  * The filter options of a table: its columns' types (for the `(any)` / `(all)`
@@ -242,6 +242,38 @@ function renderFilter(node: FilterNode, options: ApplyFiltersOptions): { sql: st
   return { sql: sql.slice(marker + ' where '.length).trim(), bindings: [...bindings] };
 }
 
+/** The column a filter key, order term or select names, with the stored column visible. */
+function storedColumn(
+  options: ApplyFiltersOptions,
+  name: string,
+): { dataType: string } | undefined {
+  const meta = options.columns?.get(name);
+  if (meta) return meta;
+  const type = options.columnType?.(name);
+  return type ? { dataType: type } : undefined;
+}
+
+/**
+ * A JSON path filter compares its operand as text: the access yields json
+ * (`->`) or its text (`->>`), never the column's type, so the engine reads the
+ * bind exactly as written, like upstream's untyped literal (`pgFmtFilter`
+ * binds `unknownLiteral`, `SqlFragment.hs:422-426`) — equality then resolves
+ * against the jsonb form (`jsonb_test?data->a=eq.{"b":2}`) — and a cast on the
+ * key (`data->0::json`) reads it as that type.
+ */
+function jsonComparison(converted: boolean, dialect?: string): string {
+  // Neither `json` nor `jsonb` has an operator with `text`, so a value read
+  // through `to_jsonb` compares in its JSON form. Only PostgreSQL has that
+  // form: the other engines keep the value as it was written.
+  if (!converted || dialect !== undefined && dialect !== 'postgres') return '';
+  return '::jsonb';
+}
+
+/** The operand of a JSON comparison: the JSON the request wrote. */
+function equalityOperand(dialect?: string): string {
+  return dialect !== undefined && dialect !== 'postgres' ? '?' : '?::jsonb';
+}
+
 function qualify(options: ApplyFiltersOptions, column: string): string {
   // The name is quoted at every use site, so any PostgreSQL identifier passes;
   // `assertIdentifier` only refuses what could not be one (see `sql/select.ts`).
@@ -276,10 +308,20 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   // (`data->>name`) is part of the expression too; a cast written on the key
   // (`data->>name::int`) applies to the accessed value either way.
   const computed = computedExpressionOf(options, condition.column);
+  const columnMeta = computed ? undefined : options.columns?.get(condition.column);
+  // `to_jsonb` only applies to a column that is not json/jsonb (`Plan.hs:352-357`),
+  // and it is that wrap, not the path's arity, that decides how the operand is
+  // read: `to_jsonb(arr)->'0'` is `jsonb` and compares with a JSON operand,
+  // while a `json` column's `->>'i'` is text and takes the driver's typed bind.
+  const converted = condition.jsonPath !== undefined && !computed && jsonColumnToJson(columnMeta);
   const expression = computed
     ? `(${computed})`
     : condition.jsonPath
-      ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath, options.dialect)
+      ? // An integer index reads the element itself (`to_jsonb(arr)->0` is a
+        // JSON number), so the access is read as the JSON value and the
+        // operand below is compared in that form (`Plan.hs:352-357` wraps a
+        // composite or array column, whose index is the `JIdx` operand).
+        jsonExpression(options.knex, plainName(options, column), condition.jsonPath, options.dialect, converted)
       : placeholder(options, column);
   const cast = condition.cast ? castExpression(options.knex, expression, condition.cast, undefined, options.dialect) : expression;
   // The value a comparison is made with: a domain column's text parser, applied
@@ -298,8 +340,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       qb.whereRaw(`${cast} ${sqlOperator} ${comparison}(?)`, [value as string]);
       return;
     }
-    qb.whereRaw(`${cast} ${sqlOperator} ?`, [value as string]);
+    // A JSON access on a column wrapped in `to_jsonb` yields json (`->`) or its
+    // text (`->>`), neither of which the driver parses, whatever the column's
+    // type was: the response renders it as the JSON value (or its text), like
+    // PostgreSQL's own `to_jsonb` output.
+    qb.whereRaw(`${cast} ${sqlOperator} ?${jsonComparison(converted, options.dialect)}`, [value as string]);
   };
+  // An `IN` list compares each element, so it needs the same JSON operand form.
+  const equality = (): string => (converted ? `= ${equalityOperand(options.dialect)}` : '=');
   // A raw boolean expression (`col @@ to_tsquery(?)`) is already a predicate.
   const rawPredicate = (sql: string): void => {
     qb.whereRaw(sql, [value as string]);
@@ -414,7 +462,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // `in` is compiled to an OR list (what PostgREST emits) rather than
       // `IN (...)`, because SQL Server rejects an `IN` statement that sits in a
       // group (`where (a in (?) and b in (?))`), which embeds need.
-      const terms = nonNull.map(() => `${cast} = ?`);
+      const terms = nonNull.map(() => (condition.jsonPath ? `${cast} ${equality()}` : `${cast} = ?`));
       if (hasNull) terms.push(`${cast} is null`);
       qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
       return;
@@ -507,10 +555,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // column's own type, and `text` covers an expression the catalogue does
       // not know.
       const type = escapeCastTarget(condition.cast ?? options.columnType?.(condition.column) ?? 'text');
+      // A JSON access has no array type of its own, so the list is compared in
+      // the JSON form the access yields (`to_jsonb(numbers)->'0' = ANY(…::jsonb[])`).
+      const element = converted ? 'jsonb[]' : `${type}[]`;
+      const item = converted ? '?::jsonb' : '?::text';
       const array =
         items.length > 0
-          ? `ARRAY[${items.map(() => '?::text').join(', ')}]::${type}[]`
-          : `ARRAY[]::${type}[]`;
+          ? `ARRAY[${items.map(() => item).join(', ')}]::${element}`
+          : `ARRAY[]::${element}`;
       qb.whereRaw(`(${expression}) ${quantifierOperator(operator)} ${quantifier(operator)}(${array})`, items);
       return;
     }
