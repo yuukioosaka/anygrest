@@ -1090,6 +1090,7 @@ async function handleRequest(
         markPhase(state, 'transaction');
         const result = await executeRead(handle, schema, tableName, query, {
           maxRows: options.maxRows,
+          ...(query.filters ? { parentFilters: query.filters } : {}),
           ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
           offset: window.offset,
           ...(window.limit !== undefined ? { limit: window.limit } : {}),

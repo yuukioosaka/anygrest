@@ -73,6 +73,13 @@ export interface ReadOptions {
   /** Filters for embedded relations, keyed by relation alias. */
   embeddedFilters?: Map<string, FilterNode>;
   /**
+   * The root filters as written, before they are resolved against this table's
+   * columns: a filter naming a spread (`processes=is.null`) is not this
+   * table's, so the spread reads it from here rather than from the resolved
+   * tree.
+   */
+  parentFilters?: FilterNode | null;
+  /**
    * Filters every embed whose name matches gets, regardless of how it was
    * nested (`comments.author_id=eq.1` applies to `posts?select=posts(...)` too),
    * keyed by embed name.
@@ -125,7 +132,11 @@ interface Constraints {
    * spread runs as its own call, so the values it reads are collected here
    * for the level that rendered the row to fold into it.
    */
-  liftedValues?: Map<Record<string, unknown>, Map<string, unknown[]>>;
+  liftedValues?: Map<Record<string, unknown>, Map<string, unknown>>;
+  /** The alias of the nested spread each nested lift came from, keyed the same way. */
+  liftedFrom?: Map<Record<string, unknown>, string>;
+  /** The values each nested spread keeps for the row itself, keyed the same way. */
+  liftedOwn?: Map<Record<string, unknown>, unknown>;
   /** This level's own filter tree, so a spread can find its own name in it. */
   parentFilters?: FilterNode | null;
   /** The scalars each to-one nested spread lifted, keyed the same way. */
@@ -146,6 +157,8 @@ interface EntityOptions {
   count?: 'exact' | 'planned' | 'estimated';
   /** Columns fetched only so a filter can target them (never returned). */
   extraColumns?: string[];
+  /** The request's own filter tree, as written, before it was resolved here. */
+  parentFilters?: FilterNode | null;
 }
 
 /**
@@ -290,6 +303,7 @@ export async function executeRead(
       limit: options.limit ?? query.limit,
       offset: options.offset ?? query.offset,
       count: options.count ?? query.count,
+      ...(options.parentFilters ? { parentFilters: options.parentFilters } : {}),
       ...(options.extraColumns ? { extraColumns: options.extraColumns } : {}),
     },
     constraints,
@@ -768,6 +782,7 @@ function reorderHoisted(
   for (const node of select) {
     const lifted = liftedBy.get(node);
     if (lifted) order.push(...lifted);
+    else if (node.kind === 'relation') order.push(node.alias);
     else if (node.kind === 'column') order.push(shapeName(node));
   }
   const rebuilt: Record<string, unknown> = {};
@@ -781,6 +796,43 @@ function reorderHoisted(
     if (!Object.hasOwn(rebuilt, name)) rebuilt[name] = row[name];
   }
   return rebuilt;
+}
+
+/**
+ * Puts a row's embeds into request order, one level at a time: a spread nested
+ * in a normal embed answers its names on that embed's row, and upstream emits
+ * them where the request wrote the spread, beside the embed's other items.
+ * `shapeSelectOrder` leaves a row untouched as soon as it holds a relation, so
+ * every level is ordered here, innermost first.
+ */
+function orderEmbeds(row: Record<string, unknown>, nodes: SelectNode[]): void {
+  for (const node of nodes) {
+    if (node.kind !== 'relation' || node.spread === true) continue;
+    const held = row[node.alias];
+    if (!held || typeof held !== 'object') continue;
+    const each = (one: unknown): unknown => {
+      if (!one || typeof one !== 'object' || Array.isArray(one)) return one;
+      orderEmbeds(one as Record<string, unknown>, node.children);
+      const shown = one as Record<string, unknown>;
+      // A spread nested in this row renders no key of its own, so the row still
+      // holds the columns it lifts beside this embed's own items: the select
+      // orders them, and only the items it names are kept.
+      const ordered: Record<string, unknown> = {};
+      for (const child of node.children) {
+        if (child.kind === 'relation') {
+          if (child.spread === true) {
+            for (const name of liftNames(child)) if (Object.hasOwn(shown, name) && !Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
+          } else if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
+          continue;
+        }
+        if (child.column === '*') return shown;
+        const name = shapeName(child);
+        if (Object.hasOwn(shown, name) && !Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
+      }
+      return Object.keys(ordered).length === 0 ? shown : ordered;
+    };
+    setOwn(row, node.alias, Array.isArray(held) ? held.map(each) : each(held));
+  }
 }
 
 /** The output names a spread's own items lift onto its parent's row. */
@@ -1148,10 +1200,13 @@ async function readEntity(
   // A filter written against a spread's own name (`processes=is.null`) belongs
   // to the spread, not to this table: it decides which parents the spread keeps
   // (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
+  // `filterForEntity` reads it with a placeholder standing for the spread, so
+  // a filter the spread's columns do not name is here too and is moved to the
+  // spread itself.
   const spreadNames = new Set(
     select.filter((node): node is RelationNode => node.kind === 'relation' && node.spread === true).map((node) => node.alias),
   );
-  if (spreadNames.size > 0) constraints.parentFilters = filters;
+  if (spreadNames.size > 0) constraints.parentFilters = options.parentFilters ?? filters;
   const tableFilters =
     spreadNames.size === 0 ? filters : [...spreadNames].reduce((current, name) => withoutOwnName(current, name), filters);
   applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema));
@@ -1237,19 +1292,33 @@ async function readEntity(
   // it could not count (`matchesInner` reads the aggregate's missing value).
   // An empty embed renders no key, so its `!inner` join decides its parents
   // instead: it returns the rows it kept (`embedRelation`).
+  // A spread renders no key of its own, so its `!inner` join is decided by the
+  // embed it performs, which reports the parents it kept.
   const filtered = relations.some(
-    (relation) => (relation.joinType === 'inner' || hasAggregate(relation.children)) && !isEmptyEmbed(relation),
+    (relation) =>
+      (relation.joinType === 'inner' || hasAggregate(relation.children)) &&
+      !isEmptyEmbed(relation) &&
+      relation.spread !== true,
   );
-  const joined = embedded.some((survivors) => survivors !== null);
-  if (filtered || joined) {
-    // The rows an empty embed's `!inner` join kept are decided by SQL; the
+  const jointed = ED.some((survivors) => survivors !== null);
+  if (filtered || jointed) {
+    // The rows decided by SQL are reported by the embed that decided them; the
     // other relations are read off the payload. An embed that decided its
     // parents is not read again (it renders no key).
+    //
+    // A spread renders no key at all: its values are lifted onto the parent
+    // row, so it never decides its parents here (a `!inner` spread already
+    // narrowed the rows it was read for).
+    const survivors = relations
+      .map((relation, index) => ({ relation, rows: ED[index] }))
+      .filter((each) => each.rows !== null);
     const kept = new Set<Record<string, unknown>>();
-    relations.forEach((_, index) => {
-      for (const row of embedded[index] ?? []) kept.add(row);
-    });
-    const observable = relations.filter((_, index) => embedded[index] === null);
+    for (const { rows } of survivors) for (const row of rows ?? []) kept.add(row);
+    const decided = new Set(survivors.map((each) => each.relation));
+    // An empty `!inner` embed renders no key, so it is decided from the payload;
+    // a `!inner` spread lifts its names instead and was narrowed by its own
+    // embed (`...processes!inner(name)` answers no key to inspect).
+    const observable = relations.filter((relation) => relation.spread !== true && !decided.has(relation));
     result = rows.filter((row) => kept.has(row) || matchesInner(row, observable));
   }
 
@@ -1298,10 +1367,17 @@ async function readEntity(
   const liftedNames = relations.flatMap((relation) => {
     if (relation.spread !== true) return [];
     const names = hasSpreadStar(relation) ? spreadColumnNames(relation) : [];
-    // A plain embed nested inside the spread keeps its own key on the row.
-    return [...names, ...childEmbeds(relation).filter((node) => node.spread !== true).map((node) => node.alias)];
+    // A plain embed nested inside the spread keeps its own key on the row; the
+    // names a spread nested in it lifts sit on that embed's own row, which
+    // `shapeSelectOrder` already ordered.
+    return [...names, ...spreadWritten(relation)];
   });
+  // A spread nested in a normal embed answers its names on that embed's row,
+  // and upstream emits them where the request wrote the spread, beside the
+  // embed's other items. `shapeSelectOrder` runs per row, so the nested spread
+  // is given back the items it merged.
   result = result.map((row) => {
+    orderEmbeds(row, select);
     const ordered = shapeSelectOrder(row, select);
     for (const name of liftedNames) if (name in row && !(name in ordered)) setOwn(ordered, name, row[name]);
     return ordered;
@@ -1590,9 +1666,14 @@ async function embedJunction(
     }
     // Any narrowing — an `!inner` join or a filter on the spread's own name —
     // is reported so the payload keeps only the parents that survived.
-    return keptNarrowed.size !== parents.length ? keptNarrowed : null;
+    if (keptNarrowed.size !== parents.length) return keptNarrowed;
+    const presence = spreadPresence(constraints, relation);
+    const narrowed = parents.filter((parent) => presence((grouped.get(String(parent[parentKey])) ?? []).length));
+    return narrowed.length !== parents.length ? new Set(narrowed) : null;
   }
   const keptParents = new Set<Record<string, unknown>>();
+  const presence = spreadPresence(constraints, relation);
+  let narrowed = false;
   for (const parent of parents) {
     const matches =
       junctionColumns.length === 1
@@ -1605,9 +1686,28 @@ async function embedJunction(
       // reports no survivors at all and cannot narrow anything.
       deleteOwn(parent, relation.alias);
       if (relation.joinType !== 'inner' || matches.length > 0) keptParents.add(parent);
+    } else if (relation.spread) {
+      // A spread renders no key of its own; a filter on its name decides
+      // whether the parent survives (`processes=is.null`), and a `!inner` one
+      // keeps the parents that have a related row.
+      if (presence(matches.length) && (relation.joinType !== 'inner' || matches.length > 0)) keptParents.add(parent);
+      narrowed = narrowed || !presence(matches.length) || (relation.joinType === 'inner' && matches.length === 0);
     } else setOwn(parent, relation.alias, isSingle ? matches[0] ?? null : matches);
   }
-  return emptyEmbed && relation.joinType === 'inner' ? keptParents : null;
+  // Only a narrowing - a filter on the spread's own name - reports survivors;
+  // a `!left` spread keeps every parent, which the embed then reads itself.
+  return narrowed ? keptParents : null;
+}
+
+/**
+ * Whether a filter written against a spread's own name narrows its parents: the
+ * spread has no key of its own, so the values it lifts are what the payload
+ * check reads (`processes=is.null`, `SpreadQueriesSpec.hs`).
+ */
+function spreadNamesPresent(constraints: Constraints, spreads: RelationNode[]): boolean {
+  return (
+    constraints.parentFilters != null || spreads.some((relation) => constraints.embeddedFilters.has(relation.alias))
+  );
 }
 
 /**
@@ -1622,14 +1722,20 @@ function spreadPresence(constraints: Constraints, relation: RelationNode): (matc
   // The spread's own name is filtered either as an embed control or, at the
   // top level, as a plain key of the request's own filter tree.
   const filters = constraints.embeddedFilters.get(relation.alias) ?? constraints.parentFilters ?? null;
+  // A `!inner` spread keeps only the parents that have related rows, the way
+  // an inner join does (`...processes!inner(name)`).
+  if (relation.joinType === 'inner') return (count) => count > 0;
   if (!filters) return () => true;
-  const conditions = filterConditions(filters).filter((condition) => condition.column === relation.alias);
-  if (conditions.length === 0) return () => true;
-  if (!conditions.every((condition) => condition.column === relation.alias && condition.operator === 'is')) {
-    return () => true;
-  }
-  // `not.is.null` is parsed as a `not` around an `is.null` condition.
-  const negated = filters.kind === 'not';
+  // The condition may sit under `not` (`not.is.null`) or inside an `and`/`or`
+  // with the rest of the request's filters, so the tree is walked rather than
+  // read from its root.
+  const own = ownConditions(filters, relation.alias);
+  if (own.length === 0) return () => true;
+  // A `!inner` spread keeps only the parents that have related rows, which is
+  // what a `not.is.null` filter on it means too.
+  if (!own.every(({ condition }) => condition.operator === 'is')) return () => true;
+  // `not.is.null` is an `is.null` condition under a negation.
+  const negated = own[0]!.negated;
   // The parents that stay are the ones the filter accepts; a spread lifts one
   // element per related row, so "has no rows" is an empty array.
   return negated ? (count) => count > 0 : (count) => count === 0;
@@ -1855,6 +1961,14 @@ async function embedRelation(
   const junctionRelation =
     relationMeta?.meta.junction !== undefined &&
     (relationMeta.forward || parentTable.forward.includes(relationMeta.meta));
+  // A spread's `(*)` is every column of the *child* table, which is the same
+  // expansion `buildSelectList` gives a top-level `*`. It is spelled out before
+  // the embed is routed, so every path — a junction, a to-one or a to-many
+  // relation — reads, shapes and lifts the same columns.
+  const starTable = schema.table(relation.table);
+  if (starTable && relation.spread === true && hasSpreadStar(relation)) {
+    relation = { ...relation, children: spreadStar(relation, starTable) };
+  }
   if (junctionRelation) {
     return embedJunction(database, schema, parentTable, parents, relation, constraints, emptyEmbed, owners);
   }
@@ -2357,19 +2471,39 @@ async function embedRelation(
   // embeds wrote are stitched on now. A nested spread parks its values in a
   // holder on the child instead of writing a key there; they are regrouped
   // below, once every key of the row is in place.
-  const liftedAliases = new Set(lifted.map((node) => node.alias));
-  const holders = new Map<Record<string, unknown>, Record<string, unknown[]>>();
+  // A spread nested here renders no key of its own: the names it lifts are
+  // answered on its parent's row, and a plain embed it holds keeps its own key.
+  const liftedAliases = new Set(lifted.flatMap((node) => node.spread === true ? spreadWritten(node) : [node.alias]));
+  const holders = new Map<Record<string, unknown>, Record<string, unknown>>();
   for (const child of children) {
     const copy = shaped.get(child);
     if (!copy) continue;
     // Each nested spread recorded what it lifted for this child; the values
     // become a list, so the child contributes a nested array rather than the
     // column names directly.
-    const liftedHere = constraints.liftedValues?.get(child);
+    const liftedHere = constraints.liftedValues?.get(child) as Map<string, unknown[]> | undefined;
     if (liftedHere) {
-      const holder: Record<string, unknown[]> = {};
-      for (const [alias, values] of liftedHere) setOwn(holder, alias, values);
-      holders.set(copy, holder);
+      const own = constraints.liftedFrom?.get(child);
+      const liftedValues = constraints.liftedOwn?.get(child);
+      // A spread nested in the spread that read this row keeps the list it
+      // lifted, which the enclosing spread answers per row, while the names it
+      // lifts are answered with their values.
+      const holder: Record<string, unknown> = {};
+      for (const [alias, cells] of liftedHere) {
+        // A spread nested in the spread that read this row keeps the list it
+        // lifted on the row, which the enclosing spread answers per row of its
+        // own, while the values it lifts are answered directly.
+        if (alias === own) {
+          setOwn(holder, alias, cells);
+          setOwn(copy, alias, liftedValues);
+          continue;
+        }
+        // A spread nested one level further down answers one entry per row it
+        // read, so its list is pushed onto the holder rather than merged.
+        if (nestedSpreads(relation).some((node) => node.alias === alias)) continue;
+        setOwn(copy, alias, cells);
+      }
+    holders.set(copy, holder);
     }
     // A spread lifted through a to-one embed below this row is a scalar of that
     // row, so it is written onto it directly rather than wrapped in a list.
@@ -2385,19 +2519,20 @@ async function embedRelation(
   // related rows carried (`...processes(process:name,process_costs(cost))`
   // answers `"process_costs":[[150,200],…]`, `SpreadQueriesSpec.hs`).
   for (const [row, holder] of holders) {
-    for (const [alias, values] of Object.entries(holder)) {
+    for (const [alias, cells] of Object.entries(holder)) {
       const list = (row[alias] as unknown[]) ?? [];
-      list.push(values);
+      list.push(cells);
       setOwn(row, alias, list);
     }
     for (const alias of liftedAliases) if (!(alias in row)) setOwn(row, alias, []);
   }
   const spreadColumns = isSpread ? spreadColumnNames(relation) : [];
+  const nestedSpreadNames = new Set(lifted.flatMap((node) => spreadColumnNames(node)));
   // A plain embed nested inside a spread renders its own key on the row the
   // spread reads, beside the names it lifts (`...processes(process:name,
   // process_costs(cost))` answers a `process_costs` array,
   // `SpreadQueriesSpec.hs`).
-  const nestedKeys = isSpread ? plainNested.map((node) => node.alias) : [];
+  const nestedKeys = isSpread ? spreadNestedKeys(relation) : [];
   const presence = isSpread ? spreadPresence(constraints, relation) : () => true;
   // A row is lifted onto once: two rows may share a join key.
   const claimed = new Set<Record<string, unknown>>();
@@ -2408,8 +2543,10 @@ async function embedRelation(
     if (isSpread) {
       // A call made for one child reads that child's rows alone, not the level's.
       const pool = children.filter((child) => rowValue(child, childKey) === rowValue(parent, parentKey));
-      // A filter on the spread's own name decides the parent by its row count.
+      // A filter on the spread's own name decides the parent by its row count;
+      // a `!inner` spread skips a parent it found no related row for.
       if (!presence(pool.length)) continue;
+      if (relation.joinType === 'inner' && pool.length === 0) continue;
       // The spread's own `order` decides the order of every array it lifts
       // (`SpreadQueriesSpec.hs`, "orders all the resulting arrays according to
       // the spread relationship ordering columns").
@@ -2426,28 +2563,55 @@ async function embedRelation(
         (column) => column,
       );
       const rows = ordered.map((child) => shaped.get(child) ?? {});
+      // A spread of a to-one relation (`...clients(name)`) has one value, not a
+      // list, whatever this call was asked for.
+      const isScalarSpread = relation.cardinality === 'one';
       if (liftOwner) {
         // A call made for one child hands its list to the enclosing level, which
         // folds it into the row it renders for that child.
         const row = rows[0] ?? {};
-        // A spread reached through a to-one embed below its parent lifts a
-        // scalar of that parent's row, so it is not wrapped in a list.
+        const keys = [...spreadColumns.filter((name) => !nestedSpreadNames.has(name)), ...spreadNestedKeys(relation)];
+        // A plain embed answers the list it holds, one entry per row of the
+        // spread, not the single object of its single row.
+        const nestedKeysHere = spreadNestedKeys(relation);
+        // A list of one is that one value, which is what the nested spread of a
+        // single related row answers.
+        const cell = (name: string): unknown => {
+          const held = row[name] ?? null;
+          return Array.isArray(held) && held.length === 1 && !(held[0] instanceof Array) ? held[0] : held;
+        };
+        const value = (name: string): unknown =>
+          nestedKeysHere.includes(name) ? row[name] ?? null : cell(name);
+        // The enclosing level lists the values of every key once per row of this
+        // spread, and answers the row's own embed keys as the array they are.
+        const output = new Map<string, unknown>([
+          [relation.alias, keys.map(value)],
+          ...keys.map((name): [string, unknown] => [name, value(name)]),
+        ]);
         if (isSingle) {
           const scalars = (constraints.liftedScalars ??= new Map());
-          const byChild = scalars.get(liftOwner) ?? new Map<string, unknown>();
-          for (const name of spreadColumns) byChild.set(name, row[name] ?? null);
-          scalars.set(liftOwner, byChild);
+          scalars.set(liftOwner, output);
         } else {
           const store = (constraints.liftedValues ??= new Map());
-          const byChild = store.get(liftOwner) ?? new Map<string, unknown[]>();
-          byChild.set(relation.alias, spreadColumns.map((name) => row[name] ?? null));
-          store.set(liftOwner, byChild);
+          store.set(liftOwner, output);
+          (constraints.liftedFrom ??= new Map()).set(liftOwner, relation.alias);
+          (constraints.liftedOwn ??= new Map()).set(liftOwner, keys.map(value));
         }
       } else if (target) {
-        // A spread directly inside a to-one embed lifts scalars onto the object
-        // that embed renders, since there is at most one related row.
-        const row = rows[0] ?? {};
-        for (const name of spreadColumns) setOwn(target, name, row[name] ?? null);
+        // A spread directly inside a to-one embed lifts what it read onto the
+        // object that embed renders, since there is at most one related row.
+        // A value that is a list of one is that one value (that is what a list
+        // per row answers for the one row of a to-one embed).
+        const collapseOne = (value: unknown): unknown =>
+          Array.isArray(value) && value.length === 1 && !(value[0] instanceof Array) ? value[0] : value;
+        if (isSingle && rows.length <= 1) {
+          const row = rows[0] ?? {};
+          for (const name of spreadColumns) setOwn(target, name, collapseOne(row[name] ?? null));
+          for (const key of spreadNestedKeys(relation)) setOwn(target, key, collapseOne(row[key] ?? null));
+        } else {
+          for (const name of spreadColumns) setOwn(target, name, rows.map((each) => each[name] ?? null));
+          for (const key of spreadNestedKeys(relation)) setOwn(target, key, rows.map((each) => each[key] ?? null));
+        }
       } else if (owners) {
         // A top-level spread writes into the row of this call's own parent. The
         // value is an array through a to-many relation and a scalar through a
@@ -2457,16 +2621,56 @@ async function embedRelation(
             !claimed.has(candidate) &&
             String(rowValue(candidate, parentKey)) === String(rowValue(parent, parentKey)),
         );
+        // A `!inner` spread answers only the parents that have related rows,
+        // and lists nothing for a parent without them.
+        if (relation.joinType === 'inner' && rows.length === 0) continue;
         if (!owner) continue;
         claimed.add(owner);
-        for (const name of spreadColumns) {
+        for (const name of [...spreadColumns, ...nestedSpreadNames]) {
+          // The list a nested spread lifted on the row is already in the shape
+          // the enclosing spread answers, an array of values.
+          if (Array.isArray(owner[name])) continue;
           setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
-        for (const key of nestedKeys) {
-          setOwn(owner, key, isSingle ? (rows[0]?.[key] ?? null) : rows.map((row) => row[key] ?? null));
+        // A plain embed the spread holds answers the key of each row it read, the
+        // way the columns beside it do (`...processes(process:name,
+        // process_costs(cost))` answers a `process_costs` array,
+        // `SpreadQueriesSpec.hs`).
+        for (const name of spreadWritten(relation)) {
+          if (name in owner) continue;
+          setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
+        // A nested spread renders no key of its own: what it lifted stays on the
+        // rows, where the enclosing level answers it per row.
+        // A spread nested in this one renders the key of the nested embed it
+        // holds, which is what the enclosing level answers per row.
+        const held = holders.get(owner);
+        for (const alias of liftedAliases) {
+          if (alias in owner) continue;
+          setOwn(owner, alias, held?.[alias] ?? []);
+        }
+        // The keys of a plain embed a nested spread holds are answered once per
+        // row of that spread, like the columns it lifts
+        // (`...processes(process:name,process_costs(cost))` answers a
+        // `process_costs` array, `SpreadQueriesSpec.hs`).
       } else {
-        for (const name of spreadColumns) setOwn(parent, name, rows.map((row) => row[name] ?? null));
+        // A `!inner` spread of a parent without related rows renders nothing.
+        const emptyInner = relation.joinType === 'inner' && !presence(rows.length);
+        for (const name of spreadColumns) {
+          if (emptyInner) continue;
+          setOwn(parent, name, isScalarSpread ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
+        }
+        // A nested spread's own key is a list per parent, whatever the relation
+        // to it is: `...processes!inner(name)` answers `name` as the array of
+        // every related row.
+        for (const name of nestedSpreadNames) {
+          if (emptyInner) continue;
+          setOwn(parent, name, rows.map((row) => row[name] ?? null));
+        }
+        for (const name of spreadWritten(relation)) {
+          if (emptyInner) continue;
+          setOwn(parent, name, isScalarSpread ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
+        }
       }
       continue;
     }
@@ -2830,8 +3034,23 @@ function shapeRow(
     // Nested embeds were already stitched onto the row.
     if (nested.some((child) => child.alias === key)) setOwn(copy, key, value);
   }
-  for (const child of nested) if (!(child.alias in copy)) setOwn(copy, child.alias, []);
+  // A spread's plain embeds are resolved after the row is shaped, so their key
+  // is not there yet and the spread answers it per related row.
+  for (const child of nested) {
+    if (relation.spread === true && child.spread !== true) continue;
+    if (!(child.alias in copy)) setOwn(copy, child.alias, []);
+  }
   return copy;
+}
+
+/**
+ * The conditions a filter tree holds for one name, each with whether a
+ * negation encloses it (an odd number of `not` nodes counts as negated).
+ */
+function ownConditions(filters: FilterNode, name: string): Array<{ condition: ConditionNode; negated: boolean }> {
+  if (filters.kind === 'condition') return filters.column === name ? [{ condition: filters, negated: false }] : [];
+  if (filters.kind === 'not') return ownConditions(filters.child, name).map((own) => ({ ...own, negated: !own.negated }));
+  return filters.children.flatMap((child) => ownConditions(child, name));
 }
 
 /** Every condition of a filter tree, negation and logic included. */
@@ -3204,9 +3423,41 @@ function uniqueKeyTuples(
   return tuples;
 }
 
+/**
+ * The keys the plain embeds a spread holds write on the spread's own rows: the
+ * alias of each, which the enclosing level answers beside the spread's columns.
+ */
+function spreadNestedKeys(relation: RelationNode): string[] {
+  return childEmbeds(relation).map((child) => child.alias);
+}
 
+/** The spreads nested directly inside a spread. */
+function nestedSpreads(relation: RelationNode): RelationNode[] {
+  return relation.children.filter(
+    (node): node is RelationNode => node.kind === 'relation' && node.spread === true,
+  );
+}
 
+/**
+ * The keys the embeds a spread holds write on the spread's own rows. A plain
+ * embed keeps its alias; a spread nested in a spread writes the columns it
+ * lifts, then its own names.
+ */
+function spreadWrittenIn(relation: RelationNode): string[] {
+  return relation.children.flatMap((child): string[] => {
+    if (child.kind !== 'relation') return [];
+    if (child.spread !== true) return [child.alias];
+    return [...spreadColumnNames(child), child.alias, ...spreadWrittenIn(child)];
+  });
+}
 
-
-
-
+/**
+ * What a row answers for a spread: a spread nested in another spreads its own
+ * names there, so the enclosing one keeps them, hasSpreadStar's `(*)` names
+ * are already in `spreadColumnNames`.
+ */
+function spreadWritten(relation: RelationNode): string[] {
+  return relation.children
+    .filter((node): node is RelationNode => node.kind === 'relation' && node.spread !== true)
+    .map((node) => node.alias);
+}
