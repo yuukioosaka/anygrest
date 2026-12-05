@@ -1482,7 +1482,8 @@ async function embedJunction(
     relation.orders ?? [],
     childTable.columns.map((column) => column.name),
     relation.children,
-  );  const orderAlias = (column: string): string => `${ORDER_COLUMN_PREFIX}${column}`;
+  );
+  const orderAlias = (column: string): string => `${ORDER_COLUMN_PREFIX}${column}`;
   const orderChildren: SelectNode[] = orderColumns.length
     ? [...relation.children, ...orderColumns.map((column): ColumnNode => ({ kind: 'column', column, alias: orderAlias(column) }))]
     : relation.children;
