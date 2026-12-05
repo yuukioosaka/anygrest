@@ -1,13 +1,10 @@
-spec(embed-disambig): report one-to-one keys and unique columns per constraint
+spec(embed-disambig): report ambiguous relationships in cache order
 
-- `isUniqueKey` treats a key as unique when any of its columns is unique on
-  its own: `isUnique` marks the columns of single-column unique constraints,
-  which is a set, not one key.
-- a many-to-many pair is never refined to one-to-one: its key names the
-  junction.
-- SQLite marks every column of a composite primary key unique; only a
-  single-column one identifies a row on its own.
+`compressedRel` reads a reverse row backwards: it prints the origin table
+first and the key's own table second, and only a many-to-one view can be
+refined to one-to-one. `details` and `hint` list the one-to-many view before
+the many-to-one one, as `allM2OandO2ORels` derives them.
 
-EmbedDisambiguationSpec 38 -> 36 failures; guards unchanged.
+EmbedDisambiguationSpec 36 -> 34 failures; guards unchanged.
 
 Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>

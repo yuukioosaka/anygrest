@@ -463,8 +463,7 @@ export class SchemaCache {
         [...matched].reverse().map((rel) => [pairIdentity(rel), rel]),
       ).values(),
     ];
-    if (distinct.length > 1) throw ambiguousRelationError(this, table, alias, distinct.sort(byConstraintOrder));
-    const meta = distinct[0]!;
+    if (distinct.length > 1) throw ambiguousRelationError(this, table, alias, distinct.sort(byConstraintOrder));    const meta = distinct[0]!;
     // The one-to-many view of a self reference is the inverse row, not the
     // relation itself. The name that decides it is the one the request wrote
     // (`parent(*)` on `family_tree` is `embed`, `alias` is the table it names).
@@ -813,13 +812,22 @@ function ambiguousRelationError(
   alias: string,
   matched: readonly RelationMeta[],
 ): AnygrestError {
-  const details = matched.map((rel) => compressedRelation(schema, table, alias, rel));
-  const relHints = matched.map((rel) => `'${alias}!${rel.junction !== undefined ? rel.junction.table : rel.name}'`);
+  // `allM2OandO2ORels` lists each foreign key twice, the one-to-many view (the
+  // inverse `addInverseRels` derives) before the many-to-one one, so the
+  // candidates are reported in that order (`Error.hs` prints them as they are).
+  const ordered = matched
+    .map((rel, index) => ({ rel, index }))
+    .sort((left, right) => {
+      const rank = (rel: RelationMeta): number => (rel.sourceTable === table.name ? 1 : 0);
+      return rank(left.rel) - rank(right.rel) || left.index - right.index;
+    })
+    .map(({ rel }) => rel);
+  const relHints = ordered.map((rel) => `'${alias}!${rel.junction !== undefined ? rel.junction.table : rel.name}'`);
   return new AnygrestError(
     300,
     'PGRST201',
     `Could not embed because more than one relationship was found for '${table.name}' and '${alias}'`,
-    details,
+    ordered.map((rel) => compressedRelation(schema, table, alias, rel)),
     `Try changing '${alias}' to one of the following: ${relHints.join(', ')}. Find the desired relationship in the 'details' key.`,
   );
 }
@@ -856,25 +864,31 @@ function compressedRelation(
         ` and ${targetKey.name}${format(junctionColumns(targetKey))}`,
     };
   }
-  // Both directions are stored as the foreign key (`addInverseRels`), so the
-  // `addInverseRels` stores the one-to-many view of a foreign key as its
-  // reverse, but `compressedRel` always prints `relTable` first, which is the
-  // table the key is declared on for both directions.
-  const pairs = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
-  const referenced = rel.sourceTable === table.name ? rel.targetTable : rel.sourceTable;
+  // Both directions are stored as the foreign key (`addInverseRels`). `findRel`
+  // hands `compressedRel` the relation from the origin table (`relTable`), so
+  // the reverse view is read backwards: its own columns belong to `table` and
+  // the key's to the far table.
+  const forwardRow = rel.sourceTable === table.name;
+  const pairs = (rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }]).map((pair) =>
+    forwardRow ? pair : { column: pair.foreignColumn, foreignColumn: pair.column },
+  );
+  const origin = table.name;
+  const referenced = forwardRow ? rel.targetTable : rel.sourceTable;
   // `allM2OandO2ORels` refines a many-to-one into a one-to-one when the key
   // columns are a primary or unique key of the referencing table (`first` has
   // two unique keys to `second`, so both views are one-to-one). A many-to-many
   // pair names the junction, not a key of either end.
+  const keyOwner = forwardRow ? rel.sourceTable : rel.targetTable;
   const oneToOne =
     rel.cardinality === 'one' ||
-    (rel.junction === undefined &&
-      isUniqueKey(schema.table(rel.sourceTable) ?? table, pairs.map((pair) => pair.column)));
+    (forwardRow &&
+      rel.junction === undefined &&
+      isUniqueKey(schema.table(keyOwner) ?? table, pairs.map((pair) => pair.column)));
   return {
-    cardinality: oneToOne ? 'one-to-one' : rel.sourceTable === table.name ? 'many-to-one' : 'one-to-many',
+    cardinality: oneToOne ? 'one-to-one' : forwardRow ? 'many-to-one' : 'one-to-many',
     embedding: `${table.name} with ${alias}`,
     relationship:
-      `${rel.name} using ${rel.sourceTable}${format(pairs.map((pair) => pair.column))}` +
+      `${rel.name} using ${origin}${format(pairs.map((pair) => pair.column))}` +
       ` and ${referenced}${format(pairs.map((pair) => pair.foreignColumn))}`,
   };
 }
