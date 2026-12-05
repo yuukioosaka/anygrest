@@ -274,6 +274,8 @@ export function finish(
   extra: {
     corsAlways?: boolean;
     serverTiming?: ReadonlyArray<[string, number]>;
+    /** `server-trace-header` (`Config.hs` `configServerTraceHeader`). */
+    traceHeader?: string;
   } = {},
 ): Response {
   const headers = new Headers(response.headers);  // The INFO answer carries its own `*` (`Response.hs`), which a CORS policy
@@ -288,6 +290,12 @@ export function finish(
   if (!headers.has('vary')) headers.set('vary', VARY);
   if (!headers.has('content-profile') && options.schemaName && options.negotiatedByProfile === true) {
     headers.set('content-profile', options.schemaName);
+  }
+  // `server-trace-header` echoes the request's own id (`ObservabilitySpec.hs`);
+  // a request without it gets no header.
+  if (extra.traceHeader) {
+    const trace = request.headers.get(extra.traceHeader);
+    if (trace !== null) headers.set(extra.traceHeader, trace);
   }
   // `Server-Timing: jwt;dur=0.42` (`App.hs` `serverTimingHeader`): the measured
   // phase durations, in milliseconds.

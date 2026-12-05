@@ -91,6 +91,26 @@ export interface DialectSession {
   apply(trx: Knex.Transaction, context: RequestContext): Promise<void>;
   /** Clears connection/session state. Only for non-transactional engines. */
   reset?(trx: Knex.Transaction): Promise<void>;
+  /**
+   * Reads the response overrides a `db-pre-request` hook wrote with `SET LOCAL`
+   * (`response.headers`, `response.status`). PostgREST selects them with the
+   * request (`Query/Statements.hs:55-56,117-118,164-165` and
+   * `Query/SqlFragment.hs:555`), so the values leave the transaction with the
+   * result. Only PostgreSQL has the GUCs. The reads must precede
+   * `SET CONSTRAINTS ALL IMMEDIATE` / `COMMIT`: a failed constraint check ends
+   * the transaction, and after `COMMIT` a transaction-local setting is `''`.
+   */
+  capture?(trx: Knex.Transaction): Promise<GucOverrides>;
+}
+
+/**
+ * The `response.*` settings a pre-request hook left behind: the raw GUC text,
+ * decoded by the app the way `Response.hs:242-250` `overrideStatusHeaders`
+ * decodes them (`PGRST111` / `PGRST112` when malformed).
+ */
+export interface GucOverrides {
+  headers?: string;
+  status?: string;
 }
 
 export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): DialectSession {
@@ -124,7 +144,7 @@ export async function withRequestContext<T>(
   session: DialectSession,
   context: RequestContext,
   work: (query: Knex) => Promise<T>,
-  options: { rollback?: boolean; deferredConstraints?: boolean } = {},
+  options: { rollback?: boolean; deferredConstraints?: boolean; capture?: (overrides: GucOverrides) => void } = {},
 ): Promise<T> {
   // CockroachDB rejects custom settings until the first round trip has told the
   // session which form it accepts, and a refused statement aborts the
@@ -145,6 +165,17 @@ export async function withRequestContext<T>(
       }).transaction(undefined, { connection });
       await session.apply(transaction, context);
       const result = await work(transaction);
+      // The `response.*` GUCs only exist until the transaction ends, so they
+      // are read before the reset/commit below. PostgREST reads them with the
+      // request; a read that fails on an engine that does not support them must
+      // not turn the request into an error, so a failure is no overrides.
+      if (session.capture && options.capture) {
+        const overrides = await session.capture(transaction).catch((error: unknown) => {
+          if (isUnknownSettingError(error)) return {};
+          throw error;
+        });
+        options.capture(overrides);
+      }
       // Connection-scoped engines: clear before the connection is released.
       if (session.reset) await session.reset(transaction).catch(() => undefined);
       // A deferred constraint is checked when the transaction ends, which is
@@ -215,6 +246,17 @@ export class PostgresSession implements DialectSession {
   }
 
   /**
+   * `current_setting('response.headers'/'response.status', true)`: a setting
+   * the request never wrote is `NULL`, and one it wrote is the text.
+   */
+  async capture(trx: Knex.Transaction): Promise<GucOverrides> {
+    const raw = (await trx.raw(
+      "select current_setting('response.headers', true) as headers, current_setting('response.status', true) as status",
+    )) as unknown;
+    return readGucRow(raw);
+  }
+
+  /**
    * The complete variable bundle in a single round trip, in PostgREST's order
    * (`search_path`, claims, method, path, headers, cookies, timezone). The role
    * is applied separately with `SET LOCAL ROLE`.
@@ -259,6 +301,22 @@ export class PostgresSession implements DialectSession {
 function searchPath(options: ContextOptions, requested?: string): string {
   const schemas = [requested ?? options.schema ?? 'public', ...(options.extraSearchPath ?? [])];
   return schemas.map((schema) => quotePostgres(schema)).join(', ');
+}
+
+/**
+ * The first row of a driver result, whatever shape the driver returns it in
+ * (`pg` gives `{ rows }`, `mysql2` `[rows, fields]`, SQL Server a recordset).
+ * A setting of `''` is one the transaction reverted, which reads as unset.
+ */
+function readGucRow(result: unknown): GucOverrides {
+  const list = Array.isArray(result) ? result[0] : (result as { rows?: unknown })?.rows;
+  const row = Array.isArray(list) ? list[0] : undefined;
+  if (!row || typeof row !== 'object') return {};
+  const { headers, status } = row as { headers?: unknown; status?: unknown };
+  const out: GucOverrides = {};
+  if (typeof headers === 'string' && headers !== '') out.headers = headers;
+  if (typeof status === 'string' && status !== '') out.status = status;
+  return out;
 }
 
 function customGucName(name: string): string {

@@ -1,0 +1,285 @@
+/**
+ * The structured access log (`src/log.ts`), the `server-trace-header`
+ * (`ObservabilitySpec.hs`) and the `response.headers` / `response.status` GUCs a
+ * `db-pre-request` hook sets (`Response.hs:241-258`, `RpcPreRequestGucsSpec.hs`).
+ *
+ * The GUCs are read in PostgreSQL only, so the end-to-end cases run against the
+ * spec database when `DATABASE_URL` is set; the decoding and merging are tested
+ * on plain `Response` objects here.
+ */
+import assert from 'node:assert/strict';
+import { after, describe, it } from 'node:test';
+import { createAnygrest } from '../src/app.ts';
+import { createSqliteKnex } from '../src/db/sqlite.ts';
+import { seedDemo } from '../src/demo.ts';
+import { AnygrestError } from '../src/errors.ts';
+import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus } from '../src/http/guc.ts';
+import {
+  apacheLogLine,
+  apacheTimestamp,
+  parseLogLevel,
+  shouldLogResponse,
+  type AccessLogRecord,
+} from '../src/log.ts';
+
+const record: AccessLogRecord = {
+  remoteAddress: '127.0.0.1',
+  role: 'postgrest_test_anonymous',
+  timestamp: '05/Dec/2026:18:06:05 +0900',
+  method: 'GET',
+  path: '/projects?select=id',
+  httpVersion: '1.1',
+  status: 200,
+  contentLength: 26,
+  referer: null,
+  userAgent: 'curl/8.22.0',
+};
+
+describe('access log (Logger/Apache.hs)', () => {
+  it('renders one Apache common-log line', () => {
+    assert.equal(
+      apacheLogLine(record),
+      '127.0.0.1 - postgrest_test_anonymous [05/Dec/2026:18:06:05 +0900] "GET /projects?select=id 1.1" 200 26 "" "curl/8.22.0"',
+    );
+  });
+
+  it('writes - for an absent role, body, referer and user agent', () => {
+    assert.equal(
+      apacheLogLine({
+        ...record,
+        role: undefined,
+        contentLength: null,
+        referer: null,
+        userAgent: null,
+      }),
+      '127.0.0.1 - - [05/Dec/2026:18:06:05 +0900] "GET /projects?select=id 1.1" 200 - "" ""',
+    );
+  });
+
+  it('formats the time as %d/%b/%Y:%T %z', () => {
+    // Constructed in local time, so the zone offset is the machine's.
+    const local = new Date(2026, 11, 5, 18, 6, 5);
+    const text = apacheTimestamp(local);
+    assert.match(text, /^05\/Dec\/2026:18:06:05 [+-]\d{4}$/);
+  });
+
+  it('reads log-level with error as the default (Config.hs:433-443)', () => {
+    assert.equal(parseLogLevel(undefined), 'error');
+    assert.equal(parseLogLevel('nonsense'), 'error');
+    for (const level of ['crit', 'error', 'warn', 'info', 'debug'] as const) {
+      assert.equal(parseLogLevel(level), level);
+    }
+  });
+
+  it('logs by status as shouldLogResponse does (Logger.hs:53-58)', () => {
+    assert.equal(shouldLogResponse('crit', 500), false);
+    assert.equal(shouldLogResponse('error', 499), false);
+    assert.equal(shouldLogResponse('error', 500), true);
+    assert.equal(shouldLogResponse('warn', 499), true);
+    assert.equal(shouldLogResponse('warn', 200), false);
+    assert.equal(shouldLogResponse('info', 200), true);
+    assert.equal(shouldLogResponse('debug', 200), true);
+  });
+});
+
+describe('response.headers guc (Response.hs:241-258)', () => {
+  it('decodes the array of single-key string objects', () => {
+    assert.deepEqual(
+      decodeGucHeaders('[{"Cache-Control": "no-cache"}, {"X-Custom": "a"}]'),
+      [
+        { name: 'Cache-Control', value: 'no-cache' },
+        { name: 'X-Custom', value: 'a' },
+      ],
+    );
+    assert.deepEqual(decodeGucHeaders(undefined), []);
+    assert.deepEqual(decodeGucHeaders('[]'), []);
+  });
+
+  it('rejects anything else with 500 PGRST111', () => {
+    for (const raw of ['{"a": "b"}', '[{"a": 1}]', '[{"a": "b", "c": "d"}]', '[["a"]]', 'not json', '["x"]']) {
+      assert.throws(
+        () => decodeGucHeaders(raw),
+        (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+        raw,
+      );
+    }
+  });
+
+  it('keeps the response headers over the guc ones but lets a guc replace Content-Type', () => {
+    const response = new Response('{}', {
+      status: 200,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'content-range': '0-0/*' },
+    });
+    const merged = applyGucHeaders(response, [
+      { name: 'content-type', value: 'application/custom+json' },
+      { name: 'Content-Range', value: 'from the guc' },
+      { name: 'X-Custom-Header', value: 'mykey=myval' },
+    ]);
+    // The media type is negotiated after the GUC is known, so the GUC wins.
+    assert.equal(merged.headers.get('content-type'), 'application/custom+json');
+    // A page header the response already carries wins (`addHeadersIfNotIncluded`).
+    assert.equal(merged.headers.get('content-range'), '0-0/*');
+    assert.equal(merged.headers.get('x-custom-header'), 'mykey=myval');
+  });
+
+  it('adds a guc Content-Type to a bodiless write that has none', () => {
+    const merged = applyGucHeaders(new Response(null, { status: 204 }), [
+      { name: 'Content-Type', value: 'application/custom+json' },
+      { name: 'X-Custom-Header', value: 'mykey=myval' },
+    ]);
+    assert.equal(merged.status, 204);
+    assert.equal(merged.headers.get('content-type'), 'application/custom+json');
+    assert.equal(merged.headers.get('x-custom-header'), 'mykey=myval');
+  });
+
+  it('never lets a guc frame the body itself', () => {
+    const merged = applyGucHeaders(new Response('{}', { status: 200, headers: { 'content-length': '2' } }), [
+      { name: 'Content-Length', value: '999' },
+    ]);
+    assert.equal(merged.headers.get('content-length'), '2');
+  });
+
+  it('decodes response.status with a leading integer and rejects the rest', () => {
+    assert.equal(decodeGucStatus(undefined), null);
+    assert.equal(decodeGucStatus('401'), 401);
+    assert.equal(decodeGucStatus('201 Created'), 201);
+    for (const raw of ['', 'Created', 'abc', '99', '600']) {
+      assert.throws(
+        () => decodeGucStatus(raw),
+        (error: unknown) => error instanceof AnygrestError && error.code === 'PGRST112',
+        raw,
+      );
+    }
+  });
+
+  it('applies the guc status and drops the body headers of a 204', () => {
+    const response = new Response('{}', {
+      status: 200,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'content-length': '2' },
+    });
+    const overridden = applyGucStatus(response, 204);
+    assert.equal(overridden.status, 204);
+    assert.equal(overridden.headers.get('content-length'), null);
+    assert.equal(overridden.headers.get('content-type'), null);
+  });
+});
+
+describe('access log of a request', () => {
+  let knex: ReturnType<typeof createSqliteKnex>;
+  let close: () => Promise<void>;
+
+  it('writes one line per request at info, and none at the default error level', async () => {
+    knex = createSqliteKnex();
+    await seedDemo(knex);
+    const lines: string[] = [];
+    const app = await createAnygrest({ knex, dialect: 'sqlite' }, { logLevel: 'info', logger: (line) => lines.push(line) });
+    close = () => app.close();
+    const ok = await app.fetch(new Request('http://localhost/posts?select=id', { headers: { 'user-agent': 'node-test' } }));
+    assert.equal(ok.status, 200);
+    await ok.arrayBuffer();
+    assert.equal(lines.length, 1);
+    // A `Request` built in-process has no socket or role, so both are `-`.
+    assert.match(lines[0]!, /^- - - \[[^\]]+\] "GET \/posts\?select=id 1\.1" 200 (\d+) "" "node-test"$/);
+
+    const missing = await app.fetch(new Request('http://localhost/missing_table'));
+    assert.equal(missing.status, 404);
+    await missing.arrayBuffer();
+    assert.equal(lines.length, 2);
+    assert.match(lines[1]!, /" 404 /);
+
+    // The default level only logs a 5xx, so a 200 writes nothing.
+    const quiet: string[] = [];
+    const defaultApp = await createAnygrest({ knex, dialect: 'sqlite' }, { logger: (line) => quiet.push(line) });
+    const quietOk = await defaultApp.fetch(new Request('http://localhost/posts?select=id'));
+    await quietOk.arrayBuffer();
+    assert.equal(quiet.length, 0);
+    await defaultApp.close();
+    await close();
+  });
+
+  it('echoes the trace header of the request (ObservabilitySpec.hs)', async () => {
+    const knex = createSqliteKnex();
+    await seedDemo(knex);
+    const app = await createAnygrest({ knex, dialect: 'sqlite' }, { logLevel: 'crit', traceHeader: 'X-Request-Id' });
+    try {
+      const withId = await app.fetch(new Request('http://localhost/posts', { headers: { 'x-request-id': '42' } }));
+      assert.equal(withId.status, 200);
+      assert.equal(withId.headers.get('x-request-id'), '42');
+      await withId.arrayBuffer();
+      const without = await app.fetch(new Request('http://localhost/posts'));
+      assert.equal(without.headers.get('x-request-id'), null);
+      await without.arrayBuffer();
+    } finally {
+      await app.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// PostgreSQL: the response.* GUCs need a transaction-local setting
+// ---------------------------------------------------------------------------
+
+const databaseUrl = process.env.OBSERVABILITY_PG_URL;
+
+describe('response.headers guc end to end (PostgreSQL)', { skip: databaseUrl === undefined ? 'set OBSERVABILITY_PG_URL' : false }, () => {
+  let app: Awaited<ReturnType<typeof createAnygrest>>;
+  let sql: import('knex').Knex;
+  /** The table the session was built with; `test.items` of the spec fixtures. */
+  const schemaName = process.env.OBSERVABILITY_PG_SCHEMA ?? 'test';
+
+  after(async () => {
+    if (app) await app.close();
+    else if (sql) await sql.destroy();
+  });
+
+  it('applies what a pre-request hook set, and Content-Range still wins', async () => {
+    const { connectDatabase } = await import('../src/db/knex.ts');
+    const database = connectDatabase({ client: 'postgres', connection: databaseUrl! });
+    sql = database.knex;
+    // The server runs the spec fixtures' own `test.custom_headers`, the
+    // `RpcPreRequestGucsSpec` hook (`custom_headers` in
+    // `test/spec/fixtures/schema.sql`): an `MSIE 6.0` user agent gets a
+    // `Cache-Control` no other part of a read sets.
+    app = await createAnygrest(database, {
+      context: { schema: schemaName },
+      preRequest: 'custom_headers',
+      // A pre-request only runs for a request with a role, which `db-anon-role`
+      // gives an anonymous one; `items` is readable by `postgrest_test_anonymous`.
+      jwt: {
+        secret: 'reallyreallyreallyreallyverysafe',
+        anonymousRole: 'postgrest_test_anonymous',
+        roleClaimKey: '$.role',
+      },
+      logLevel: 'crit',
+    });
+    const cached = await app.fetch(
+      new Request('http://localhost/items?id=eq.1', { headers: { 'user-agent': 'MSIE 6.0' } }),
+    );
+    assert.equal(cached.status, 200);
+    assert.equal(cached.headers.get('cache-control'), 'no-cache, no-store, must-revalidate');
+    await cached.arrayBuffer();
+
+    // A request the hook does not match has no override at all.
+    const plain = await app.fetch(new Request('http://localhost/items?id=eq.1'));
+    assert.equal(plain.status, 200);
+    assert.equal(plain.headers.get('cache-control'), null);
+    await plain.arrayBuffer();
+  });
+
+  it('gives request.path without the query string, so `PATCH /items?id=eq.1` matches the hook', async () => {
+    // `custom_headers` sets `X-Custom-Header` for `request.path = '/items'` and a
+    // mutation; with the query string in the GUC the branch never matched
+    // (`similar to '/(items|projects)'`), which is what `RpcPreRequestGucsSpec`
+    // exercises through `PATCH`/`PUT`/`DELETE /items?id=eq.1`.
+    const mutation = await app.fetch(
+      new Request('http://localhost/items?id=eq.1', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify([{ id: 11111 }]),
+      }),
+    );
+    assert.equal(mutation.status, 204);
+    assert.equal(mutation.headers.get('x-custom-header'), 'mykey=myval');
+    await mutation.arrayBuffer();
+  });
+});

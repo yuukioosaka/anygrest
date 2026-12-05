@@ -27,9 +27,21 @@ import {
   withRequestContext,
   type ContextOptions,
   type DialectSession,
+  type GucOverrides,
   type RequestContext,
 } from './db/session.js';
 import { AnygrestError, errorResponseInit, errorVerbosity, translateDbError, type ErrorVerbosity } from './errors.js';
+import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus } from './http/guc.js';
+import {
+  apacheTimestamp,
+  clientAddress,
+  httpVersionOf,
+  logAccess,
+  parseLogLevel,
+  stderrLogger,
+  type LogLevel,
+  type Logger,
+} from './log.js';
 import {
   JSON_CONTENT_TYPE,
   SINGULAR_JSON_CONTENT_TYPE,
@@ -232,6 +244,30 @@ export interface AnygrestOptions {
    * `*`, allows any origin.
    */
   cors?: CorsOptions;
+  /**
+   * Lowest level that is logged (PostgREST `log-level`, `Logger.hs
+   * logWithZTime`). `crit` logs nothing, `error` only unexpected failures,
+   * `warn` also refused requests (`4xx`) and `info` every request; the default
+   * `error` is PostgREST's. The per-request access line is written for every
+   * response at `info` and `debug` (`shouldLogResponse`, `Logger.hs:53-58`).
+   *
+   * A test that does not want server output passes `'crit'`.
+   */
+  logLevel?: LogLevel;
+  /**
+   * Where the access lines go. Default: one line per request on stderr
+   * (`stderrLogger`), which keeps a piped stdout — the startup banner, and
+   * `node --test`'s own stream — free of request lines. Pass
+   * `process.stdout.write` for PostgREST's stream (`Logger.hs` `putStr $
+   * apacheFormat …`), or your own sink for a file, a collector, or a test.
+   */
+  logger?: Logger;
+  /**
+   * Answer with `X-Request-Id: <value of this request header>` when the
+   * request carries one (PostgREST `server-trace-header`), so a client can
+   * correlate its own id with the logs. Unset by default.
+   */
+  traceHeader?: string;
 }
 
 /**
@@ -263,6 +299,18 @@ interface RequestState extends RouterRequest {
     root?: boolean;
     /** `client-error-verbosity` (`Config.hs` `Verbosity`) for this server. */
     errorVerbosity?: ErrorVerbosity;
+    /**
+     * The role the request's transaction ran as, for the access log
+     * (`ResponseObs`, `App.hs:200-204`).
+     */
+    role?: string;
+    /**
+     * `response.headers` / `response.status` as the `db-pre-request` hook left
+     * them (`Response.hs:242-258`), read before the transaction ended.
+     */
+    guc?: GucOverrides;
+    /** `server-trusted-proxies`: whether `X-Forwarded-For` names the client. */
+    trustForwardedFor?: boolean;
   };
 }
 
@@ -331,6 +379,10 @@ export async function createAnygrest(
 
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
+  // PostgREST writes the line a request produced at `info`/`debug` and drops it
+  // below (`Logger.hs` `ResponseObs`); the level and the sink are the caller's.
+  const logAt = parseLogLevel(options.logLevel);
+  const logger: Logger | null = options.logLevel === 'crit' ? null : (options.logger ?? stderrLogger);
 
   const stateOf = (c: RouterRequest): RequestState => c as RequestState;
 
@@ -360,6 +412,12 @@ export async function createAnygrest(
     return withRequestContext(database.knex, session, context, run, {
       rollback,
       deferredConstraints: dialectChecksDeferred(database.dialect),
+      // A `response.*` GUC lives only inside the transaction (`Response.hs`
+      // `overrideStatusHeaders`), so it is copied out before the transaction ends.
+      capture: (overrides) => {
+        state.vars.guc = overrides;
+        if (context.role) state.vars.role = context.role;
+      },
       // A `42501` is 401 for an anonymous request and 403 for an authenticated
       // one (`Error.hs:583-586` reads the request's role), so the transaction
       // scope is where the status is decided.
@@ -379,6 +437,7 @@ export async function createAnygrest(
       state.vars = {};
       state.vars.dialect = database.dialect;
       state.vars.errorVerbosity = errorVerbosity(options.clientErrorVerbosity);
+      state.vars.trustForwardedFor = options.trustForwardedFor === true;
       // `Server-Timing` phases (`Performance.hs` `Metric`): `jwt` is recorded by
       // the auth step, `parse` around request parsing, `plan` around building the
       // SQL and `transaction` around the database work, so an error still reports
@@ -531,9 +590,12 @@ export async function createAnygrest(
       // recorded so far (`ServerTimingSpec.hs:157-164`).
       if (outcome?.failed !== true) markPhase(state, 'response');
       const serverTiming = serverTimings(state.vars.timings ?? {});
-      const applied = preferenceApplied(response, { tx: state.vars.txApplied, count: state.vars.countApplied });
+      const gucd = applyGucs(response, state.vars.guc);
+      const applied = preferenceApplied(gucd, { tx: state.vars.txApplied, count: state.vars.countApplied });
+      if (logger !== null) writeAccessLine(logger, logAt, c.request, state, applied);
       return finish(c.request, applied, protocol(state), {
         ...(serverTiming.length > 0 ? { serverTiming } : {}),
+        ...(options.traceHeader ? { traceHeader: options.traceHeader } : {}),
       });
     },
   });
@@ -1362,14 +1424,16 @@ function buildRequestContext(
   const claims = state.vars.claims ?? {};
   const requested = typeof claims.role === 'string' ? claims.role : undefined;
   const role = requested ? (jwt?.roles?.[requested] ?? requested) : undefined;
-  const url = new URL(state.request.url);
   const timezone = readTimezone(state.request.headers.get('prefer'));
 
   return {
     claims: role ? claimsWithRole(claims, role) : claims,
     role: role ?? undefined,
     method: state.request.method.toUpperCase(),
-    path: `${url.pathname}${url.search}`,
+    // `request.path` is `rawPathInfo` (`ApiRequest.hs:146`): the path alone. The
+    // query string is not part of it, which a `db-pre-request` hook relies on
+    // (`test.custom_headers` matches `/items` on `PATCH /items?id=eq.1`).
+    path: rawRequestPath(state.request),
     headers,
     cookies: parseCookies(headers),
     ...(timezone ? { timezone } : {}),
@@ -1822,6 +1886,68 @@ function ranAsAnonymous(request: Request, claims: Claims, verifier: JwtVerifier 
   if (!jwt.anonymousRole) return false;
   const tokenIgnored = verifier === null || (hasBearer(request) && claims.role === undefined);
   return tokenIgnored || claims.role === jwt.anonymousRole;
+}
+
+/**
+ * The one line a request logs (`ResponseObs`, `App.hs:200-204` -> `Logger.hs`
+ * `apacheFormat`): client, role, time, method, raw path with query, HTTP
+ * version, status and body length in bytes. The body length is the one sent,
+ * so a bodied answer reports its `Content-Length` and no-body answers `-`.
+ */
+function writeAccessLine(
+  logger: Logger,
+  level: LogLevel,
+  request: Request,
+  state: RequestState,
+  response: Response,
+): void {
+  logAccess(logger, level, {
+    remoteAddress: clientAddress(request, state.vars.trustForwardedFor === true, '-'),
+    role: state.vars.role,
+    timestamp: apacheTimestamp(new Date()),
+    method: request.method.toUpperCase(),
+    path: rawPathWithQuery(request),
+    httpVersion: httpVersionOf((request as { raw?: { httpVersion?: string } }).raw),
+    status: response.status,
+    contentLength: bodyLength(response),
+    referer: request.headers.get('referer'),
+    userAgent: request.headers.get('user-agent'),
+  });
+}
+
+/** The body length the response states, or `null` when it carried none. */
+function bodyLength(response: Response): number | null {
+  if (response.body === null) return null;
+  const stated = response.headers.get('content-length');
+  return stated === null ? null : Number(stated);
+}
+
+/**
+ * The request target as the client wrote it: the raw path (a `%2F` kept
+ * escaped, like PostgREST's `rawPathInfo`) and the raw query string.
+ */
+function rawPathWithQuery(request: Request): string {
+  const url = request.url;
+  // `rawRequestPath` stops at the `?`; the query string is appended as written.
+  const start = url.indexOf('?');
+  if (start === -1) return rawRequestPath(request);
+  const end = url.indexOf('#', start);
+  return `${rawRequestPath(request)}${end === -1 ? url.slice(start) : url.slice(start, end)}`;
+}
+
+/**
+ * The `response.headers` / `response.status` a `db-pre-request` hook set
+ * (`Response.hs:241-258` `overrideStatusHeaders`): a malformed document or
+ * status is the `500 PGRST111`/`PGRST112` it would be upstream. The overrides
+ * do not apply to a `401`/`403` answered before a transaction (there is no GUC
+ * then).
+ */
+function applyGucs(response: Response, guc: GucOverrides | undefined): Response {
+  if (!guc || (guc.headers === undefined && guc.status === undefined)) return response;
+  const headers = decodeGucHeaders(guc.headers);
+  const status = decodeGucStatus(guc.status);
+  const withHeaders = applyGucHeaders(response, headers);
+  return status === null ? withHeaders : applyGucStatus(withHeaders, status);
 }
 
 function errorResponse(state: RequestState, error: unknown, debug: boolean): Response {
