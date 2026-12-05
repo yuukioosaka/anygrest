@@ -864,8 +864,12 @@ function compressedRelation(
   const referenced = rel.sourceTable === table.name ? rel.targetTable : rel.sourceTable;
   // `allM2OandO2ORels` refines a many-to-one into a one-to-one when the key
   // columns are a primary or unique key of the referencing table (`first` has
-  // two unique keys to `second`, so both views are one-to-one).
-  const oneToOne = rel.cardinality === 'one' || isUniqueKey(schema.table(rel.sourceTable) ?? table, pairs.map((pair) => pair.column));
+  // two unique keys to `second`, so both views are one-to-one). A many-to-many
+  // pair names the junction, not a key of either end.
+  const oneToOne =
+    rel.cardinality === 'one' ||
+    (rel.junction === undefined &&
+      isUniqueKey(schema.table(rel.sourceTable) ?? table, pairs.map((pair) => pair.column)));
   return {
     cardinality: oneToOne ? 'one-to-one' : rel.sourceTable === table.name ? 'many-to-one' : 'one-to-many',
     embedding: `${table.name} with ${alias}`,
@@ -1739,7 +1743,13 @@ function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
     return unique.length === key.length && unique.every((column, index) => column === key[index]);
   };
   if (table.primaryKey.length > 0 && same(table.primaryKey)) return true;
-  return same(table.columns.filter((column) => column.isUnique).map((column) => column.name));
+  // A key covering a column that is unique on its own is unique too, whatever
+  // else it names: `isUnique` marks each column of a single-column unique
+  // constraint (`first_second_id_1_key`), not the whole set of them.
+  const uniqueColumns = new Set(
+    table.columns.filter((column) => column.isUnique).map((column) => matchableName(column.name)),
+  );
+  return key.some((column) => uniqueColumns.has(column));
 }
 
 /**
@@ -2869,7 +2879,9 @@ async function readSqliteSchema(db: Knex): Promise<RawSchema> {
         // filled in by SQLite; in a composite key `id` is an ordinary column.
         isGenerated: pkCount === 1 && isPrimaryKey && /integer/i.test(String(row.type ?? '')),
         isPrimaryKey,
-        isUnique: isPrimaryKey || uniqueColumns.has(name),
+        // A composite key identifies a row by its whole column list, so no one
+        // of its columns is unique on its own.
+        isUnique: (isPrimaryKey && pkCount === 1) || uniqueColumns.has(name),
       });
     });
 
