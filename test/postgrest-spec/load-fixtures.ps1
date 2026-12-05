@@ -28,6 +28,23 @@ $container = if ($env:SPEC_PG_CONTAINER) { $env:SPEC_PG_CONTAINER } else { 'anyg
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Get-ChildItem (Join-Path $here 'fixtures\_*.sql') | ForEach-Object { Copy-Item $_.FullName (Join-Path $fixtures $_.Name) -Force }
 
+# `_roles.sql` grants the fixture roles to the login anygrest switches roles
+# from. The image only ships it when it was created at provisioning time, so a
+# database recreated with plain `docker run` lacks it and every load would abort
+# at `_roles.sql` (leaving a half-empty database that reads as dozens of spec
+# failures). Create it idempotently instead of relying on the image's state.
+@'
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'Postgrest_Test_Authenticator') then
+    create role "Postgrest_Test_Authenticator" login password 'postgres';
+  end if;
+end $$;
+'@ | wsl -e docker exec -i $container psql -v ON_ERROR_STOP=1 -U postgres -d app | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  throw "Could not create the Postgrest_Test_Authenticator role in '$container'."
+}
+
 $linuxFixtures = (wsl -e wslpath -u $fixtures).Trim()
 wsl -e docker exec $container sh -c 'rm -rf /fixtures'
 wsl -e docker cp "${linuxFixtures}" "${container}:/fixtures"
