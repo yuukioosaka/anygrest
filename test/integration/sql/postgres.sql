@@ -71,6 +71,16 @@ create table api.comments (
 
 create index posts_owner_idx on api.posts (owner);
 
+-- Side-effect target for the volatile `api.bump` routine (section 4). It is
+-- kept out of `api.posts` because `reads` asserts the seeded post titles, and
+-- bumping row 1 would make the suite depend on how often it has run.
+create table api.rpc_hits (
+  id   integer primary key,
+  hits integer not null default 0
+);
+
+insert into api.rpc_hits (id) values (1);
+
 insert into api.users (name, email, profile) values
   ('Ada Lovelace', 'ada@example.com', '{"city": "London", "tags": ["math"]}'),
   ('Alan Turing', 'alan@example.com', null),
@@ -93,6 +103,9 @@ grant select, insert, update, delete on api.posts to web_user;
 grant select on api.posts to anon;
 grant select on api.comments to anon, web_user;
 grant usage, select on all sequences in schema api to anon, web_user;
+-- `api.bump` runs as the request role (`web_user`); UPDATE with RETURNING
+-- needs SELECT on the returned key too.
+grant select, update on api.rpc_hits to web_user;
 
 alter table api.posts enable row level security;
 
@@ -149,7 +162,7 @@ create or replace function api.published_posts() returns setof api.posts
 create or replace function api.bump(id integer) returns integer
   language plpgsql volatile as $$
   begin
-    update api.posts set title = title || '!' where posts.id = bump.id returning posts.id into bump.id;
+    update api.rpc_hits set hits = hits + 1 where rpc_hits.id = bump.id returning rpc_hits.id into bump.id;
     return bump.id;
   end $$;
 
