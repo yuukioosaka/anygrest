@@ -1,5 +1,5 @@
 import { createHmac, createPublicKey, timingSafeEqual, verify as cryptoVerify, type KeyObject } from 'node:crypto';
-import { AnygrestError } from '../errors.js';
+import { AnygrestError, type ErrorDetails } from '../errors.js';
 
 export type Claims = Record<string, unknown>;
 
@@ -676,7 +676,7 @@ export class JwtAuthError extends AnygrestError {
     status: number,
     code: string,
     message: string,
-    details: string | null,
+    details: ErrorDetails,
     headers: Record<string, string>,
   ) {
     super(status, code, message, details, null);

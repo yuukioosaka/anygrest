@@ -426,17 +426,29 @@ function relationNodes(nodes: SelectNode[]): RelationNode[] {
   return found;
 }
 
-function missingRelation(parent: TableMeta, name: string, schema?: Pick<SchemaCache, 'table'> & { schema?: string }): AnygrestError {
+function missingRelation(
+  parent: TableMeta,
+  name: string,
+  schema?: Pick<SchemaCache, 'table'> & { schema?: string },
+  /**
+   * The `!hint` the request wrote (`Error.hs:260` `NoRelBetween parent child
+   * embedHint schema`), or `undefined` when it wrote none.
+   */
+  hint?: string,
+): AnygrestError {
   const detail =
     schema === undefined
       ? null
-      : `Searched for a foreign key relationship between '${parent.name}' and '${name}' in the schema '${schema.schema ?? ''}', but no matches were found.`;
+      : `Searched for a foreign key relationship between '${parent.name}' and '${name}'${hint !== undefined ? ` using the hint '${hint}'` : ''} in the schema '${schema.schema ?? ''}', but no matches were found.`;
+  // A request that wrote a hint gets no fuzzy suggestion: its problem is the
+  // hint, not a typo of the relation (`Error.hs:324-337` `noRelBetweenHint`
+  // only runs when the parent and child both name relations).
   return new AnygrestError(
     400,
     'PGRST200',
     `Could not find a relationship between '${parent.name}' and '${name}' in the schema cache`,
     detail,
-    missingRelationHint(parent, name, schema),
+    hint !== undefined ? null : missingRelationHint(parent, name, schema),
   );
 }
 
@@ -653,7 +665,7 @@ function safeReference(
     const parent = schema.table(table);
     if (error instanceof AnygrestError && error.code === 'PGRST200' && parent) {
       if (!throwOnMissing) return undefined;
-      throw missingRelation(parent, alias, schema);
+      throw missingRelation(parent, alias, schema, hints?.length ? hints[hints.length - 1] : undefined);
     }
     throw error;
   }
@@ -1379,7 +1391,7 @@ async function embedJunction(
     reference = safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias);
   }
   const junction = reference?.meta.junction;
-  if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema);
+  if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   // From the reverse side of the pair the parent is the junction's target, and
   // the related table is the junction's source table.
   const forward = parentTable.forward.includes(reference.meta);
@@ -1847,7 +1859,15 @@ async function embedRelation(
     return embedJunction(database, schema, parentTable, parents, relation, constraints, emptyEmbed, owners);
   }
 
-  const childTable = schema.table(relation.table);
+  // The embedded table is the one the relation points at: a written name that is
+  // also a table of its own (`client`, alongside the `client` foreign key) still
+  // names the relationship when the cache resolves it (`Plan.hs` `findRel` looks
+  // the relation up first and the table only when no relation matches).
+  const childTable =
+    relationMeta !== undefined && relationMeta.meta.junction === undefined
+      ? (schema.table(relationMeta.forward ? relationMeta.meta.targetTable : relationMeta.meta.sourceTable) ??
+        schema.table(relation.table))
+      : schema.table(relation.table);
   // An embed listed after a column of this table names the relation that column
   // keys: a one-to-one pair lists the foreign key on the side holding it and the
   // primary key on the other (`country?select=capital_country_id_fkey(name)`,
@@ -1886,7 +1906,7 @@ async function embedRelation(
   // relation of the parent is `PGRST200` before any SQL is built.
   const viaRelation = childTable === undefined && hasRelation(parentTable, relation.table);
   const targetTable = childTable ?? (viaRelation ? schema.table(relation.table) : undefined);
-  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema);
+  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   // A many-to-many embed is the pair itself, junction table or not: its rows
   // are the junction's (`addM2MRels` replaces the two plain keys with the pair,
   // `SchemaCache.hs:515`), so it is resolved before the plain relations and is
@@ -1902,12 +1922,12 @@ async function embedRelation(
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
     (childTable && m2mReference?.meta.junction === undefined
-      ? schema.plainReference(parentTable.name, relation.table, relation.hints)
+      ? schema.plainReference(parentTable.name, relation.table, relation.hints, relation.alias)
       : undefined) ??
     m2mReference ??
     schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
   if (!relationMeta) {
-    throw missingRelation(parentTable, relation.table, schema);
+    throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
   // The reverse side of a many-to-many pair is the junction table's rows seen
   // one-to-many; the pair keeps its source table in the metadata, so the
@@ -1940,21 +1960,24 @@ async function embedRelation(
   const isForward = relationMeta.forward;
   const meta = relationMeta.meta;
   // The parent's key is the first column of the foreign key: a composite key's
-  // later columns are not part of the parent row's identity.
   const parentKey = isForward ? meta.sourceColumn : meta.targetColumn;
   // The child's side of the key, as its own column (the parent's fk column is
   // usually the child's pk name; a self-relationship reuses the fk's name).
   const childColumn = isForward ? meta.targetColumn : meta.sourceColumn;
   const childKey = childColumn;
   // `!one` / `!many` win over the inferred direction (PostgREST lets a request
-  // force the shape of the embed).
+  // force the shape of the embed). A self reference has both sides on the same
+  // table, so its side comes from the resolved direction, which reads the
+  // written name (`SchemaCache.reference`).
   let isSingle =
-    relation.cardinality !== undefined ? relation.cardinality === 'one' : isForward || meta.cardinality === 'one';
-  // An empty embed keeps its `!inner` join, which is a join on the relation's
-  // own columns and does not depend on the embed being read as one row or many.
+    relation.cardinality !== undefined
+      ? relation.cardinality === 'one'
+      : isForward || meta.cardinality === 'one';
   const isSingleRow = isSingle && !emptyEmbed;
   if (parents.length === 0) return null;
 
+  // An empty embed keeps its `!inner` join, which is a join on the relation's
+  // own columns and does not depend on the embed being read as one row or many.
   const isSpread = relation.spread === true;
   const parentValues = uniqueValues(parents, parentKey);
   if (parentValues.length === 0) {
@@ -1966,9 +1989,11 @@ async function embedRelation(
   const keys = childTable.columns.map((column) => column.name);
   // A spread collects its rows by the parent's own column, so that column is
   // projected under its own name instead of the child key's name it would
-  // otherwise be merged into.
-
-  const childHiddenKeys = [childKey, parentKey].filter((key) => keys.includes(key));
+  // otherwise be merged into. A star keeps it: `parent(*)` on `family_tree`
+  // writes the key's column, which renders as the embed's own value (an
+  // explicit `null` when the join matched no row).
+  const starSelect = relation.children.some((node) => node.kind === 'column' && node.column === '*');
+  const childHiddenKeys = starSelect ? [] : [childKey, parentKey].filter((key) => keys.includes(key));
 
   // A filter written against the spread's own name (`processes=is.null`) is
   // not a condition on the related rows: it decides the parent by whether it
@@ -2032,7 +2057,15 @@ async function embedRelation(
     ? isForward
       ? meta.junction.sourcePairs
       : meta.junction.targetPairs
-    : (meta.columns ?? []);
+    : meta.sourceTable === meta.targetTable
+      ? // A self reference pairs the parent's key with the child's, and the
+        // child read here is the parent's own table.
+        (meta.columns ?? []).map((pair) => (isForward ? pair : { column: pair.foreignColumn, foreignColumn: pair.column }))
+      : (meta.columns ?? []);
+  // A key of more than one column joins on all of them: `sourcePairs` holds a
+  // many-to-many pair's whole join condition on one side and a junction's
+  // inner embed keeps the related table's own key, so the side this table
+  // stands on is the one to join by (`Plan.hs` `getJoinConditions`).
   const compositeKeys = junctionPairs.length > 1 ? junctionPairs : null;
   // A composite key joins on every column of the pair, so the values it reads
   // are the parent's own columns: `column` for a plain foreign key (the source
@@ -2143,16 +2176,14 @@ async function embedRelation(
       continue;
     }
     const leaf = Array.isArray(parent) ? parent[parent.length - 1] : parent;
-    joinTerms.push('?? = ?');
     joinBindings.push(childKey, leaf as string | number | boolean);
+    joinTerms.push('?? = ?');
   }
-  // Every parent row was missing a column of the pair: nothing can match.
   if (joinTerms.length === 0) {
     for (const parent of parents) setOwn(parent, relation.alias, isSingle ? null : []);
     return null;
   }
   childQuery.whereRaw(`(${joinTerms.join(' or ')})`, joinBindings);
-
   // `limit` / `offset` of an embed apply to each parent, not to the whole child
   // set: a global `LIMIT` gives the first parent `n` children and the rest a
   // truncated or empty list. The range becomes a `row_number()` window
@@ -2439,10 +2470,9 @@ async function embedRelation(
       }
       continue;
     }
-    const matches = (grouped.get(key) ?? []).filter(keepsInner).filter(keepsChildren);
+    const matches = grouped.get(key) ?? [];
     if (isSingle) {
-      const match = matches[0];
-      setOwn(parent, relation.alias, match ? shaped.get(match) ?? null : null);
+      setOwn(parent, relation.alias, matches[0] ? (shaped.get(matches[0]) ?? null) : null);
     } else {
       setOwn(parent, relation.alias, matches.map((match) => shaped.get(match) ?? {}));
     }
