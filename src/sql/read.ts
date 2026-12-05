@@ -638,6 +638,46 @@ function spreadColumnNames(relation: RelationNode): string[] {
  * the embed selects what a top-level `*` would and `spreadColumnNames` names
  * them (`SpreadQueriesSpec.hs`, "should work when selecting all columns").
  */
+/**
+ * Rebuilds a row so a hoisted spread's lifted names sit where the request wrote
+ * the spread. The upstream matcher compares object keys in order, and PostgREST
+ * emits the hoisted items at the spread's own position in the select
+ * (`AggregateFunctionsSpec.hs`, "supports the use of aggregates on spreaded
+ * fields": `..., ...budget_categories(budget_owner,total_budget:...)` answers
+ * `total_expenses`, `budget_owner`, `total_budget`).
+ */
+function reorderHoisted(
+  row: Record<string, unknown>,
+  select: SelectNode[],
+  spreads: HoistedSpread[],
+): Record<string, unknown> {
+  const liftedBy = new Map<SelectNode, string[]>(spreads.map((spread) => [spread.relation, liftNames(spread.relation)]));
+  const order: string[] = [];
+  for (const node of select) {
+    const lifted = liftedBy.get(node);
+    if (lifted) order.push(...lifted);
+    else if (node.kind === 'column') order.push(node.alias || node.jsonPath?.key || node.column);
+  }
+  const rebuilt: Record<string, unknown> = {};
+  for (const name of order) {
+    if (!Object.hasOwn(row, name) || Object.hasOwn(rebuilt, name)) continue;
+    rebuilt[name] = row[name];
+  }
+  // A name this ordering does not know (a nested embed's key) keeps its place
+  // at the end rather than being dropped.
+  for (const name of Object.keys(row)) {
+    if (!Object.hasOwn(rebuilt, name)) rebuilt[name] = row[name];
+  }
+  return rebuilt;
+}
+
+/** The output names a spread's own items lift onto its parent's row. */
+function liftNames(relation: RelationNode): string[] {
+  return relation.children.flatMap((node) =>
+    node.kind === 'column' ? [node.alias || node.jsonPath?.key || node.column] : [],
+  );
+}
+
 /** True for a spread written as `...rel(*)`, which lifts every child column. */
 function hasSpreadStar(relation: RelationNode): boolean {
   return relation.spread === true && relation.children.some((node) => node.kind === 'column' && node.column === '*');
@@ -730,10 +770,126 @@ function groupKeys(table: TableMeta, select: SelectNode[]): string[] {
   const keys: string[] = [];
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate || node.column === '*' || node.column === '') continue;
-    if (!table.columns.some((column) => column.name === node.column)) continue;
-    if (!keys.includes(node.column)) keys.push(node.column);
+    const column = node.column;
+    if (!table.columns.some((entry) => entry.name === column)) continue;
+    if (!keys.includes(column)) keys.push(column);
   }
   return keys;
+}
+
+/**
+ * True when the node, or any node below one of its embeds, aggregates. Mirrors
+ * `Plan.hs` `validateAggFunctions`, which walks the whole plan tree: an
+ * aggregate is refused wherever it sits, not only at the level that reads it.
+ */
+function hasAggregateDeep(node: SelectNode): boolean {
+  if (node.kind === 'column') return node.aggregate !== undefined;
+  return node.children.some(hasAggregateDeep);
+}
+
+/**
+ * A to-one spread whose aggregates are hoisted onto this level
+ * (`Plan.hs` `hoistSpreadAggFunctions`).
+ *
+ * PostgREST's global `order` names the spread and the relation it goes through:
+ * `order=budget_categories(budget_owner)` on `/budget_expenses` reaches the
+ * column `...budget_categories(budget_owner)` lifted (`Query/QueryBuilder.hs`
+ * `orderTerm`). A left-to-many relation is `json_agg`ed by the normal embed and
+ * has no such column, so only a to-one spread is hoisted: the to-many case is
+ * aggregated per parent by the embed itself.
+ */
+interface HoistedSpread {
+  relation: RelationNode;
+  reference: RelationReference;
+  /** The related table the spread reads, whose columns its aggregates aggregate. */
+  child: TableMeta;
+  /** The table name the join adds (`budget_categories`). */
+  related: string;
+  /** The join keys, qualified by the table they belong to. */
+  local: string;
+  localColumn: string;
+  foreign: string;
+  foreignColumn: string;
+  /** A plain column lifted from the spread, as a group key of the joined read. */
+  groupKey: string | undefined;
+}
+
+function hoistedSpreads(
+  schema: SchemaCache,
+  table: TableMeta,
+  select: SelectNode[],
+  aggregatesSelected: boolean,
+): HoistedSpread[] {
+  if (!aggregatesSelected) return [];
+  const spreads: HoistedSpread[] = [];
+  for (const node of select) {
+    if (node.kind !== 'relation') continue;
+    if (node.spread !== true) continue;
+    const child = schema.table(node.table);
+    if (!child) continue;
+    // Every to-one spread of a grouped read is hoisted, not only the ones that
+    // aggregate: a spread lifting a plain field contributes that field as a
+    // group key, which is what
+    // `/processes?select=...process_costs(cost.sum()),...process_categories(name)`
+    // groups and orders by (`Plan.hs` `hoistSpreadAggFunctions` hoists the whole
+    // spread once the read aggregates). A read that aggregates nothing keeps its
+    // spreads as embeds (`SpreadQueriesSpec.hs`).
+    const reference = schema.reference(table.name, node.table);
+    if (!reference) continue;
+    // A junction spread reads through the junction table, which no single join
+    // reaches here: it stays an embed (`Plan.hs` `hoistSpreadAggFunctions` only
+    // hoists a direct relationship).
+    if (reference.meta.junction) continue;
+    const { forward } = reference;
+    const local = forward ? reference.meta.sourceColumn : reference.meta.targetColumn;
+    const foreign = forward ? reference.meta.targetColumn : reference.meta.sourceColumn;
+    const related = forward ? reference.meta.targetTable : reference.meta.sourceTable;
+    // A plain field lifted from the spread groups by the spread's own column,
+    // exactly as `order=spread(column)` does (`Query/SqlFragment.hs` `pgFmtGroup`).
+    // A spread that lifts nothing plain still contributes its `order` term as a
+    // key: `/processes?select=...process_costs(cost.sum()),...process_categories(name)`
+    // groups by `name` (`AggregateFunctionsSpec.hs`, "supports aggregates from a
+    // spread relationships grouped by spreaded fields from other relationships").
+    const plain = node.children.find((item): item is ColumnNode => item.kind === 'column' && !item.aggregate);
+    spreads.push({
+      relation: node,
+      reference,
+      child,
+      related,
+      local: `${table.name}.${local}`,
+      localColumn: local,
+      foreign: `${related}.${foreign}`,
+      foreignColumn: foreign,
+      groupKey: plain ? `${related}.${plain.column}` : undefined,
+    });
+  }
+  return spreads;
+}
+
+/**
+ * The to-one spreads of an aggregate embed that contribute their items to it
+ * (`Plan.hs` `hoistSpreadAggFunctions` runs on the whole plan, so a spread
+ * nested in an aggregate select hoists its aggregates into that select).
+ */
+function nestedAggregateSpreads(schema: SchemaCache, table: TableMeta, select: SelectNode[]): HoistedSpread[] {
+  return hoistedSpreads(schema, table, select, true);
+}
+
+/** The spreads nested inside a hoisted spread's own select, hoisted here too. */
+function nestedSpreadsOf(schema: SchemaCache, spread: HoistedSpread): HoistedSpread[] {
+  return nestedAggregateSpreads(schema, spread.child, spread.relation.children).filter(
+    (nested) => nested.relation.spread === true,
+  );
+}
+
+/** The group keys a hoisted spread contributes: its lifted plain columns. */
+function nestedSpreadKeys(spread: HoistedSpread): string[] {
+  return [
+    ...(spread.groupKey ? [spread.groupKey] : []),
+    ...spread.relation.children.flatMap((node) =>
+      node.kind === 'column' && !node.aggregate ? [`${spread.related}.${node.column}`] : [],
+    ),
+  ].filter((key, index, all) => all.indexOf(key) === index);
 }
 
 /** The `GROUP BY` columns a grouped select does not project itself. */
@@ -784,26 +940,99 @@ async function readEntity(
     ...(options.extraColumns ?? []).filter((column) => columns.has(column) && !isProjected(table, select, column)),
   ];
   const hidden = new Set(required);
-  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema), database.dialect));
   // A select carrying an aggregate is a grouped read: every projected column
   // without an aggregate is a group key (`Query/SqlFragment.hs` `pgFmtGroup`),
   // and an aggregate over an empty relation is one row of NULLs.
   // Only a select that actually aggregates is grouped; `required` carries the
   // join keys an embed stitches with, which are not group keys on their own.
-  const aggregatesSelected = select.some((node) => node.kind === 'column' && node.aggregate);
+  // An aggregate written inside a to-one spread counts as one too: it is
+  // hoisted onto this level and this read is the one that groups
+  // (`Plan.hs` `hoistSpreadAggFunctions`).
+  const aggregatesSelected =
+    select.some((node) => hasAggregateDeep(node) && (node.kind === 'column' || node.spread === true));
   // Aggregates are a disabled feature unless the server turns them on
-  // (`ApiRequest.hs`, `configDbAggregates`; `AggregateFunctionsSpec.hs`).
-  if (aggregatesSelected && !constraints.dbAggregates) {
+  // (`Plan.hs` `validateAggFunctions`: `AggregatesNotAllowed` for *any*
+  // `csAggFunction` in the plan tree, whatever level of the tree it sits at).
+  // The check is therefore structural — an aggregated column at this level, or
+  // anywhere below one of its embeds — and it runs before any SQL is built, so
+  // a nested aggregate is refused before its parent read is issued.
+  if (!constraints.dbAggregates && (aggregatesSelected || select.some(hasAggregateDeep))) {
     throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
   }
+  // A to-one spread's aggregates are read from the spread's related table but
+  // projected here (`Plan.hs` `hoistSpreadAggFunctions` moves the aggregate —
+  // not its join — onto the parent's plan), so this read joins every such table
+  // and the hoisted items are built against it. Every to-one spread with an
+  // aggregate is hoisted, not just the first: a query may group one spread's
+  // aggregate by another spread's field (`AggregateFunctionsSpec.hs`, "supports
+  // aggregates from a spread relationships grouped by spreaded fields from other
+  // relationships").
+  const hoisted = hoistedSpreads(schema, table, select, aggregatesSelected);
+  // The spreads' own join keys are not keys of the group: they only reach the
+  // related row (`budget_expenses` is grouped by `budget_categories.budget_owner`
+  // alone, `AggregateFunctionsSpec.hs`).
+  const spreadJoinKeys = new Set(hoisted.map((spread) => spread.localColumn));
+  // A hoisted spread joins the related row itself and projects only what the
+  // request names, so the join keys are not added to the select: in a grouped
+  // read they would become group keys of their own. This level's own columns
+  // are qualified while a spread is joined, because the related table may share
+  // their names (`tasks` has a `name` too, and `projects?select=name,...tasks(count())`
+  // would otherwise be `42702`).
+  const qb = knex(table.name).select(buildSelectList(table, select, knex, hoisted.length > 0 ? table.name : undefined, hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
   const grouping = aggregatesSelected
-    ? [...new Set([...groupKeys(table, select), ...required.filter((name) => columns.has(name))])]
+    ? [
+        ...new Set([
+          ...groupKeys(table, select),
+          ...required.filter((name) => columns.has(name) && !spreadJoinKeys.has(name)),
+        ]),
+      ]
     : [];
-  if (grouping.length > 0) {
-    const extra = unprojectedGroupKeys(select, grouping);
-    if (extra.length > 0) qb.select(buildSelectList(table, extra, knex, undefined, required, false, columnFormatter(schema), database.dialect));
-    qb.groupBy(grouping);
+  // The keys this read groups by: every spread's own lifted column, plus every
+  // key this level requested.
+  const hoistedKeys: string[] = [...grouping];
+  for (const spread of [...hoisted].reverse()) {
+    if (spread.groupKey) hoistedKeys.unshift(spread.groupKey);
   }
+  for (const spread of hoisted) {
+    // The related table is joined under its own name so its columns can be
+    // read qualified (`budget_categories.budget_owner`), which is how the
+    // lifted names and the group key address them.
+    qb.leftJoin(
+      { [spread.related]: spread.related },
+      spread.local,
+      knex.raw('??', [`${spread.related}.${spread.foreignColumn}`]),
+    );
+    // A spread nested inside this one hoists its items here too
+    // (`hoistSpreadAggFunctions` walks the whole tree), so
+    // `...processes(factory_id,...process_costs(cost.sum()))` sums
+    // `process_costs.cost` in this read.
+    for (const nested of nestedSpreadsOf(schema, spread)) {
+      qb.leftJoin(
+        { [nested.related]: nested.related },
+        nested.local,
+        knex.raw('??', [`${nested.related}.${nested.foreignColumn}`]),
+      );
+      qb.select(buildSelectList(nested.child, nested.relation.children, knex, undefined, [], false, columnFormatter(schema), database.dialect, nested.child, `${nested.related}.`));
+      hoistedKeys.push(...nestedSpreadKeys(nested));
+    }
+    qb.select(buildSelectList(spread.child, spread.relation.children, knex, undefined, [], false, columnFormatter(schema), database.dialect, spread.child, `${spread.related}.`));
+  }
+  if (hoistedKeys.length > 0) {
+    const extra = unprojectedGroupKeys(select, hoistedKeys.filter((key) => !key.includes('.')));
+    if (extra.length > 0) {
+      qb.select(buildSelectList(table, extra, knex, hoisted.length > 0 ? table.name : undefined, hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
+    }
+    for (const key of hoistedKeys) {
+      // `groupByRaw` for every key: knex replaces a raw `GROUP BY` with the
+      // typed list, so mixing the two would drop one of them. A key of this
+      // level's own table is qualified while a spread is joined, so it names
+      // this table rather than the related one.
+      qb.groupByRaw('??', [hoisted.length > 0 && !key.includes('.') ? `${table.name}.${key}` : key]);
+    }
+  }
+  // An aggregate-only select needs no `GROUP BY` at all: one aggregate over the
+  // whole table is already a single row, and every engine rejects grouping by
+  // the aggregate's own position (`GROUP BY ()` is PostgreSQL-only).
   // A filter written against a spread's own name (`processes=is.null`) belongs
   // to the spread, not to this table: it decides which parents the spread keeps
   // (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
@@ -814,12 +1043,43 @@ async function readEntity(
   const tableFilters =
     spreadNames.size === 0 ? filters : [...spreadNames].reduce((current, name) => withoutOwnName(current, name), filters);
   applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema));
-  applyOrders(database, table, qb, options.orders);
+  // A hoisted spread runs no query of its own, so an order naming it has no
+  // embed left to apply to: its column *is* the group key this read groups by,
+  // and `order=spread(column)` therefore orders this read by that column
+  // (`QueryBuilder.hs` `orderTerm` resolves the path to the lifted column).
+  // Any spread this read joined serves, whether or not it aggregates: a spread
+  // lifting a plain field is joined for its column too.
+  const joinedSpreads = new Map(hoisted.map((spread) => [spread.relation.alias, spread.related]));
+  const ownOrders: OrderNode[] = [];
+  // A term that reads through a joined spread is qualified by that table; every
+  // other term addresses this read's own columns.
+  const spreadQualifiers = new Map<string, string>();
+  for (const order of options.orders ?? []) {
+    // A term written `spread(column)` carries the spread as its foreign table;
+    // the spread is joined into this read, so the term belongs to this level
+    // (`foreignTable` would make `applyOrders` skip it). The column lives on the
+    // joined table, so it is read through it (`pgFmtOrderTerm` in
+    // `Query/SqlFragment.hs` writes the join alias).
+    const related = order.foreignTable === undefined ? undefined : joinedSpreads.get(order.foreignTable);
+    if (related === undefined) {
+      ownOrders.push(order);
+      // This level's own columns share names with the joined related tables, so
+      // they are qualified while a spread is joined too.
+      if (hoisted.length > 0) spreadQualifiers.set(order.column, table.name);
+      continue;
+    }
+    spreadQualifiers.set(order.column, related);
+    ownOrders.push({ ...order, foreignTable: undefined });
+  }
+  applyOrders(database, table, qb, ownOrders, spreadQualifiers.size > 0 ? { qualified: spreadQualifiers } : undefined);
   // Without an `order`, PostgREST reads the rows in primary key order: the
   // window an embed uses to stitch parents is ordered by it, and so is the
   // whole result (`Query.hs` `readPlan` orders by the primary key when the
-  // request asks for nothing else).
-  if ((options.orders ?? []).length === 0 && table.primaryKey.length > 0) {
+  // request asks for nothing else). A grouped read has no row order to
+  // stabilise and a key that is not a group key is `42803`, so a select that
+  // aggregates is left unordered (`Query.hs` `readPlan` drops `orderByPK` when
+  // `isJust . head $ select` is an aggregate).
+  if ((options.orders ?? []).length === 0 && table.primaryKey.length > 0 && !aggregatesSelected) {
     for (const name of table.primaryKey) qb.orderBy(knex.raw('??', [name]), 'asc');
   }
   const limit = resolveLimit(options.limit, constraints.maxRows);
@@ -830,12 +1090,32 @@ async function readEntity(
   foldKeys(rows);
   const relations = select.filter((node): node is RelationNode => node.kind === 'relation');
   let result: Record<string, unknown>[] = rows;
-  const serialize = rowSerializer(database.dialect, table, projectedTypes(table, select));
+  const serialize = rowSerializer(
+    database.dialect,
+    table,
+    // The spread's aggregates carry the types of the table they aggregate
+    // (`sum` a numeric), so they are read from that table's own select.
+    new Map([
+      ...(projectedTypes(table, select) ?? new Map<string, string>()),
+      ...hoisted.flatMap((spread) => [
+        ...(projectedTypes(spread.child, spread.relation.children) ?? new Map<string, string>()),
+        // A spread nested in this one projects here too, so its aggregate types
+        // are read from the table it aggregates.
+        ...nestedSpreadsOf(schema, spread).flatMap((nested) => [
+          ...(projectedTypes(nested.child, nested.relation.children) ?? new Map<string, string>()),
+        ]),
+      ]),
+    ]),
+  );
 
   // Relations are independent: fetch each batch in parallel.
   const embedded = await Promise.all(
     relations.map((relation) =>
-      embedRelation(database, schema, table, rows, relation, constraints, undefined, undefined, undefined, rows),
+      // A hoisted spread read its values in this query already: there is no
+      // embed left to fetch (`Plan.hs` `hoistSpreadAggFunctions`).
+      hoisted.some((spread) => spread.relation === relation)
+        ? null
+        : embedRelation(database, schema, table, rows, relation, constraints, undefined, undefined, undefined, rows),
     ),
   );
   const ED = embedded as Array<Set<Record<string, unknown>> | null>;
@@ -870,6 +1150,28 @@ async function readEntity(
       for (const row of result) deleteOwn(row, relation.alias);
     }
   }
+  // A hoisted spread's values are already on the row under the names it lifts
+  // (they joined the read as its own select list), so there is no embed key to
+  // stitch and only the parent key the join needed is dropped.
+  if (hoisted.length > 0) {
+    // The key is only dropped when the request does not select it itself: it is
+    // the parent's own column, added for the join.
+    const requested = new Set(
+      select.flatMap((node) => (node.kind === 'column' ? [node.alias || node.jsonPath?.key || node.column] : [])),
+    );
+    for (const spread of hoisted) {
+      const key = spread.local.slice(spread.local.indexOf('.') + 1);
+      if (requested.has(key)) continue;
+      for (const row of result) deleteOwn(row, key);
+    }
+    // A lifted name takes the position the request wrote the spread in. The
+    // upstream matcher compares object keys in order, and PostgREST hoists the
+    // spread's items after this level's own aggregate but before its aliased
+    // ones, so the row is rebuilt in select order (AggregateFunctionsSpec.hs,
+    // "supports the use of aggregates on spreaded fields": `budget_owner` and
+    // `total_budget` follow `total_expenses`).
+    for (let index = 0; index < result.length; index += 1) result[index] = reorderHoisted(result[index]!, select, hoisted);
+  }
 
   // Strip internal keys only after embeds consumed them. Embeds may add
   // properties to rows, but the returned objects are the same references.
@@ -878,7 +1180,9 @@ async function readEntity(
   // shadowed by, another name) goes back to its request position.
   // A spread `(*)` lifts the parent's own columns beside the relation's, which
   // the select never names: `shapeSelectOrder` would keep only the items it
-  // lists, so the lifted names are carried over.
+  // lists, so the lifted names are carried over at the spread's own position
+  // (`AggregateFunctionsSpec.hs`, "supports aggregates from a spread
+  // relationships grouped by spreaded fields from other relationships").
   const liftedNames = relations.flatMap((relation) => {
     if (relation.spread !== true) return [];
     const names = hasSpreadStar(relation) ? spreadColumnNames(relation) : [];
@@ -1544,16 +1848,20 @@ async function embedRelation(
    * map to the `GROUP BY` error PostgREST produces for the same query.
    */
   const aggregates = splitAggregates(relation.children);
-  if (aggregates.counts.length > 0 && !constraints.dbAggregates) {
+  // A to-one spread nested here aggregates this embed even though the embed
+  // itself names no aggregate (`Plan.hs` `hoistSpreadAggFunctions`).
+  const nestedAggregate = relation.children.some(
+    (node) => node.kind === 'relation' && node.spread === true && node.children.some(hasAggregateDeep),
+  );
+  if ((aggregates.counts.length > 0 || nestedAggregate) && !constraints.dbAggregates) {
     throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
   }
-  if (aggregates.counts.length > 0) {
+  if (aggregates.counts.length > 0 || nestedAggregate) {
     // The grouped embed keeps the plain columns as group keys beside its
     // aggregates (`Query/SqlFragment.hs` `pgFmtGroup`).
     const aggregateItems = relation.children.filter(
       (node) => node.kind === 'relation' || (node.kind === 'column' && !node.column.includes('*')),
-    );
-    await embedCounts(
+    );    await embedCounts(
       database,
       schema,
       childTable,
@@ -2133,11 +2441,33 @@ async function embedCounts(
   // `pgFmtGroup`). One `count(*)` is kept beside the requested aggregates so a
   // parent with no matching child still counts zero.
   const aggregated = children.filter((node): node is ColumnNode => node.kind === 'column');
+  // A to-one spread nested in this aggregate select contributes its own
+  // aggregates here, beside the ones this level names: PostgREST hoists them
+  // through `Plan.hs` `hoistSpreadAggFunctions`, so
+  // `/process_supervisor?select=...processes(factory_id,...process_costs(cost.sum()))`
+  // groups `processes` by `factory_id` and sums `process_costs.cost`
+  // (`AggregateFunctionsSpec.hs`, "supports aggregates on spreaded fields from
+  // nested relationships").
+  const spreadSources = nestedAggregateSpreads(schema, childTable, children);
+  const hoistedItems = spreadSources.flatMap((spread) =>
+    spread.relation.children.filter((node): node is ColumnNode => node.kind === 'column' && node.aggregate !== undefined),
+  );
   // The parent join key is always grouped by, even when the embed does not
   // project it: it is what tells one parent's aggregate row from another's.
-  const grouping = [childKey, ...aggregated.filter((node) => !node.aggregate).map((node) => node.column)].filter(
+  const grouping = [
+    childKey,
+    ...aggregated.filter((node) => !node.aggregate).map((node) => node.column),
+    // A plain field the spread lifts is a group key of its own, exactly as it is
+    // at the top level (`...processes(...process_costs(cost.sum()),...process_categories(name))`).
+    ...spreadSources.flatMap((spread) =>
+      spread.relation.children.flatMap((node) =>
+        node.kind === 'column' && !node.aggregate ? [`${spread.related}.${node.column}`] : [],
+      ),
+    ),
+  ].filter(
     (name, index, all) =>
-      all.indexOf(name) === index && childTable.columns.some((column) => column.name === name),
+      all.indexOf(name) === index &&
+      (name.includes('.') || childTable.columns.some((column) => column.name === name)),
   );
   // A projected aggregate never carries the join key, so it is added here; a
   // requested column of the same name already does.
@@ -2145,11 +2475,34 @@ async function embedCounts(
   const selectList: Array<string | KnexInstance.Raw> = [
     knex.raw('count(*) as ??', ['anygrest_count']),
     ...buildSelectList(childTable, aggregated, knex, undefined, [], false, columnFormatter(schema), database.dialect),
+    ...spreadSources.flatMap((spread) =>
+      buildSelectList(
+        spread.child,
+        spread.relation.children,
+        knex,
+        undefined,
+        [],
+        false,
+        columnFormatter(schema),
+        database.dialect,
+        spread.child,
+        `${spread.related}.`,
+      ),
+    ),
     ...(projectKey ? [knex.raw('??', [key])] : []),
   ];
   const countQuery = knex(childTable.name).select(selectList);
+  for (const spread of spreadSources) {
+    countQuery.leftJoin(
+      { [spread.related]: spread.related },
+      spread.local,
+      knex.raw('??', [`${spread.related}.${spread.foreignColumn}`]),
+    );
+  }
   if (grouping.length > 0) {
-    countQuery.groupBy(knex.raw(grouping.map(() => '??').join(', '), grouping));
+    // `groupByRaw` for every key: knex replaces a raw `GROUP BY` with the typed
+    // list, so mixing the two would drop one of them.
+    for (const name of grouping) countQuery.groupByRaw('??', [name]);
     // A grouped read is ordered by its group keys, which is the order
     // PostgREST returns its groups in.
     for (const name of grouping) countQuery.orderBy(knex.raw('??', [name]), 'asc');
@@ -2172,12 +2525,20 @@ async function embedCounts(
   // An aggregate is read as text by the PostgreSQL driver, so its value goes
   // through the same conversion a plain column's does (`count` is a bigint, a
   // `sum` a numeric); otherwise it would reach the response as a string.
-  const serialize = rowSerializer(database.dialect, childTable, projectedTypes(childTable, aggregated));
+  const serialize = rowSerializer(database.dialect, childTable, new Map([
+    ...(projectedTypes(childTable, aggregated) ?? new Map<string, string>()),
+    ...spreadSources.flatMap((spread) => [
+      ...(projectedTypes(spread.child, spread.relation.children) ?? new Map<string, string>()),
+    ]),
+  ]));
   for (const row of rows) serialize(row);
 
   // Nested embeds inside an aggregate select are resolved per child row, so the
-  // child rows are fetched only when the select asks for them.
-  const nested = children.filter((node): node is RelationNode => node.kind === 'relation');
+  // child rows are fetched only when the select asks for them. A hoisted spread
+  // is not fetched: its items were read with this aggregate.
+  const nested = children.filter(
+    (node): node is RelationNode => node.kind === 'relation' && node.spread !== true,
+  );
   const groupedChildren = new Map<string, Record<string, unknown>[]>();
   if (nested.length > 0) {
     const childRequired = [...requiredJoinKeys(schema, childTable, nested)];
@@ -2213,6 +2574,18 @@ async function embedCounts(
     }
     const entry: Record<string, unknown> = {};
     for (const node of aggregated) {
+      const name = node.alias || node.aggregate || node.column;
+      if (!node.aggregate) {
+        setOwn(entry, name, matches[0]?.[name] ?? null);
+        continue;
+      }
+      const aggregate = node.aggregate;
+      setOwn(entry, name, matches.length === 0
+        ? (aggregate === 'count' ? 0 : null)
+        : matches[0]![name] ?? (aggregate === 'count' ? 0 : null));
+    }
+    // The hoisted spread's own items follow this level's, in request order.
+    for (const node of hoistedItems) {
       const name = node.alias || node.aggregate || node.column;
       if (!node.aggregate) {
         setOwn(entry, name, matches[0]?.[name] ?? null);
@@ -2377,16 +2750,18 @@ function clearOrders(qb: FilterQueryBuilder): void {
 }
 
 /**
- * Applies the request's order. `qualifier` names the sub-query an outer select
- * reads from, so its `order by` is not ambiguous with the inner one.
+ * Applies the request's order. `qualifier` names the window an embed reads from,
+ * and `qualified` names the joined table an individual column is read through
+ * (a spread this read joined), so the `order by` is not ambiguous.
  */
 function applyOrders(
   database: DatabaseClient,
   table: TableMeta,
   qb: FilterQueryBuilder,
   orders: OrderNode[],
-  qualifier?: string,
+  options: { qualifier?: string; qualified?: ReadonlyMap<string, string> } = {},
 ): void {
+  const { qualifier } = options;
   // One term per column: SQL Server refuses a column repeated in `order by`, and
   // a column that merely names the window's partition key adds nothing.
   const seen = new Set<string>();
@@ -2394,13 +2769,14 @@ function applyOrders(
     if (order.foreignTable) continue;
     if (seen.has(order.column)) continue;
     seen.add(order.column);
+    const target = options.qualified?.get(order.column) ?? qualifier;
     const computed = isComputedColumn(table, order.column) ? findComputedColumn(table, order.column) : undefined;
     if (computed) {
       // `order=<computed column>` sorts by the function's value
       // (`QuerySpec.hs:593-597`). An unqualified name inside the derived tables
       // an embed's window reads (`from (<query>) as …`) is already ambiguous, so
       // there the order-by uses the projection's own output name instead.
-      const term = qualifier
+      const term = target
         ? database.knex.raw('??', [computed.name])
         : database.knex.raw(computedExpression(database.knex, undefined, table, computed));
       qb.orderBy(term, order.ascending ? 'asc' : 'desc');
@@ -2500,10 +2876,10 @@ async function fetchChildren(
     '<=',
     window.limit === undefined ? MAX_ROW : window.limit + window.offset,
   );
-  applyOrders(database, childTable, bounded, orders, WINDOW_SOURCE);
+  applyOrders(database, childTable, bounded, orders, { qualifier: WINDOW_SOURCE });
   if (window.offset === 0) return bounded as unknown as Promise<unknown[]>;
   const paged = from(bounded, WINDOW_PAGE).where(WINDOW_RANK, '>', window.offset);
-  applyOrders(database, childTable, paged, orders, WINDOW_PAGE);
+  applyOrders(database, childTable, paged, orders, { qualifier: WINDOW_PAGE });
   return paged as unknown as Promise<unknown[]>;
 }
 

@@ -348,21 +348,56 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
   if (isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
   // A spread embed (`...projects(name)`) is an embed whose columns are lifted
   // onto the parent row, so it is parsed exactly like one.
-  const spread = entry.trimStart().startsWith('...') || options.spread === true;
+  const spread = isSpreadItem(entry) || options.spread === true;
   const head = spread ? entry.trimStart().slice(3) : entry;
   const braceIndex = findEmbedBrace(head);
-  if (braceIndex !== -1 && head.endsWith(')')) {
-    const relation = parseRelationItem(head.slice(0, braceIndex), head.slice(braceIndex + 1, -1), options);
+  // A trailing character after the closing brace (`projects(count)'`, as the
+  // spec writes it) does not make the item a column: PostgREST's parser reads
+  // the relation and stops at the brace (`ApiRequest.hs` `pRequestSelect`).
+  const embed = braceIndex === -1 ? -1 : closingBraceAt(head, braceIndex);
+  if (embed !== -1) {
+    const relation = parseRelationItem(head.slice(0, braceIndex), head.slice(braceIndex + 1, embed), options);
     return spread ? { ...relation, spread: true } : relation;
   }
   return parseColumnItem(entry);
 }
 
+/** Index of the brace closing the embed that opens at `open`, or `-1`. */
+function closingBraceAt(input: string, open: number): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let index = open; index < input.length; index += 1) {
+    const char = input[index]!;
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    else if (char === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
 /** `true` when the item is an aggregate rather than an embed. */
 function isAggregateItem(item: string): boolean {
   const text = item.trim();
-  if (text === 'count()') return true;
+  // The cast written after the aggregate (`count()::text`) belongs to it, so it
+  // is not part of what decides the form.
+  const bare = text.replace(/(::[^:]*(::[^:]*)*)$/, '');
+  if (bare === 'count()') return true;
   return /\.[a-z]+\(\)(?:::[\s\S]*)?$/i.test(text);
+}
+
+/** The `...rel(...)` form that lifts the related columns onto the parent row. */
+function isSpreadItem(entry: string): boolean {
+  return entry.trimStart().startsWith('...');
 }
 
 /**
@@ -618,6 +653,17 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   // `col.count()` is an aggregate on a column, never an embed; the aggregate is
   // stripped before this point, so a dot left here names no relation.
   const table = rest;
+  if (options.spread === true) {
+    // A spread names its table directly (`...projects(...)`): the schema
+    // qualifier of `...other_schema.table(...)` is not a relation path.
+    const name = table.includes('.') ? table.slice(table.lastIndexOf('.') + 1) : table;
+    return {
+      ...parseSpreadName(name, name, body, options, options.depth ?? 0),
+      joinType,
+      ...(cardinality ? { cardinality } : {}),
+      ...(hints.length > 0 ? { hints } : {}),
+    };
+  }
   if (table.indexOf('.') !== -1) {
     throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
   }
@@ -645,6 +691,9 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   }
   const relatedTable = related?.table ?? table;
   const relatedHints = related?.hints ?? hints;
+  // A spread's columns are read by the table it embeds (`...projects`), while
+  // an embed's are read by the relation: only the embed answers an aggregate
+  // shorthand (`comments(count)`) by resolving the related table of a hint.
   const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
   // An embed borrows the `col:rel(...)` alias form for its aggregate shorthand
   // (`count` or JSON keys in place of a column), so an unaliased item that
@@ -680,14 +729,6 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   // empty list (`name()`) means the embed selects no column.
   if (children.length === 0 && body.trim() === '*') children.push({ kind: 'column', column: '*', alias: '*' });
   if (body.trim() === '') children.length = 0;
-  // An aggregate embed aggregates its related rows, so it groups by nothing: a
-  // nested embed would need those rows to be both grouped and joined
-  // (`AggregateFunctionsSpec.hs` only aggregates plain columns).
-  const aggregates = children.filter((node) => node.kind === 'column' && node.aggregate).length;
-  if (aggregates > 0 && children.some((node) => node.kind === 'relation')) {
-    throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
-  }
-
   return {
     kind: 'relation',
     alias: alias ?? table,
@@ -697,6 +738,50 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     ...(cardinality ? { cardinality } : {}),
     orders: [],
     ...(relatedHints.length > 0 ? { hints: relatedHints } : {}),
+  };
+}
+
+/**
+ * A spread written with a schema qualifier (`...test.budget_categories(...)`).
+ *
+ * The item names a table (`Plan.hs` `parseSpreadRelation`), not a relation
+ * between the parent and it: PostgREST embeds the table itself and lets
+ * `getJoinConditions` decide how the two are joined. The relation is therefore
+ * not resolved against the parent here — a name this schema has no relation
+ * for is still a valid spread — so its columns come from the table the
+ * qualifier names (the qualifier is the schema, which this file never
+ * resolves) and only the select is kept: the join, its hints and its
+ * cardinality belong to the planner (`read.ts` `embedRelation`).
+ */
+function parseSpreadName(
+  name: string,
+  relatedTable: string,
+  body: string,
+  options: ParseOptions,
+  depth: number,
+): RelationNode {
+  const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
+  const isColumn = options.isColumn && options.hasTable?.(relatedTable)
+    ? (column: string) => options.isColumn!(relatedTable, column)
+    : undefined;
+  // The aggregate shorthand (`...rel(count)`), exactly as a regular embed reads
+  // it (`ApiRequest.hs` `pRequestSelect`).
+  for (const child of children) {
+    if (child.kind !== 'column' || child.aggregate || child.column === '*' || !isColumn) continue;
+    if (isColumn(child.column) || (child.jsonPath && isColumn(child.jsonPath.key))) continue;
+    child.aggregate = 'count';
+    child.alias = child.column;
+    child.column = '';
+    child.jsonPath = undefined;
+  }
+  return {
+    kind: 'relation',
+    alias: name,
+    table: relatedTable,
+    children,
+    joinType: 'left',
+    orders: [],
+    spread: true,
   };
 }
 
