@@ -1640,7 +1640,7 @@ const PG_COLUMNS_SQL = `
          NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS "nullable",
          pg_get_expr(d.adbin, d.adrelid) AS "defaultValue",
          (a.attidentity <> '' OR pg_get_expr(d.adbin, d.adrelid) LIKE 'nextval%') AS "isGenerated",
-         COALESCE(pk.is_primary, false) AS "isPrimaryKey",
+         (COALESCE(pk.is_primary, false) OR vpk.keyname IS NOT NULL) AS "isPrimaryKey",
          COALESCE(uq.is_unique, false) AS "isUnique"
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -1653,6 +1653,40 @@ const PG_COLUMNS_SQL = `
     JOIN pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = ANY (i.indkey)
     WHERE i.indisprimary
   ) pk ON pk.indrelid = c.oid AND pk.attname = a.attname
+  -- A view exposes its base relation's key: PostgREST reads the primary keys of
+  -- the tables a view selects from (allViewsKeyDependencies,
+  -- SchemaCache.hs:800-900) and names them in the view's Location
+  -- (InsertSpec.hs:907 "returns a location header with pks from both tables").
+  -- Only a base table whose every key column the view exposes under the same
+  -- name, and not through a join that duplicates rows, counts.
+  -- pg_rewrite/pg_depend is read rather than information_schema
+  -- .view_column_usage, which hides every object the current role does not
+  -- own (a PostgREST login owns nothing in the exposed schema).
+  LEFT JOIN (
+    SELECT v.view_id, k.attname AS keyname
+    FROM (
+      SELECT c2.oid AS view_id
+      FROM pg_class c2
+      WHERE c2.relkind = 'v'
+    ) v
+    JOIN pg_rewrite rw ON rw.ev_class = v.view_id
+    JOIN pg_depend dep ON dep.classid = 'pg_rewrite'::regclass
+                      AND dep.objid = rw.oid
+                      AND dep.refclassid = 'pg_class'::regclass
+                      AND dep.refobjsubid > 0
+    JOIN pg_class b ON b.oid = dep.refobjid AND b.relkind IN ('r', 'p')
+    JOIN pg_attribute ba ON ba.attrelid = b.oid AND ba.attnum = dep.refobjsubid
+    JOIN pg_attribute va ON va.attrelid = v.view_id AND va.attname = ba.attname
+                         AND va.attnum > 0 AND NOT va.attisdropped
+    JOIN (
+      SELECT i.indrelid, a3.attname
+      FROM pg_index i
+      JOIN pg_attribute a3 ON a3.attrelid = i.indrelid AND a3.attnum = ANY (i.indkey)
+      WHERE i.indisprimary
+    ) k ON k.indrelid = b.oid AND k.attname = ba.attname
+    GROUP BY v.view_id, k.attname
+    HAVING count(DISTINCT b.oid) = 1
+  ) vpk ON vpk.view_id = c.oid AND vpk.keyname = a.attname
   LEFT JOIN (
     SELECT i.indrelid, a2.attname, true AS is_unique
     FROM pg_index i
