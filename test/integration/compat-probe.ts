@@ -297,7 +297,7 @@ const probes: Probe[] = [
       },
     },
     expectedWhenUnsupported: 'error',
-    note: 'no upsert on MSSQL / Oracle',
+    note: 'ON CONFLICT on the PostgreSQL family, ON DUPLICATE KEY on MySQL/MariaDB, MERGE on MSSQL / Oracle',
   },
   {
     group: 'Writes',

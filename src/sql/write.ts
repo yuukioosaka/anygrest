@@ -1,5 +1,5 @@
 import { caseInsensitiveKeys, defineSafeProperty, type DbHandle, type Database as DatabaseClient } from '../db/knex.js';
-import type { SchemaCache, TableMeta } from '../db/schema.js';
+import { isCaseInsensitive, type SchemaCache, type TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import { applyFilters, filterForEntity, tableFilterOptions } from './filters.js';
@@ -519,7 +519,7 @@ async function upsertRows(
   // the resolution's read (`UpsertSpec.hs` "succeeds when the payload has no
   // elements").
   if (rows.length === 0) return { targets: [], keys: [], tuples: [], values: [], written: 0, created: false };
-  const targets = upsertTargets(table, onConflict, Object.keys(rows[0]!));
+  const targets = upsertTargets(database, table, onConflict, Object.keys(rows[0]!));
   // `upsertTargets` drops a target column a row omits (the clause matches on
   // the values it has), but a row can only be found again by its whole key: the
   // targets used to look rows up are the requested ones, when every row carries
@@ -660,12 +660,23 @@ async function countsTargets(
  * table like any other column (`PGRST204`), and only columns that every row
  * carries can be used to look the rows back up afterwards.
  */
-function upsertTargets(table: TableMeta, onConflict: string[] | undefined, columns: string[]): string[] {
-  const known = new Set(table.columns.map((column) => column.name));
+export function upsertTargets(
+  database: DatabaseClient,
+  table: TableMeta,
+  onConflict: string[] | undefined,
+  columns: string[],
+): string[] {
+  // Oracle reports every unquoted name upper-case (`ID`), SQL Server follows its
+  // collation and MySQL's `lower_case_table_names` folds too, so the request's
+  // `?on_conflict=id` has to be matched the way the engine compares identifiers.
+  // A case-sensitive engine (`postgres`) keeps the exact match.
+  const fold = isCaseInsensitive(database.dialect) ? (name: string): string => name.toLowerCase() : (name: string): string => name;
+  const known = new Map(table.columns.map((column) => [fold(column.name), column.name]));
   const requested = onConflict && onConflict.length > 0 ? onConflict : primaryKeys(table);
   const targets: string[] = [];
   for (const column of requested) {
-    if (!known.has(column)) {
+    const actual = known.get(fold(column));
+    if (actual === undefined) {
       // PostgREST lets the engine reject the unknown conflict target (`42703`).
       throw new AnygrestError(
         400,
@@ -673,7 +684,8 @@ function upsertTargets(table: TableMeta, onConflict: string[] | undefined, colum
         `column "${assertIdentifier(column)}" does not exist`,
       );
     }
-    if (columns.includes(column)) targets.push(column);
+    // The catalogue's spelling is what the statement and the re-read use.
+    if (columns.some((written) => fold(written) === fold(column))) targets.push(actual);
   }
   return targets;
 }

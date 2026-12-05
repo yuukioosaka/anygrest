@@ -26,7 +26,7 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | **Writes** |  |  |  |  |  |  |
 | insert with representation | yes | yes | yes | yes | yes | yes |
 | patch with filters | yes | yes | yes | yes | yes | yes |
-| upsert (merge-duplicates) | yes | yes | yes | yes | yes | no |
+| upsert (merge-duplicates) | yes | yes | yes | yes | yes | yes |
 | delete with filters | yes | yes | yes | yes | yes | yes |
 | **Metadata** |  |  |  |  |  |  |
 | OpenAPI document at / | yes | yes | yes | yes | yes | yes |
@@ -42,7 +42,6 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | fts / plfts (full-text search) |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
 | cs (array contains) |  |  | statement emitted, engine rejects it | statement emitted, engine rejects it | no such column on this engine | no such column on this engine |
 | adj (range adjacent) |  | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine |
-| upsert (merge-duplicates) |  |  |  |  |  | 42703: column "id" does not exist |
 | set-returning routine |  | no such routine in the fixture | the engine has no routine that returns a result set | the engine has no routine that returns a result set |  |  |
 
 ## Notes
@@ -54,7 +53,7 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 - **fts / plfts (full-text search)** — PostgreSQL / CockroachDB only
 - **cs (array contains)** — needs a PostgreSQL array/jsonb column
 - **adj (range adjacent)** — needs a PostgreSQL range column/operand
-- **upsert (merge-duplicates)** — no upsert on MSSQL / Oracle
+- **upsert (merge-duplicates)** — ON CONFLICT on the PostgreSQL family, ON DUPLICATE KEY on MySQL/MariaDB, MERGE on MSSQL / Oracle
 - **routines (RPC)** — each engine's catalog is read; arguments are positional outside PostgreSQL
 - **set-returning routine** — PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function
 - Every engine shares the same fixture tables; the JSON / array / range columns are
