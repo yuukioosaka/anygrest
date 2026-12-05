@@ -266,6 +266,34 @@ describe('withRequestContext', () => {
   });
 });
 
+describe('forwarded client address', () => {
+  // PostgREST surfaces the caller address to the database as `x-real-ip` in
+  // `request.headers`, derived from the leftmost `X-Forwarded-For` entry. The
+  // derivation happens in `headerObject`, so the session only ever sees the
+  // resulting header — checked here through what the database receives.
+  const withHeaders = (headers: Record<string, string>): RequestContext => ({ ...CONTEXT, headers });
+
+  it('reaches the database as x-real-ip when the header chain was trusted', async () => {
+    const calls = await apply(new MysqlSession(), {
+      ...CONTEXT,
+      headers: {
+        'x-forwarded-for': '203.0.113.9, 10.0.0.1',
+        'x-real-ip': '203.0.113.9',
+      },
+    });
+    const headers = JSON.parse(String(calls[0]!.bindings[3])) as Record<string, string>;
+    assert.equal(headers['x-real-ip'], '203.0.113.9');
+    // The raw chain is passed through untouched, as PostgREST does.
+    assert.equal(headers['x-forwarded-for'], '203.0.113.9, 10.0.0.1');
+  });
+
+  it('stays absent when no forwarded header was sent', async () => {
+    const calls = await apply(new MysqlSession(), withHeaders({ 'user-agent': 'curl/8' }));
+    const headers = JSON.parse(String(calls[0]!.bindings[3])) as Record<string, string>;
+    assert.equal(headers['x-real-ip'], undefined);
+  });
+});
+
 describe('cookie parsing', () => {
   it('parses the Cookie header into an object', () => {
     assert.deepEqual(parseCookies({ cookie: 'a=1; b=two%20words' }), { a: '1', b: 'two words' });

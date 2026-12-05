@@ -142,6 +142,9 @@ const anygrest = await createAnygrest(database, {
   tables: ['users', 'posts'],          // expose only these (default: all); a `(table) => boolean` also works
   authenticate: (req) =>               // return false for a 401 PGRST302 (WWW-Authenticate: Bearer)
     req.headers.get('authorization') === `Bearer ${process.env.API_KEY}`,
+  schemas: ['api', 'api_v2'],          // serve several schemas (PostgREST db-schemas); `Accept-Profile` picks one
+  readOnly: false,                     // refuse writes with 405 PGRST117 (PostgREST db-read-only)
+  trustForwardedFor: true,             // derive `x-real-ip` from the leftmost `X-Forwarded-For` entry
   openapi: true,                       // serve OpenAPI at `/`
   debug: true,                         // log unexpected errors
   preRequest: 'auth.check',            // SQL function run before each request (db-pre-request)
@@ -520,8 +523,15 @@ runs on PostgreSQL.
   relation gets `OPTIONS,GET,HEAD` and a writable one adds the write methods,
   matching upstream. It does not reflect a *request's* role, so a role that
   cannot write still sees the table-level list.
-- **`db-schemas` (several served schemas) is not replicated.** One schema per
-  instance, chosen at construction; `options.tables` filters what is exposed.
+- **Several schemas may be served from one instance** (`schemas: ['a', 'b']`, the
+  first is the default). `Accept-Profile` / `Content-Profile` select one and the
+  answer carries the matching `Content-Profile`; an unexposed name is
+  `406 PGRST106` (`Invalid schema: <name>`, with the served ones in `hint`).
+  The OpenAPI document at `/` is built from the profile's schema too.
+- **`readOnly: true` refuses writes at the HTTP layer** (`405 PGRST117`, `Allow`
+  reduced to reads), like `db-read-only`. It is not a database grant: a `GET`
+  that calls a `STABLE` routine which writes still writes, so pair it with a
+  read-only database role for a real guarantee.
 
 ### Query language
 

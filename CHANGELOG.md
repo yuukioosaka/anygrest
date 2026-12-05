@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## Unreleased
+
+Four PostgREST v17 settings that had no equivalent are now supported.
+
+- **`schemas: ['a', 'b']` serves several schemas from one instance**
+  (`db-schemas`). `Accept-Profile` picks the schema to read and
+  `Content-Profile` the one to write, as PostgREST does; the answer carries the
+  chosen schema in `Content-Profile`. A name that is not served is
+  `406 PGRST106`, and leaving the header off selects the first schema. Each
+  schema gets its own introspected cache, and the request runs with that
+  schema on its `search_path`, so unqualified names resolve per request.
+- **`readOnly: true` refuses writes** (`db-read-only`) with `405 PGRST117` and
+  an `Allow` list of `OPTIONS,GET,HEAD`. Like upstream it is an HTTP-level
+  guard, not a grant: a `GET` that calls a `STABLE` routine which writes still
+  writes.
+- **`trustForwardedFor: true` puts the caller address in `x-real-ip`**
+  (`request.headers`), derived from the leftmost `X-Forwarded-For` entry, as
+  PostgREST's `setClientIp` does. It stays off by default because trusting the
+  header from an untrusted peer lets a client forge its own address.
+- **`Prefer: params=single-object`** passes a JSON body as the single argument
+  of a routine that declares exactly one parameter, instead of naming the keys.
+
 ## 0.4.0
 
 Every cell below is measured: the probe in `test/integration/compat-probe.ts`

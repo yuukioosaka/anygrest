@@ -65,6 +65,8 @@ export interface RpcOptions extends RpcBody {
   count?: 'exact' | 'planned' | 'estimated' | null;
   /** `Accept: application/vnd.pgrst.object+json` — one object, not an array. */
   object?: boolean;
+  /** `Prefer: params=single-object` — the JSON body is the routine's one argument. */
+  singleObject?: boolean;
 }
 
 /**
@@ -101,7 +103,10 @@ export async function callFunction(
     throw new AnygrestError(405, 'PGRST101', `Cannot use the ${upper} method on RPC`);
   }
 
-  const args = requestArguments(query, body, media, options.text ?? null, upper, schema, name);
+  const args = {
+    ...requestArguments(query, body, media, options.text ?? null, upper, schema, name),
+    ...(options.singleObject === true ? { singleObject: true } : {}),
+  };
   // Every parameter of the query string is handed to `findProc` as an argument
   // key (`paramKeys = S.fromList $ fst <$> qsParams'`, `Plan.hs:238-241`), and
   // `pRequestFilter` runs over each pair before the routine's volatility

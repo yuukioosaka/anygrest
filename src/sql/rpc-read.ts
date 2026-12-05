@@ -178,6 +178,8 @@ export interface BodyArguments {
   isJsonObject: boolean;
   /** Form-body parameters that filter the result instead of naming an argument. */
   filters?: FilterNode | null;
+  /** `Prefer: params=single-object`: the body is the routine's single argument. */
+  singleObject?: boolean;
 }
 
 /**
@@ -248,6 +250,8 @@ export interface RpcArguments {
   body: BodyArguments;
   media: Media;
   method: string;
+  /** `Prefer: params=single-object`, read from the request's preferences. */
+  singleObject?: boolean;
 }
 
 /** The argument set of a plain `GET` (no body). */
@@ -325,7 +329,7 @@ export function resolveFunction(
   args: RpcArguments,
   method: string,
 ): ProcMatch {
-  const { query, body, media } = args;
+  const { query, body, media, singleObject } = args;
   // `findProc` (`Plan.hs:276-291`) partitions every routine of the name in
   // catalog order (`overloadedProcPartition`, a right fold) into the named-
   // argument matches and the single-unnamed-parameter fallbacks; the list it
@@ -337,6 +341,14 @@ export function resolveFunction(
   const matched: FunctionMeta[] = [];
   const fallback: FunctionMeta[] = [];
   for (const candidate of candidates) {
+    // `Prefer: params=single-object` makes the whole JSON body one argument,
+    // so the named-argument match is tried with an empty key set: only a
+    // routine that takes exactly one parameter can answer it
+    // (`Plan.hs:276-291`, `Preferences.hs:196-201`).
+    if (singleObject === true && body.isJsonObject) {
+      if (matchesSingleObject(candidate)) matched.push(candidate);
+      continue;
+    }
     if (matchesParams(candidate, keys, hasRawBody(media, isInvokePost))) matched.push(candidate);
     else if (hasSingleUnnamedParam(candidate, media, isInvokePost)) fallback.push(candidate);
   }
@@ -381,6 +393,16 @@ function declareArguments(candidates: FunctionMeta[], args: RpcArguments): Funct
  * may be given or omitted, and PostgREST never ignores an argument it does not
  * know (`RpcSpec.hs:299-310`).
  */
+/**
+ * `params=single-object` (`Plan.hs:276-291` with `PreferSingleObjectParameter`):
+ * the body is bound to a routine that declares exactly one parameter, whatever
+ * its type. A routine with several parameters cannot take it, since there is no
+ * name to bind the object to.
+ */
+function matchesSingleObject(fn: FunctionMeta): boolean {
+  return fn.arguments.length === 1;
+}
+
 function matchesParams(fn: FunctionMeta, keys: Set<string>, bodyMedia: boolean): boolean {
   const params = fn.arguments;
   if (params.length === 0) {
@@ -516,6 +538,16 @@ function hasRawBody(media: Media, isInvokePost: boolean): boolean {
 }
 
 function assemble(fn: FunctionMeta, query: RpcQuery, body: BodyArguments): ProcMatch {
+  // `params=single-object`: the JSON document is the value of the routine's
+  // only parameter, named or not (`Plan.hs` `ProcSingleObjectParameter`).
+  if (body.singleObject === true && body.isJsonObject && fn.arguments.length === 1) {
+    const only = fn.arguments[0]!;
+    return {
+      fn,
+      named: new Map(only.name === null ? [] : [[only.name, body.raw === null ? {} : JSON.parse(body.raw)]]),
+      jsonBody: true,
+    };
+  }
   const named = new Map<string, unknown>();
   for (const param of fn.arguments) {
     if (param.name === null) continue;

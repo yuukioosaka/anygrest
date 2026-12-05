@@ -341,6 +341,13 @@ export interface PreferOptions {
   invalidPreferences?: string[];
   /** `max-affected=` as sent (`Preferences.hs:231-233`), for write guards. */
   maxAffected?: number;
+  /**
+   * `params=single-object` (`Preferences.hs:196-201`
+   * `PreferSingleObjectParameter`): the JSON body of a routine call is the
+   * whole argument set, sent to a routine that takes exactly one parameter of
+   * that type, even when the routine declares several.
+   */
+  singleObject?: boolean;
   /** `db-max-rows` from the server options (not a header preference). */
   maxRows?: number;
 }
