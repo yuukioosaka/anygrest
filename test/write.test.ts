@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { writeResponse, assertReplaceRequest } from '../src/sql/write-read.ts';
+import { upsertTargets } from '../src/sql/write.ts';
 
 describe('write response decisions', () => {
   const table = { name: 'users', primaryKey: ['id'], columns: [] } as never;
@@ -73,5 +74,32 @@ describe('write response decisions', () => {
       () => assertReplaceRequest(meta, { filters: { kind: 'condition', column: 'email', operator: 'eq', value: 'a', raw: 'a' } } as never, [{}]),
       (error: { code: string; status: number }) => error.code === 'PGRST105' && error.status === 405,
     );
+  });
+});
+
+describe('upsert conflict target resolution', () => {
+  // Oracle reports every unquoted name upper-case, so a request's
+  // `?on_conflict=id` has to find the catalogue's `ID` or the write answers
+  // 42703 for a column that plainly exists.
+  const table = {
+    name: 'posts',
+    primaryKey: ['ID'],
+    columns: [{ name: 'ID' }, { name: 'OWNER' }, { name: 'TITLE' }],
+  } as never;
+  const db = (dialect: string) => ({ dialect }) as never;
+
+  it('finds an upper-case Oracle column from the request spelling', () => {
+    assert.deepEqual(upsertTargets(db('oracle'), table, ['id'], ['id', 'title']), ['ID']);
+  });
+
+  it('keeps the exact match on a case-sensitive engine', () => {
+    const lower = { name: 'posts', primaryKey: ['id'], columns: [{ name: 'id' }, { name: 'title' }] } as never;
+    assert.deepEqual(upsertTargets(db('postgres'), lower, ['id'], ['id', 'title']), ['id']);
+    // PostgreSQL has no `ID` for a `?on_conflict=ID` request.
+    assert.throws(() => upsertTargets(db('postgres'), lower, ['ID'], ['id']), /does not exist/);
+  });
+
+  it('rejects a column the table really lacks', () => {
+    assert.throws(() => upsertTargets(db('oracle'), table, ['nope'], ['id']), /does not exist/);
   });
 });
