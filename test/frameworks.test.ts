@@ -71,7 +71,7 @@ describe('framework adapters (mounted under a prefix)', () => {
   it('serves the OpenAPI document at the mount root', async () => {
     const { status, body } = await call('');
     assert.equal(status, 200);
-    assert.equal(body.openapi, '3.0.3');
+    assert.equal(body.swagger, '2.0');
   });
 
   it('returns PostgREST-style errors through the adapter', async () => {

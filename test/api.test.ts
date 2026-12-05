@@ -55,7 +55,8 @@ describe('introspection', () => {
   it('returns an OpenAPI document at the root', async () => {
     const { status, body } = await request('/');
     assert.equal(status, 200);
-    assert.equal((body as { openapi: string }).openapi, '3.0.3');
+    // `Response/OpenAPI.hs` `postgrestSpec` emits Swagger 2.0, not OpenAPI 3.
+    assert.equal((body as { swagger: string }).swagger, '2.0');
   });
 });
 

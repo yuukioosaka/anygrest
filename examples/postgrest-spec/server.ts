@@ -106,6 +106,18 @@ const anygrest: Anygrest = await createAnygrest(
     // `AggregateFunctionsSpec` runs with `db-aggregates-enabled` on; only its
     // "disallowed" half asserts the default, so the flag defaults to on here.
     dbAggregates: process.env.DB_AGGREGATES_ENABLED !== 'false',
+    // `openapi-mode`, `db-root-spec`, `openapi-server-proxy-uri` and
+    // `openapi-security-active` are per-spec settings upstream; the remote
+    // suite cannot reload them, so each is measured with its own server start
+    // (`DisabledOpenApiSpec`, `RootSpec`, `ProxySpec`, `SecurityOpenApiSpec`).
+    ...(process.env.PGRST_OPENAPI_MODE ? { openApiMode: process.env.PGRST_OPENAPI_MODE as 'follow-privileges' | 'ignore-privileges' | 'disabled' } : {}),
+    ...(process.env.PGRST_DB_ROOT_SPEC ? { rootSpec: process.env.PGRST_DB_ROOT_SPEC } : {}),
+    ...(process.env.PGRST_OPENAPI_SERVER_PROXY_URI ? { openApiServerProxyUri: process.env.PGRST_OPENAPI_SERVER_PROXY_URI } : {}),
+    ...(process.env.PGRST_OPENAPI_SECURITY_ACTIVE === 'true' ? { openApiSecurityActive: true } : {}),
+    // `PGRST_OPENAPI_VERSION` is not an upstream setting: the suite asserts the
+    // documentation URL of the release it was built for (`Version.hs`
+    // `docsVersion`), which is `latest` for the `17` pre-release it ships as.
+    ...(process.env.PGRST_OPENAPI_VERSION ? { openApiVersion: process.env.PGRST_OPENAPI_VERSION } : {}),
   },
 );
 

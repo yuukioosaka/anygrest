@@ -22,6 +22,15 @@ export interface ColumnMeta {
    * (`Catalog/Table.hs`); a data representation is looked up by this name.
    */
   dataType: string;
+  /**
+   * The column's declared type without its modifiers, as PostgreSQL spells it
+   * (`character`, `text[]`, `test.enum_menagerie_type`). It is the OpenAPI
+   * document's `format` (`Response/OpenAPI.hs` `toSwaggerFormat`); only the
+   * PostgreSQL family reports it.
+   */
+  formatType?: string;
+  /** An enum's labels, in sort order (`Response/OpenAPI.hs` `makeProperty`'s `e`). */
+  enumLabels?: string[];
   nullable: boolean;
   defaultValue: unknown;
   /** Generated / auto-increment columns must not be written on insert. */
@@ -229,6 +238,14 @@ export class SchemaCache {
     schema = DEFAULT_SCHEMA,
     /** PostgreSQL: the text parsers and JSON formatters of the domains in `columns`. */
     readonly representations: Map<string, DataRepresentation> = new Map(),
+    /**
+     * The engine name the cache was read from. `dialect` may be a richer
+     * `DialectInfo` (CockroachDB and Redshift read PostgreSQL's catalogs), so
+     * the plain name is kept beside it for per-engine decisions.
+     */
+    readonly dialectName: Dialect = typeof dialect === 'string'
+      ? dialect
+      : ((dialect as unknown as { dialect: Dialect }).dialect ?? 'postgres'),
   ) {
     this.schema = schema;
     // The map is keyed with `key()`; `name` is the spelling the request sees.
@@ -746,7 +763,8 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     }
   }
 
-  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options), raw.representations);
+  const dialectName = typeof dialect === 'string' ? dialect : (dialect as { dialect: Dialect }).dialect;
+  return new SchemaCache(db, dialect, tables, functions, servedSchema(dialect, options), raw.representations, dialectName);
 }
 
 /**
@@ -1600,6 +1618,8 @@ interface ColumnInfoRow {
   isGenerated: boolean;
   isPrimaryKey: boolean;
   isUnique: boolean;
+  /** Type name without modifiers (PostgreSQL only). */
+  formatType?: string;
 }
 
 function makeColumn(row: ColumnInfoRow): ColumnMeta {
@@ -1760,6 +1780,45 @@ const PG_BASE_TYPES_SQL = `
   WHERE d.typbasetype = 0
 `;
 
+/**
+ * The `pg_type` of every column (PostgreSQL family): the declared type name
+ * without modifiers (`format`) and, for an enum, its labels (`enum`). It is the
+ * OpenAPI document's `format` / `enum` (`Response/OpenAPI.hs` `makeProperty`);
+ * kept apart from the column query so that an engine without `pg_enum` still
+ * introspects.
+ */
+const PG_TYPE_INFO_SQL = `
+  SELECT c.relname AS "table",
+         a.attname AS "name",
+         CASE
+           WHEN format_type(a.atttypid, NULL) = 'character(1)' THEN 'character'
+           ELSE format_type(a.atttypid, NULL)
+         END AS "format",
+         CASE WHEN t.typtype = 'e' THEN array_agg(e.enumlabel ORDER BY e.enumsortorder) END AS "labels"
+  FROM pg_class c
+  JOIN pg_namespace n ON n.oid = c.relnamespace
+  JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+  JOIN pg_type t ON t.oid = a.atttypid
+  LEFT JOIN pg_enum e ON e.enumtypid = t.oid
+  WHERE n.nspname = ${PG_SCOPE}
+    AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+    AND NOT COALESCE(c.relispartition, false)
+  GROUP BY c.relname, a.attname, a.attnum, a.atttypid, t.typtype
+  ORDER BY c.relname, a.attnum
+`;
+
+/**
+ * A `text[]` result as the strings it holds. The driver parses an array whose
+ * element type it knows; a driver that does not hands back PostgreSQL's literal
+ * (`{foo,bar}`), which is parsed here.
+ */
+function arrayLabels(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map(String);
+  if (typeof value !== 'string' || !value.startsWith('{')) return [];
+  const inner = value.slice(1, value.endsWith('}') ? -1 : undefined);
+  return inner === '' ? [] : inner.split(',').map((label) => label.replace(/^"|"$/g, ''));
+}
+
 function pgKind(relkind: unknown): RelationKind {
   switch (String(relkind)) {
     case 'v':
@@ -1894,7 +1953,7 @@ async function readPostgresSchema(
   const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
   const baseTypes = new Map(baseTypeRows.map((row) => [String(row.name), String(row.baseType)] as const));
   const computedColumns = await readComputedColumns(db, schema, options.cockroach === true);
-  return buildRawSchema(
+  const rawSchema = buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
     relations,
@@ -1902,6 +1961,23 @@ async function readPostgresSchema(
     baseTypes,
     computedColumns,
   );
+  // The OpenAPI `format` / `enum` of each column (`pg_type`); a failure here
+  // (an engine without `pg_enum`, privileges) only costs the document, never
+  // introspection.
+  try {
+    for (const row of await queryRows<{ table: string; name: string; format: string; labels: string[] | null }>(db, PG_TYPE_INFO_SQL, [
+      schema,
+    ])) {
+      const column = rawSchema.columns.get(String(row.table))?.find((c) => c.name === String(row.name));
+      if (!column) continue;
+      column.formatType = String(row.format);
+      const labels = arrayLabels(row.labels);
+      if (labels.length > 0) column.enumLabels = labels;
+    }
+  } catch {
+    // Keep the columns as they are.
+  }
+  return rawSchema;
 }
 
 /*

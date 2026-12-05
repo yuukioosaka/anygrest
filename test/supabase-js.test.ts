@@ -415,7 +415,7 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     // document itself stays at `/`, so it is checked directly.
     const response = await fetch(`http://127.0.0.1:${port()}/`);
     assert.equal(response.status, 200);
-    assert.equal(((await response.json()) as { openapi: string }).openapi, '3.0.3');
+    assert.equal(((await response.json()) as { swagger: string }).swagger, '2.0');
   });
 
   it('does not support .rpc() on SQLite (functions are a PostgreSQL-only feature)', async () => {
