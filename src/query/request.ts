@@ -8,7 +8,7 @@ import type {
   RelationNode,
   SelectNode,
 } from './ast.js';
-import type { SchemaCache, TableMeta } from '../db/schema.js';
+import type { RelationMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import { defineSafeProperty } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
@@ -288,19 +288,32 @@ function missingEmbed(
 ): string | undefined {
   const parent = schema.table(table);
   if (!parent) return undefined;
-  return embeddedNames(select).find(
-    (name) => schema.table(name) === undefined && !resolvesToTable(parent, name, schema),
-  );
+  return missingEmbedOf(parent, select, schema);
 }
 
-/** Every relation name a select tree embeds, depth first. */
-function embeddedNames(nodes: readonly SelectNode[]): string[] {
-  const names: string[] = [];
+/**
+ * The name of the first embed of `nodes` that no relation of `parent` resolves
+ * to. An embed nests from the table it resolves to (`Plan.hs` `addRels` keeps
+ * walking the children from the relation's far table), so the walk follows the
+ * same path the plan does.
+ */
+function missingEmbedOf(
+  parent: TableMeta,
+  nodes: readonly SelectNode[],
+  schema: Pick<SchemaCache, 'table'>,
+): string | undefined {
   for (const node of nodes) {
     if (node.kind !== 'relation') continue;
-    names.push(node.table, ...embeddedNames(node.children));
+    const resolution = relationNameResolution(schema, parent, node.table);
+    const related = schema.table(node.table) !== undefined
+      ? resolvesToTable(parent, node.table, schema) ? node.table : undefined
+      : resolution?.table;
+    if (related === undefined) return node.table;
+    const child = schema.table(related);
+    const nested = child ? missingEmbedOf(child, node.children, schema) : undefined;
+    if (nested !== undefined) return nested;
   }
-  return names;
+  return undefined;
 }
 
 /**
@@ -854,23 +867,20 @@ export function relationNameResolution(
         relation.sourceColumn === name ||
         (!ownColumn && relation.targetColumn === name)),
   );
-  const keyTables = new Set(byKey.map((relation) => (relation.sourceTable === parent.name ? relation.targetTable : relation.sourceTable)));
+  const keyTables = new Set(byKey.map((relation) => farTableOf(parent, relation)));
   if (keyTables.size === 1) {
-    // The related table is the far side of the key; a relation read from its
-    // target side (`comments` reached from `users`) still names the parent as
-    // its source, so the parent is what decides which side is the far one.
     // The related table is the far side of the key from this table.
     const key = byKey[0]!;
-    const table = key.sourceTable === parent.name ? key.targetTable
-      : key.targetTable === parent.name ? key.sourceTable
-        : key.targetTable;
-    return { table, hints: [name] };
+    return { table: farTableOf(parent, key), hints: [name] };
   }
   for (const relation of parent.forward) {
     if (relation.junction) {
-      // The junction table names the many-to-many relation it joins through.
-      if (relation.junction.table === name && relation.targetTable !== parent.name) {
-        candidates.push({ table: relation.targetTable, hint: name });
+      // The junction table names the many-to-many relation it joins through;
+      // its far table is the related one whichever direction the pair is read
+      // in (`sites → big_projects` through `jobs`).
+      const related = farTableOf(parent, relation);
+      if (relation.junction.table === name && related !== parent.name) {
+        candidates.push({ table: related, hint: name });
       }
       continue;
     }
@@ -884,6 +894,21 @@ export function relationNameResolution(
   const tables = new Set(candidates.map((candidate) => candidate.table));
   if (tables.size !== 1) return undefined;
   return { table: candidates[0]!.table, hints: [candidates[0]!.hint] };
+}
+
+/**
+ * The far table of a relation seen from `parent`. A pair starts from its
+ * junction (`addM2MRels`), so the one named after the junction's first key
+ * points at the related table and the other points back.
+ */
+function farTableOf(parent: TableMeta, relation: RelationMeta): string {
+  const junction = relation.junction;
+  if (junction !== undefined) {
+    const pointsAtTarget = junction.sourceName !== relation.name;
+    if (relation.sourceTable === parent.name) return pointsAtTarget ? relation.targetTable : relation.sourceTable;
+    return pointsAtTarget ? relation.sourceTable : relation.targetTable;
+  }
+  return relation.sourceTable === parent.name ? relation.targetTable : relation.sourceTable;
 }
 
 /**
@@ -1237,9 +1262,7 @@ export function relationMatcher(
  * legacy target name of a single foreign key between them.
  */
 function resolvesToTable(parent: TableMeta, name: string, schema: Pick<SchemaCache, 'table'>): boolean {
-  const related = [...parent.forward, ...parent.reverse].some((rel) =>
-    rel.sourceTable === parent.name ? rel.targetTable === name : rel.sourceTable === name,
-  );
+  const related = [...parent.forward, ...parent.reverse].some((rel) => farTableOf(parent, rel) === name);
   return related || relationNameResolution(schema, parent, name) !== undefined;
 }
 

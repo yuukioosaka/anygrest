@@ -53,6 +53,8 @@ describe('many-to-many relations', () => {
     const forward = users?.forward.find((relation) => relation.targetTable === 'projects');
     assert.ok(forward);
     assert.equal(forward.junction?.table, 'users_projects');
+    // The pair is listed from both directions of the junction, and every row
+    // names its source table even when it also mirrors the other side.
     assert.equal(users?.reverse.some((relation) => relation.sourceTable === 'projects'), true);
   });
 

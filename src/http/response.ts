@@ -747,7 +747,10 @@ export function stripNulls(value: unknown): unknown {
 export function contentLocation(pathname: string, search: URLSearchParams): string {
   const pairs = [...search.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   if (pairs.length === 0) return pathname;
-  return `${pathname}?${pairs.map((key) => `${key}=${search.get(key) ?? ''}`).join('&')}`;
+  // The query string is written back percent-encoded: a header value is a byte
+  // string, so a decoded non-ASCII filter (`?k=eq.圍棋`) cannot be sent as is.
+  const query = pairs.map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(search.get(key) ?? '')}`);
+  return `${pathname}?${query.join('&')}`;
 }
 
 /**

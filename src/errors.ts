@@ -3,11 +3,23 @@ import { DEFAULT_SCHEMA } from './db/schema.js';
 import { mssqlSqlState } from './errors/mssql.js';
 import { matchOracleColumn, oracleSqlState } from './errors/oracle.js';
 
+/**
+ * The `details` field of an error body. PostgREST sends a string for almost
+ * every error, but `AmbiguousRelBetween` sends the candidate list as a JSON
+ * array (`Error.hs:261` `details (AmbiguousRelBetween _ _ rels) = Just $
+ * JSON.toJSONList (compressedRel <$> rels)`).
+ */
+export type ErrorDetails = string | ReadonlyArray<Record<string, string>> | null;
+
 export interface ErrorBody {
   code: string;
   message: string;
-  /** Absent at `minimal` verbosity; `null` when the error has none. */
-  details?: string | null;
+  /**
+   * Absent at `minimal` verbosity; `null` when the error has none. Almost every
+   * error sends a string, but `AmbiguousRelBetween` sends the candidate list as
+   * a JSON array (`Error.hs:261`).
+   */
+  details?: ErrorDetails;
   hint?: string | null;
 }
 
@@ -50,7 +62,7 @@ export function errorResponseInit(
 export class AnygrestError extends Error {
   readonly status: number;
   readonly code: string;
-  readonly details: string | null;
+  readonly details: ErrorDetails;
   readonly hint: string | null;
   /**
    * Extra response headers the error needs. PostgREST sends `Allow` with a
@@ -64,7 +76,7 @@ export class AnygrestError extends Error {
     status: number,
     code: string,
     message: string,
-    details: string | null = null,
+    details: ErrorDetails = null,
     hint: string | null = null,
     headers: Record<string, string> = {},
   ) {
