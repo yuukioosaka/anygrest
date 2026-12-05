@@ -23,16 +23,20 @@ anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Red
 - [Knex.js](https://knexjs.org/) for SQL generation with per-dialect handling
 
 ```bash
-npm install anygrest knex sqlite3 @hono/node-server   # pick your driver: sqlite3 / pg / mysql2 / mssql / oracledb
+npm install anygrest knex pg @hono/node-server   # swap pg for sqlite3 / mysql2 / mssql / oracledb
 ```
 
 ## Quick start
 
 ```ts
 import { serve } from '@hono/node-server';
-import { createAnygrest, createSqliteKnex } from 'anygrest';
+import knex from 'knex';
+import { createAnygrest } from 'anygrest';
 
-const database = { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' as const };
+const database = {
+  knex: knex({ client: 'pg', connection: process.env.DATABASE_URL }),
+  dialect: 'postgres' as const,
+};
 
 // `anygrest.fetch` is a plain `(Request) => Response`, so any host works.
 const anygrest = await createAnygrest(database, { maxRows: 1000 });
@@ -55,12 +59,21 @@ curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_na
 ]
 ```
 
-With a Supabase client — just point it at anygrest:
+With a Supabase client — just point it at anygrest. `supabase-js` prefixes every path with
+`/rest/v1`, so strip it before handing the request to anygrest:
 
 ```ts
 import { createClient } from '@supabase/supabase-js';
 
-const supabase = createClient('http://localhost:3000', 'unused-anon-key');
+const supabase = createClient('http://localhost:3000', 'unused-anon-key', {
+  global: {
+    fetch: (input, init) => {
+      const url = new URL(String(input));
+      url.pathname = url.pathname.replace(/^\/rest\/v1/, '');
+      return anygrest.fetch(new Request(url, init));
+    },
+  },
+});
 const { data } = await supabase.from('posts').select('id, title, users(name)').eq('published', true);
 ```
 
