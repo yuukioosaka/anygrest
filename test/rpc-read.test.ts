@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import knex, { type Knex } from 'knex';
 import { AnygrestError, translateDbError } from '../src/errors.js';
+import type { DbHandle } from '../src/db/knex.js';
 import {
+  buildCall,
   functionCandidates,
   matchQueryString,
   resolveFunction,
@@ -139,6 +142,101 @@ describe('RPC argument types (K1)', () => {
     const explicit = fn({ name: 'neg', arguments: [{ name: 'n', type: 'numeric(10,2)' }] });
     assert.equal(typeOf(explicit.arguments[0]!), 'numeric(10,2)');
     assert.equal(scriptName('public', 'neg', explicit.arguments), 'public.neg');
+  });
+});
+
+describe('RPC call construction (K1)', () => {
+  const callDb = (dialect: DbHandle['dialect']): DbHandle => ({
+    knex: knex({ client: 'pg', useNullAsDefault: true } as Knex.Config),
+    dialect,
+  });
+
+  it('calls a CockroachDB routine positionally from the query string', () => {
+    const add = fn({ name: 'add', arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'integer' }] });
+    const match = resolveFunction(
+      schema([add]),
+      'add',
+      matchQueryString(new URLSearchParams('a=1&b=2'), schema([add]), 'add'),
+      'GET',
+    );
+    const call = buildCall(callDb('cockroachdb'), match, 'public');
+    assert.equal(call.sql, 'select * from "public"."add"(?, ?) as "t"');
+    assert.deepEqual(call.bindings, ['1', '2']);
+  });
+
+  it('binds a CockroachDB call in declaration order, not request order', () => {
+    // The request writes `b` first, so `declareArguments` reorders the names
+    // for a named call; a positional call must still bind `a` first.
+    const mix = fn({
+      name: 'mix',
+      arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'text' }],
+    });
+    const match = resolveFunction(
+      schema([mix]),
+      'mix',
+      matchQueryString(new URLSearchParams('b=x&a=1'), schema([mix]), 'mix'),
+      'GET',
+    );
+    const call = buildCall(callDb('cockroachdb'), match, 'public');
+    assert.deepEqual(call.bindings, ['1', 'x']);
+  });
+
+  it('calls a CockroachDB routine positionally from a JSON body', () => {
+    const mix = fn({
+      name: 'mix',
+      arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'text' }],
+    });
+    const call = buildCall(
+      callDb('cockroachdb'),
+      { fn: mix, declared: mix.arguments, named: new Map<string, unknown>([['a', 1], ['b', 'x']]), jsonBody: true },
+      'public',
+    );
+    assert.equal(
+      call.sql,
+      'select * from json_to_record(?::json) as pgrst_body("a" integer, "b" text)' +
+        ', lateral "public"."mix"(pgrst_body."a", pgrst_body."b") "t"',
+    );
+    assert.deepEqual(call.bindings, ['{"a":1,"b":"x"}']);
+  });
+
+  it('refuses a CockroachDB call that would skip a parameter', () => {
+    const gappy = fn({
+      name: 'gappy',
+      arguments: [
+        { name: 'a', type: 'integer' },
+        { name: 'b', type: 'integer' },
+        { name: 'c', type: 'integer' },
+      ],
+      hasDefaults: true,
+      requiredCount: 1,
+    });
+    assert.throws(
+      () =>
+        buildCall(
+          callDb('cockroachdb'),
+          { fn: gappy, declared: gappy.arguments, named: new Map<string, unknown>([['a', '1'], ['c', '3']]), jsonBody: false },
+          'public',
+        ),
+      (error: unknown) =>
+        error instanceof AnygrestError &&
+        error.status === 400 &&
+        error.code === 'PGRST100' &&
+        error.message ===
+          "Cannot call public.gappy on CockroachDB: parameter 'b' is omitted but 'c' follows it",
+    );
+  });
+
+  it('keeps PostgreSQL named arguments', () => {
+    const add = fn({ name: 'add', arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'integer' }] });
+    const match = resolveFunction(
+      schema([add]),
+      'add',
+      matchQueryString(new URLSearchParams('a=1&b=2'), schema([add]), 'add'),
+      'GET',
+    );
+    const call = buildCall(callDb('postgres'), match, 'public');
+    assert.equal(call.sql, 'select * from "public"."add"("a" := ?, "b" := ?) as "t"');
+    assert.deepEqual(call.bindings, ['1', '2']);
   });
 });
 

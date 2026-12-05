@@ -505,13 +505,16 @@ for (const target of targets) {
     });
 
     describe('rpc', () => {
-      // Only the PostgreSQL fixture declares functions; the other engines have
-      // none and must answer `PGRST202` like PostgREST does.
+      // PostgreSQL declares the defaulted, set-returning and volatile routines;
+      // CockroachDB declares only `add` (its catalogue exposes no parameter
+      // defaults and it has no VARIADIC), and the other engines have none and
+      // must answer `PGRST202` like PostgREST does.
       const hasFunctions = (): boolean => target.dialect === 'postgres';
+      const hasAdd = (): boolean => target.dialect === 'postgres' || target.dialect === 'cockroachdb';
 
       it('calls a scalar function from the query string and the body', async () => {
         const get = await request('/rpc/add?a=2&b=3');
-        if (!hasFunctions()) {
+        if (!hasAdd()) {
           assert.equal(get.status, 404);
           assert.equal((get.body as { code: string }).code, 'PGRST202');
           return;

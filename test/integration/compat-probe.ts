@@ -206,7 +206,7 @@ const probes: Probe[] = [
     feature: 'JSON path filter',
     request: { path: (pb) => `/${pb.name}?select=id,doc->>city&doc->>city=eq.London` },
     expectedWhenUnsupported: 'error',
-    note: 'jsonb column exists in the PostgreSQL fixture only',
+    note: 'each engine reads the path with its own JSON reader',
   },
   {
     group: 'Reads',
@@ -310,7 +310,7 @@ const probes: Probe[] = [
     feature: 'routines (RPC)',
     request: { path: '/rpc/add?a=1&b=2' },
     expectedWhenUnsupported: 'error',
-    note: 'introspected on the PostgreSQL family only; CockroachDB has routines but no `a := 1` named-argument syntax',
+    note: 'introspected on the PostgreSQL family only (PostgreSQL, CockroachDB, Redshift)',
   },
   {
     group: 'Metadata',
@@ -478,7 +478,8 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
       `grant execute on function api.add(integer, integer) to public`,
     ],
     cockroachdb: [
-      `create or replace function app.add(a int8, b int8) returns int8 language sql immutable as $$ select a + b $$`,
+      `create or replace function public.add(a int8, b int8) returns int8 language sql immutable as $$ select a + b $$`,
+      `grant execute on function public.add(int8, int8) to anon`,
     ],
   };
   for (const sql of routine[engine.client] ?? []) await runAdmin(sql);

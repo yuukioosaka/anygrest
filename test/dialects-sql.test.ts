@@ -187,8 +187,21 @@ describe('JSON path rendering', () => {
   const path = { kind: 'text' as const, key: 'city' };
 
   it('uses the arrow operators where the engine has them', () => {
-    for (const dialect of ['postgres', 'cockroachdb', 'mysql', 'mssql', 'oracle'] as const) {
+    for (const dialect of ['postgres', 'cockroachdb', 'mysql'] as const) {
       assert.equal(jsonExpression(client(dialect), 'data', path, dialect), "data ->> 'city'");
+    }
+  });
+
+  it('reads the text form with JSON_VALUE on SQL Server and Oracle', () => {
+    for (const dialect of ['mssql', 'oracle'] as const) {
+      assert.equal(jsonExpression(client(dialect), 'data', path, dialect), "JSON_VALUE(data, '$.city')");
+    }
+  });
+
+  it('reads the JSON form with JSON_QUERY on SQL Server and Oracle', () => {
+    const jsonPath = { kind: 'json' as const, key: 'city' };
+    for (const dialect of ['mssql', 'oracle'] as const) {
+      assert.equal(jsonExpression(client(dialect), 'data', jsonPath, dialect), "JSON_QUERY(data, '$.city')");
     }
   });
 

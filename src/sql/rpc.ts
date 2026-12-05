@@ -3,6 +3,7 @@ import { caseInsensitiveKeys } from '../db/knex.js';
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import { filterForEntity } from './filters.js';
+import { serializeValue } from './serialize.js';
 import { filterParseError, splitOperator } from '../query/parser.js';
 import {
   bodyArguments,
@@ -159,7 +160,7 @@ export async function callFunction(
   try {
     if (!table) {
       if (!pseudo) {
-        const rows = await rawCall(database, call);
+        const rows = await rawCall(database, call, match.fn.returnType);
         // A composite-returning function yields no row when it returns NULL
         // (RpcSpec.hs): a singular request needs one row to coerce, and a
         // set-returning one has an empty result.
@@ -420,7 +421,12 @@ export function argumentTypes(fn: FunctionMeta): string[] {
  * parameter into whatever column it likes, and a scalar into `t`, so the
  * values are read from the result's text form (`scalar`/`text`) instead.
  */
-async function rawCall(database: DbHandle, call: { sql: string; bindings: unknown[] }): Promise<Record<string, unknown>[]> {
+async function rawCall(
+  database: DbHandle,
+  call: { sql: string; bindings: unknown[] },
+  /** The routine's return type, whose JSON form a scalar result takes. */
+  returnType?: string,
+): Promise<Record<string, unknown>[]> {
   // `buildCall(…, value)` returns one `t` column holding the call's result as
   // JSON, so the driver always has a value it can decode.
   const result = (await database.knex.raw(call.sql, call.bindings as never[])) as unknown;
@@ -433,13 +439,18 @@ async function rawCall(database: DbHandle, call: { sql: string; bindings: unknow
     if (value === null) return { t: null };
     if (value === undefined) return {};
     // Only a composite arrives as JSON text; a scalar is the value itself.
-    const parsed = typeof value === 'string' && /^\s*[[{]/.test(value) ? JSON.parse(value) : value;
+    let parsed = typeof value === 'string' && /^\s*[[{]/.test(value) ? JSON.parse(value) : value;
     // A NULL composite arrives as an object whose members are all null.
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const entries = Object.values(parsed as Record<string, unknown>);
       if (entries.length > 0 && entries.every((entry) => entry === null)) return { t: null };
       return { t: caseInsensitiveKeys(parsed) as Record<string, unknown> };
     }
+    // A scalar takes the JSON form of its declared return type: the `pg`
+    // driver hands `int8` (CockroachDB's `integer`) back as text, which
+    // PostgREST would render as a number. A composite/composite-like type has
+    // no conversion here and `serializeValue` leaves it untouched.
+    if (returnType !== undefined) parsed = serializeValue({ dataType: returnType }, parsed);
     return { t: parsed };
   });
 }

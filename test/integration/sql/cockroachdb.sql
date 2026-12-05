@@ -43,3 +43,11 @@ create role if not exists anon;
 grant select on app.users to anon;
 grant select on app.comments to anon;
 grant select, insert, update, delete on app.posts to anon;
+
+-- A scalar routine for the RPC suite. CockroachDB has no `name := value`
+-- named-argument syntax, so anygrest calls it positionally.
+use app;
+create function public.add(a int8, b int8) returns int8
+  language sql immutable as $$ select a + b $$;
+grant execute on function public.add(int8, int8) to anon;
+use defaultdb;

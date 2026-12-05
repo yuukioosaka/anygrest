@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-04T22:16:51.446Z",
+  "generatedAt": "2026-12-05T01:56:59.838Z",
   "features": [
     {
       "group": "Reads",
@@ -37,7 +37,7 @@
     {
       "group": "Reads",
       "feature": "JSON path filter",
-      "note": "jsonb column exists in the PostgreSQL fixture only"
+      "note": "each engine reads the path with its own JSON reader"
     },
     {
       "group": "Reads",
@@ -88,7 +88,7 @@
     {
       "group": "Metadata",
       "feature": "routines (RPC)",
-      "note": "introspected on the PostgreSQL family only; CockroachDB has routines but no `a := 1` named-argument syntax"
+      "note": "introspected on the PostgreSQL family only (PostgreSQL, CockroachDB, Redshift)"
     },
     {
       "group": "Metadata",
@@ -335,14 +335,12 @@
         "status": 200
       },
       "MSSQL": {
-        "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "outcome": "ok",
+        "status": 200
       },
       "Oracle": {
-        "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "outcome": "ok",
+        "status": 200
       }
     },
     "Reads\u0000type cast (::text)": {
@@ -631,9 +629,8 @@
         "status": 200
       },
       "CockroachDB": {
-        "outcome": "unsupported",
-        "status": 400,
-        "detail": "42601: at or near \":\": syntax error"
+        "outcome": "ok",
+        "status": 200
       },
       "MySQL": {
         "outcome": "unsupported",

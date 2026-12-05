@@ -275,11 +275,28 @@ function renamedProjection(name: string, list: Array<string | KnexInstance.Raw>)
 /**
  * Renders the JSON access of a column (`data->>name`).
  *
- * PostgreSQL, MySQL, SQL Server and Oracle accept `->` / `->>`. SQLite and
- * MariaDB do not: SQLite's `->` is a pointer operator that only takes array
- * indexes, and MariaDB gained `->` but not `->>` (11.4 answers `ERROR 1064` on
- * it), so both go through `JSON_EXTRACT` -- unquoted for the text form, since
- * `JSON_EXTRACT` alone yields a JSON string rather than its contents.
+ * PostgreSQL, CockroachDB and MySQL accept `->` / `->>`. MariaDB gained `->`
+ * but not `->>` (11.4 answers `ERROR 1064` on it), and SQLite's `->` is a
+ * pointer operator that only takes array indexes, so both go through
+ * `JSON_EXTRACT` -- unquoted for the text form, since `JSON_EXTRACT` alone
+ * yields a JSON string rather than its contents.
+ *
+ * SQL Server and Oracle have neither operator: each reads a path with
+ * `JSON_VALUE` for the unquoted text and `JSON_QUERY` for the JSON fragment.
+ * Verified against the live servers (SQL Server 2022, Oracle Database 23):
+ *
+ * - `JSON_VALUE('{"city":"London"}', '$.city')` answers `London` on both and
+ *   `JSON_QUERY('{"addr":{"city":"London"}}', '$.addr')` answers the object.
+ * - An absent key yields `NULL` from both, for both engines.
+ * - The text result is comparable and orderable (`nvarchar` on SQL Server,
+ *   `VARCHAR2` on Oracle), so the `WHERE` / `ORDER BY` of a path filter works.
+ * - Neither engine requires the column to be declared `IS JSON`; a plain
+ *   `CLOB` (Oracle) or `nvarchar(max)` (SQL Server) column is accepted.
+ * - Oracle's `JSON_QUERY` defaults to `WITHOUT WRAPPER`, the single fragment
+ *   the `->` form yields, so no wrapper clause is added. On Oracle it answers
+ *   a scalar as its quoted JSON text (`"London"`); SQL Server's `JSON_QUERY`
+ *   is defined for objects/arrays only and answers `NULL` for a scalar, which
+ *   is the engine's own semantics.
  */
 export function jsonExpression(
   knex: KnexInstance,
@@ -289,8 +306,9 @@ export function jsonExpression(
 ): string {
   // `source` is already quoted by the caller unless it is qualified.
   const key = path.key.replace(/'/g, "''");
-  // `knex.client.dialect` is plain `mysql` even on MariaDB, so a caller that
-  // knows the real engine passes it; otherwise the knex name is all there is.
+  // `knex.client.dialect` is plain `mysql` even on MariaDB and `pg` on
+  // CockroachDB, so a caller that knows the real engine passes it; otherwise
+  // the knex name is all there is.
   const dialect = dialectHint ?? knexDialect(knex);
   if (isSqlite(knex)) {
     return `json_extract(${source}, '$.${key}')`;
@@ -298,6 +316,10 @@ export function jsonExpression(
   if (dialect === 'mariadb') {
     const extracted = `json_extract(${source}, '$.${key}')`;
     return path.kind === 'text' ? `json_unquote(${extracted})` : extracted;
+  }
+  if (dialect === 'mssql' || dialect === 'oracle') {
+    const reader = path.kind === 'text' ? 'JSON_VALUE' : 'JSON_QUERY';
+    return `${reader}(${source}, '$.${key}')`;
   }
   const arrow = path.kind === 'text' ? '->>' : '->';
   return `${source} ${arrow} '${key}'`;

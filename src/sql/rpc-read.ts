@@ -265,6 +265,13 @@ export function matchQueryString(search: URLSearchParams, schema: SchemaCache, n
 
 export interface ProcMatch {
   fn: FunctionMeta;
+  /**
+   * The parameters in the routine's declared order, as the catalogue reports
+   * them. `fn.arguments` may have been reordered to the request's argument
+   * order so a named call pairs every name with its own type; a positional
+   * call (CockroachDB) must use the catalogue order instead.
+   */
+  declared?: FunctionMeta['arguments'];
   /** Named argument values, keyed by the lower-case parameter name. */
   named: Map<string, unknown>;
   /** `true` when the values came from a JSON body (unpacked with json_to_record). */
@@ -343,9 +350,11 @@ export function resolveFunction(
   const ordered = declareArguments(pool, args);
   if (ordered.length === 1) {
     const fn = ordered[0]!;
-    return matched.length === 0
-      ? { fn, named: new Map(), jsonBody: false, raw: body.raw ?? '' }
-      : assemble(fn, query, body);
+    if (matched.length === 0) return { fn, named: new Map(), jsonBody: false, raw: body.raw ?? '' };
+    const match = assemble(fn, query, body);
+    // A positional call needs the declaration order; `declareArguments` has
+    // left `pool`'s candidate untouched.
+    return { ...match, declared: pool[0]!.arguments };
   }
   throw ambiguous(schema.schema, name, ordered);
 }
@@ -843,8 +852,14 @@ export function buildCall(
   // routine is named explicitly (`QueryBuilder.hs:216-217` quotes it with
   // `fromQi`); an unqualified call would miss the served schema.
   const name = schemaName === '' ? quote(fn.name) : `${quote(schemaName)}.${quote(fn.name)}`;
-  const params = fn.arguments;
-  const variadic = variadicParam(fn);
+  // CockroachDB implements no named-argument syntax -- `add(a := 1, b := 2)`
+  // and `add(a => 1, b => 2)` both answer `42601` -- so its calls are
+  // positional and have to use the catalogue's declaration order, not
+  // `fn.arguments`, which a named call may have reordered to the request's
+  // order (`declareArguments`).
+  const positional = database.dialect === 'cockroachdb';
+  const params = positional ? (match.declared ?? fn.arguments) : fn.arguments;
+  const variadic = positional ? undefined : variadicParam(fn);
   // `value` makes the statement one text column holding the call's result, so
   // a composite/scalar survives the driver (no RowDescription otherwise).
   //
@@ -884,8 +899,10 @@ export function buildCall(
       .map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`);
     const json = jsonBodyText(match.named);
     if (fields.length === params.length) {
-      const named = params.map(
-        (param) => `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := pgrst_body.${quote(param.name!)}`,
+      const named = params.map((param) =>
+        positional
+          ? `pgrst_body.${quote(param.name!)}`
+          : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := pgrst_body.${quote(param.name!)}`,
       );
       return {
         sql: value
@@ -900,6 +917,38 @@ export function buildCall(
 
   const args: string[] = [];
   const bindings: unknown[] = [];
+  if (positional) {
+    // A positional call can omit only a trailing run of parameters: there is
+    // no way to skip one while supplying a later one. CockroachDB's catalogue
+    // reports no defaults at all (`pronargdefaults` stays 0 for a routine that
+    // declares one), so the schema cache already treats every parameter as
+    // required and rejects an omission with `PGRST202`; this guard keeps the
+    // statement honest for a cache that does report a default.
+    let omitted: string | null = null;
+    for (const param of params) {
+      const given = param.name !== null && match.named.has(param.name);
+      if (!given) {
+        if (omitted === null) omitted = param.name ?? '(unnamed)';
+        continue;
+      }
+      if (omitted !== null) {
+        const routine = schemaName === '' ? fn.name : `${schemaName}.${fn.name}`;
+        throw new AnygrestError(
+          400,
+          'PGRST100',
+          `Cannot call ${routine} on CockroachDB: parameter '${omitted}' is omitted but '${param.name}' follows it`,
+          null,
+          'CockroachDB has no named arguments, so only a trailing parameter with a default can be omitted',
+        );
+      }
+      const type = arrayType(param.type);
+      args.push(`?${type === null ? '' : `::${type}`}`);
+      bindings.push(
+        type === null ? argumentBinding(match.named.get(param.name!)) : arrayValue(match.named.get(param.name!)),
+      );
+    }
+    return { sql: call(args.join(', ')), bindings };
+  }
   for (const param of supplied) {
     // A data-type cast has been observed to make PostgreSQL's named-argument
     // lookup fail for a routine with several parameters, while the `unknown`
