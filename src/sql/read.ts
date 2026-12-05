@@ -820,21 +820,42 @@ function orderEmbeds(row: Record<string, unknown>, nodes: SelectNode[]): void {
       // holds the columns it lifts beside this embed's own items: the select
       // orders them, and only the items it names are kept.
       const ordered: Record<string, unknown> = {};
+      // A spread renders no key of its own: the names it lifts answer in its
+      // place, and the raw list it read never reaches the payload
+      // (SpreadQueriesSpec.hs, "can include or exclude attributes of the
+      // junction on a m2m"). A spread settles the row even when a `*` would
+      // otherwise keep it as the driver returned it.
+      const spreadsHere = node.children.filter(
+        (child): child is RelationNode => child.kind === 'relation' && child.spread === true,
+      );
       for (const child of node.children) {
         if (child.kind === 'relation') {
           if (child.spread === true) {
-            // A spread nested in this embed answers its own name, holding one
-            // list of the values it lifted per row of the embed, so a to-many
-            // embed answers an array of arrays (`supervisor_ids:[[1],[2]]`).
-            if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
-          } else if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
+            // The names the spread lifts answer in its place; a spread that
+            // answers its own key instead keeps the list it lifted there
+            // (`[['Alan']]`, one list per row of a to-many embed).
+            const lifted = liftNames(child).filter((name) => Object.hasOwn(shown, name));
+            if (lifted.length > 0) {
+              for (const name of lifted) if (!Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
+            } else if (Object.hasOwn(shown, child.alias)) {
+              setOwn(ordered, child.alias, shown[child.alias]);
+            }
+            continue;
+          }
+          if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
           continue;
         }
-        if (child.column === '*') return shown;
+        if (child.column === '*') {
+          // `*` keeps every column the driver returned except the raw lists a
+          // spread read, which it replaced above.
+          for (const name of Object.keys(shown))
+            if (!Object.hasOwn(ordered, name) && !spreadsHere.some((spread) => spread.alias === name)) setOwn(ordered, name, shown[name]);
+          return ordered;
+        }
         const name = shapeName(child);
         if (Object.hasOwn(shown, name) && !Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
       }
-      return Object.keys(ordered).length === 0 ? shown : ordered;
+      return Object.keys(ordered).length === 0 && spreadsHere.length === 0 ? shown : ordered;
     };
     setOwn(row, node.alias, Array.isArray(held) ? held.map(each) : each(held));
   }
@@ -1276,7 +1297,6 @@ async function readEntity(
       });
     }),
   );
-  if (process.env.SDBG) process.getBuiltinModule("fs").appendFileSync("C:/repo/wt/s3.log", JSON.stringify({ rels: relations.map((r) => [r.alias, r.spread === true, r.table]), lifted: [...liftedTypes] }) + "`n");
   const serialize = rowSerializer(
     database.dialect,
     table,
@@ -2528,15 +2548,14 @@ async function embedRelation(
         // own, while the values it lifts are answered directly.
         if (alias === own) {
           // This call read one row, so the list the nested spread lifted is
-          // that row's entry in the embed's own list; the names it lifts stay
-          // beside it for an embed that answers them directly.
+          // that row's entry in the embed's own list, which the enclosing
+          // level answers as an array of arrays.
           setOwn(holder, alias, cells);
           continue;
         }
         // A spread nested one level further down answers one entry per row it
         // read, so its list is pushed onto the holder rather than merged.
         if (nestedSpreads(relation).some((node) => node.alias === alias)) continue;
-        setOwn(copy, alias, cells);
       }
     holders.set(copy, holder);
     }
