@@ -254,23 +254,16 @@ function storedColumn(
 }
 
 /**
- * A JSON path filter compares its operand as text: the access yields json
- * (`->`) or its text (`->>`), never the column's type, so the engine reads the
- * bind exactly as written, like upstream's untyped literal (`pgFmtFilter`
- * binds `unknownLiteral`, `SqlFragment.hs:422-426`) — equality then resolves
- * against the jsonb form (`jsonb_test?data->a=eq.{"b":2}`) — and a cast on the
- * key (`data->0::json`) reads it as that type.
+ * The operand of a JSON comparison.
+ *
+ * PostgREST wraps a column that is not `json`/`jsonb` in `to_jsonb`
+ * (`Plan.hs:352-357`), so its `->` yields `jsonb`; a `json`/`jsonb` column's
+ * `->` yields `json` or `jsonb`. The literal the request wrote is compared in
+ * `jsonb` either way, which every one of those forms has an operator with. The
+ * other engines keep the value as it was written. A `->>` step yields text, and
+ * that comparison binds the plain operand.
  */
-function jsonComparison(converted: boolean, dialect?: string): string {
-  // Neither `json` nor `jsonb` has an operator with `text`, so a value read
-  // through `to_jsonb` compares in its JSON form. Only PostgreSQL has that
-  // form: the other engines keep the value as it was written.
-  if (!converted || dialect !== undefined && dialect !== 'postgres') return '';
-  return '::jsonb';
-}
-
-/** The operand of a JSON comparison: the JSON the request wrote. */
-function equalityOperand(dialect?: string): string {
+function jsonOperand(dialect: string | undefined): string {
   return dialect !== undefined && dialect !== 'postgres' ? '?' : '?::jsonb';
 }
 
@@ -310,10 +303,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   const computed = computedExpressionOf(options, condition.column);
   const columnMeta = computed ? undefined : options.columns?.get(condition.column);
   // `to_jsonb` only applies to a column that is not json/jsonb (`Plan.hs:352-357`),
-  // and it is that wrap, not the path's arity, that decides how the operand is
-  // read: `to_jsonb(arr)->'0'` is `jsonb` and compares with a JSON operand,
-  // while a `json` column's `->>'i'` is text and takes the driver's typed bind.
+  // and it is that wrap, not the path's arity, that decides how the access is
+  // read: `to_jsonb(arr)->'0'` is `jsonb`, while a `json` column's `->'i'` stays
+  // `json`.
   const converted = condition.jsonPath !== undefined && !computed && jsonColumnToJson(columnMeta);
+  // A `->>` step reads the value's own text, whatever the column was: the
+  // operand is compared as text, not in its JSON form.
+  const jsonText = condition.jsonPath !== undefined
+    && condition.jsonPath.operations[condition.jsonPath.operations.length - 1]?.kind === 'text';
   const expression = computed
     ? `(${computed})`
     : condition.jsonPath
@@ -344,10 +341,10 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     // text (`->>`), neither of which the driver parses, whatever the column's
     // type was: the response renders it as the JSON value (or its text), like
     // PostgreSQL's own `to_jsonb` output.
-    qb.whereRaw(`${cast} ${sqlOperator} ?${jsonComparison(converted, options.dialect)}`, [value as string]);
+    qb.whereRaw(`${cast} ${sqlOperator} ${condition.jsonPath === undefined || jsonText ? '?' : jsonOperand(options.dialect)}`, [value as string]);
   };
   // An `IN` list compares each element, so it needs the same JSON operand form.
-  const equality = (): string => (converted ? `= ${equalityOperand(options.dialect)}` : '=');
+  const equality = (): string => (jsonText ? '= ?' : `= ${jsonOperand(options.dialect)}`);
   // A raw boolean expression (`col @@ to_tsquery(?)`) is already a predicate.
   const rawPredicate = (sql: string): void => {
     qb.whereRaw(sql, [value as string]);

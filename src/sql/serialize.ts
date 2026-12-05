@@ -197,6 +197,17 @@ function normalize(dialect: string): string {
 }
 
 /**
+ * True for the PostgreSQL spellings of a composite type: a name written
+ * `schema.type` (`test.complex`), which `format_type` yields when the type is
+ * not in the search path. A composite has no arrows and no JSON text form: it
+ * is wrapped in `to_jsonb` before either (`Plan.hs:352-357`, `read.ts`
+ * `compositeJsonProjection`).
+ */
+export function isCompositeType(dataType: string | undefined): boolean {
+  return /^[^.\s"()[\]]+\.[^.\s"()[\]]+$/.test((dataType ?? '').trim());
+}
+
+/**
  * Turns the text of a value into the JavaScript value whose JSON form is what
  * PostgreSQL renders (what `to_json` of the value writes).
  *

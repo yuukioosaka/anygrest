@@ -626,7 +626,7 @@ function spreadColumnNames(relation: RelationNode): string[] {
   // `spreadStar`); a bare `*` left over names nothing.
   const names = relation.children
     .filter((node): node is ColumnNode => node.kind === 'column' && node.column !== '*')
-    .map((node) => node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column));
+    .map((node) => shapeName(node));
   // A spread nested inside this one lifts onto the very row this one reads, so
   // its names travel with them (`...child_entities(a,...entities(b))` answers
   // `a` and `b` side by side, `SpreadQueriesSpec.hs`).
@@ -660,7 +660,7 @@ function reorderHoisted(
   for (const node of select) {
     const lifted = liftedBy.get(node);
     if (lifted) order.push(...lifted);
-    else if (node.kind === 'column') order.push(node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column));
+    else if (node.kind === 'column') order.push(shapeName(node));
   }
   const rebuilt: Record<string, unknown> = {};
   for (const name of order) {
@@ -678,7 +678,7 @@ function reorderHoisted(
 /** The output names a spread's own items lift onto its parent's row. */
 function liftNames(relation: RelationNode): string[] {
   return relation.children.flatMap((node) =>
-    node.kind === 'column' ? [node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)] : [],
+    node.kind === 'column' ? [shapeName(node)] : [],
   );
 }
 
@@ -1161,7 +1161,7 @@ async function readEntity(
     // The key is only dropped when the request does not select it itself: it is
     // the parent's own column, added for the join.
     const requested = new Set(
-      select.flatMap((node) => (node.kind === 'column' ? [node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)] : [])),
+      select.flatMap((node) => (node.kind === 'column' ? [shapeName(node)] : [])),
     );
     for (const spread of hoisted) {
       const key = spread.local.slice(spread.local.indexOf('.') + 1);
@@ -1198,6 +1198,12 @@ async function readEntity(
     for (const name of liftedNames) if (name in row && !(name in ordered)) setOwn(ordered, name, row[name]);
     return ordered;
   });
+  // A cast item is projected with no alias at all, so PostgreSQL names its
+  // column after the cast. The request's own name is restored once the row is
+  // in request order: a cast of a column keeps the column's name, a cast of a
+  // JSON path is named after the path's last key (`settings->>foo::json` is
+  // `foo`), and an explicit alias already names it.
+  renameCastItems(result, select);
   // This level's own values become their JSON form before anything is stitched
   // or read again (a join key is compared as its text, see `uniqueValues`).
   // PostgREST reads this through its `return=representation` CTE; `serialize`
@@ -1568,6 +1574,43 @@ function orderBy(
 }
 
 /**
+ * Puts a cast item's value under the name the request gives it.
+ *
+ * A cast is written as the bare `CAST( ... AS type )`: `pgFmtApplyCast` is
+ * followed by `pgFmtAs`, which is empty when the request names no alias, so
+ * PostgreSQL names the output column after the type and a named item is the
+ * only one renamed. `Item` keeps the request's own name, so a cast of a column
+ * keeps the column's name and a cast of a JSON path is named after the path's
+ * last key (`settings->>foo::json` is the key `foo`).
+ */
+function renameCastItems(rows: Record<string, unknown>[], select: SelectNode[]): void {
+  for (const node of select) {
+    if (node.kind !== 'column' || !node.cast) continue;
+    const from = node.alias ?? node.cast;
+    const to = node.alias ?? (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column);
+    if (from === to) continue;
+    for (const row of rows) {
+      if (!Object.hasOwn(row, from)) continue;
+      const value = row[from];
+      deleteOwn(row, from);
+      if (!Object.hasOwn(row, to)) setOwn(row, to, value);
+    }
+  }
+}
+
+/**
+ * The output name a select item renders in the response.
+ *
+ * A plain column keeps its own name or its alias, and a JSON path is named after
+ * its last key — unless the request casts it, where the output name is decided
+ * after the read (see `renameCastItems`).
+ */
+function shapeName(node: ColumnNode): string {
+  if (node.jsonPath) return node.alias || jsonPathLastKey(node.jsonPath);
+  return node.alias || node.column;
+}
+
+/**
  * Removes internal columns (join / filter / order keys) that were only fetched
  * to stitch or filter embedded relations but were not explicitly selected.
  * Columns used to match this level's parent (`keys`) are kept.
@@ -1584,7 +1627,7 @@ function shapeTopLevel(
   const requested = new Set(
     select
       .filter((node): node is ColumnNode => node.kind === 'column')
-      .map((node) => node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)),
+      .map((node) => shapeName(node)),
   );
   // An embedded resource is not a hidden column: its key is part of the
   // response even when the select names it only through the relation node.
@@ -2644,7 +2687,10 @@ function shapeRow(
   const requested = new Set<string>();
   for (const node of relation.children) {
     if (node.kind !== 'column' || node.column === '*') continue;
-    requested.add(node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column));
+    // A JSON path item is named after its key, or after its cast when the
+    // request casts it, whose value is restored under the key by
+    // `renameCastItems` once the row is in request order.
+    requested.add(shapeName(node));
   }
   const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
   // A nested spread lifts names derived from the child's own columns, which are

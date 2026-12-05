@@ -661,9 +661,10 @@ function jsonPathKey(whole: string, at: number, text: string, name: 'select' | '
   if (end === 0) {
     const bad = whole[at];
     jsonPathFailure(whole, name, at, bad === undefined ? undefined : `"${bad}"`, [
-      // The dash of a key's separator ends an item that is a lone sign, which
-      // `sepByDash` labels as itself (`->>-34`).
-      ...(whole.startsWith('-', at) ? ['"-"'] : []),
+      // `pJKey` and `pJIdx` are alternatives, so both of their expectations are
+      // reported (`"-", digit or ...`), and a lone sign is the key's own
+      // separator (`->>-34`).
+      '"-"',
       'digit',
       'any non reserved character different from: .,>()',
     ]);
