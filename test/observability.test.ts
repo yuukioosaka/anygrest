@@ -265,4 +265,21 @@ describe('response.headers guc end to end (PostgreSQL)', { skip: databaseUrl ===
     assert.equal(plain.headers.get('cache-control'), null);
     await plain.arrayBuffer();
   });
+
+  it('gives request.path without the query string, so `PATCH /items?id=eq.1` matches the hook', async () => {
+    // `custom_headers` sets `X-Custom-Header` for `request.path = '/items'` and a
+    // mutation; with the query string in the GUC the branch never matched
+    // (`similar to '/(items|projects)'`), which is what `RpcPreRequestGucsSpec`
+    // exercises through `PATCH`/`PUT`/`DELETE /items?id=eq.1`.
+    const mutation = await app.fetch(
+      new Request('http://localhost/items?id=eq.1', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify([{ id: 11111 }]),
+      }),
+    );
+    assert.equal(mutation.status, 204);
+    assert.equal(mutation.headers.get('x-custom-header'), 'mykey=myval');
+    await mutation.arrayBuffer();
+  });
 });

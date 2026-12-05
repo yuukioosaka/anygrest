@@ -1424,14 +1424,16 @@ function buildRequestContext(
   const claims = state.vars.claims ?? {};
   const requested = typeof claims.role === 'string' ? claims.role : undefined;
   const role = requested ? (jwt?.roles?.[requested] ?? requested) : undefined;
-  const url = new URL(state.request.url);
   const timezone = readTimezone(state.request.headers.get('prefer'));
 
   return {
     claims: role ? claimsWithRole(claims, role) : claims,
     role: role ?? undefined,
     method: state.request.method.toUpperCase(),
-    path: `${url.pathname}${url.search}`,
+    // `request.path` is `rawPathInfo` (`ApiRequest.hs:146`): the path alone. The
+    // query string is not part of it, which a `db-pre-request` hook relies on
+    // (`test.custom_headers` matches `/items` on `PATCH /items?id=eq.1`).
+    path: rawRequestPath(state.request),
     headers,
     cookies: parseCookies(headers),
     ...(timezone ? { timezone } : {}),

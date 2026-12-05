@@ -659,7 +659,7 @@ for (const target of targets) {
         claims: expectedRole ? claimsWithRole(claims, expectedRole) : claims,
         role: expectedRole,
         method: 'GET',
-        path: '/posts?select=id',
+        path: '/posts',
         headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: token },
         cookies: { sessionId: 'abc' },
         ...(target.dialect === 'postgres' || target.dialect === 'cockroachdb' ? { timezone: 'Europe/Berlin' } : {}),
@@ -680,7 +680,7 @@ for (const target of targets) {
 
         assert.deepEqual(parseOrNull(values.claims), context.claims);
         assert.equal(values.method, 'GET');
-        assert.equal(values.path, '/posts?select=id');
+        assert.equal(values.path, '/posts');
         assert.deepEqual(parseOrNull(values.headers), {
           'user-agent': 'it/1',
           cookie: 'sessionId=abc',

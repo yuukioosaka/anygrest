@@ -32,7 +32,7 @@ const CONTEXT: RequestContext = {
   claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
   role: 'web_user',
   method: 'GET',
-  path: '/posts?select=id',
+  path: '/posts',
   headers: { 'User-Agent': 'curl/8', cookie: 'sessionId=abc' },
   cookies: { sessionId: 'abc' },
   timezone: 'Europe/Berlin',
@@ -65,7 +65,7 @@ describe('PostgreSQL session', () => {
     // `role` is applied with SET LOCAL ROLE; as a GUC it would not impersonate.
     assert.deepEqual(calls[0]!.bindings.slice(0, 2), ['request.jwt.claims', JSON.stringify(CONTEXT.claims)]);
     assert.deepEqual(calls[0]!.bindings.slice(2, 4), ['request.method', 'GET']);
-    assert.deepEqual(calls[0]!.bindings.slice(4, 6), ['request.path', '/posts?select=id']);
+    assert.deepEqual(calls[0]!.bindings.slice(4, 6), ['request.path', '/posts']);
     assert.deepEqual(calls[0]!.bindings.slice(6, 8), ['request.headers', JSON.stringify({ 'user-agent': 'curl/8', cookie: 'sessionId=abc' })]);
     assert.deepEqual(calls[0]!.bindings.slice(8, 10), ['request.cookies', JSON.stringify({ sessionId: 'abc' })]);
     assert.deepEqual(calls[0]!.bindings.slice(10), ['timezone', 'Europe/Berlin']);
@@ -106,7 +106,7 @@ describe('MySQL / MariaDB session', () => {
     assert.deepEqual(calls[0]!.bindings, [
       JSON.stringify(CONTEXT.claims),
       'GET',
-      '/posts?select=id',
+      '/posts',
       JSON.stringify({ 'user-agent': 'curl/8', cookie: 'sessionId=abc' }),
       JSON.stringify({ sessionId: 'abc' }),
     ]);
