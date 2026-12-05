@@ -39,8 +39,14 @@ export function assertIdentifier(name: string): string {
  * types are mapped onto its affinities (`int` → `integer`, `jsonb` →
  * `text`, …) instead of being rejected with 42704.
  */
-export function castExpression(knex: KnexInstance, expression: string, type: string, name?: string): string {
-  return castItem(knex, expression, type, name, false);
+export function castExpression(
+  knex: KnexInstance,
+  expression: string,
+  type: string,
+  name?: string,
+  dialect?: string,
+): string {
+  return castItem(knex, expression, type, name, false, dialect);
 }
 
 /**
@@ -58,14 +64,16 @@ export function castItem(
   type: string,
   name: string | undefined,
   forceText: boolean,
+  dialect?: string,
 ): string {
   if (!CAST_TYPE.test(type)) {
     throw AnygrestError.badRequest(`invalid cast type "${type}"`, 'Use a plain PostgreSQL type name');
   }
+  const engine = castDialect(knex, dialect);
   // A PostgreSQL cast has no name of its own: the wire field would read
   // `id::text`, not `id`. PostgREST names the item (`pgFmtSelectItem` emits
   // `AS <column>`), so the alias is passed in here.
-  if (!isSqlite(knex)) {
+  if (engine === undefined) {
     const cast = `${expression}::${forceText ? 'text' : type}`;
     if (name === undefined) return cast;
     // `jsonb`: PostgreSQL then writes `1` where `text` would write `"1"`.
@@ -73,78 +81,275 @@ export function castItem(
     return `${cast}${stamp} as ${wrapIdentifier(knex, name)}`;
   }
 
-  const lowerType = type.toLowerCase().replace(/\s+/g, ' ').trim();
-  const item = (target: string): string =>
-    name === undefined ? `CAST(${expression} AS ${target})` : `CAST(${expression} AS ${target}) AS ${wrapIdentifier(knex, name)}`;
-  // Arrays stay JSON text: SQLite has no array type, and the value is already
-  // stored as its text form.
-  if (/\[\]$/.test(type.trim())) return item('text');
-  const mapped = SQLITE_CAST_TYPES.get(lowerType);
-  if (mapped) return item(mapped);
-  if (SQLITE_CAST_NAMES.has(lowerType)) return item(lowerType);
+  const item = `CAST(${expression} AS ${forceText ? engine.number : castTargetOf(engine, type)})`;
+  return name === undefined ? item : `${item} as ${wrapIdentifier(knex, name)}`;
+}
 
-  throw new AnygrestError(
-    400,
-    '42704',
-    `type "${type}" does not exist`,
-    null,
-    'SQLite only supports the text, integer, real, numeric and blob cast targets',
-  );
+/**
+ * The engine's spelling of a cast target, for a cast written straight into SQL
+ * (the aggregate and `inputCast` paths, which do not go through `castItem`).
+ * PostgreSQL gets the type verbatim.
+ */
+export function castTarget(knex: KnexInstance, type: string, dialect?: string): string {
+  if (!CAST_TYPE.test(type)) {
+    throw AnygrestError.badRequest(`invalid cast type "${type}"`, 'Use a plain PostgreSQL type name');
+  }
+  const engine = castDialect(knex, dialect);
+  return engine === undefined ? type : castTargetOf(engine, type);
+}
+
+/** The engine whose `CAST` syntax is used, or `undefined` for PostgreSQL's `::`. */
+function castDialect(knex: KnexInstance, dialect?: string): CastDialect | undefined {
+  let name = dialect ?? knexDialect(knex);
+  if (name === 'postgresql') name = 'postgres';
+  if (name.startsWith('sqlite')) name = 'sqlite';
+  return CAST_DIALECTS[name];
+}
+
+/** One engine's `CAST(x AS …)` targets, following the SQLite design. */
+interface CastDialect {
+  /** The PostgreSQL type name the request wrote → the engine's spelling. */
+  types: ReadonlyMap<string, string>;
+  /** Type names the engine itself takes verbatim. */
+  names: ReadonlySet<string>;
+  /** Target of an array type (`text[]`), which each engine stores as text/JSON. */
+  array: string;
+  /**
+   * The target of `castItem`'s `forceText`: an `int8` value must come back as a
+   * JSON number, and these engines have no `::text::jsonb`, so the target is the
+   * numeric type whose driver value is a number.
+   */
+  number: string;
+  /** The 42704 hint: the cast targets the engine can express. */
+  hint: string;
+}
+
+function castTargetOf(engine: CastDialect, type: string): string {
+  const lowerType = type.toLowerCase().replace(/\s+/g, ' ').trim();
+  // Arrays stay JSON text: none of these engines has a PostgreSQL array type,
+  // and the value is already stored as its text form.
+  if (lowerType.endsWith('[]')) return engine.array;
+  const mapped = engine.types.get(lowerType);
+  if (mapped !== undefined) return mapped;
+  if (engine.names.has(lowerType)) return lowerType;
+  throw new AnygrestError(400, '42704', `type "${type}" does not exist`, null, engine.hint);
 }
 
 /** Type grammar of a `::` cast: one or two words plus any number of `[]`. */
 const CAST_TYPE = /^[A-Za-z_][\w ]*[A-Za-z0-9_](?:\s*\[\])?$/;
 
-/** SQLite type names usable with `CAST` (https://sqlite.org/lang_expr.html). */
-const SQLITE_CAST_NAMES = new Set(['text', 'integer', 'real', 'numeric', 'blob']);
+/**
+ * PostgreSQL type names mapped onto one engine's spelling.
+ *
+ * The names are the ones a request writes after `::` (`text`, `integer`,
+ * `bigint`, `numeric`, `boolean`, `date`, `timestamp`, `timestamptz`, `uuid`,
+ * `json`, `jsonb`, `double precision`, `real`, `smallint`, `varchar`, `char`,
+ * …). A type an engine expresses differently is mapped; an engine spelling the
+ * request writes itself is accepted verbatim (`CastDialect.names`).
+ */
+function castTypeMap(engine: {
+  text: string;
+  integer: string;
+  bigint: string;
+  smallint: string;
+  tinyint: string;
+  boolean: string;
+  numeric: string;
+  real: string;
+  double: string;
+  date: string;
+  time: string;
+  timestamp: string;
+  timestamptz: string;
+  json: string;
+  bytea: string;
+  uuid: string;
+  inet: string;
+  money: string;
+  interval: string;
+  oid: string;
+}): Map<string, string> {
+  const map = new Map<string, string>();
+  const put = (names: string[], target: string): void => {
+    for (const name of names) map.set(name, target);
+  };
+  put(['text', 'varchar', 'char', 'character', 'character varying', 'bpchar', 'citext', 'name'], engine.text);
+  put(['int', 'int4', 'integer'], engine.integer);
+  put(['int8', 'bigint'], engine.bigint);
+  put(['int2', 'smallint'], engine.smallint);
+  put(['tinyint'], engine.tinyint);
+  put(['boolean', 'bool', 'bit'], engine.boolean);
+  put(['numeric', 'decimal', 'dec'], engine.numeric);
+  put(['float4', 'real'], engine.real);
+  put(['float8', 'double precision', 'double', 'float'], engine.double);
+  put(['date'], engine.date);
+  put(['time', 'timetz', 'time without time zone', 'time with time zone'], engine.time);
+  put(['timestamp', 'timestamp without time zone'], engine.timestamp);
+  put(['timestamptz', 'timestamp with time zone'], engine.timestamptz);
+  put(['json', 'jsonb'], engine.json);
+  put(['bytea'], engine.bytea);
+  put(['uuid'], engine.uuid);
+  put(['inet'], engine.inet);
+  put(['money'], engine.money);
+  put(['interval'], engine.interval);
+  put(['oid'], engine.oid);
+  return map;
+}
 
-/** PostgreSQL type names with an equivalent SQLite affinity (R7). */
-const SQLITE_CAST_TYPES = new Map<string, string>([
-  ['int', 'integer'],
-  ['int4', 'integer'],
-  ['int8', 'integer'],
-  ['integer', 'integer'],
-  ['bigint', 'integer'],
-  ['smallint', 'integer'],
-  ['int2', 'integer'],
-  ['tinyint', 'integer'],
-  ['boolean', 'integer'],
-  ['bool', 'integer'],
-  ['bit', 'integer'],
-  ['json', 'text'],
-  ['jsonb', 'text'],
-  ['timestamp', 'text'],
-  ['timestamp without time zone', 'text'],
-  ['timestamp with time zone', 'text'],
-  ['timestamptz', 'text'],
-  ['date', 'text'],
-  ['time', 'text'],
-  ['timetz', 'text'],
-  ['time without time zone', 'text'],
-  ['time with time zone', 'text'],
-  ['interval', 'text'],
-  ['uuid', 'text'],
-  ['name', 'text'],
-  ['varchar', 'text'],
-  ['char', 'text'],
-  ['character', 'text'],
-  ['character varying', 'text'],
-  ['bpchar', 'text'],
-  ['citext', 'text'],
-  ['inet', 'text'],
-  ['money', 'text'],
-  ['bytea', 'text'],
-  ['oid', 'integer'],
-  ['float4', 'real'],
-  ['float8', 'real'],
-  ['float', 'real'],
-  ['double precision', 'real'],
-  ['double', 'real'],
-  ['real', 'real'],
-  ['numeric', 'numeric'],
-  ['decimal', 'numeric'],
-  ['dec', 'numeric'],
-]);
+/** The engines whose `CAST(x AS type)` replaces PostgreSQL's `::type`. */
+const CAST_DIALECTS: Record<string, CastDialect> = {
+  sqlite: {
+    types: castTypeMap({
+      text: 'text',
+      integer: 'integer',
+      bigint: 'integer',
+      smallint: 'integer',
+      tinyint: 'integer',
+      boolean: 'integer',
+      numeric: 'numeric',
+      real: 'real',
+      double: 'real',
+      date: 'text',
+      time: 'text',
+      timestamp: 'text',
+      timestamptz: 'text',
+      json: 'text',
+      bytea: 'text',
+      uuid: 'text',
+      inet: 'text',
+      money: 'text',
+      interval: 'text',
+      oid: 'integer',
+    }),
+    names: new Set(['text', 'integer', 'real', 'numeric', 'blob']),
+    array: 'text',
+    number: 'integer',
+    hint: 'SQLite only supports the text, integer, real, numeric and blob cast targets',
+  },
+  mysql: {
+    types: castTypeMap({
+      text: 'char',
+      integer: 'signed',
+      bigint: 'signed',
+      smallint: 'signed',
+      tinyint: 'signed',
+      boolean: 'signed',
+      numeric: 'decimal(65,30)',
+      real: 'float',
+      double: 'double',
+      date: 'date',
+      time: 'time',
+      timestamp: 'datetime',
+      timestamptz: 'datetime',
+      json: 'json',
+      bytea: 'binary',
+      uuid: 'char',
+      inet: 'char',
+      money: 'decimal(65,30)',
+      interval: 'char',
+      oid: 'unsigned',
+    }),
+    names: new Set(['char', 'signed', 'unsigned', 'decimal', 'double', 'float', 'real', 'date', 'datetime', 'time', 'binary', 'json']),
+    array: 'char',
+    number: 'signed',
+    hint: 'MySQL accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time, binary and json cast targets',
+  },
+  mariadb: {
+    types: castTypeMap({
+      text: 'char',
+      integer: 'signed',
+      bigint: 'signed',
+      smallint: 'signed',
+      tinyint: 'signed',
+      boolean: 'signed',
+      numeric: 'decimal(65,30)',
+      real: 'float',
+      double: 'double',
+      date: 'date',
+      time: 'time',
+      timestamp: 'datetime',
+      timestamptz: 'datetime',
+      // MariaDB's JSON is an alias for LONGTEXT and CAST rejects it.
+      json: 'char',
+      bytea: 'binary',
+      uuid: 'char',
+      inet: 'char',
+      money: 'decimal(65,30)',
+      interval: 'char',
+      oid: 'unsigned',
+    }),
+    names: new Set(['char', 'signed', 'unsigned', 'decimal', 'double', 'float', 'real', 'date', 'datetime', 'time', 'binary']),
+    array: 'char',
+    number: 'signed',
+    hint: 'MariaDB accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time and binary cast targets',
+  },
+  mssql: {
+    types: castTypeMap({
+      text: 'nvarchar(max)',
+      integer: 'int',
+      bigint: 'bigint',
+      smallint: 'smallint',
+      tinyint: 'tinyint',
+      boolean: 'bit',
+      numeric: 'decimal(38,18)',
+      real: 'real',
+      double: 'float',
+      date: 'date',
+      time: 'time',
+      timestamp: 'datetime2',
+      timestamptz: 'datetimeoffset',
+      json: 'nvarchar(max)',
+      bytea: 'varbinary(max)',
+      uuid: 'uniqueidentifier',
+      inet: 'nvarchar(max)',
+      money: 'money',
+      interval: 'nvarchar(max)',
+      oid: 'bigint',
+    }),
+    names: new Set([
+      'int', 'bigint', 'smallint', 'tinyint', 'bit', 'decimal', 'numeric', 'float', 'real',
+      'nvarchar', 'varchar', 'char', 'nchar', 'varbinary', 'binary', 'date', 'time',
+      'datetime', 'datetime2', 'datetimeoffset', 'uniqueidentifier', 'money', 'xml',
+    ]),
+    array: 'nvarchar(max)',
+    // `bigint` arrives as a string (`bignumber`); `decimal` is the driver's
+    // number type that still covers every digit of an int8 (it rounds past
+    // 2^53, exactly as `::text::jsonb` rounds in the PostgreSQL path).
+    number: 'decimal(38,0)',
+    hint: 'SQL Server accepts the int, bigint, smallint, tinyint, bit, decimal, numeric, float, real, nvarchar, varbinary, char, date, time, datetime2, datetimeoffset and uniqueidentifier cast targets',
+  },
+  oracle: {
+    types: castTypeMap({
+      text: 'varchar2(4000)',
+      integer: 'number(10)',
+      bigint: 'number(19)',
+      smallint: 'number(5)',
+      tinyint: 'number(3)',
+      boolean: 'number(1)',
+      numeric: 'number',
+      real: 'binary_float',
+      double: 'binary_double',
+      date: 'date',
+      time: 'varchar2(20)',
+      timestamp: 'timestamp',
+      timestamptz: 'timestamp with time zone',
+      json: 'json',
+      bytea: 'raw(2000)',
+      uuid: 'varchar2(36)',
+      inet: 'varchar2(4000)',
+      money: 'number',
+      interval: 'varchar2(4000)',
+      oid: 'number(10)',
+    }),
+    names: new Set([
+      'number', 'varchar2', 'char', 'nchar', 'nvarchar2', 'date', 'timestamp', 'json', 'raw',
+      'boolean', 'binary_float', 'binary_double', 'integer', 'smallint', 'float', 'real', 'decimal', 'interval',
+    ]),
+    array: 'varchar2(4000)',
+    number: 'number(19)',
+    hint: 'Oracle accepts the number, varchar2, char, date, timestamp, timestamp with time zone, json, raw, boolean, binary_float and binary_double cast targets',
+  },
+};
 
 /**
  * The SQL expression of a computed column: the function called on the row
@@ -477,7 +682,9 @@ function aggregateItem(
   const fn = node.aggregate!;
   // The cast applies to the aggregate's result, not to the column it reads.
   const wrapped = (expression: string) => knex.raw(
-    node.cast ? `CAST(??(${expression}) AS ${node.cast}) as ??` : `??(${expression}) as ??`,
+    node.cast
+      ? `CAST(??(${expression}) AS ${castTarget(knex, node.cast, dialect)}) as ??`
+      : `??(${expression}) as ??`,
     [knex.raw(fn), name],
   );
   if (node.column === '') return wrapped('*');
@@ -488,7 +695,7 @@ function aggregateItem(
   if (node.jsonPath) expression = `(${jsonExpression(knex, source, node.jsonPath, dialect)})`;
   // A cast written before the aggregate (`x::int.sum()`) converts the value the
   // aggregate reads; the one after it (`sum()::text`) converts its result.
-  if (node.inputCast) expression = `CAST(${expression} AS ${node.inputCast})`;
+  if (node.inputCast) expression = `CAST(${expression} AS ${castTarget(knex, node.inputCast, dialect)})`;
   return wrapped(expression);
 }
 
@@ -594,6 +801,7 @@ export function buildSelectList(
             : (knex.client.wrapIdentifier(source, {}) as string),
           node.cast,
           target,
+          dialect,
         );
         // The cast expression carries its own `AS <name>` (see
         // `castExpression`) and is SQL, not an identifier: pushed as a raw
@@ -613,7 +821,7 @@ export function buildSelectList(
           list.push(projected(knex, column, prefix, aliased.alias, formatter));
         } else {
           list.push(
-            knex.raw(castItem(knex, wrapIdentifier(knex, source), 'int8', aliased.alias, true)),
+            knex.raw(castItem(knex, wrapIdentifier(knex, source), 'int8', aliased.alias, true, dialect)),
           );
         }
       } else {

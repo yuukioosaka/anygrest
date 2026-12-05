@@ -137,6 +137,12 @@ interface EngineProbe {
   name?: string;
   /** Suffix on a boolean/array column, if the engine has one. */
   types?: { json?: string; intArray?: string; intRange?: string };
+  /**
+   * `true` when the engine can define a routine that returns a result set
+   * (`SETOF` a table type, a table-valued function, a pipelined function); a
+   * MySQL/MariaDB function cannot.
+   */
+  setReturningRoutine?: boolean;
 }
 
 /** One probe: an HTTP request and what a working answer looks like. */
@@ -153,6 +159,11 @@ interface Probe {
    * recorded in the cell.
    */
   expectedWhenUnsupported?: 'error' | 'any';
+  /**
+   * A reason the engine's own model rules the feature out, before the request
+   * is issued (measured by the fixture setup: the routine cannot exist there).
+   */
+  unhostable?: (pb: EngineProbe) => string | undefined;
   /** Short note shown next to the cell. */
   note?: string;
 }
@@ -213,7 +224,7 @@ const probes: Probe[] = [
     feature: 'type cast (::text)',
     request: { path: '/posts?select=id,as_text:id::text&order=id&limit=1' },
     expectedWhenUnsupported: 'error',
-    note: 'PostgreSQL cast syntax; other engines reject it',
+    note: 'each engine compiles the cast to its own CAST(...) target type',
   },
 
   // --- operators that need engine support ----------------------------------
@@ -310,14 +321,18 @@ const probes: Probe[] = [
     feature: 'routines (RPC)',
     request: { path: '/rpc/add?a=1&b=2' },
     expectedWhenUnsupported: 'error',
-    note: 'introspected on the PostgreSQL family only (PostgreSQL, CockroachDB, Redshift)',
+    note: "each engine's catalog is read; arguments are positional outside PostgreSQL",
   },
   {
     group: 'Metadata',
     feature: 'set-returning routine',
     request: { path: '/rpc/published_posts' },
     expectedWhenUnsupported: 'error',
-    note: 'routine is RPC to a table type, PostgreSQL family only',
+    // A MySQL/MariaDB function cannot return a result set at all, so the
+    // fixture cannot define the routine there; the scalar RPC row still
+    // measures whether RPC itself works.
+    unhostable: (pb) => (pb.setReturningRoutine === false ? 'the engine has no routine that returns a result set' : undefined),
+    note: 'PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function',
   },
 ];
 
@@ -468,10 +483,9 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
   // The application login reads it back under an unqualified name. On Oracle
   // that needs both the grant and a synonym in the login's own schema, since
   // an unqualified name is resolved through CURRENT_SCHEMA, not search_path.
-  // A scalar routine with two arguments. Routines are introspected only on the
-  // PostgreSQL family (`src/db/schema.ts` gates `readFunctions` on the dialect),
-  // so this is created there only; elsewhere the RPC row measures that gate, not
-  // whether the engine could host a routine.
+  // A scalar routine with two arguments, and (where the engine has one) a
+  // routine that returns a result set. Each engine defines them its own way;
+  // `readFunctions` reads the same catalog the call resolves through.
   const routine: Record<string, string[]> = {
     postgres: [
       `create or replace function api.add(a integer, b integer) returns integer language sql immutable as 'select a + b'`,
@@ -480,6 +494,42 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
     cockroachdb: [
       `create or replace function public.add(a int8, b int8) returns int8 language sql immutable as $$ select a + b $$`,
       `grant execute on function public.add(int8, int8) to anon`,
+    ],
+    // A function is the only callable object (a procedure has no result), and
+    // it cannot return a result set.
+    mysql: [
+      'drop function if exists `add`',
+      'create function `add`(a int, b int) returns int deterministic no sql return a + b',
+    ],
+    mariadb: [
+      'drop function if exists `add`',
+      'create function `add`(a int, b int) returns int deterministic no sql return a + b',
+    ],
+    // `add` is a reserved word, hence the brackets; an inline table-valued
+    // function is SQL Server's set-returning routine.
+    mssql: [
+      'create or alter function dbo.[add](@a int, @b int) returns int as begin return @a + @b; end',
+      'create or alter function dbo.published_posts() returns table as return (select id, title from dbo.posts where published = 1)',
+    ],
+    // A pipelined function returning a collection of a row type is Oracle's
+    // set-returning routine. `add` is a keyword, so the routine is created
+    // quoted (and called quoted). `EXECUTE` on the types is what lets the
+    // application login see them in `all_coll_types`/`all_type_attrs`.
+    oracle: [
+      'drop type app.posts_table force',
+      'drop type app.posts_row force',
+      'create or replace type app.posts_row as object (id int, title varchar2(200))',
+      'create or replace type app.posts_table as table of app.posts_row',
+      'create or replace function app."add"(a number, b number) return number as begin return a + b; end;',
+      'create or replace function app.published_posts return app.posts_table pipelined as begin for r in (select id, title from app.posts where published = 1) loop pipe row (app.posts_row(r.id, r.title)); end loop; return; end;',
+      'grant execute on app."add" to anon',
+      'grant execute on app."add" to web_user',
+      'grant execute on app.published_posts to anon',
+      'grant execute on app.published_posts to web_user',
+      'grant execute on app.posts_row to anon',
+      'grant execute on app.posts_row to web_user',
+      'grant execute on app.posts_table to anon',
+      'grant execute on app.posts_table to web_user',
     ],
   };
   for (const sql of routine[engine.client] ?? []) await runAdmin(sql);
@@ -499,7 +549,12 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
     if (c.column === 'nums') types.intArray = c.type;
     if (c.column === 'span') types.intRange = c.type;
   }
-  return { table: qualified, name: 'compat_types', types };
+  return {
+    table: qualified,
+    name: 'compat_types',
+    types,
+    setReturningRoutine: engine.client !== 'mysql' && engine.client !== 'mariadb',
+  };
 }
 
 /** A privileged connection for DDL; null when the engine has no known admin. */
@@ -610,6 +665,11 @@ async function main(): Promise<void> {
       );
       if (needsType && !pb.table) {
         matrix.cells[key]![engine.name] = { outcome: 'unsupported', status: 0, detail: 'no such column type on this engine' };
+        continue;
+      }
+      const unhostable = probe.unhostable?.(pb);
+      if (unhostable !== undefined) {
+        matrix.cells[key]![engine.name] = { outcome: 'unsupported', status: 0, detail: unhostable };
         continue;
       }
       matrix.cells[key]![engine.name] = await runProbe(anygrest.app, headers, probe, pb);

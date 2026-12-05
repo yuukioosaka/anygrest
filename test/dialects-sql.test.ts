@@ -5,7 +5,7 @@ import { dialectCapabilities, dialectFamily, isCockroach, normalizeDialect, type
 import { sessionFor, supportsSessionContext } from '../src/db/session.ts';
 import { parseFilters } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
-import { jsonExpression } from '../src/sql/select.ts';
+import { castExpression, jsonExpression } from '../src/sql/select.ts';
 
 const CLIENTS: Record<Dialect, string> = {
   sqlite: 'sqlite3',
@@ -218,5 +218,33 @@ describe('JSON path rendering', () => {
       jsonExpression(client('mariadb'), 'data', { kind: 'json', key: 'city' }, 'mariadb'),
       "json_extract(data, '$.city')",
     );
+  });
+});
+
+describe('type casts outside PostgreSQL', () => {
+  // Each engine spells the PostgreSQL type the request wrote its own way; a
+  // `::` cast is PostgreSQL-only syntax and is rejected elsewhere.
+  it('keeps the :: cast on the PostgreSQL family', () => {
+    assert.equal(castExpression(client('postgres'), 'id', 'text', 'as_text', 'postgres'), 'id::text as "as_text"');
+  });
+
+  it('compiles the cast to CAST(...) with each engine\'s own target', () => {
+    assert.equal(castExpression(client('mysql'), 'id', 'text', 'as_text', 'mysql'), 'CAST(id AS char) as `as_text`');
+    assert.equal(castExpression(client('mariadb'), 'id', 'text', 'as_text', 'mariadb'), 'CAST(id AS char) as `as_text`');
+    assert.equal(castExpression(client('mssql'), 'id', 'text', 'as_text', 'mssql'), 'CAST(id AS nvarchar(max)) as [as_text]');
+    assert.equal(
+      castExpression(client('oracle'), 'id', 'text', 'as_text', 'oracle'),
+      'CAST(id AS varchar2(4000)) as "as_text"',
+    );
+  });
+
+  it('maps the numeric type names too', () => {
+    assert.equal(castExpression(client('mysql'), 'id', 'integer', 'n', 'mysql'), 'CAST(id AS signed) as `n`');
+    assert.equal(castExpression(client('mssql'), 'id', 'integer', 'n', 'mssql'), 'CAST(id AS int) as [n]');
+    assert.equal(castExpression(client('oracle'), 'id', 'integer', 'n', 'oracle'), 'CAST(id AS number(10)) as "n"');
+  });
+
+  it('rejects a type the engine cannot express', () => {
+    assert.throws(() => castExpression(client('mssql'), 'id', 'tsvector', 'x', 'mssql'), /does not exist/);
   });
 });

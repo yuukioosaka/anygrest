@@ -93,3 +93,14 @@ create or alter view posts_visible as
   where p.published = 1
      or p.owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub');
 go
+
+-- Routines for `/rpc`: a scalar function and an inline table-valued function
+-- (SQL Server's set-returning routine). `add` is a reserved word, so the
+-- routine is created and called bracketed. `grant execute to web_user` above is
+-- database-wide, so both are callable.
+create or alter function dbo.[add](@a int, @b int) returns int as begin return @a + @b; end;
+go
+
+create or alter function dbo.published_posts() returns table as
+  return (select id, title from dbo.posts where published = 1);
+go

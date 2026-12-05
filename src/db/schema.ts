@@ -186,6 +186,14 @@ export interface FunctionMeta {
   returnsRecord?: boolean;
   /** The routine declares an OUT or INOUT parameter (`proargmodes` holds `o`/`b`). */
   outParam?: boolean;
+  /**
+   * The schema/owner holding the routine, when the engine's catalogue reports
+   * one. The PostgreSQL family names the served schema explicitly instead (the
+   * transaction's `search_path`); SQL Server, Oracle and MySQL/MariaDB qualify
+   * the call with this name: SQL Server cannot call a bracketed but unqualified
+   * routine, and the other two do not keep a per-request default schema.
+   */
+  schema?: string;
 }
 
 /**
@@ -725,8 +733,8 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
 
   addManyToManyRelations(tables);
 
-  // Functions are a PostgreSQL feature (PostgREST's `db-schemas` functions).
-  const wantsFunctions = options.functions ?? (dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift');
+  // Every engine with stored routines exposes them at `/rpc`; SQLite has none.
+  const wantsFunctions = options.functions ?? dialect !== 'sqlite';
   const functions = wantsFunctions ? await readFunctions(db, dialect, options) : new Map<string, FunctionMeta[]>();
 
   // A set-returning function reports its type name; when that type is one of
@@ -820,10 +828,34 @@ function servedSchema(dialect: Dialect, options: IntrospectOptions): string {
   return options.schema ?? DEFAULT_SCHEMA;
 }
 
-/** Reads the functions of the exposed schema, grouped by (lower-case) name. */
+/**
+ * Reads the routines exposed at `/rpc`, grouped by (lower-case) name.
+ *
+ * PostgreSQL reads `pg_proc`; the other engines have their own catalogue (and
+ * their own call shape, see `sql/rpc-read.ts` `buildCall`). SQLite has no
+ * stored routines at all.
+ */
 async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
+  switch (dialect) {
+    case 'postgres':
+    case 'cockroachdb':
+    case 'redshift':
+      return readPostgresFunctions(db, options);
+    case 'mysql':
+    case 'mariadb':
+      return readMysqlFunctions(db);
+    case 'mssql':
+      return readMssqlFunctions(db);
+    case 'oracle':
+      return readOracleFunctions(db, options);
+    default:
+      return new Map<string, FunctionMeta[]>();
+  }
+}
+
+/** Reads `pg_proc` of the schemas `/rpc` resolves against (PostgreSQL family). */
+async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
   const functions = new Map<string, FunctionMeta[]>();
-  if (dialect !== 'postgres' && dialect !== 'cockroachdb' && dialect !== 'redshift') return functions;
 
   const rows = await queryRows<{
     name: string;
@@ -877,6 +909,353 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
     const list = functions.get(name) ?? [];
     list.push(meta);
     functions.set(name, list);
+  }
+  return functions;
+}
+
+/**
+ * The routines of MySQL/MariaDB's current database.
+ *
+ * `information_schema.PARAMETERS` holds one row per argument, plus a row at
+ * `ORDINAL_POSITION = 0` for a function's return value. Only `FUNCTION`s are
+ * read: `CALL` on a procedure takes no expression context, so a procedure
+ * could not answer `/rpc` (PostgREST's model is a function returning a value).
+ */
+const MYSQL_FUNCTIONS_SQL = `
+  SELECT r.ROUTINE_NAME AS \`routineName\`,
+         r.ROUTINE_SCHEMA AS \`schemaName\`,
+         r.DTD_IDENTIFIER AS \`returnType\`,
+         r.IS_DETERMINISTIC AS \`deterministic\`,
+         r.SQL_DATA_ACCESS AS \`dataAccess\`,
+         p.ORDINAL_POSITION AS \`position\`,
+         p.PARAMETER_NAME AS \`paramName\`,
+         p.DTD_IDENTIFIER AS \`paramType\`
+  FROM information_schema.ROUTINES r
+  LEFT JOIN information_schema.PARAMETERS p
+    ON p.SPECIFIC_SCHEMA = r.ROUTINE_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME
+  WHERE r.ROUTINE_SCHEMA = DATABASE() AND r.ROUTINE_TYPE = 'FUNCTION'
+  ORDER BY r.ROUTINE_NAME, p.ORDINAL_POSITION
+`;
+
+async function readMysqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>> {
+  const rows = await queryRows<{
+    routineName: string;
+    schemaName: string | null;
+    returnType: string | null;
+    deterministic: string | null;
+    dataAccess: string | null;
+    position: number | string | null;
+    paramName: string | null;
+    paramType: string | null;
+  }>(db, MYSQL_FUNCTIONS_SQL);
+
+  const functions = new Map<string, FunctionMeta[]>();
+  for (const row of rows) {
+    const name = String(row.routineName);
+    let meta = functions.get(name.toLowerCase())?.[0];
+    if (meta === undefined) {
+      // MySQL reports the declared `SQL_DATA_ACCESS` (default `CONTAINS SQL`)
+      // and `IS_DETERMINISTIC`. Neither is PostgreSQL's volatility, so the
+      // safe reading is used: a routine may write unless it says it only reads
+      // and is deterministic.
+      const access = String(row.dataAccess ?? '').toUpperCase();
+      const deterministic = String(row.deterministic ?? '').toUpperCase() === 'YES';
+      meta = {
+        name,
+        arguments: [],
+        returnType: String(row.returnType ?? 'void'),
+        setReturning: false,
+        composite: false,
+        volatile: access === 'MODIFIES SQL DATA' || (access !== 'NO SQL' && access !== 'READS SQL DATA' && !deterministic),
+        variadic: false,
+        hasDefaults: false,
+        requiredCount: 0,
+        ...(row.schemaName ? { schema: String(row.schemaName) } : {}),
+      };
+      functions.set(name.toLowerCase(), [meta]);
+    }
+    const position = Number(row.position ?? 0);
+    if (position > 0 && row.paramName !== null && row.paramName !== '') {
+      meta.arguments.push({ name: String(row.paramName).toLowerCase(), type: String(row.paramType ?? '') });
+    }
+  }
+  // MySQL functions cannot declare default values.
+  for (const list of functions.values()) for (const meta of list) meta.requiredCount = meta.arguments.length;
+  return functions;
+}
+
+/**
+ * The user functions of SQL Server's default schema (the schema an unqualified
+ * call resolves against, `SCHEMA_NAME()`).
+ *
+ * `FN` is a scalar function (`sys.parameters.parameter_id = 0` describes the
+ * return value); `IF`/`TF` are inline and multi-statement table-valued
+ * functions, whose output columns live in `sys.columns`. T-SQL user-defined
+ * functions cannot modify data, so every one of them is non-volatile.
+ */
+const MSSQL_FUNCTIONS_SQL = `
+  SELECT o.name AS "name",
+         s.name AS "schema",
+         o.type AS "kind",
+         p.parameter_id AS "position",
+         p.name AS "paramName",
+         LOWER(ty.name) AS "typeName",
+         p.max_length AS "maxLength",
+         p.precision AS "precision",
+         p.scale AS "scale"
+  FROM sys.objects o
+  JOIN sys.schemas s ON s.schema_id = o.schema_id
+  LEFT JOIN sys.parameters p ON p.object_id = o.object_id
+  LEFT JOIN sys.types ty ON ty.user_type_id = p.user_type_id
+  WHERE o.type IN ('FN', 'IF', 'TF') AND o.is_ms_shipped = 0
+    AND s.name = ISNULL(SCHEMA_NAME(), 'dbo')
+  ORDER BY o.name, p.parameter_id
+`;
+
+const MSSQL_FUNCTION_COLUMNS_SQL = `
+  SELECT o.name AS "name",
+         c.name AS "columnName",
+         LOWER(ty.name) AS "typeName",
+         c.max_length AS "maxLength",
+         c.precision AS "precision",
+         c.scale AS "scale"
+  FROM sys.objects o
+  JOIN sys.schemas s ON s.schema_id = o.schema_id
+  JOIN sys.columns c ON c.object_id = o.object_id
+  JOIN sys.types ty ON ty.user_type_id = c.user_type_id
+  WHERE o.type IN ('IF', 'TF') AND o.is_ms_shipped = 0
+    AND s.name = ISNULL(SCHEMA_NAME(), 'dbo')
+  ORDER BY o.name, c.column_id
+`;
+
+interface MssqlTypeRow {
+  typeName: string | null;
+  maxLength: number | string | null;
+  precision: number | string | null;
+  scale: number | string | null;
+}
+
+/** SQL Server's spelling of a type with its length/precision modifiers. */
+function mssqlTypeName(row: MssqlTypeRow): string {
+  const type = String(row.typeName ?? '').toLowerCase();
+  if (type === '') return '';
+  const maxLength = Number(row.maxLength ?? 0);
+  if (type === 'nvarchar' || type === 'nchar') return maxLength === -1 ? `${type}(max)` : `${type}(${maxLength / 2})`;
+  if (type === 'varchar' || type === 'char' || type === 'binary' || type === 'varbinary') {
+    return maxLength === -1 ? `${type}(max)` : `${type}(${maxLength})`;
+  }
+  if (type === 'decimal' || type === 'numeric') return `${type}(${row.precision ?? 18},${row.scale ?? 0})`;
+  return type;
+}
+
+async function readMssqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>> {
+  const rows = await queryRows<MssqlTypeRow & { name: string; schema: string; kind: string; position: number | string | null; paramName: string | null }>(
+    db,
+    MSSQL_FUNCTIONS_SQL,
+  );
+  const columnRows = await queryRows<MssqlTypeRow & { name: string; columnName: string }>(
+    db,
+    MSSQL_FUNCTION_COLUMNS_SQL,
+  );
+  const columnsByFunction = new Map<string, Array<{ name: string | null; type: string }>>();
+  for (const row of columnRows) {
+    const list = columnsByFunction.get(String(row.name)) ?? [];
+    list.push({ name: String(row.columnName), type: mssqlTypeName(row) });
+    columnsByFunction.set(String(row.name), list);
+  }
+
+  const functions = new Map<string, FunctionMeta[]>();
+  for (const row of rows) {
+    const name = String(row.name);
+    let meta = functions.get(name.toLowerCase())?.[0];
+    if (meta === undefined) {
+      const tableValued = String(row.kind) === 'IF' || String(row.kind) === 'TF';
+      const tableColumns = columnsByFunction.get(name) ?? [];
+      meta = {
+        name,
+        arguments: [],
+        returnType: tableValued ? 'record' : 'void',
+        setReturning: tableValued,
+        composite: tableValued,
+        volatile: false,
+        variadic: false,
+        hasDefaults: false,
+        requiredCount: 0,
+        ...(tableValued && tableColumns.length > 0 ? { tableColumns } : {}),
+        ...(row.schema ? { schema: String(row.schema) } : {}),
+      };
+      functions.set(name.toLowerCase(), [meta]);
+    }
+    const position = Number(row.position ?? 0);
+    if (position === 0) {
+      // `parameter_id = 0` is the return value of a scalar function.
+      if (!meta.setReturning) meta.returnType = mssqlTypeName(row) || 'void';
+      continue;
+    }
+    if (position > 0) {
+      // T-SQL declares parameters `@a`; the request names them without the
+      // sigil, and a positional call never uses the name at all.
+      const paramName = String(row.paramName ?? '').replace(/^@/, '').toLowerCase();
+      if (paramName !== '') meta.arguments.push({ name: paramName, type: mssqlTypeName(row) });
+    }
+  }
+  for (const list of functions.values()) for (const meta of list) meta.requiredCount = meta.arguments.length;
+  return functions;
+}
+
+/**
+ * The standalone functions of the served Oracle schema.
+ *
+ * `all_procedures` has one row per function (`procedure_name` is NULL for a
+ * standalone routine; a package subprogram would name it, and a package is not
+ * callable as `fn(...)`). `all_arguments` describes the arguments, with
+ * `position = 0` holding the return value. A pipelined function's return is a
+ * named collection type (`data_type = 'TABLE'`); `all_coll_types` maps it to
+ * the row type whose `all_type_attrs` are the output columns.
+ */
+const ORACLE_FUNCTIONS_SQL = `
+  SELECT p.object_name AS "name",
+         p.owner AS "schema",
+         p.pipelined AS "pipelined",
+         p.deterministic AS "deterministic",
+         a.position AS "position",
+         a.argument_name AS "argumentName",
+         a.data_type AS "dataType",
+         a.in_out AS "inOut",
+         a.type_owner AS "typeOwner",
+         a.type_name AS "typeName",
+         a.defaulted AS "defaulted",
+         a.data_precision AS "dataPrecision",
+         a.data_scale AS "dataScale"
+  FROM all_procedures p
+  JOIN all_arguments a
+    ON a.owner = p.owner AND a.object_name = p.object_name AND a.subprogram_id = p.subprogram_id
+  WHERE p.owner = ${ORACLE_SCOPE} AND p.object_type = 'FUNCTION' AND p.procedure_name IS NULL
+    AND a.package_name IS NULL
+  ORDER BY p.object_name, a.position
+`;
+
+const ORACLE_COLLECTION_SQL = `
+  SELECT c.type_name AS "typeName",
+         c.elem_type_owner AS "elemTypeOwner",
+         c.elem_type_name AS "elemTypeName"
+  FROM all_coll_types c
+  WHERE c.owner = ${ORACLE_SCOPE}
+`;
+
+const ORACLE_TYPE_ATTRS_SQL = `
+  SELECT t.type_name AS "typeName",
+         t.attr_name AS "attrName",
+         LOWER(t.attr_type_name) AS "attrType"
+  FROM all_type_attrs t
+  WHERE t.owner = ${ORACLE_SCOPE}
+  ORDER BY t.type_name, t.attr_no
+`;
+
+/** Oracle's spelling of an argument type (the cast-free call never uses it). */
+function oracleTypeName(row: { dataType: string | null; dataPrecision: number | string | null; dataScale: number | string | null }): string {
+  const type = String(row.dataType ?? '').toLowerCase();
+  if (type !== 'number' || row.dataPrecision === null) return type;
+  const precision = Number(row.dataPrecision);
+  const scale = Number(row.dataScale ?? 0);
+  return scale === 0 ? `number(${precision})` : `number(${precision},${scale})`;
+}
+
+async function readOracleFunctions(db: Knex, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
+  // An empty scope means `SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`, the schema
+  // the introspection connection's login resolves unqualified names in.
+  const scope = (options.schema ?? '').toUpperCase();
+  const rows = await queryRows<{
+    name: string;
+    schema: string;
+    pipelined: string | null;
+    deterministic: string | null;
+    position: number | string | null;
+    argumentName: string | null;
+    dataType: string | null;
+    inOut: string | null;
+    typeOwner: string | null;
+    typeName: string | null;
+    defaulted: string | null;
+    dataPrecision: number | string | null;
+    dataScale: number | string | null;
+  }>(db, ORACLE_FUNCTIONS_SQL, [scope]);
+
+  const collectionRows = await queryRows<{ typeName: string; elemTypeOwner: string | null; elemTypeName: string | null }>(
+    db,
+    ORACLE_COLLECTION_SQL,
+    [scope],
+  );
+  const attrRows = await queryRows<{ typeName: string; attrName: string; attrType: string }>(
+    db,
+    ORACLE_TYPE_ATTRS_SQL,
+    [scope],
+  );
+  const collections = new Map(collectionRows.map((row) => [String(row.typeName), row]));
+  const attrs = new Map<string, Array<{ name: string | null; type: string }>>();
+  for (const row of attrRows) {
+    const list = attrs.get(String(row.typeName)) ?? [];
+    list.push({ name: String(row.attrName), type: String(row.attrType) });
+    attrs.set(String(row.typeName), list);
+  }
+
+  const functions = new Map<string, FunctionMeta[]>();
+  for (const row of rows) {
+    const name = String(row.name);
+    let meta = functions.get(name.toLowerCase())?.[0];
+    if (meta === undefined) {
+      // Oracle reports only `DETERMINISTIC`; a routine that does not say so may
+      // write, which is the PostgREST-safe reading (`volatile` only narrows the
+      // `Allow` header, a request is never refused because of it).
+      meta = {
+        name,
+        arguments: [],
+        returnType: 'void',
+        setReturning: false,
+        composite: false,
+        volatile: String(row.deterministic ?? '').toUpperCase() !== 'YES',
+        variadic: false,
+        hasDefaults: false,
+        requiredCount: 0,
+        ...(row.schema ? { schema: String(row.schema) } : {}),
+      };
+      functions.set(name.toLowerCase(), [meta]);
+    }
+    const position = Number(row.position ?? 0);
+    if (position === 0) {
+      const collection = row.dataType === 'TABLE' ? collections.get(String(row.typeName ?? '')) : undefined;
+      const typeName = row.dataType === 'TABLE' ? collection?.elemTypeName : row.typeName;
+      const tableColumns = typeName === null || typeName === undefined ? [] : (attrs.get(String(typeName)) ?? []);
+      meta.setReturning = row.dataType === 'TABLE' || String(row.pipelined ?? '').toUpperCase() === 'YES';
+      if (tableColumns.length > 0) {
+        meta.composite = true;
+        meta.returnType = 'record';
+        meta.tableColumns = tableColumns;
+      } else if (!meta.setReturning) {
+        meta.returnType = oracleTypeName(row) || 'void';
+      } else {
+        meta.composite = true;
+        meta.returnType = 'record';
+      }
+      continue;
+    }
+    if (position > 0 && String(row.inOut ?? '').toUpperCase() !== 'OUT') {
+      meta.arguments.push({
+        // Oracle folds an unquoted parameter to upper case; the request names
+        // it the way PostgreSQL's catalogue names a parameter, in lower case.
+        name: row.argumentName === null ? null : String(row.argumentName).toLowerCase(),
+        type: oracleTypeName(row),
+      });
+      if (String(row.defaulted ?? '').toUpperCase() === 'Y' && !meta.hasDefaults) {
+        meta.hasDefaults = true;
+        // `requiredCount` counts the leading parameters a caller must give;
+        // Oracle's defaults are taken to be trailing like PostgreSQL's.
+        meta.requiredCount = meta.arguments.length - 1;
+      }
+    }
+  }
+  for (const list of functions.values()) {
+    for (const meta of list) if (!meta.hasDefaults) meta.requiredCount = meta.arguments.length;
   }
   return functions;
 }

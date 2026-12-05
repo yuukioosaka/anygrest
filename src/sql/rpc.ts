@@ -430,10 +430,16 @@ async function rawCall(
   // `buildCall(…, value)` returns one `t` column holding the call's result as
   // JSON, so the driver always has a value it can decode.
   const result = (await database.knex.raw(call.sql, call.bindings as never[])) as unknown;
-  const raw = ((result as { rows?: unknown[] })?.rows ?? result) as unknown;
-  if (!Array.isArray(raw)) return [];
-  return raw.map((row) => {
-    const value = (row as { t?: unknown } | null)?.t;
+  // mysql2 answers `[rows, fields]`; `pg` answers `rows`; tedious and oracledb
+  // answer `{ rows }`.
+  const rows =
+    Array.isArray(result) && Array.isArray(result[0]) ? result[0] : ((result as { rows?: unknown[] })?.rows ?? result);
+  if (!Array.isArray(rows)) return [];
+  return rows.map((row) => {
+    // Oracle folds an unquoted alias to upper case, so its `t` column arrives
+    // as `T`; the other drivers keep the alias as written.
+    const keys = (row ?? {}) as Record<string, unknown>;
+    const value = (caseInsensitiveKeys(keys) as { t?: unknown }).t;
     // `null` is kept so the caller can tell "the routine returned NULL" from
     // "the routine returned nothing".
     if (value === null) return { t: null };

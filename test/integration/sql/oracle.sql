@@ -82,3 +82,40 @@ create or replace view posts_visible as
   from posts p
   where p.published = 1
      or p.owner = json_value(sys_context('anygrest', 'jwt_claims'), '$.sub');
+
+-- 5. Routines (/rpc) --------------------------------------------------------
+
+-- A pipelined function returning a collection of a row type is Oracle's
+-- set-returning routine. `add` is a keyword, so that routine is created (and
+-- called) quoted. The grants live in oracle-pdb-sysdba.sql, which runs after
+-- the roles exist.
+begin
+  execute immediate 'drop type posts_table force';
+exception when others then if sqlcode != -4043 then raise; end if;
+end;
+/
+begin
+  execute immediate 'drop type posts_row force';
+exception when others then if sqlcode != -4043 then raise; end if;
+end;
+/
+
+create or replace type posts_row as object (id int, title varchar2(200));
+/
+create or replace type posts_table as table of posts_row;
+/
+
+create or replace function "add"(a number, b number) return number as
+begin
+  return a + b;
+end;
+/
+
+create or replace function published_posts return posts_table pipelined as
+begin
+  for r in (select id, title from posts where published = 1) loop
+    pipe row (posts_row(r.id, r.title));
+  end loop;
+  return;
+end;
+/
