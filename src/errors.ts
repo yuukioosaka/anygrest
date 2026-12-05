@@ -71,13 +71,17 @@ export class AnygrestError extends Error {
 
   /**
    * `Accept-Profile` / `Content-Profile` named a schema this instance does not
-   * serve (PostgREST `db-schemas`).
+   * serve (PostgREST `db-schemas`). `Error.hs`'s `SchemaNotExposed` names the
+   * requested schema in the message and lists the served ones in the hint
+   * (`MultipleSchemaSpec` pins both).
    */
-  static unknownProfile(schemas: string[]): AnygrestError {
+  static unknownProfile(schemas: string[], name?: string): AnygrestError {
     return new AnygrestError(
       406,
       'PGRST106',
-      `The schema must be one of the following: ${schemas.join(', ')}`,
+      name === undefined ? 'The schema must be one of the following' : `Invalid schema: ${name}`,
+      null,
+      `Only the following schemas are exposed: ${schemas.join(', ')}`,
     );
   }
 

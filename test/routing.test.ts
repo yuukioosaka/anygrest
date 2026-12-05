@@ -9,7 +9,7 @@
  */
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
+import { createAnygrest, headerObject, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -231,5 +231,118 @@ describe('routing: pathPrefix', () => {
     // `null` from the prefix strip must not collapse into `/`.
     assert.equal((await callPrefixed('/rest')).status, 404);
     assert.equal((await callPrefixed('/rest/v2/posts')).status, 404);
+  });
+});
+
+describe('routing: db-read-only', () => {
+  let readOnly: Anygrest;
+
+  before(async () => {
+    readOnly = await createAnygrest(database, { maxRows: 100, readOnly: true });
+  });
+
+  async function callReadOnly(path: string, init: RequestInit = {}) {
+    const response = await readOnly.app.fetch(new Request(`http://localhost${path}`, init));
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null, headers: response.headers };
+  }
+
+  it('still serves a read', async () => {
+    const { status } = await callReadOnly('/posts?select=id&limit=1');
+    assert.equal(status, 200);
+  });
+
+  it('refuses a write with 405 PGRST117 before touching the database', async () => {
+    const { status, body, headers } = await callReadOnly('/posts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'nope' }),
+    });
+    assert.equal(status, 405);
+    assert.equal(body.code, 'PGRST117');
+    assert.equal(headers.get('allow'), 'OPTIONS,GET,HEAD');
+  });
+
+  it('refuses a routine call, which is a POST', async () => {
+    const { status, body } = await callReadOnly('/rpc/doubled', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ n: 2 }),
+    });
+    assert.equal(status, 405);
+    assert.equal(body.code, 'PGRST117');
+  });
+
+  it('advertises the read-only Allow list on OPTIONS', async () => {
+    const response = await readOnly.app.fetch(new Request('http://localhost/posts', { method: 'OPTIONS' }));
+    assert.equal(response.headers.get('allow'), 'OPTIONS,GET,HEAD');
+  });
+});
+
+describe('routing: schemas (db-schemas)', () => {
+  let multi: Anygrest;
+
+  before(async () => {
+    // SQLite has one schema (`main`); naming it exercises the same lookup a
+    // multi-schema server takes.
+    multi = await createAnygrest(database, { maxRows: 100, schemas: ['main'] });
+  });
+
+  it('serves a request whose profile names an exposed schema', async () => {
+    const response = await multi.app.fetch(
+      new Request('http://localhost/posts?select=id&limit=1', { headers: { 'accept-profile': 'main' } }),
+    );
+    assert.equal(response.status, 200);
+  });
+
+  it('describes the profile schema at the root and names it', async () => {
+    // The OpenAPI document is built from the profile's cache, and the answer
+    // carries the negotiated name like every other response (`Response.hs:261`).
+    const response = await multi.app.fetch(
+      new Request('http://localhost/', { headers: { 'accept-profile': 'main' } }),
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-profile'), 'main');
+    const document = (await response.json()) as { components: { schemas: Record<string, unknown> } };
+    assert.ok(document.components.schemas.posts, 'the served schema is described');
+  });
+
+  it('refuses a profile the server does not expose with PGRST106', async () => {
+    const response = await multi.app.fetch(
+      new Request('http://localhost/posts?select=id', { headers: { 'accept-profile': 'nope' } }),
+    );
+    assert.equal(response.status, 406);
+    const body = (await response.json()) as { code: string; message: string; hint: string | null };
+    assert.equal(body.code, 'PGRST106');
+    // PostgREST names the rejected profile in the message and lists what the
+    // server exposes in the hint (`MultipleSchemaSpec`).
+    assert.equal(body.message, 'Invalid schema: nope');
+    assert.match(body.hint ?? '', /main/);
+  });
+
+  it('falls back to the first schema when no profile is sent', async () => {
+    const response = await multi.app.fetch(new Request('http://localhost/posts?select=id&limit=1'));
+    assert.equal(response.status, 200);
+  });
+});
+
+describe('routing: forwarded client address', () => {
+  const headers = () =>
+    new Headers({ 'x-forwarded-for': '203.0.113.9, 10.0.0.1', 'user-agent': 'curl/8' });
+
+  it('ignores X-Forwarded-For unless the header chain is trusted', () => {
+    const object = headerObject(headers());
+    assert.equal(object['x-real-ip'], undefined);
+    // The raw chain is still visible to the database, as PostgREST passes it on.
+    assert.equal(object['x-forwarded-for'], '203.0.113.9, 10.0.0.1');
+  });
+
+  it('derives x-real-ip from the leftmost entry when trusted', () => {
+    assert.equal(headerObject(headers(), true)['x-real-ip'], '203.0.113.9');
+  });
+
+  it('derives nothing when the chain is empty or absent', () => {
+    assert.equal(headerObject(new Headers({ 'x-forwarded-for': '  ' }), true)['x-real-ip'], undefined);
+    assert.equal(headerObject(new Headers(), true)['x-real-ip'], undefined);
   });
 });

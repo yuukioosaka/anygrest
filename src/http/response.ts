@@ -522,6 +522,15 @@ export function isPreflight(request: Request): boolean {
  * relation supports. `PUT` needs an insertable and updatable relation with a
  * primary key. A relation the engine calls read-only lists none of the writes.
  */
+/**
+ * The `Allow` list a read-only server advertises (`db-read-only`): the read
+ * methods whatever the table itself could do.
+ */
+export function readOnlyAllow(schema: SchemaCache): string {
+  void schema;
+  return 'OPTIONS,GET,HEAD';
+}
+
 export function tableAllow(schema: SchemaCache, tableName: string): string {
   const table = schema.table(tableName);
   if (!table) return TABLE_ALLOW;

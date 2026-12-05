@@ -667,8 +667,10 @@ describe('GET /:table', () => {
     assert.deepEqual(unknown.body, {
       code: 'PGRST106',
       details: null,
-      hint: null,
-      message: 'The schema must be one of the following: public',
+      // `MultipleSchemaSpec` pins both strings: the message names what the
+      // request asked for, the hint lists what the server exposes.
+      hint: 'Only the following schemas are exposed: public',
+      message: 'Invalid schema: nope',
     });
 
     const unknownWrite = await request('/posts?id=eq.1', {

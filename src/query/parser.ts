@@ -2464,6 +2464,10 @@ const PREFER_VALUES = {
   resolution: ['merge-duplicates', 'ignore-duplicates'],
   handling: ['strict', 'lenient'],
   tx: ['commit', 'rollback'],
+  // `params=single-object` (`Preferences.hs:196-201`, `PreferSingleObjectParameter`):
+  // a `POST /rpc/<name>` whose JSON body is one argument, however many
+  // parameters the routine declares.
+  params: ['single-object'],
 } as const;
 
 type PreferField = keyof typeof PREFER_VALUES;
@@ -2582,6 +2586,9 @@ function applyPrefer(prefer: PreferOptions, key: PreferField, value: string): vo
       return;
     case 'tx':
       prefer.transaction = value as 'commit' | 'rollback';
+      return;
+    case 'params':
+      prefer.singleObject = value === 'single-object';
       return;
     default:
       return;

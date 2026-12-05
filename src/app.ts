@@ -18,7 +18,7 @@ import {
 } from './auth/jwt.js';
 import { defineSafeProperty, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
-import { introspectSchema, type SchemaCache, type TableMeta } from './db/schema.js';
+import { DEFAULT_SCHEMA, introspectSchema, type SchemaCache, type TableMeta } from './db/schema.js';
 import {
   parseCookies,
   sessionFor,
@@ -52,6 +52,7 @@ import {
   acceptMediaType,
   wholeRangeStatus,
   serverTimings,
+  readOnlyAllow,
   tableAllow,
   JSON_MEDIA_TYPES,
   SCALAR_MEDIA_TYPES,
@@ -178,6 +179,35 @@ export interface AnygrestOptions {
    */
   urlUseLegacyTargetNames?: boolean;
   /**
+   * Schemas served at once (PostgREST `db-schemas`). `context.schema` is the
+   * first when given, `public` otherwise. A request picks one with
+   * `Accept-Profile` (reads) or `Content-Profile` (writes); without a profile
+   * header the first schema is used. A profile naming a schema not in this list
+   * is `406 PGRST106`, exactly as PostgREST answers for a schema it does not
+   * expose.
+   *
+   * Every schema is introspected at construction, so `PGRST106` covers the
+   * whole list even before a request names one.
+   */
+  schemas?: string[];
+  /**
+   * Refuse every write (PostgREST `db-read-only`, a runtime-read setting).
+   * A `POST` / `PATCH` / `PUT` / `DELETE` on a table or a routine is then
+   * `405 PGRST117` with a read-only `Allow` list, before the database is
+   * touched. Reads are unaffected.
+   */
+  readOnly?: boolean;
+  /**
+   * Trust `X-Forwarded-For` for the client address (PostgREST
+   * `server-trusted-proxies` in its simplest form: every proxy is trusted).
+   * The leftmost entry becomes `X-Real-IP` in the headers the database sees,
+   * which is what PostgREST exposes to `request.headers` and to
+   * `current_setting('request.headers')`. Without it the header is passed
+   * through exactly as the client sent it, and a forged value is believed —
+   * which is why it is off by default.
+   */
+  trustForwardedFor?: boolean;
+  /**
    * Path segments every route sits under, without slashes: `['rest', 'v1']`
    * serves the same API at `/rest/v1/posts` and `/rest/v1/rpc/<name>`.
    *
@@ -264,15 +294,39 @@ export async function createAnygrest(
   database.knex.on('query', () => unrefPoolInterval(database.knex));
   database.knex.on('query-response', () => unrefPoolInterval(database.knex));
 
-  let schema = await loadSchema(database, options);
+  // `db-schemas`: every exposed schema is introspected up front, so a request
+  // that names one is served without another round trip and `PGRST106` can be
+  // answered from the list. `context.schema` is the first, `public` otherwise.
+  const declared = exposedSchemas(options);
+  const caches = new Map<string, SchemaCache>();
+  for (const name of declared) caches.set(name, await loadSchema(database, options, name));
+  // An engine may name the schema it introspected differently from the option
+  // (`main` on SQLite, the default on others); the exposed list stays what the
+  // caller asked for, so a profile header is matched against that.
+  const schemaNames = [...caches.values()].map((cache) => cache.schema);
   unrefPoolInterval(database.knex);
+  // `caches` is keyed by the declared name so a lookup never misses on an
+  // engine that spells the schema differently; `schemaNames` is what profiles
+  // and `Content-Profile` use.
+  let schema = caches.get(declared[0]!)!;
+
+  /** The cache a request's profile names, or the default when it names none. */
+  const schemaFor = (state: RequestState): SchemaCache => {
+    const requested = state.vars.schemaName;
+    if (requested === undefined) return schema;
+    const byDeclared = caches.get(requested);
+    if (byDeclared) return byDeclared;
+    for (const cache of caches.values()) if (cache.schema === requested) return cache;
+    throw AnygrestError.unknownProfile([...schemaNames], requested);
+  };
 
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
 
   const stateOf = (c: RouterRequest): RequestState => c as RequestState;
 
-  const protocol = (state: RequestState): ProtocolOptions => protocolFor(state, schema, options);
+  const protocol = (state: RequestState): ProtocolOptions =>
+    protocolFor(state, schemaFor(state), options);
 
   // Runs the request inside PostgREST's transaction, with the request variables,
   // the `db-pre-request` hook and — with `debug` — the SQL log. `rollback`
@@ -285,7 +339,7 @@ export async function createAnygrest(
     rollback = state.vars.rollback === true,
   ): Promise<T> => timed(state, 'transaction', async () => {
     if (!session) return work(database);
-    const context = buildRequestContext(state, options.jwt);
+    const context = buildRequestContext(state, options.jwt, options.trustForwardedFor === true);
     const run = (trx: DbHandle['knex']): Promise<T> =>
       withDebugTrace(trx, options.debug === true, () =>
         // The hook runs inside the request's role, so a request that has none
@@ -325,9 +379,22 @@ export async function createAnygrest(
       // The openapi document (`/`) is not a resource: it carries no table
       // metadata, and the spec suites read it as their first request.
       state.vars.root = new URL(c.request.url).pathname === '/';
-      // anygrest serves one schema, so `Content-Profile` is only sent when the
-      // request negotiated it with a profile header (`ApiRequest.hs:210-227`).
-      state.vars.profile = negotiatedByProfile(c.request.method, c.request.headers, [schema.schema]);
+      // `db-schemas`: a profile header picks the schema, and the answer states
+      // it (`ApiRequest.hs:210-227`). With more than one exposed schema the
+      // negotiated name is sent even without a profile header, because the
+      // client cannot otherwise tell which one answered.
+      // An unknown profile is refused before anything is planned
+      // (`ApiRequest.hs` `getSchemaName`, `Error.hs` `SchemaNotExposed`); on a
+      // single-schema server only the served name is accepted.
+      assertProfile(c.request.headers, schemaNames, profileHeaderName(c.request.method));
+      const requested = resolveProfile(c.request.headers, schemaNames, c.request.method);
+      state.vars.schemaName = requested;
+      // With one exposed schema `Content-Profile` is only sent when the request
+      // negotiated it (`ApiRequest.hs:210-216`: `Nothing ->
+      // Right (defaultSchema, length configDbSchemas /= 1)`); with several it is
+      // always sent so the client knows which schema answered.
+      state.vars.profile =
+        schemaNames.length > 1 || negotiatedByProfile(c.request.method, c.request.headers, schemaNames);
       if (options.authenticate) {
         const allowed = await options.authenticate(c.request);
         if (!allowed) {
@@ -371,7 +438,6 @@ export async function createAnygrest(
       } else {
         state.vars.claimsRole = hasBearer(c.request) && claims.role !== options.jwt.anonymousRole ? 'authenticated' : 'anonymous';
       }
-      state.vars.schemaName = schema.schema;
       // `db-tx-rollback-all` / `db-tx-allow-override` (`MainTx.hs:164-171`
       // `rollbackRequested`, `Preferences.hs` `fromHeaders`): a request keeps its
       // write when it asked to commit, or only when `txRollbackAll` is off.
@@ -394,22 +460,36 @@ export async function createAnygrest(
       // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
       // `getResource [table]`), see `requestPathSegments`.
       const table = selected[0]!;
-      return handleRequest(state, database, schema, table, options, protocol(state), inTransaction);
+      return handleRequest(state, database, schemaFor(state), table, options, protocol(state), inTransaction);
     },
     async rpc(c) {
       const state = stateOf(c);
       const selected = selectedPathSegments(state.request, pathPrefix);
       if (selected.length !== 2 || selected[0] !== 'rpc') return invalidPathResponse();
       const routine = selected[1]!;
-      return handleRpc(state, database, schema, routine, protocol(state), inTransaction);
+      // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
+      // stable one is a read and is allowed.
+      assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
+      return handleRpc(state, database, schemaFor(state), routine, protocol(state), inTransaction);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
     // The document is planned before it is served, and serves no transaction.
     root: (c) => {
       const measured = stateOf(c);
-      const response = () =>
-        jsonResponse(buildOpenApi(schema), { status: 200, headers: { 'content-type': JSON_CONTENT_TYPE } });
+      const response = () => {
+        const options = protocol(measured);
+        return jsonResponse(buildOpenApi(schemaFor(measured)), {
+          status: 200,
+          headers: {
+            'content-type': JSON_CONTENT_TYPE,
+            // The OpenAPI document describes the profile's schema
+            // (`MultipleSchemaSpec` reads `definitions` per `Accept-Profile`),
+            // so the answer names it like any other negotiated response.
+            ...(options.negotiatedByProfile ? { 'content-profile': options.schemaName } : {}),
+          },
+        });
+      };
       return timed(measured, 'plan', async () => {
         markPhase(measured, 'parse');
         markPhase(measured, 'transaction');
@@ -465,7 +545,12 @@ export async function createAnygrest(
       return options.openapi === false ? null : buildOpenApi(schema);
     },
     async reload() {
-      schema = await loadSchema(database, options);
+      // Every exposed schema is re-read, so `db-schemas` reloads as one unit.
+      for (const [name, cache] of [...caches]) {
+        const fresh = await loadSchema(database, options, name);
+        caches.set(name, fresh);
+        if (cache === schema) schema = fresh;
+      }
     },
     async close() {
       await database.knex.destroy();
@@ -671,9 +756,13 @@ function quoteRoutine(dialect: Dialect, name: string): string {
   return name.split('.').map((part) => wrap(dialect, assertIdentifier(part))).join('.');
 }
 
-async function loadSchema(database: DatabaseClient, options: AnygrestOptions): Promise<SchemaCache> {
+async function loadSchema(
+  database: DatabaseClient,
+  options: AnygrestOptions,
+  schemaName?: string,
+): Promise<SchemaCache> {
   const schema = await introspectSchema(database.knex, database.dialect, {
-    schema: options.context?.schema,
+    schema: schemaName ?? options.context?.schema,
     extraSearchPath: options.context?.extraSearchPath,
   });
   if (!options.tables) return schema;
@@ -739,13 +828,14 @@ async function handleRequest(
     markPhase(state, 'parse');
     markPhase(state, 'plan');
     markPhase(state, 'transaction');
-    return tableInfo(state, database, schema, tableName, protocol);
+    return tableInfo(state, database, schema, tableName, protocol, options.readOnly === true);
   }
 
   if (!table) throw AnygrestError.notFound(tableName, schema.schema);
   if (method !== 'GET' && method !== 'HEAD' && !WRITE_METHODS.has(method)) {
     throw methodNotAllowed(state.request, tableAllow(schema, tableName));
   }
+  assertWritableReadAllowed(method, options, readOnlyAllow(schema));
 
   // PostgREST parses the *raw* query string and decodes every name and value
   // on its own (`QueryParams.hs:179`), so a pair with a stray `%` or a repeated
@@ -754,7 +844,6 @@ async function handleRequest(
 
   try {
     if (method === 'GET' || method === 'HEAD') {
-      assertProfile(state.request.headers, schema.schema, 'accept-profile');
       const query = parseReadQuery(tableName, search, state.request.headers, schema, preferOptions);
       rejectInvalidPreferences(query);
       // With `url-use-legacy-target-names` off, naming an aliased embed by its
@@ -788,7 +877,6 @@ async function handleRequest(
       });
     }
 
-    assertProfile(state.request.headers, schema.schema, 'content-profile');
     const body = await readJsonBody(state);
     const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema, preferOptions);
     if (!mutation) {
@@ -1111,6 +1199,7 @@ async function handleRpc(
     ...(text !== null ? { text } : {}),
     ...(preferHeader ? { count: preferHeader.count } : {}),
     ...(wantsObject ? { object: true } : {}),
+    ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
     ...(window.offset !== 0 ? { offset: window.offset } : {}),
     ...(window.limit !== undefined ? { limit: window.limit } : {}),
   }));
@@ -1181,6 +1270,18 @@ function routineNumber(search: URLSearchParams, name: 'limit' | 'offset'): numbe
 const WRITE_METHODS = new Set(['POST', 'PATCH', 'PUT', 'DELETE']);
 
 /**
+ * PostgREST `db-read-only`: a write is refused with `405 PGRST117` and the
+ * read-only `Allow` list, before any statement runs (`ApiRequest.hs`
+ * `readOnlyRequest`, `Error.hs:117`). A routine is refused the same way, since
+ * a `POST` there is the only way to call it.
+ */
+function assertWritableReadAllowed(method: string, options: AnygrestOptions, allow: string): void {
+  if (options.readOnly !== true) return;
+  if (!WRITE_METHODS.has(method)) return;
+  throw new AnygrestError(405, 'PGRST117', `Unsupported HTTP method: ${method}`, null, null, { allow });
+}
+
+/**
  * The PostgREST version anygrest answers as (`postgrest.cabal:3` `version: 17`),
  * which the suite builds its `Warning: 299` agent from (`QuerySpec.hs:1340`).
  */
@@ -1225,10 +1326,12 @@ async function tableInfo(
   schema: SchemaCache,
   tableName: string,
   protocol: ProtocolOptions,
+  readOnly = false,
 ): Promise<Response> {
   void database;
   if (!schema.table(tableName)) throw AnygrestError.notFound(tableName, schema.schema);
-  return infoResponse(state.request, tableAllow(schema, tableName), protocol);
+  // A read-only server advertises the methods a request may actually use.
+  return infoResponse(state.request, readOnly ? readOnlyAllow(schema) : tableAllow(schema, tableName), protocol);
 }
 
 /** A scalar function's single column, without its name. */
@@ -1242,8 +1345,12 @@ function scalarValue(row: Record<string, unknown> | undefined): unknown {
  * Builds the request state stored in the database. Without `jwt` options the
  * connecting role is used and the claims are empty (PostgREST's anon request).
  */
-function buildRequestContext(state: RequestState, jwt: JwtOptions | undefined): RequestContext {
-  const headers = headerObject(state.request.headers);
+function buildRequestContext(
+  state: RequestState,
+  jwt: JwtOptions | undefined,
+  trustForwardedFor = false,
+): RequestContext {
+  const headers = headerObject(state.request.headers, trustForwardedFor);
   const claims = state.vars.claims ?? {};
   const requested = typeof claims.role === 'string' ? claims.role : undefined;
   const role = requested ? (jwt?.roles?.[requested] ?? requested) : undefined;
@@ -1258,6 +1365,9 @@ function buildRequestContext(state: RequestState, jwt: JwtOptions | undefined): 
     headers,
     cookies: parseCookies(headers),
     ...(timezone ? { timezone } : {}),
+    // `db-schemas`: the session's `search_path` leads with the schema this
+    // request negotiated, so an unqualified table resolves there.
+    ...(state.vars.schemaName ? { schema: state.vars.schemaName } : {}),
   };
 }
 
@@ -1368,11 +1478,20 @@ function verifyToken(token: string, jwt: JwtOptions, verifier: JwtVerifier | nul
   return result.claims;
 }
 
-function headerObject(headers: Headers): Record<string, string> {
+/** Exported for the routing tests: the derivation is PostgREST's `setClientIp`. */
+export function headerObject(headers: Headers, trustForwardedFor = false): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, key) => {
     defineSafeProperty(out, key.toLowerCase(), value);
   });
+  if (trustForwardedFor) {
+    // `X-Forwarded-For` is a comma-separated chain; the leftmost entry is the
+    // client. PostgREST surfaces it as `X-Real-IP` (`ApiRequest.hs`
+    // `setClientIp`), which is what a database reads for the caller.
+    const forwarded = headers.get('x-forwarded-for');
+    const client = forwarded?.split(',')[0]?.trim();
+    if (client) defineSafeProperty(out, 'x-real-ip', client);
+  }
   return out;
 }
 
@@ -1472,10 +1591,49 @@ function csvFields(line: string): string[] {
  * serves. Only PostgreSQL-style servers expose several, anygrest serves one;
  * the header is optional and a matching value changes nothing.
  */
-function assertProfile(headers: Headers, served: string, name: 'accept-profile' | 'content-profile'): void {
+function assertProfile(
+  headers: Headers,
+  served: readonly string[],
+  name: 'accept-profile' | 'content-profile',
+): void {
   const profile = headers.get(name);
-  if (profile === null || profile.trim() === '' || profile.trim() === served) return;
-  throw AnygrestError.unknownProfile([served]);
+  if (profile === null || profile.trim() === '') return;
+  if (served.includes(profile.trim())) return;
+  // `Error.hs`'s `SchemaNotExposed` names the requested schema in the message
+  // and lists the served ones in the hint (`MultipleSchemaSpec` pins both).
+  throw AnygrestError.unknownProfile([...served], profile.trim());
+}
+
+/**
+ * The schema a request is served from: the one its profile header names, or
+ * the first exposed one. A profile the server does not expose is collected here
+ * and answered by `PGRST106` from `assertProfile`, which cannot run yet because
+ * the profile header of a `POST`/`PATCH` is only read with the body.
+ */
+/** The profile header a method negotiates its schema with (`ApiRequest.hs:210-227`). */
+function profileHeaderName(method: string): 'accept-profile' | 'content-profile' {
+  const upper = method.toUpperCase();
+  return upper === 'POST' || upper === 'PATCH' || upper === 'PUT' || upper === 'DELETE'
+    ? 'content-profile'
+    : 'accept-profile';
+}
+
+function resolveProfile(
+  headers: Headers,
+  served: readonly string[],
+  method: string,
+): string | undefined {
+  const profile = headers.get(profileHeaderName(method))?.trim();
+  if (!profile) return served[0];
+  return served.includes(profile) ? profile : served[0];
+}
+
+/** `db-schemas` with `context.schema` first: `context.schema`, then the rest. */
+function exposedSchemas(options: AnygrestOptions): string[] {
+  const declared = options.schemas ?? [];
+  const first = options.context?.schema;
+  const names = first ? [first, ...declared.filter((name) => name !== first)] : declared;
+  return names.length > 0 ? names : [DEFAULT_SCHEMA];
 }
 
 function readResponse(

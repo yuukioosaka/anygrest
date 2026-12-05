@@ -51,6 +51,13 @@ export interface RequestContext {
   cookies: Record<string, string>;
   /** `Prefer: timezone=…`, when present. */
   timezone?: string;
+  /**
+   * The schema this request is served from (`db-schemas`), when it differs
+   * from the one the session was built with. It becomes the first entry of
+   * `search_path`, which is how PostgREST serves several schemas from one
+   * instance (`ApiRequest.hs` `getSchemaName`).
+   */
+  schema?: string;
 }
 
 export const DEFAULT_CONTEXT_TABLE = 'anygrest_ctx';
@@ -214,7 +221,13 @@ export class PostgresSession implements DialectSession {
    */
   private async setConfig(trx: Knex.Transaction, context: RequestContext): Promise<void> {
     const values: Array<[string, string]> = [
-      ...(this.options.schema ? ([['search_path', searchPath(this.options)]] as Array<[string, string]>) : []),
+      // `db-schemas`: the request's own schema leads `search_path`, so the
+      // same instance serves every exposed schema (`ApiRequest.hs`
+      // `getSchemaName`). Set even without `options.schema` when a request
+      // named one, which is the multi-schema case.
+      ...((this.options.schema ?? context.schema)
+        ? ([['search_path', searchPath(this.options, context.schema)]] as Array<[string, string]>)
+        : []),
       // `role` is applied with `SET LOCAL ROLE` (see `apply`), not as a GUC:
       // `set_config('role', …)` writes the *session* role attribute for the
       // transaction but does NOT impersonate the role, so RLS and privilege
@@ -243,8 +256,8 @@ export class PostgresSession implements DialectSession {
 }
 
 /** PostgREST's `search_path` setting: `"schema", extra...`. */
-function searchPath(options: ContextOptions): string {
-  const schemas = [options.schema ?? 'public', ...(options.extraSearchPath ?? [])];
+function searchPath(options: ContextOptions, requested?: string): string {
+  const schemas = [requested ?? options.schema ?? 'public', ...(options.extraSearchPath ?? [])];
   return schemas.map((schema) => quotePostgres(schema)).join(', ');
 }
 

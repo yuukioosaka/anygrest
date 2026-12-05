@@ -383,8 +383,8 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
     assert.deepEqual(await unknownRead.json(), {
       code: 'PGRST106',
       details: null,
-      hint: null,
-      message: 'The schema must be one of the following: public',
+      hint: 'Only the following schemas are exposed: public',
+      message: 'Invalid schema: definitely_not_a_schema',
     });
 
     const unknownWrite = await fetch(`http://127.0.0.1:${port()}${MOUNT}/users?id=eq.1`, {
