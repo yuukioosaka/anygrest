@@ -981,7 +981,12 @@ async function handleRequest(
     // `merge-duplicates` upsert whose every row already existed, the update
     // (`200`); the rest of the response is a write's (`write-read.ts`).
     const writePlan = (
-      result: { rows: Record<string, unknown>[]; count: number | null; created?: boolean },
+      result: {
+        rows: Record<string, unknown>[];
+        count: number | null;
+        created?: boolean;
+        locationRow?: Record<string, unknown>;
+      },
       kind: 'insert' | 'replace',
     ): WriteResponse => {
       const written = writeResponse({
@@ -993,6 +998,7 @@ async function handleRequest(
           rows: result.rows,
           count: result.count ?? null,
           ...(result.created !== undefined ? { created: result.created } : {}),
+          ...(result.locationRow !== undefined ? { locationRow: result.locationRow } : {}),
         },
         dialect: database.dialect,
         search,
@@ -1001,7 +1007,14 @@ async function handleRequest(
       // have left out (`Query/Statements.hs:65-78`, `InsertSpec.hs`
       // `should not throw and return location header when selecting without PK`).
       if (kind === 'insert' && mutation.base.prefer.returnPreference === 'headers-only' && !written.location) {
-        return { ...written, location: insertLocation(table, result.rows, database.dialect) };
+        return {
+          ...written,
+          location: insertLocation(
+            table,
+            result.locationRow ? [result.locationRow] : result.rows,
+            database.dialect,
+          ),
+        };
       }
       return written;
     };
@@ -1278,6 +1291,13 @@ async function handleRpc(
     accept,
     result.media === undefined ? SCALAR_MEDIA_TYPES : [result.media, ...SCALAR_MEDIA_TYPES],
   );
+  // `funcReturnsVoid`: a `void` routine answers `204` with no body and no
+  // `Content-Type` (`Response.hs` `CallReadPlan` → `204`), which the spec's
+  // `reset_sequence` helpers assert (`InsertSpec.hs:225-235`).
+  if (result.void) {
+    const headers = new Headers({ 'content-location': contentLocation(url.pathname, url.searchParams) });
+    return new Response(null, { status: 204, headers });
+  }
   // The routine answers its own `text`, `xml` or `bytea` value when its return
   // type offers that media type and the `Accept` names it
   // (`SchemaCache.hs:996-1002`, `Plan/Negotiate.hs:140-152`).

@@ -40,6 +40,12 @@ export interface WriteOutcome {
   count: number | null;
   /** An insert created a row (`201`) rather than updating one or none (`200`). */
   created?: boolean;
+  /**
+   * The `RETURNING` row of a write without a body (`rows` is then empty): a
+   * `return=headers-only` insert names its primary key in the `Location`
+   * (`SqlFragment.hs:255-266`), which needs the keys the statement returned.
+   */
+  locationRow?: Record<string, unknown>;
 }
 
 export interface WriteResponseInput {
@@ -162,8 +168,11 @@ function locationHeader(input: WriteResponseInput): string | null {
   if (input.kind !== 'insert') return null;
   if (representationOf(input.prefer) !== 'headers-only') return null;
   if (input.created === false || (input.created === undefined && input.outcome.created === false)) return null;
-  if (input.outcome.rows.length !== 1) return null;
-  return renderLocation(input.table, input.outcome.rows[0]!, input.dialect);
+  const row = input.outcome.rows.length === 1
+    ? input.outcome.rows[0]!
+    : input.outcome.locationRow;
+  if (row === undefined) return null;
+  return renderLocation(input.table, row, input.dialect);
 }
 
 /**
@@ -184,8 +193,12 @@ export function insertLocation(
   const parts: string[] = [];
   for (const key of keys) {
     const value = valueOf(row, key);
-    if (value === null || value === undefined) continue;
-    parts.push(`${encodeURIComponent(key)}=eq.${encodeURIComponent(renderLocationValue(value, dialect))}`);
+    // A key column the insert's result set does not carry is skipped, but one
+    // it carries as `NULL` is `col=is.null` (`Query/SqlFragment.hs:261`).
+    if (value === undefined) continue;
+    parts.push(value === null
+      ? `${encodeURIComponent(key)}=is.null`
+      : `${encodeURIComponent(key)}=eq.${encodeURIComponent(renderLocationValue(value, dialect))}`);
   }
   if (parts.length === 0) return null;
   return `/${encodeURIComponent(table.name)}?${parts.join('&')}`;
@@ -213,8 +226,14 @@ function renderLocation(table: TableMeta, row: Record<string, unknown>, dialect:
   const parts: string[] = [];
   for (const key of keys) {
     const value = valueOf(row, key);
-    if (value === null || value === undefined) return null;
-    parts.push(`${encodeURIComponent(key)}=${encodeURIComponent(`eq.${renderLocationValue(value, dialect)}`)}`);
+    // `locationF` renders a key it has no value for as `col=is.null`
+    // (`coalesce('eq.' || value, 'is.null')`, `Query/SqlFragment.hs:261`), so a
+    // row whose composite key has a `NULL` column still gets a `Location`
+    // (`InsertSpec.hs:942` "should not throw and return location header when a
+    // PK is null").
+    parts.push(value === null || value === undefined
+      ? `${encodeURIComponent(key)}=is.null`
+      : `${encodeURIComponent(key)}=${encodeURIComponent(`eq.${renderLocationValue(value, dialect)}`)}`);
   }
   return `/${encodeURIComponent(table.name)}?${parts.join('&')}`;
 }

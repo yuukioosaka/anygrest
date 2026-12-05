@@ -307,7 +307,14 @@ function sqlStateBody(
     case '23514':
       return { message: 'value violates a check constraint', details: null, hint: null };
     case '23502':
-      return { message: 'null value violates not-null constraint', details: null, hint: null };
+      // The engine's own text and DETAIL are what PostgREST answers here
+      // (`Error.hs:504`), which `constraint` supplies once the driver reports
+      // the failed row.
+      return {
+        message: message ?? 'null value violates not-null constraint',
+        details: null,
+        hint: null,
+      };
     // `22P02` is *not* special-cased: `Error.hs:504-511` forwards every server
     // error's own text, and the specs pin it (`QuerySpec.hs:1600`
     // `invalid input syntax for type integer: ""`, `JsonOperatorSpec.hs:31`
@@ -357,7 +364,10 @@ function constraint(state: string, message?: string, error?: DriverError): Anygr
   // `InsertSpec.hs:257`) and its DETAIL (`Failing row contains (null, foo).`,
   // `Column ... is a generated column.`), which the drivers report once the
   // statement is stripped.
-  const described = error?.constraint !== undefined;
+  // `pg` reports `constraint` for a named constraint, not for a column's NOT
+  // NULL (`23502`), whose message and DETAIL are the ones `InsertSpec.hs:295`
+  // pins.
+  const described = error?.constraint !== undefined || state === '23502';
   return new AnygrestError(
     sqlStateStatus(state, body?.message),
     state,
