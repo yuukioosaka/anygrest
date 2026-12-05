@@ -61,7 +61,7 @@ import {
   type ProtocolOptions,
   type ServerTimingPhase,
 } from './http/response.js';
-import { createFetch, type RequestListener, type RouterRequest } from './router.js';
+import { createFetch, stripRoutePrefix, type RequestListener, type RouterRequest } from './router.js';
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
 import { parsePrefer } from './query/parser.js';
@@ -177,6 +177,18 @@ export interface AnygrestOptions {
    * (`Plan.hs:1094-1108` `matchTarget` / `findLegacyUsage`).
    */
   urlUseLegacyTargetNames?: boolean;
+  /**
+   * Path segments every route sits under, without slashes: `['rest', 'v1']`
+   * serves the same API at `/rest/v1/posts` and `/rest/v1/rpc/<name>`.
+   *
+   * This exists for clients that append their own prefix to the origin they are
+   * given. `supabase-js` builds its REST URL as `new URL('rest/v1', baseUrl)`,
+   * so it always asks for `/rest/v1/...` however the origin is written; leaving
+   * this unset means such a request is `PGRST125`. Requests that do not carry
+   * the prefix are not routed either, so it narrows the app rather than adding
+   * an alias. PostgREST itself has no equivalent: it is mounted at the root.
+   */
+  pathPrefix?: string[];
   /**
    * CORS policy (PostgREST `server-cors-allowed-origins`, `Cors.hs`). Applied
    * to every response that carries an `Origin` request header. The default,
@@ -295,6 +307,7 @@ export async function createAnygrest(
 
   // The routing middleware reads the request and carries its state on it;
   // `dispatch` is the router's `fetch`.
+  const pathPrefix = normalizePathPrefix(options.pathPrefix);
   const dispatch: (c: RouterRequest) => Promise<Response> = createFetch({
     // Middleware 1: `errorResponse` needs the dialect to read `mssql`/`oracle`
     // error numbers.
@@ -376,7 +389,7 @@ export async function createAnygrest(
     },
     async table(c) {
       const state = stateOf(c);
-      const selected = selectedPathSegments(state.request);
+      const selected = selectedPathSegments(state.request, pathPrefix);
       if (selected.length !== 1) return invalidPathResponse();
       // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
       // `getResource [table]`), see `requestPathSegments`.
@@ -385,7 +398,7 @@ export async function createAnygrest(
     },
     async rpc(c) {
       const state = stateOf(c);
-      const selected = selectedPathSegments(state.request);
+      const selected = selectedPathSegments(state.request, pathPrefix);
       if (selected.length !== 2 || selected[0] !== 'rpc') return invalidPathResponse();
       const routine = selected[1]!;
       return handleRpc(state, database, schema, routine, protocol(state), inTransaction);
@@ -413,6 +426,7 @@ export async function createAnygrest(
     // `POST /` is not a route (`_ -> Left InvalidResourcePath`), and without
     // `openapi` the root is not served at all; both are `PGRST125`.
     openapi: options.openapi !== false,
+    pathPrefix,
     // The root, `/<table>` and `/rpc/<name>` all have routes, so a request that
     // reaches this answer has a path `getResource` cannot serve — a
     // depth-2-or-greater path, the `_ -> Left InvalidResourcePath` case — and
@@ -477,6 +491,19 @@ export async function createAnygrest(
  * `decodedRoutePath` in `router.ts`, and the query string goes to
  * `searchParamsOf`.
  */
+/**
+ * The configured `pathPrefix`, split and cleaned: each entry may carry slashes
+ * (`'rest/v1'`), a leading or trailing slash is redundant, and empty segments
+ * are dropped, so the caller cannot accidentally build a prefix no path has.
+ */
+function normalizePathPrefix(prefix: string[] | undefined): string[] {
+  if (!prefix || prefix.length === 0) return [];
+  return prefix
+    .flatMap((entry) => entry.split('/'))
+    .map((segment) => segment.trim())
+    .filter((segment) => segment !== '');
+}
+
 function requestPathSegments(request: Request): string[] {
   const trimmed = rawRequestPath(request).replace(/^\/+/, '').replace(/\/+$/, '');
   return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
@@ -492,8 +519,11 @@ function requestPathSegments(request: Request): string[] {
  * does not fit the route (`/a%2Fb` is `/a/b` to the router and `/a%2Fb` here)
  * cannot be served: it is not the route it seemed to be.
  */
-function selectedPathSegments(request: Request): string[] {
-  const trimmed = rawRequestPath(request).replace(/^\/+/, '');
+function selectedPathSegments(request: Request, prefix: string[] = []): string[] {
+  const raw = rawRequestPath(request);
+  // The name is read from the raw path, so the prefix has to come off it too.
+  const own = prefix.length === 0 ? raw : (stripRoutePrefix(raw, prefix) ?? raw);
+  const trimmed = own.replace(/^\/+/, '');
   return trimmed === '' ? [] : trimmed.split('/').map(decodePathSegment);
 }
 

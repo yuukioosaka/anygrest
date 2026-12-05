@@ -23,25 +23,30 @@ anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Red
 - [Knex.js](https://knexjs.org/) for SQL generation with per-dialect handling
 
 ```bash
-npm install anygrest knex sqlite3 @hono/node-server   # pick your driver: sqlite3 / pg / mysql2 / mssql / oracledb
+npm install anygrest knex pg @hono/node-server   # swap pg for sqlite3 / mysql2 / mssql / oracledb
 ```
 
 ## Quick start
 
 ```ts
 import { serve } from '@hono/node-server';
-import { createAnygrest, createSqliteKnex } from 'anygrest';
+import knex from 'knex';
+import { createAnygrest } from 'anygrest';
 
-const database = { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' as const };
+const database = {
+  knex: knex({ client: 'pg', connection: process.env.DATABASE_URL }),
+  dialect: 'postgres' as const,
+};
 
 // `anygrest.fetch` is a plain `(Request) => Response`, so any host works.
-const anygrest = await createAnygrest(database, { maxRows: 1000 });
+// `pathPrefix` serves the API under `/rest/v1`, which is where `supabase-js` looks.
+const anygrest = await createAnygrest(database, { maxRows: 1000, pathPrefix: ['rest/v1'] });
 
 serve({ fetch: anygrest.fetch, port: 3000 });
 ```
 
 ```bash
-curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_name)&order=id.asc"
+curl "http://localhost:3000/rest/v1/posts?select=id,title,users(name),comments(author_name)&order=id.asc"
 ```
 
 ```json
@@ -55,7 +60,8 @@ curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_na
 ]
 ```
 
-With a Supabase client — just point it at anygrest:
+With a Supabase client — just point it at anygrest. No wrapper is needed: `pathPrefix` is
+what makes `/rest/v1/posts` resolve to `posts`.
 
 ```ts
 import { createClient } from '@supabase/supabase-js';

@@ -191,3 +191,45 @@ describe('routing: invalid paths', () => {
     assert.equal(body.code, 'PGRST125');
   });
 });
+
+describe('routing: pathPrefix', () => {
+  let prefixed: Anygrest;
+
+  before(async () => {
+    prefixed = await createAnygrest(database, { maxRows: 100, pathPrefix: ['rest/v1'] });
+  });
+
+  async function callPrefixed(path: string, init: RequestInit = {}) {
+    const response = await prefixed.app.fetch(new Request(`http://localhost${path}`, init));
+    const text = await response.text();
+    return { status: response.status, body: text ? JSON.parse(text) : null };
+  }
+
+  it('serves a table under the prefix', async () => {
+    const { status, body } = await callPrefixed('/rest/v1/posts?select=id&order=id.asc&limit=1');
+    assert.equal(status, 200);
+    assert.equal(body.length, 1);
+  });
+
+  it('serves the root and rpc under the prefix', async () => {
+    assert.equal((await callPrefixed('/rest/v1/')).status, 200);
+    // sqlite exposes no routines, so reaching the rpc handler shows up as
+    // PGRST202 rather than the router's PGRST125.
+    const rpc = await callPrefixed('/rest/v1/rpc/pi', { method: 'POST' });
+    assert.equal(rpc.status, 404);
+    assert.equal(rpc.body.code, 'PGRST202');
+  });
+
+  it('does not serve the same table without the prefix', async () => {
+    // The option narrows the app; it is not an alias for the bare path.
+    const { status, body } = await callPrefixed('/posts');
+    assert.equal(status, 404);
+    assert.equal(body.code, 'PGRST125');
+  });
+
+  it('is not read as the root when only part of the prefix matches', async () => {
+    // `null` from the prefix strip must not collapse into `/`.
+    assert.equal((await callPrefixed('/rest')).status, 404);
+    assert.equal((await callPrefixed('/rest/v2/posts')).status, 404);
+  });
+});
