@@ -17,7 +17,7 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | in list | yes | yes | yes | yes | yes | yes |
 | (any) / (all) quantifier | yes | yes | no | no | no | no |
 | JSON path filter | yes | yes | yes | yes | yes | yes |
-| type cast (::text) | yes | yes | no | no | no | no |
+| type cast (::text) | yes | yes | yes | yes | yes | yes |
 | **Operators** |  |  |  |  |  |  |
 | match / imatch (regex) | yes | yes | yes | yes | no | no |
 | fts / plfts (full-text search) | yes | yes | no | no | no | no |
@@ -30,35 +30,33 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | delete with filters | yes | yes | yes | yes | yes | yes |
 | **Metadata** |  |  |  |  |  |  |
 | OpenAPI document at / | yes | yes | yes | yes | yes | yes |
-| routines (RPC) | yes | yes | no | no | no | no |
-| set-returning routine | yes | no | no | no | no | no |
+| routines (RPC) | yes | yes | yes | yes | yes | yes |
+| set-returning routine | yes | no | no | no | yes | yes |
 
 ## Why a cell says no
 
 | feature | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :--- | :--- | :--- | :--- | :--- | :--- |
 | (any) / (all) quantifier |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
-| type cast (::text) |  |  | statement emitted, engine rejects it | statement emitted, engine rejects it | statement emitted, engine rejects it | statement emitted, engine rejects it |
 | match / imatch (regex) |  |  |  |  | refused by the operator guard | refused by the operator guard |
 | fts / plfts (full-text search) |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
 | cs (array contains) |  |  | statement emitted, engine rejects it | statement emitted, engine rejects it | no such column on this engine | no such column on this engine |
 | adj (range adjacent) |  | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine |
 | upsert (merge-duplicates) |  |  |  |  |  | 42703: column "id" does not exist |
-| routines (RPC) |  |  | no such routine in the fixture | no such routine in the fixture | no such routine in the fixture | no such routine in the fixture |
-| set-returning routine |  | no such routine in the fixture | no such routine in the fixture | no such routine in the fixture | no such routine in the fixture | no such routine in the fixture |
+| set-returning routine |  | no such routine in the fixture | the engine has no routine that returns a result set | the engine has no routine that returns a result set |  |  |
 
 ## Notes
 
 - **(any) / (all) quantifier** — compiles to = ANY(array); no array type on the other engines
 - **JSON path filter** — each engine reads the path with its own JSON reader
-- **type cast (::text)** — PostgreSQL cast syntax; other engines reject it
+- **type cast (::text)** — each engine compiles the cast to its own CAST(...) target type
 - **match / imatch (regex)** — PostgreSQL ~, MySQL/MariaDB REGEXP
 - **fts / plfts (full-text search)** — PostgreSQL / CockroachDB only
 - **cs (array contains)** — needs a PostgreSQL array/jsonb column
 - **adj (range adjacent)** — needs a PostgreSQL range column/operand
 - **upsert (merge-duplicates)** — no upsert on MSSQL / Oracle
-- **routines (RPC)** — introspected on the PostgreSQL family only (PostgreSQL, CockroachDB, Redshift)
-- **set-returning routine** — routine is RPC to a table type, PostgreSQL family only
+- **routines (RPC)** — each engine's catalog is read; arguments are positional outside PostgreSQL
+- **set-returning routine** — PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function
 - Every engine shares the same fixture tables; the JSON / array / range columns are
   created per engine in that engine's own spelling, so a `no` there reflects the type
   system rather than the fixture.

@@ -281,7 +281,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     : condition.jsonPath
       ? jsonExpression(options.knex, plainName(options, column), condition.jsonPath, options.dialect)
       : placeholder(options, column);
-  const cast = condition.cast ? castExpression(options.knex, expression, condition.cast) : expression;
+  const cast = condition.cast ? castExpression(options.knex, expression, condition.cast, undefined, options.dialect) : expression;
   // The value a comparison is made with: a domain column's text parser, applied
   // to the literal exactly as written (`pgFmtUnknownLiteralForField`), or the
   // plain placeholder. It is built here rather than bound, because

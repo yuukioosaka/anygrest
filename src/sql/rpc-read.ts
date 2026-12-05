@@ -7,7 +7,8 @@
  * PostgREST v12: the source references point at the Haskell modules.
  */
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
-import { caseInsensitiveKeys, type DbHandle } from '../db/knex.js';
+import { isCaseInsensitive } from '../db/schema.js';
+import { caseInsensitiveKeys, dialectFamily, type Dialect, type DbHandle } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
@@ -692,6 +693,8 @@ export function rpcProjection(
   schema?: Pick<SchemaCache, 'table'>,
   /** `anygrest_rpc` for a derived table, `pgrst_call` for the call's row itself. */
   alias: string = RPC_TABLE,
+  /** The engine, whose catalog may spell a column differently from the request. */
+  dialect?: string,
 ): ProjectionItem[] {
   const wantsAll = select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*');
   if (wantsAll) return [];
@@ -703,6 +706,16 @@ export function rpcProjection(
     );
   }
   const columns = new Set(table.columns.map((column) => column.name));
+  // Oracle reports an unquoted column upper-case, and MySQL/SQL Server compare
+  // identifiers without regard to case, so `select=id` is the stored `ID`
+  // (`resolveTableFieldName` looks a column up the way the engine does).
+  const looseCase = isCaseInsensitive(dialect ?? '');
+  const storedName = (name: string): string | undefined =>
+    columns.has(name)
+      ? name
+      : looseCase
+        ? table.columns.find((column) => column.name.toLowerCase() === name.toLowerCase())?.name
+        : undefined;
   // The computed columns of the *return type* — the relation the call's rows
   // have the type of (`QuerySpec.hs:888-896`), looked up in the schema cache,
   // never the column list of the derived table the call is read from.
@@ -710,7 +723,8 @@ export function rpcProjection(
   const items: ProjectionItem[] = [];
   for (const node of select) {
     if (node.kind !== 'column' || node.column === '*') continue;
-    if (!columns.has(node.column)) {
+    const stored = storedName(node.column);
+    if (stored === undefined) {
       // `resolveTableFieldName` (`Plan.hs:336-344`): the name is looked up
       // whole in the row type's columns; a name with a `.` is a function that
       // takes the row type as its argument (`text_search_vector`), which the
@@ -731,11 +745,11 @@ export function rpcProjection(
       continue;
     }
     items.push({
-      column: node.column,
+      column: stored,
       as: node.alias || node.column,
       single: false,
       ...(node.aggregate ? { aggregate: node.aggregate } : {}),
-      scalar: table.columns.length === 1 && table.columns[0]!.name === node.column,
+      scalar: table.columns.length === 1 && table.columns[0]!.name === stored,
     });
   }
   return items;
@@ -847,38 +861,63 @@ export function buildCall(
 ): BuiltCall {
   const { knex } = database;
   const fn = match.fn;
+  const family = dialectFamily(database.dialect);
+  // The PostgreSQL family resolves a routine through the transaction's
+  // `search_path`, which the request context sets, so the served schema is
+  // named explicitly (`QueryBuilder.hs:216-217`). The other engines have no
+  // `search_path`: they qualify with the schema the catalogue reported, which
+  // SQL Server needs anyway (a bracketed but unqualified routine cannot be
+  // called in an expression) and which keeps Oracle independent of the
+  // session's `CURRENT_SCHEMA`.
+  const qualified = family === 'postgres' && schemaName !== '';
+  const owner = qualified
+    ? schemaName
+    : fn.schema !== undefined && fn.schema !== ''
+      ? fn.schema
+      : undefined;
   const quote = (value: string): string => knex.client.wrapIdentifier(value, {}) as unknown as string;
-  // The transaction's `search_path` is set from the request context, so the
-  // routine is named explicitly (`QueryBuilder.hs:216-217` quotes it with
-  // `fromQi`); an unqualified call would miss the served schema.
-  const name = schemaName === '' ? quote(fn.name) : `${quote(schemaName)}.${quote(fn.name)}`;
-  // CockroachDB implements no named-argument syntax -- `add(a := 1, b := 2)`
-  // and `add(a => 1, b => 2)` both answer `42601` -- so its calls are
-  // positional and have to use the catalogue's declaration order, not
-  // `fn.arguments`, which a named call may have reordered to the request's
-  // order (`declareArguments`).
-  const positional = database.dialect === 'cockroachdb';
+  // An Oracle name that the catalogue spells lower-case was created quoted, and
+  // `"add"` is a different routine from `"ADD"`; the client's `wrapIdentifier`
+  // folds an unquoted Oracle identifier to upper case (`db/knex.ts`), so a
+  // catalogue name is quoted verbatim instead.
+  const quoteName = (value: string): string =>
+    family === 'oracle' ? `"${value.replace(/"/g, '""')}"` : quote(value);
+  const name = owner === undefined ? quoteName(fn.name) : `${quoteName(owner)}.${quoteName(fn.name)}`;
+  /** The routine as the request would spell it, for error messages. */
+  const routine = owner === undefined ? fn.name : `${owner}.${fn.name}`;
+  // PostgreSQL has named arguments (`a := 1`); Redshift shares them. CockroachDB,
+  // MySQL/MariaDB, SQL Server and Oracle take positional arguments only, so the
+  // order comes from the catalogue's declaration, not from the request order
+  // that `declareArguments` may have put `fn.arguments` in.
+  const positional = family !== 'postgres' || database.dialect === 'cockroachdb';
   const params = positional ? (match.declared ?? fn.arguments) : fn.arguments;
   const variadic = positional ? undefined : variadicParam(fn);
-  // `value` makes the statement one text column holding the call's result, so
-  // a composite/scalar survives the driver (no RowDescription otherwise).
+  // `value` makes the statement one column holding the call's result, so a
+  // composite/scalar survives the driver (no RowDescription otherwise).
   //
-  // A composite comes back as its PostgreSQL text form (`(a,b)`), which is not
+  // A PostgreSQL composite comes back as its text form (`(a,b)`), which is not
   // JSON; `to_jsonb` turns it into the object PostgREST sends. A plain scalar
   // is already the value the caller wants, so it is left alone.
   const from = quote(alias);
-  /** The call's result, JSON-encoded when it is a composite (see above). */
+  /** The call's result, JSON-encoded when it is a PostgreSQL composite (see above). */
   const invoked = (props: string): string => {
     const call = `${name}(${props})`;
-    return fn.composite ? `to_jsonb(${call})` : call;
+    return family === 'postgres' && fn.composite ? `to_jsonb(${call})` : call;
   };
-  const result = (props: string): string =>
-    value ? `select (${invoked(props)}) as ${from}` : `select * from ${name}(${props}) as ${from}`;
+  // Oracle's `SELECT` requires a `FROM`; `dual` is its one-row table.
+  const fromClause = family === 'oracle' ? ' from dual' : '';
+  const result = (props: string): string => {
+    if (value) return `select (${invoked(props)}) as ${from}${fromClause}`;
+    // A set-returning routine is read with `SELECT * FROM`; Oracle spells a
+    // table function `TABLE(...)` and takes no `AS` before the alias.
+    if (family === 'oracle') return `select * from table(${name}(${props})) ${from}`;
+    return `select * from ${name}(${props}) as ${from}`;
+  };
   const call = result;
   // A single unnamed argument (`QueryBuilder.hs:159-166`, `:202-204`).
   if (params.length === 1 && params[0]!.name === null) {
     const type = validatedType(params[0]!.type);
-    const sqlType = type === null ? '' : `::${type}`;
+    const sqlType = family !== 'postgres' || type === null ? '' : `::${type}`;
     return { sql: call(`?${sqlType}`), bindings: [match.raw ?? ''] };
   }
 
@@ -893,7 +932,9 @@ export function buildCall(
   }
 
   // A JSON body keeps the value types PostgreSQL infers for json_to_record.
-  if (match.jsonBody) {
+  // The other engines receive the values positionally (`match.named`), so the
+  // body is unpacked by the branch below.
+  if (family === 'postgres' && match.jsonBody) {
     const fields = params
       .filter((param) => param.name !== null && match.named.has(param.name) && validatedType(param.type) !== null)
       .map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`);
@@ -932,16 +973,18 @@ export function buildCall(
         continue;
       }
       if (omitted !== null) {
-        const routine = schemaName === '' ? fn.name : `${schemaName}.${fn.name}`;
         throw new AnygrestError(
           400,
           'PGRST100',
-          `Cannot call ${routine} on CockroachDB: parameter '${omitted}' is omitted but '${param.name}' follows it`,
+          `Cannot call ${routine} on ${engineLabel(database.dialect)}: parameter '${omitted}' is omitted but '${param.name}' follows it`,
           null,
-          'CockroachDB has no named arguments, so only a trailing parameter with a default can be omitted',
+          `${engineLabel(database.dialect)} has no named arguments, so only a trailing parameter with a default can be omitted`,
         );
       }
-      const type = arrayType(param.type);
+      // A positional call is untyped (PostgREST binds `unknown` literals); only
+      // PostgreSQL needs the array literal's type, and its `::` syntax is not
+      // shared by the other engines.
+      const type = family === 'postgres' ? arrayType(param.type) : null;
       args.push(`?${type === null ? '' : `::${type}`}`);
       bindings.push(
         type === null ? argumentBinding(match.named.get(param.name!)) : arrayValue(match.named.get(param.name!)),
@@ -977,6 +1020,26 @@ export function buildCall(
 function arrayType(type: string | null | undefined): string | null {
   const value = validatedType(type);
   return value !== null && value.endsWith(']') ? value : null;
+}
+
+/** The engine's name as `PGRST100` messages spell it. */
+function engineLabel(dialect: Dialect): string {
+  switch (dialect) {
+    case 'cockroachdb':
+      return 'CockroachDB';
+    case 'mysql':
+      return 'MySQL';
+    case 'mariadb':
+      return 'MariaDB';
+    case 'mssql':
+      return 'SQL Server';
+    case 'oracle':
+      return 'Oracle';
+    case 'redshift':
+      return 'Redshift';
+    default:
+      return 'PostgreSQL';
+  }
 }
 
 /** The JSON text of the arguments (the body itself, when it is one). */
@@ -1078,10 +1141,12 @@ export async function readCall(
   // A single object (an OUT/INOUT row) is the call's own row (`pgrst_call`); every
   // other result is read from the derived table `anygrest_rpc` (`QueryBuilder.hs:196`).
   const alias = table?.singleObject === true ? 'pgrst_call' : RPC_TABLE;
+  // Oracle takes no `AS` before a table alias.
+  const asAlias = dialectFamily(database.dialect) === 'oracle' ? '??' : 'as ??';
   const source =
     table?.singleObject === true
       ? knex.raw(`(${call.sql})`, call.bindings as import('knex').Knex.RawBinding[])
-      : knex.raw(`(${call.sql}) as ??`, [...(call.bindings as import('knex').Knex.RawBinding[]), alias]);
+      : knex.raw(`(${call.sql}) ${asAlias}`, [...(call.bindings as import('knex').Knex.RawBinding[]), alias]);
   const readOptions = { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) };
 
   let count: number | null = null;
@@ -1093,7 +1158,7 @@ export async function readCall(
     count = Number(row?.c ?? 0);
   }
 
-  const projection = rpcProjection(table, options.select, schema, alias);
+  const projection = rpcProjection(table, options.select, schema, alias, database.dialect);
   const qb = knex.from(source);
   if (projection.length === 0) qb.select('*');
   else for (const item of projection) qb.select(selectionOf(knex, item));

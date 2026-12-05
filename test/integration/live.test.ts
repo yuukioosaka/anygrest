@@ -505,20 +505,17 @@ for (const target of targets) {
     });
 
     describe('rpc', () => {
-      // PostgreSQL declares the defaulted, set-returning and volatile routines;
-      // CockroachDB declares only `add` (its catalogue exposes no parameter
-      // defaults and it has no VARIADIC), and the other engines have none and
-      // must answer `PGRST202` like PostgREST does.
-      const hasFunctions = (): boolean => target.dialect === 'postgres';
-      const hasAdd = (): boolean => target.dialect === 'postgres' || target.dialect === 'cockroachdb';
+      // Every fixture declares `add`. PostgreSQL additionally declares the
+      // defaulted and volatile routines, and PostgreSQL, SQL Server and Oracle
+      // declare a set-returning one (a MySQL/MariaDB function cannot return a
+      // result set).
+      const hasDefaults = (): boolean => target.dialect === 'postgres';
+      const hasVolatile = (): boolean => target.dialect === 'postgres';
+      const hasSets = (): boolean =>
+        target.dialect === 'postgres' || target.dialect === 'mssql' || target.dialect === 'oracle';
 
       it('calls a scalar function from the query string and the body', async () => {
         const get = await request('/rpc/add?a=2&b=3');
-        if (!hasAdd()) {
-          assert.equal(get.status, 404);
-          assert.equal((get.body as { code: string }).code, 'PGRST202');
-          return;
-        }
         assert.equal(get.status, 200);
         assert.equal(get.body, 5);
 
@@ -531,12 +528,15 @@ for (const target of targets) {
         assert.equal(post.body, 42);
       });
 
-      it('applies argument defaults and returns sets', async () => {
-        if (!hasFunctions()) return;
+      it('applies argument defaults', async () => {
+        if (!hasDefaults()) return;
         const defaulted = await request('/rpc/defaulted?name=Ada');
         assert.equal(defaulted.status, 200);
         assert.equal(defaulted.body, 'Ada!');
+      });
 
+      it('returns a set from a routine', async () => {
+        if (!hasSets()) return;
         const rows = await request('/rpc/published_posts');
         assert.equal(rows.status, 200);
         assert.ok(Array.isArray(rows.body));
@@ -544,11 +544,12 @@ for (const target of targets) {
       });
 
       it('calls a volatile function with GET and rejects unknown functions', async () => {
-        if (!hasFunctions()) return;
-        // `getAction` (`ApiRequest.hs:189-196`) allows GET on every routine.
-        const volatile = await request('/rpc/bump?id=1');
-        assert.equal(volatile.status, 200);
-        assert.equal(volatile.body, 1);
+        if (hasVolatile()) {
+          // `getAction` (`ApiRequest.hs:189-196`) allows GET on every routine.
+          const volatile = await request('/rpc/bump?id=1');
+          assert.equal(volatile.status, 200);
+          assert.equal(volatile.body, 1);
+        }
 
         const missing = await request('/rpc/nope');
         assert.equal(missing.status, 404);

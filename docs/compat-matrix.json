@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T01:56:59.838Z",
+  "generatedAt": "2026-12-05T03:43:22.977Z",
   "features": [
     {
       "group": "Reads",
@@ -42,7 +42,7 @@
     {
       "group": "Reads",
       "feature": "type cast (::text)",
-      "note": "PostgreSQL cast syntax; other engines reject it"
+      "note": "each engine compiles the cast to its own CAST(...) target type"
     },
     {
       "group": "Operators",
@@ -88,12 +88,12 @@
     {
       "group": "Metadata",
       "feature": "routines (RPC)",
-      "note": "introspected on the PostgreSQL family only (PostgreSQL, CockroachDB, Redshift)"
+      "note": "each engine's catalog is read; arguments are positional outside PostgreSQL"
     },
     {
       "group": "Metadata",
       "feature": "set-returning routine",
-      "note": "routine is RPC to a table type, PostgreSQL family only"
+      "note": "PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function"
     }
   ],
   "engines": [
@@ -353,24 +353,20 @@
         "status": 200
       },
       "MySQL": {
-        "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "outcome": "ok",
+        "status": 200
       },
       "MariaDB": {
-        "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "outcome": "ok",
+        "status": 200
       },
       "MSSQL": {
-        "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "outcome": "ok",
+        "status": 200
       },
       "Oracle": {
-        "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "outcome": "ok",
+        "status": 200
       }
     },
     "Operators\u0000match / imatch (regex)": {
@@ -633,24 +629,20 @@
         "status": 200
       },
       "MySQL": {
-        "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function public.add(a, b) in the schema cache"
+        "outcome": "ok",
+        "status": 200
       },
       "MariaDB": {
-        "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function public.add(a, b) in the schema cache"
+        "outcome": "ok",
+        "status": 200
       },
       "MSSQL": {
-        "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function public.add(a, b) in the schema cache"
+        "outcome": "ok",
+        "status": 200
       },
       "Oracle": {
-        "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function APP.add(a, b) in the schema cache"
+        "outcome": "ok",
+        "status": 200
       }
     },
     "Metadata\u0000set-returning routine": {
@@ -665,23 +657,21 @@
       },
       "MySQL": {
         "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+        "status": 0,
+        "detail": "the engine has no routine that returns a result set"
       },
       "MariaDB": {
         "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+        "status": 0,
+        "detail": "the engine has no routine that returns a result set"
       },
       "MSSQL": {
-        "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function public.published_posts without parameters in the schema cache"
+        "outcome": "ok",
+        "status": 200
       },
       "Oracle": {
-        "outcome": "unsupported",
-        "status": 404,
-        "detail": "PGRST202: Could not find the function APP.published_posts without parameters in the schema cache"
+        "outcome": "ok",
+        "status": 200
       }
     }
   }

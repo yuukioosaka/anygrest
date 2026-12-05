@@ -71,6 +71,11 @@ end$$
 
 delimiter ;
 
+-- A scalar routine for `/rpc/add`. MySQL/MariaDB functions cannot return a
+-- result set, so there is no set-returning counterpart here.
+drop function if exists `add`;
+create function `add`(a int, b int) returns int deterministic no sql return a + b;
+
 create user if not exists 'web_user'@'%' identified by 'web_user';
 grant select, insert, update, delete on app.* to 'web_user'@'%';
 grant execute on app.* to 'web_user'@'%';
