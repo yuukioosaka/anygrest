@@ -17,6 +17,8 @@ import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { relationNameResolution } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
+"/** A PostgreSQL JSON column type, whose value is read back as the JSON it spells. */"
+const PG_JSON = /^(json|jsonb)$/;
 import { matchesFilter } from './matcher.js';
 import { rowSerializer } from './serialize.js';
 import {
@@ -1257,6 +1259,21 @@ async function readEntity(
   foldKeys(rows);
   const relations = select.filter((node): node is RelationNode => node.kind === 'relation');
   let result: Record<string, unknown>[] = rows;
+  // Each name a spread lifts answers an array of the child column's own type,
+  // whatever this table names a column of the same name
+  // (`...processes(name)` answers `["Process A1"]`, not the factory's `name`).
+  const liftedTypes = new Map(
+    relations.flatMap((relation): Array<[string, string]> => {
+      if (relation.spread !== true) return [];
+      const child = schema.table(relation.table);
+      const type = child ? columnType(child) : () => undefined;
+      return liftNames(relation).flatMap((note): Array<[string, string]> => {
+        const own = type(note);
+        return own ? [[note, PG_JSON.test(own) ? 'json' : `${own}[]`]] : [];
+      });
+    }),
+  );
+  if (process.env.SDBG) process.getBuiltinModule("fs").appendFileSync("C:/repo/wt/s3.log", JSON.stringify({ rels: relations.map((r) => [r.alias, r.spread === true, r.table]), lifted: [...liftedTypes] }) + "`n");
   const serialize = rowSerializer(
     database.dialect,
     table,
@@ -1272,7 +1289,14 @@ async function readEntity(
           ...(projectedTypes(nested.child, nested.relation.children) ?? new Map<string, string>()),
         ]),
       ]),
+      // A lifted name answers an array built from the child's own column, so it
+      // is given that column's array type here and never this table's column of
+      // the same name (which the serializer would otherwise flatten it into).
+      ...liftedTypes,
     ]),
+    // A lifted name shadows this table's own column of that name: its value is
+    // the array the spread answers, not that column.
+    liftedTypes,
   );
 
   // Relations are independent: fetch each batch in parallel.
@@ -1390,7 +1414,6 @@ async function readEntity(
   renameCastItems(result, select);
   // This level's own values become their JSON form before anything is stitched
   // or read again (a join key is compared as its text, see `uniqueValues`).
-  // PostgREST reads this through its `return=representation` CTE; `serialize`
   // makes the payload of a write the representation read back of it.
   for (const row of result) serialize(row);
 
