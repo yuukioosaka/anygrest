@@ -26,6 +26,7 @@ import { serve } from '@hono/node-server';
 import { createAnygrest, type Anygrest } from '../../src/app.ts';
 import { connectDatabase } from '../../src/db/knex.ts';
 import type { ErrorVerbosity } from '../../src/errors.ts';
+import { parseLogLevel } from '../../src/log.ts';
 
 const url =
   process.env.DATABASE_URL ??
@@ -78,6 +79,12 @@ const anygrest: Anygrest = await createAnygrest(
       : {}),
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
+    // `server-trace-header` (`PGRST_SERVER_TRACE_HEADER`); `ObservabilitySpec`
+    // starts the server with `X-Request-Id`, every other spec without one.
+    ...(process.env.PGRST_SERVER_TRACE_HEADER ? { traceHeader: process.env.PGRST_SERVER_TRACE_HEADER } : {}),
+    // `log-level`: the spec helper runs PostgREST at `crit` so its stdout stays
+    // the spec's own output (`SpecHelper.hs:183` `configLogLevel = LogCrit`).
+    logLevel: parseLogLevel(process.env.ANYGREST_LOG_LEVEL ?? 'crit'),
     // `db-tx-rollback-all`: every request's transaction is rolled back unless
     // it asked to commit (`MainTx.hs` `rollbackRequested`), which is how the
     // suite runs a write spec without the fixtures drifting.
