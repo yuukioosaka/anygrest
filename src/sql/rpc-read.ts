@@ -10,10 +10,10 @@ import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema
 import { isCaseInsensitive } from '../db/schema.js';
 import { caseInsensitiveKeys, dialectFamily, type Dialect, type DbHandle } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
-import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
+import type { FilterNode, JsonPath, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
 import { applyFilters, columnTypes, type ApplyFiltersOptions } from './filters.js';
-import { assertIdentifier, columnType, computedExpression } from './select.js';
+import { assertIdentifier, columnType, computedExpression, jsonExpression } from './select.js';
 import { rowSerializer } from './serialize.js';
 import { validatedType } from './rpc-types.js';
 
@@ -689,6 +689,10 @@ export interface ProjectionItem {
   aggregate?: string;
   /** A `SETOF <scalar>` call aliased as `pgrst_scalar`: one column already. */
   scalar: boolean;
+  /** The JSON path a selected column is read through (`val->r`). */
+  jsonPath?: JsonPath;
+  /** The cast the request applies to the value (`val->>i::integer`). */
+  cast?: string;
   /**
    * The function behind a computed column of the returned row type
    * (`/rpc/search?select=id,always_true`, `QuerySpec.hs:888-892`): applied to
@@ -823,6 +827,8 @@ export function rpcProjection(
       single: false,
       ...(node.aggregate ? { aggregate: node.aggregate } : {}),
       scalar: table.columns.length === 1 && table.columns[0]!.name === stored,
+      ...(node.jsonPath ? { jsonPath: node.jsonPath } : {}),
+      ...(node.cast ? { cast: node.cast } : {}),
     });
   }
   return items;
@@ -1243,7 +1249,7 @@ export async function readCall(
   const projection = rpcProjection(table, options.select, schema, alias, database.dialect);
   const qb = knex.from(source);
   if (projection.length === 0) qb.select('*');
-  else for (const item of projection) qb.select(selectionOf(knex, item));
+  else for (const item of projection) qb.select(selectionOf(knex, item, table?.name ?? alias, table?.columns.find((column) => column.name === item.column)?.dataType));
   // A singular request is answered from a page of at most two rows, so the
   // total of the whole set is counted in the same statement: PostgREST's count
   // over `pgrst_source` (`Query/SqlFragment.hs` `countF`), which is what the
@@ -1327,7 +1333,13 @@ async function countCallRows(
  * `QueryBuilder.hs`): a plain column is a reference, a composite one is read
  * as an object and a `count()` as a number.
  */
-function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('knex').Knex.Raw {
+function selectionOf(
+  knex: import('knex').Knex,
+  item: ProjectionItem,
+  rowType: string,
+  /** The declared type of the column, which a composite spells its own type. */
+  dataType?: string,
+): import('knex').Knex.Raw {
   if (item.computed) {
     // The function applied to the derived row (`QueryBuilder.hs:302-316`); it
     // is the column's value and has no stored counterpart.
@@ -1338,6 +1350,19 @@ function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('k
   }
   const column = item.column;
   if (item.aggregate) return knex.raw(`??(??) as ??`, [knex.raw(item.aggregate), column, item.as]);
+  if (item.jsonPath) {
+    // A JSON path over a composite column: a composite has no arrow operator,
+    // so it is wrapped in `to_jsonb` first (`Plan.hs:352-357`), exactly like a
+    // stored composite column (`SqlFragment.hs` `pgFmtField`). The wrap spells
+    // the type (`to_jsonb(val::complex)`), or a row whose value comes from a
+    // row variable renders its fields numbered (`{"f1":…}`).
+    // A composite's catalogue type is its own name (`test.complex`), which the
+    // row type cannot stand in for; any other column is read as the row.
+    const composite = dataType !== undefined && /^[^\s"()\[\]]+\.[^\s"()\[\]]+$/.test(dataType);
+    const type = composite ? dataType : rowType;
+    const source = `to_jsonb(CAST(${assertIdentifier(column)} AS ${assertIdentifier(type)}))`;
+    return knex.raw('?? as ??', [knex.raw(jsonExpression(knex, source, item.jsonPath)), item.as]);
+  }
   if (!item.single) return knex.raw('?? as ??', [column, item.as]);
   if (item.scalar) return knex.raw('?? as "t"', [column]);
   return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [column, column, item.as]);
@@ -1351,6 +1376,12 @@ function selectionOf(knex: import('knex').Knex, item: ProjectionItem): import('k
 export function rpcProjectedTypes(projection: ProjectionItem[]): Map<string, string> | null {
   const types = new Map<string, string>();
   for (const item of projection) {
+    if (item.jsonPath) {
+      // A path ending on `->>` reads the value's own text; `->` yields JSON.
+      const last = item.jsonPath.operations[item.jsonPath.operations.length - 1];
+      types.set(item.as.toLowerCase(), item.cast ?? (last?.kind === 'text' ? 'text' : 'json'));
+      continue;
+    }
     const type = item.computed?.returnType;
     if (type) types.set(item.as.toLowerCase(), type);
   }
