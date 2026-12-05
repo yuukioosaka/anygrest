@@ -1685,7 +1685,14 @@ async function embedJunction(
       // (`QuerySpec.hs:1651-1700`). A `left` embed keeps every parent, so it
       // reports no survivors at all and cannot narrow anything.
       deleteOwn(parent, relation.alias);
-      if (relation.joinType !== 'inner' || matches.length > 0) keptParents.add(parent);
+      if (relation.joinType !== 'inner') {
+        keptParents.add(parent);
+      } else if (matches.length > 0) {
+        keptParents.add(parent);
+      } else {
+        // The `!inner` join drops this parent, which is a narrowing.
+        narrowed = true;
+      }
     } else if (relation.spread) {
       // A spread renders no key of its own; a filter on its name decides
       // whether the parent survives (`processes=is.null`), and a `!inner` one
