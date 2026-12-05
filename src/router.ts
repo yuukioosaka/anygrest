@@ -37,6 +37,25 @@ function routeSegments(path: string): string[] {
 }
 
 /**
+ * The sub-path of a request under a configured prefix, or `null` when the
+ * request is not under it. `/rest/v1/posts` under `['rest', 'v1']` is `/posts`.
+ *
+ * A client that is handed a bare origin and appends its own prefix needs this:
+ * `supabase-js` builds its REST URL as `new URL('rest/v1', baseUrl)`, so it
+ * asks for `/rest/v1/posts` no matter what origin it was given.
+ */
+export function stripRoutePrefix(path: string, prefix: string[]): string | null {
+  if (prefix.length === 0) return path;
+  const segments = routeSegments(path);
+  if (segments.length < prefix.length) return null;
+  for (let i = 0; i < prefix.length; i++) {
+    if (segments[i] !== prefix[i]) return null;
+  }
+  const rest = segments.slice(prefix.length).join('/');
+  return rest === '' ? '/' : `/${rest}`;
+}
+
+/**
  * `decodeURI` applied the way Hono applies it: `%25` stays escaped so a
  * later decoding of a parameter cannot turn `%2525` back into `%25`, and a
  * malformed escape is kept as written instead of throwing.
@@ -111,7 +130,11 @@ export function createFetch(call: RouterCall): (c: RouterRequest) => Promise<Res
 
 async function route(c: RouterRequest, call: RouterCall): Promise<Response> {
   const method = c.request.method.toUpperCase();
-  const path = decodedRoutePath(c.request);
+  const own = decodedRoutePath(c.request);
+  // A request that does not sit under the prefix is not routed at all: it is
+  // not the path of this app, and `null` must not collapse into the root.
+  const path = call.pathPrefix.length === 0 ? own : stripRoutePrefix(own, call.pathPrefix);
+  if (path === null) return call.notFound();
 
   // Middleware 2: a CORS preflight is answered before any route, so it never
   // 401s or 404s.
@@ -154,6 +177,8 @@ interface RouterCall {
   /** `OPTIONS /`: the schema's info response. */
   rootInfo: (c: RouterRequest) => Response;
   openapi: boolean;
+  /** Path segments every route sits under (`['rest', 'v1']`), empty by default. */
+  pathPrefix: string[];
   notFound: () => Response;
   error: (c: RouterRequest, error: unknown) => Response;
   finish: (c: RouterRequest, response: Response, path?: { failed?: boolean }) => Response;

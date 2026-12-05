@@ -39,13 +39,14 @@ const database = {
 };
 
 // `anygrest.fetch` is a plain `(Request) => Response`, so any host works.
-const anygrest = await createAnygrest(database, { maxRows: 1000 });
+// `pathPrefix` serves the API under `/rest/v1`, which is where `supabase-js` looks.
+const anygrest = await createAnygrest(database, { maxRows: 1000, pathPrefix: ['rest/v1'] });
 
 serve({ fetch: anygrest.fetch, port: 3000 });
 ```
 
 ```bash
-curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_name)&order=id.asc"
+curl "http://localhost:3000/rest/v1/posts?select=id,title,users(name),comments(author_name)&order=id.asc"
 ```
 
 ```json
@@ -59,21 +60,13 @@ curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_na
 ]
 ```
 
-With a Supabase client — just point it at anygrest. `supabase-js` prefixes every path with
-`/rest/v1`, so strip it before handing the request to anygrest:
+With a Supabase client — just point it at anygrest. No wrapper is needed: `pathPrefix` is
+what makes `/rest/v1/posts` resolve to `posts`.
 
 ```ts
 import { createClient } from '@supabase/supabase-js';
 
-const supabase = createClient('http://localhost:3000', 'unused-anon-key', {
-  global: {
-    fetch: (input, init) => {
-      const url = new URL(String(input));
-      url.pathname = url.pathname.replace(/^\/rest\/v1/, '');
-      return anygrest.fetch(new Request(url, init));
-    },
-  },
-});
+const supabase = createClient('http://localhost:3000', 'unused-anon-key');
 const { data } = await supabase.from('posts').select('id, title, users(name)').eq('published', true);
 ```
 

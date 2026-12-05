@@ -35,6 +35,16 @@ the engine lacks.
   target lookup compared `id` against the catalogue's `ID` and found nothing.
   Exact-match lookups now fold case where the database does.
 
+### Added
+
+- **`pathPrefix`** serves the API under a path of your choosing: with
+  `pathPrefix: ['rest/v1']`, a table is at `/rest/v1/posts` and a routine at
+  `/rest/v1/rpc/<name>`. This exists because `supabase-js` builds its REST URL
+  as `new URL('rest/v1', baseUrl)` and so always asks for `/rest/v1/...`,
+  whatever origin it was given — previously that was `PGRST125` and the only
+  remedy was a `fetch` wrapper on every client. Requests without the prefix are
+  not routed, so the option narrows the app rather than adding an alias.
+
 ### Fixed
 
 - **The seeded post no longer accumulates exclamation marks.** The integration
