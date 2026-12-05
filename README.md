@@ -166,7 +166,43 @@ Every engine is driven through Knex; pass the driver name from `connectDatabase(
 | Amazon Redshift | `redshift` | `pg` | `SET SESSION AUTHORIZATION` (superuser) | temp table `anygrest_ctx` | [sql/redshift.sql](sql/redshift.sql) |
 | SQLite | `sqlite` | `sqlite3` | — | — | no variables: JWT context is not stored |
 
-What actually works on each of these — measured by running real requests against live servers — is in [docs/compatibility.md](docs/compatibility.md). Regenerate it with `npm run compat:probe` after bringing the stack up with `npm run test:integration`.
+### What works on each engine
+
+<!-- compat-matrix:start -->
+
+Measured on 2026-12-05; `yes` means a real request returned a successful response.
+The reasons behind every `no`, and how to regenerate this table, are in
+[docs/compatibility.md](docs/compatibility.md).
+
+| | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
+| --- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Reads** |  |  |  |  |  |  |
+| select columns and aliases | yes | yes | yes | yes | yes | yes |
+| filter, order, limit | yes | yes | yes | yes | yes | yes |
+| embed a related table | yes | yes | yes | yes | yes | yes |
+| reverse embed (parent -> children) | yes | yes | yes | yes | yes | yes |
+| ilike (case-insensitive LIKE) | yes | yes | yes | yes | yes | yes |
+| is null | yes | yes | yes | yes | yes | yes |
+| in list | yes | yes | yes | yes | yes | yes |
+| (any) / (all) quantifier | yes | yes | no | no | no | no |
+| JSON path filter | yes | yes | yes | yes | yes | yes |
+| type cast (::text) | yes | yes | yes | yes | yes | yes |
+| **Operators** |  |  |  |  |  |  |
+| match / imatch (regex) | yes | yes | yes | yes | yes | yes |
+| fts / plfts (full-text search) | yes | yes | no | no | no | no |
+| cs (array contains) | yes | yes | no | no | no | no |
+| adj (range adjacent) | yes | no | no | no | no | no |
+| **Writes** |  |  |  |  |  |  |
+| insert with representation | yes | yes | yes | yes | yes | yes |
+| patch with filters | yes | yes | yes | yes | yes | yes |
+| upsert (merge-duplicates) | yes | yes | yes | yes | yes | yes |
+| delete with filters | yes | yes | yes | yes | yes | yes |
+| **Metadata** |  |  |  |  |  |  |
+| OpenAPI document at / | yes | yes | yes | yes | yes | yes |
+| routines (RPC) | yes | yes | yes | yes | yes | yes |
+| set-returning routine | yes | no | no | no | yes | yes |
+
+<!-- compat-matrix:end -->
 
 ```ts
 import { connectDatabase } from 'anygrest';
