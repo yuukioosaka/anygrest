@@ -823,7 +823,10 @@ function orderEmbeds(row: Record<string, unknown>, nodes: SelectNode[]): void {
       for (const child of node.children) {
         if (child.kind === 'relation') {
           if (child.spread === true) {
-            for (const name of liftNames(child)) if (Object.hasOwn(shown, name) && !Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
+            // A spread nested in this embed answers its own name, holding one
+            // list of the values it lifted per row of the embed, so a to-many
+            // embed answers an array of arrays (`supervisor_ids:[[1],[2]]`).
+            if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
           } else if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
           continue;
         }
@@ -2524,8 +2527,10 @@ async function embedRelation(
         // lifted on the row, which the enclosing spread answers per row of its
         // own, while the values it lifts are answered directly.
         if (alias === own) {
+          // This call read one row, so the list the nested spread lifted is
+          // that row's entry in the embed's own list; the names it lifts stay
+          // beside it for an embed that answers them directly.
           setOwn(holder, alias, cells);
-          setOwn(copy, alias, liftedValues);
           continue;
         }
         // A spread nested one level further down answers one entry per row it
@@ -2550,6 +2555,9 @@ async function embedRelation(
   // answers `"process_costs":[[150,200],…]`, `SpreadQueriesSpec.hs`).
   for (const [row, holder] of holders) {
     for (const [alias, cells] of Object.entries(holder)) {
+      // The holder keeps what a spread nested in this embed lifted for this one
+      // row; an embed answers an array of those, one list per row of its own
+      // (`...comments(who:author_name)` answers `[["Alan"], [null]]`).
       const list = (row[alias] as unknown[]) ?? [];
       list.push(cells);
       setOwn(row, alias, list);
