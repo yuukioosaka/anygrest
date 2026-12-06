@@ -1145,6 +1145,10 @@ export async function updateRows(
       const updated = result
         .map((row) => row[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+      // No updated row means nothing to read back. `readReturnedRows` reads
+      // the whole table when its key list is empty, which answered a PATCH
+      // that matched no row with every row of the table.
+      if (updated.length === 0) return { rows: [], count };
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
       const readCount = read.count ?? count;
       assertSingular(prefer, readCount);
@@ -1176,6 +1180,9 @@ export async function updateRows(
       assertSingular(prefer, affected);
       return { rows: [], count: affected };
     }
+    // An empty key list means the statement matched nothing; reading back
+    // would return the whole table (see the `RETURNING` branch above).
+    if (keys.length > 0 && affectedKeys.length === 0) return { rows: [], count: 0 };
     return readReturnedRows(ctx, table, query, affectedKeys);
   } catch (error) {
     throw translateWriteError(error, database.dialect);
