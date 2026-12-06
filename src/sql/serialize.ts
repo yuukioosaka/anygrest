@@ -371,7 +371,11 @@ export function serializeValue(column: { dataType: string } | undefined, value: 
  * columns are read as text like a read's (`db/knex.ts`), so the written values
  * go through the same serializer.
  */
-export function serializeWrittenRow(dialect: DialectInfo, table: TableMeta, row: Record<string, unknown>): void {
+export function serializeWrittenRow(
+  dialect: DialectInfo,
+  table: TableMeta,
+  row: Record<string, unknown>,
+): void {
   if (isPostgresFamily(dialect)) serializerFor(table)(row);
 }
 

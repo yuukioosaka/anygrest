@@ -58,8 +58,9 @@ describe('write response decisions', () => {
 
   it('pages an update over the rows it wrote, over the total it counted (U1)', () => {
     // `Response.hs:130-131`: `contentRangeH 0 (rsQueryTotal-1)`, where the
-    // total is `shouldCount`'s -- absent without `count=`, so `*/*`
-    // (`UpdateSpec.hs:282-380`); `*/0` when nothing matched (`UpdateSpec.hs:174`).
+    // total is `shouldCount`'s -- absent without `count=`, so `0-0/*` for the
+    // one row written and `0-1/*` for two (`UpdateSpec.hs:82,117,136`); empty
+    // when nothing matched (`UpdateSpec.hs:174`).
     const range = (count: number | null, over: Partial<Record<string, unknown>> = {}) => writeResponse({
       kind: 'update',
       table,
@@ -67,8 +68,8 @@ describe('write response decisions', () => {
       outcome: { rows: [], count },
       dialect: 'postgres',
     }).contentRange;
-    assert.equal(range(1), '*/*');
-    assert.equal(range(2), '*/*');
+    assert.equal(range(1), '0-0/*');
+    assert.equal(range(2), '0-1/*');
     assert.equal(range(0), '*/*');
     assert.equal(range(null), '*/*');
     assert.equal(range(1, { count: 'exact' }), '0-0/1');

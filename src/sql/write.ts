@@ -1086,6 +1086,20 @@ export async function updateRows(
   // named columns the payload leaves out (`applyDefs`, `Plan.hs:1150-1151`);
   // they join the SET clause with their own default value.
   const values = withPlannedDefaults(table, query, patch, prefer);
+  // A domain column with a `json -> <domain>` representation is parsed by that
+  // function on the payload's JSON, exactly as an insert's payload is
+  // (`withJsonParse` + `fromJsonBodyF`, `Plan.hs:374-386`,
+  // `Query/SqlFragment.hs:342-360`), so the statement reads the parsed values
+  // from `json_to_record` rather than binding them (`UpdateSpec.hs` "Data
+  // representations" sends `"#221100"` for `color`).
+  //
+  // The parsed columns are read before `?columns=` narrows the ones to write: a
+  // column it leaves out is still formatted in the representation (`Plan.hs`
+  // `withOutputFormat`), and one it omits from the payload is not "enterable"
+  // while the one it receives parses the text form (`UpdateSpec.hs` "ignores
+  // json keys not included in ?columns" gets `"#000100"` for `label_color` and
+  // `"#000080"` for the computed `dark_color`).
+  const loaders = jsonLoaders(ctx.schema, table, Object.keys(values), (identifier) => wrap(database, identifier));
   // No columns is no statement: PostgREST selects the (empty) result set from
   // the table instead, answering `204` (or an empty `return=representation`
   // body) with the count of the rows the request matched
@@ -1112,14 +1126,24 @@ export async function updateRows(
 
     if (wantsRepresentation && supportsReturning(database)) {
       const qb = database.knex(table.name);
-      applyFilters(qb, filters, selectionOptions);
-      whereSelection(qb, predicate);
+      applyFilters(qb, filters, loaders === null ? selectionOptions : { ...selectionOptions, prefix: UPDATE_ALIAS });
+      whereSelection(qb, predicate, loaders === null ? undefined : UPDATE_ALIAS);
       // The rows the filter matched before the statement. UPDATE writes the ones
       // that also satisfy the payload (`fromJsonBodyF`, `QueryBuilder.hs:162-180`,
       // re-selects the CTE), so a matched row it leaves out is a row the
       // statement's result set drops, and the total is 0 rather than its size.
       const matched = selection ? selection.rows.length : await countMatching(ctx, table, filters, predicate);
-      const result = await returningUpdate(database, qb, values, columns.length > 0 ? columns : ['*']);
+      const result = await returningUpdate(
+        database,
+        qb,
+        values,
+        columns.length > 0 ? columns : ['*'],
+        loaders,
+        ctx.schema.schema,
+        table.name,
+        table,
+        ctx.schema,
+      );
       // `RETURNING` reads the columns as text (see `applyPostgresTextParsers`),
       // so the values are converted like a read's before they are rendered.
       for (const row of result) serializeWrittenRow(database, table, row);
@@ -1146,7 +1170,7 @@ export async function updateRows(
       // singular check and names the rows it wrote.
       if (!keyColumn || complete) return { rows: selected, count };
       const updated = result
-        .map((row) => row[keyColumn])
+        .map((row) => (caseInsensitiveKeys(row) as Record<string, unknown>)[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
       assertSingular(prefer, read.count ?? count);
@@ -1160,13 +1184,22 @@ export async function updateRows(
       affectedKeys = selection ? selectedKeys(selection) : await selectKeys(database, table, filters, query.limit, query.orders);
     }
 
-    const qb = database.knex(table.name).update(values);
-    applyFilters(qb, filters, selectionOptions);
-    whereSelection(qb, predicate);
+    const qb = database.knex(table.name);
+    // The payload joins the target as `pgrst_body` (see `updateStatement`), so
+    // the filters name the target's own columns through its alias.
+    applyFilters(qb, filters, loaders === null ? selectionOptions : { ...selectionOptions, prefix: UPDATE_ALIAS });
+    whereSelection(qb, predicate, loaders === null ? undefined : UPDATE_ALIAS);
     if (keys.length > 0 && affectedKeys.length > 0) {
-      qb.whereIn(keys[0]!, affectedKeys);
+      // With the payload joined, the key is named through the target's alias,
+      // as a raw identifier: Knex would read a dotted name as a qualifier of the
+      // alias it derived the rest of the statement with (`update "t" as
+      // "pgrst_tbl"`), which the relation does not have.
+      qb.whereIn(
+        (loaders === null ? keys[0]! : database.knex.raw('??', [`${UPDATE_ALIAS}.${keys[0]!}`])) as string,
+        affectedKeys,
+      );
     }
-    const updated = await runUpdate(database, qb, values);
+    const updated = await runUpdate(database, qb, values, loaders, ctx.schema.schema, table.name);
 
     // The count of the rows the statement touched: the selection when the
     // request bounded it, otherwise the key list, or the driver's affected-row
@@ -1192,14 +1225,14 @@ async function updateWithoutColumns(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
+  // The payload is dropped, so what is left of the request is its own filters.
+  const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
   // A singular request still fails unless exactly one row matched; the select
   // writes nothing, so the filter's count is the query total (`MainTx.hs:140-145`).
-  assertSingular(
-    prefer,
-    await countMatching(ctx, table, filterForEntity(query.filters, new Set(table.columns.map((column) => column.name))), null),
-  );
-  // The statement is `SELECT … FROM t WHERE false` (QueryBuilder.hs), so
-  // the rows it matches are unknown: the range is `*/*`.
+  assertSingular(prefer, await countMatching(ctx, table, filters, null));
+  // The statement is `SELECT … FROM t WHERE false` (QueryBuilder.hs): it
+  // matches nothing, so its representation is empty and the range is `*/*`
+  // (`UpdateSpec.hs` "makes no updates and returns 200 with return=rep").
   return { rows: [], count: null };
 }
 
@@ -1504,7 +1537,8 @@ async function oracleInserts(
  * available on all clients, and SQLite drops it for deletes).
  */
 /** `true` when the column's PostgreSQL type is `json` or `jsonb`. */
-function isJsonColumn(column: Pick<TableMeta['columns'][number], 'dataType'> | undefined): boolean {  if (!column) return false;
+function isJsonColumn(column: Pick<TableMeta['columns'][number], 'dataType'> | undefined): boolean {
+  if (!column) return false;
   return /^(json|jsonb)$/i.test(column.dataType.trim());
 }
 
@@ -1696,10 +1730,140 @@ async function returningUpdate(
   qb: Parameters<typeof applyFilters>[0],
   values: Record<string, unknown>,
   columns: string[],
+  loaders: ReturnType<typeof jsonLoaders> | null = null,
+  servedSchema = '',
+  schemaTable = '',
+  table?: TableMeta,
+  schema?: SchemaCache,
 ): Promise<Record<string, unknown>[]> {
-  const { sql, bindings } = qb.update(values).toSQL();
-  const returning = columns.length === 1 && columns[0] === '*' ? '*' : columns.map((column) => wrap(database, column)).join(', ');
-  const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);  return unwrapReturning(raw);
+  const { sql, bindings } = await updateStatement(qb, values, loaders, servedSchema, schemaTable);
+  // A `RETURNING` column is rendered the way a selected column of the table is
+  // (`Plan.hs` `withOutputFormat`, `pgFmtTableCoerce` `SqlFragment.hs:295-301`):
+  // a domain through its `json` representation (`"#221100"` rather than the
+  // base value `2232576`, `UpdateSpec.hs` "Data representations"), an array
+  // through `to_jsonb` (whose text form the driver cannot read). Without the
+  // output function the whole target is returned (`pgrst_tbl.*`), and with the
+  // payload joined every column is named through the target's alias so that it
+  // stays unambiguous.
+  const render = (column: string): string => {
+    const meta = table?.columns.find((candidate) => candidate.name === column);
+    const representation = schema === undefined || meta === undefined ? null : schema.jsonRenderer(meta);
+    const reference = `${UPDATE_ALIAS}.${wrap(database, column)}`;
+    if (representation !== null) return `${representation}(${reference}) AS ${wrap(database, column)}`;
+    if (meta !== undefined && isArrayType(meta.dataType)) return `to_jsonb(${reference}) AS ${wrap(database, column)}`;
+    return reference;
+  };
+  const whole = columns.length === 1 && columns[0] === '*';
+  const returning = loaders === null && !whole && columns.every((column) => render(column) === `${UPDATE_ALIAS}.${wrap(database, column)}`)
+    ? columns.map((column) => wrap(database, column)).join(', ')
+    : whole ? `${UPDATE_ALIAS}.*` : columns.map(render).join(', ');
+  const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);
+  return unwrapReturning(raw);
+}
+
+/** Whether a catalogue type name is an array type (`text[]`, `_int4`). */
+function isArrayType(dataType: string | undefined): boolean {
+  return dataType !== undefined && (dataType.endsWith('[]') || dataType.startsWith('_'));
+}
+
+/** The alias the `UPDATE` target takes once its payload joins it. */
+const UPDATE_ALIAS = 'pgrst_tbl';
+
+/** The alias of the parsed payload row the `UPDATE` assigns from. */
+const PAYLOAD_ALIAS = 'pgrst_body';
+
+/**
+ * The parsed payload columns of a write: `fromJsonBodyF`'s
+ * `json_to_record(payload) AS _(col json)` and its `LATERAL (SELECT
+ * color(label_color) AS label_color ...)`, which parses a domain through its
+ * `json -> <domain>` representation (`Query/SqlFragment.hs:342-360`,
+ * `pgFmtCoerceNamed` `:299-301`). A PATCH of such a column sends JSON
+ * (`UpdateSpec.hs` "Data representations"), and typing the column as the domain
+ * in `json_to_record` would bypass the parser, so the column is typed `json`
+ * and the parser is called on it.
+ *
+ * `null` for a payload that names no such column, which the caller writes as
+ * before.
+ */
+function jsonLoaders(
+  schema: SchemaCache,
+  table: TableMeta,
+  columns: string[],
+  wrap: (identifier: string) => string,
+): { record: string; select: string; entries: Array<{ column: string; parser: string }>; names: Set<string> } | null {
+  const entries = columns.flatMap((column) => {
+    const meta = table.columns.find((candidate) => candidate.name === column);
+    const parser = meta ? schema.jsonParser(meta) : null;
+    return parser === null || meta === undefined ? [] : [{ column, parser }];
+  });
+  if (entries.length === 0) return null;
+  const quoted = entries.map(({ column, parser }) => ({ name: wrap(column), parser }));
+  // The record is the `FROM` of the same lateral join, which is how
+  // PostgreSQL accepts it: a set-returning function cannot be a select item.
+  const record = 'pgrst_fields';
+  return {
+    record: `json_to_record(pgrst_payload.json_data) AS ${record}(${quoted.map(({ name }) => `${name} json`).join(', ')})`,
+    select: quoted.map(({ name, parser }) => `${parser}(${record}.${name}) AS ${name}`).join(', '),
+    entries,
+    names: new Set(entries.map(({ column }) => column)),
+  };
+}
+
+/**
+ * The `UPDATE` statement. The columns `loaders` parses are assigned from the
+ * lateral join it describes, which reads the payload's JSON; every other column
+ * keeps its own value.
+ */
+async function updateStatement(
+  qb: Parameters<typeof applyFilters>[0],
+  values: Record<string, unknown>,
+  loaders: ReturnType<typeof jsonLoaders> | null,
+  servedSchema = '',
+  schemaTable = '',
+): Promise<{ sql: string; bindings: unknown[] }> {
+  if (loaders === null) {
+    const { sql, bindings } = qb.update(values).toSQL();
+    return { sql, bindings: bindings as unknown[] };
+  }
+  const parsed: Record<string, unknown> = {};
+  const bound: Record<string, unknown> = {};
+  for (const [column, value] of Object.entries(values)) {
+    defineSafeProperty(loaders.names.has(column) ? parsed : bound, column, value);
+  }
+  // `SET` cannot name the update's own table once the payload joins it, so both
+  // sides of the statement use an alias for the target.
+  const assignments: Record<string, unknown> = {};
+  for (const column of Object.keys(parsed)) {
+    defineSafeProperty(assignments, column, qb.client.raw('(?)', [qb.client.raw('??', [`${PAYLOAD_ALIAS}.${column}`])]));
+  }
+  const json = JSON.stringify(
+    Object.fromEntries(Object.entries(parsed).map(([column, value]) => [column, jsonScalarText(value)])),
+  );
+  // The statement keeps its `set` list, its `where` and its `returning`. The
+  // payload is joined beside the target rather than to it: PostgreSQL refuses a
+  // joined `UPDATE` whose `WHERE` names the update's own table.
+  qb.update({ ...bound, ...assignments });
+  const { sql, bindings } = qb.toSQL();
+  const payload = ` (SELECT ?::json AS json_data) pgrst_payload, LATERAL (SELECT ${loaders.select} FROM ${loaders.record}) pgrst_body`;
+  const quote = (value: string): string =>
+    (qb.client as unknown as { wrapIdentifier: (name: string) => string }).wrapIdentifier(value);
+  const target = servedSchema === '' ? quote(schemaTable) : `${quote(servedSchema)}.${quote(schemaTable)}`;
+  const update = /^update (.*?) set /i.exec(sql);
+  const rewritten = update === null
+    ? sql
+    : `${sql.slice(0, update.index)}update ${target} ${UPDATE_ALIAS} set ${sql.slice(update.index + update[0].length)}`;
+  const where = rewritten.search(/ where /i);
+  const returning = rewritten.search(/ returning /i);
+  const split = where === -1 ? returning : where;
+  // The `WHERE` names the target's columns, which the join made ambiguous, so
+  // each parenthesized condition names them through the target's alias (the
+  // payload is the only other relation, and it is addressed by its own alias).
+  const qualifier = (_match: string, quote: string, column: string): string =>
+    column.startsWith(PAYLOAD_ALIAS) ? _match : `(${UPDATE_ALIAS}.${quote}${column}${quote}`;
+  const formatted = split === -1
+    ? `${rewritten} from${payload}`
+    : `${rewritten.slice(0, split).replace(/\(("?)([^")]+)\1/g, qualifier)} from${payload}${rewritten.slice(split)}`;
+  return { sql: formatted, bindings: [json, ...(bindings as unknown[])] };
 }
 
 /**
@@ -1754,11 +1918,14 @@ async function runUpdate(
   database: DatabaseClient,
   qb: Parameters<typeof applyFilters>[0],
   values: Record<string, unknown>,
+  loaders: ReturnType<typeof jsonLoaders> | null = null,
+  servedSchema = '',
+  schemaTable = '',
 ): Promise<number> {
-  if (!Object.values(values).some(isExpressionDefault)) {
-    return Number(await qb) || 0;
+  if (!Object.values(values).some(isExpressionDefault) && loaders === null) {
+    return Number(await qb.update(values)) || 0;
   }
-  const { sql, bindings } = qb.update(values).toSQL();
+  const { sql, bindings } = await updateStatement(qb, values, loaders, servedSchema, schemaTable);
   const result = await rawQuery(database, sql, bindings as unknown[]);
   // `knex.raw` answers `[rows, fields]`; a driver may also expose `rowCount`.
   const first = Array.isArray(result) ? (result[0] as unknown) : undefined;
@@ -1870,14 +2037,16 @@ function shapeSelected(
   // A column the statement did not project (a `DELETE ... RETURNING` applies
   // its filter in a sub-select) is left out rather than written as `undefined`.
   const shaped: Record<string, unknown> = {};
+  const folded = caseInsensitiveKeys(row) as Record<string, unknown>;
   for (const node of selectedColumns(select)) {
     const name = node.alias || node.column;
     if (Object.hasOwn(shaped, name)) continue;
     // An unaliased column is read under its own name; a rename needs the value
-    // of a column the statement projected, so the alias is looked for too.
-    const projected = Object.hasOwn(row, node.column) || Object.hasOwn(row, name);
+    // of a column the statement projected, so the alias is looked for too. The
+    // driver folds a `RETURNING` column's name, so it is matched without case.
+    const projected = Object.hasOwn(folded, node.column) || Object.hasOwn(folded, name);
     if (!projected) continue;
-    defineSafeProperty(shaped, name, Object.hasOwn(row, name) ? row[name] : row[node.column]);
+    defineSafeProperty(shaped, name, Object.hasOwn(folded, name) ? folded[name] : folded[node.column]);
   }
   return shaped;
 }

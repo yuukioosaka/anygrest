@@ -152,10 +152,39 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
   };
 }
 
-/** Applies a selection predicate to a statement. */
-export function whereSelection(qb: Knex.QueryBuilder, predicate: SelectionPredicate | null): void {
+/**
+ * The predicate's SQL with every column named through `prefix`, the table the
+ * columns belong to in a statement that joins another relation.
+ *
+ * The columns are the predicate's own quoted names (or its `ctid` expression),
+ * and only the name a `(` introduces is qualified: a group of them is
+ * `("a", "b")`, so the closing parenthesis is found rather than assumed.
+ */
+export function qualifySelection(predicate: SelectionPredicate, prefix: string | undefined): string {
+  if (prefix === undefined) return predicate.sql;
+  let sql = '';
+  let index = 0;
+  while (index < predicate.sql.length) {
+    const open = predicate.sql.indexOf('(', index);
+    if (open === -1) return sql + predicate.sql.slice(index);
+    sql += predicate.sql.slice(index, open + 1);
+    const close = predicate.sql.indexOf(')', open);
+    const group = close === -1 ? predicate.sql.slice(open + 1) : predicate.sql.slice(open + 1, close);
+    const columns = group.split(',').map((column) => column.trim());
+    const qualified = columns.every((column) => /^"?[^"()\s.]+"?$/.test(column));
+    sql += qualified ? columns.map((column) => `${prefix}.${column}`).join(', ') : group;
+    index = close === -1 ? predicate.sql.length : close;
+  }
+  return sql;
+}
+
+/**
+ * Applies a selection predicate to a statement. `prefix` names the table the
+ * columns belong to, which a statement that joins another relation needs.
+ */
+export function whereSelection(qb: Knex.QueryBuilder, predicate: SelectionPredicate | null, prefix?: string): void {
   if (!predicate) return;
-  qb.whereRaw(predicate.sql, predicate.bindings);
+  qb.whereRaw(qualifySelection(predicate, prefix), predicate.bindings);
 }
 
 function asBinding(value: unknown): string | number | boolean | null {

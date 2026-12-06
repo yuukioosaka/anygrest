@@ -170,25 +170,23 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
   // `outcome.count` being `null` already says.
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
-  // An insert is `contentRangeH 1 0` (`Response.hs:108-110`): `fromInRange` is
-  // `1 <= 0`, so the range is a star whatever the body returned, including an
-  // insert whose `?columns=` list makes the rows read back. A delete is
-  // `contentRangeH 1 0` too (`Response.hs:168`) and for the same reason
-  // (`DeleteSpec.hs:26,35,52`). An update is `contentRangeH 0 (rsQueryTotal-1)`
-  // (`Response.hs:130-131`), which names every row it wrote whether or not
-  // `return=representation` read them back. Its total is `shouldCount`'s, so an
-  // update without `count=` renders `*/*` (`UpdateSpec.hs:282-380`), and one
-  // over an empty result `*/0`; `contentRangeH` stars the range when the total
-  // is zero or absent, or `lower > upper` (`RangeQuery.hs:132-142`).
-  if (input.kind === 'insert' || input.kind === 'delete') return `*/${total === null ? '*' : total}`;
-  // `shouldCount` (`Preferences.hs:245-247`) decides the total: without `count=`
-  // it is absent (`*`, and `contentRangeH`'s `1 <= 0` stars the range too),
-  // with it the queried total (`*/0` when nothing matched).
+  // An insert is `contentRangeH 1 0` (`Response.hs:108-110`): `1 <= 0`, so the
+  // range is a star whatever the body returned, including an insert whose
+  // `?columns=` list made the rows read back. A delete is `contentRangeH 1 0`
+  // too (`Response.hs:168`) and for the same reason (`DeleteSpec.hs:26` `*/*`,
+  // `:35` `*/1`). An update is `contentRangeH 0 (rsQueryTotal-1)`
+  // (`Response.hs:130-131`): the range names the rows the request matched, even
+  // the ones the payload left alone, and its total is `shouldCount`'s. So an
+  // update without `count=` renders `0-0/*` (`UpdateSpec.hs:82,117`) and
+  // `0-1/*` over two rows (`UpdateSpec.hs:136`); with `count=` it is
+  // `0-{total-1}/{total}`; `contentRangeH` stars the range only when the total
+  // is zero or `lower > upper` (`RangeQuery.hs:113-122`), which an empty result
+  // set (`*/*`) or a starred count total yields.
   const countRequested = input.prefer.count === 'exact' || input.prefer.count === 'estimated';
-  const upper = (total ?? 0) - 1;
-  if (!countRequested) return '*/*';
-  if (total !== null && upper >= 0) return `0-${upper}/${total}`;
-  return `*/${total === null ? '*' : total}`;
+  if (input.kind === 'insert' || input.kind === 'delete') return `*/${total === null ? '*' : total}`;
+  if (total === null) return '*/*';
+  if (total === 0) return `*/${countRequested ? 0 : '*'}`;
+  return `0-${total - 1}/${countRequested ? total : '*'}`;
 }
 
 /**

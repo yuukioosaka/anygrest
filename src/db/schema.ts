@@ -410,6 +410,18 @@ export class SchemaCache {
     return this.representation(column, 'json', true)?.castProcedure ?? null;
   }
 
+  /**
+   * The function that renders a column of a domain type as JSON, or `null` when
+   * the type has no `json` form of its own.
+   *
+   * A `RETURNING` has to render it: the domain's output function writes the
+   * base value (`2232576`), and only its declared cast writes the form the
+   * response carries (`"#221100"`, `UpdateSpec.hs` "Data representations").
+   */
+  jsonRenderer(column: Pick<ColumnMeta, 'dataType'>): string | null {
+    return this.representation(column, 'json')?.castProcedure ?? null;
+  }
+
   private representation(
     column: Pick<ColumnMeta, 'dataType'>,
     targetType: 'json' | 'text',
@@ -2203,6 +2215,11 @@ export interface DataRepresentation {
   castFunction: string;
   /** The function's name, schema-qualified (`public.isodate`). */
   castProcedure: string;
+  /**
+   * The type the cast converts, which says whether a cast is a domain's own
+   * declared form (the source is a domain) or the base type's (`json(color)`).
+   */
+  baseType?: string;
 }
 interface RawSchema {
   /** Keyed by the relation name the engine reports. */
