@@ -215,6 +215,7 @@ anygrest の問題ではない。
 | `ExtraSearchPathSpec` | PG の `search_path` GUC 固有 |
 | `UnicodeSpec` / `IgnorePrivOpenApiSpec` | カスタムスキーマキャッシュ要求（ハーネス制約） |
 | `PgSafeUpdateSpec` | 上流専用の安全更新拡張 |
+| ビューの外部キー推論（ビュー定義 SQL のパース） | エンジンごとに構文が異なり、`WITH` / `UNION` / `LATERAL` / 方言クォートを扱うには SQL パーサが要る。カタログ（`pg_rewrite` + `pg_depend`）から取れるビューの基底 PK だけを使う |
 
 ---
 
@@ -255,7 +256,7 @@ anygrest の問題ではない。
 
 | 機能 | 状態 | 備考 |
 | :--- | :--: | :--- |
-| ビュー経由の外部キー推論 | ⚠️ | PostgreSQL の単一テーブル越しのみ |
+| ビュー定義 SQL のパース | ❌ | **設計上対応しない**。ビュー経由の外部キー推論も同様に不可 |
 | カラムコメントの公開 | ❌ | OpenAPI に出ない |
 | RPC の OpenAPI 出力 | ❌ | 関数自体は動作するがドキュメントに出ない |
 

@@ -181,9 +181,7 @@ Every engine is driven through Knex; pass the driver name from `connectDatabase(
 
 Measured on 2026-12-05; `yes` means a real request returned a successful response.
 The reasons behind every `no`, and how to regenerate this table, are in
-[docs/compatibility.md](docs/compatibility.md). Which PostgREST features are
-implemented, partial or missing — and the measured spec pass rate — is in
-[docs/features.md](docs/features.md).
+[docs/compatibility.md](docs/compatibility.md).
 
 | | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
