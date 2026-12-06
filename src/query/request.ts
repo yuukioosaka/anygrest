@@ -739,9 +739,13 @@ export function parseAmbientFiltersWithLogic(
   const reachable = reachableTables(root, schema);
   const isRelation = relationMatcher(table, schema);
   const params = new Map<string, Record<string, string>>();
-  const collect = (segments: string[], rest: string, value: string, negated = false): void => {
+  const collect = (segments: string[], rest: string, value: string, negated = false, logical = false): void => {
     if (segments.length < 2 || rest === '') return;
     const name = embedTarget(segments, schema, root.name);
+    // A top-level logic term naming a column (`name.not.is.null` inside
+    // `and=(…)`) is filed by the loop below at its own path (empty), not as a
+    // filter of a table that happens to have the column's name.
+    if (!logical && segments.length === 2 && relationNameResolution(schema, root, name) !== undefined) return;
     // `<embed>.not.or=` names the embed with a `not.` segment of its own.
     const embedName = rest.startsWith('not.') ? embedTarget([name, 'not'], schema, root.name) : name;
     // `not` starts a top-level negation; controls never use a nested name.
@@ -797,8 +801,11 @@ export function parseAmbientFiltersWithLogic(
     const negateKey = key.startsWith('not.');
     for (const value of search.getAll(key)) {
       for (const term of embeddedParams(value)) {
+        // A term of this table's own tree (`name.not.is.null`) carries no
+        // path: `parseQuery` already read it into the root filters.
+        if (term.table === '') continue;
         const segments = [term.table, ...term.key.split('.')];
-        collect(segments, term.key, term.value, negateKey !== term.negated);
+        collect(segments, term.key, term.value, negateKey !== term.negated, true);
       }
     }
   }
@@ -1394,7 +1401,10 @@ function parseMutationBase(
   const select = parseSelect(search.get('select') ?? '*', options);
   applyControls(select, embeddings);
   applyNestedControlFilters(select, embeddings, schema);
-  applyLogicGroups(select, embeddings, schema, undefined, table);
+  // A group written under an embed (`entities.or=(id.eq.2,id.eq.3)`) filters the
+  // row the embed is read back with, exactly as it does on a read
+  // (`Plan.hs:1081` `updateNode`).
+  applyLogicGroups(select, embeddings, schema, search, table);
   // `RETURNING` cannot join an embed, but the write reads the row back by
   // primary key when the select names one (`write.ts`), so every write kind
   // keeps the relation columns of its select — as PostgREST does.
@@ -1645,15 +1655,26 @@ export function applyLogicGroups(
     // No step of the path is an embed of this request: `PGRST108`
     // (`Plan.hs:1086` `Left $ ApiRequestErr $ NotEmbedded`).
     if (owner === NOT_EMBEDDED) throw notAnEmbeddedResource(ownerPath, nodes);
-    const terms = embeddedParams(value).map((term) => {
-      if (term.table === '') return owner === undefined ? term : { ...term, table: ownerPath };
-      if (resolveEmbedPath(nodes, term.table.split('.'), paths, schema, table ?? '') === NOT_EMBEDDED && owner !== undefined) {
-        // A term naming a nested embed of the group's own embed
-        // (`children.and=(gChildren.id.eq.1)`) is reached from it.
-        return { ...term, table: `${ownerPath}.${term.table}` };
-      }
-      return term;
-    });
+    // A group written under an embed (`comments.or=(body.eq.x)`) is that
+    // embed's own tree: its fields are read at that level (`pLogicTree` is
+    // parsed once the path has been taken), so no term needs a path of its own.
+    if (owner !== undefined) {
+      grouped.set(ownerPath, [...(grouped.get(ownerPath) ?? []), { key: groupKey, value }]);
+      continue;
+    }
+    const terms = embeddedParams(value)
+      // A term with no path (`name.not.is.null`) is a column of the level the
+      // tree belongs to, not a control of an embed of that name
+      // (`QueryParams.hs:860-871`: a group's operands are fields of its level).
+      .filter((term) => term.table !== '')
+      .map((term) => {
+        if (resolveEmbedPath(nodes, term.table.split('.'), paths, schema, table ?? '') === NOT_EMBEDDED && owner !== undefined) {
+          // A term naming a nested embed of the group's own embed
+          // (`children.and=(gChildren.id.eq.1)`) is reached from it.
+          return { ...term, table: `${ownerPath}.${term.table}` };
+        }
+        return term;
+      });
     for (const table of new Set(terms.map((term) => term.table))) {
       const inner = terms
         .filter((term) => term.table === table)
