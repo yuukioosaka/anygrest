@@ -1177,6 +1177,10 @@ export async function updateRows(
       const updated = result
         .map((row) => (caseInsensitiveKeys(row) as Record<string, unknown>)[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+      // No updated row means nothing to read back. `readReturnedRows` reads
+      // the whole table when its key list is empty, which answered a PATCH
+      // that matched no row with every row of the table.
+      if (updated.length === 0) return { rows: [], count };
       // A select naming a relation is read back whole: `RETURNING` reported only
       // the columns it projected, so the row is read with every column and the
       // relation's embed is filled in from it.
@@ -1219,6 +1223,9 @@ export async function updateRows(
       assertSingular(prefer, affected);
       return { rows: [], count: affected };
     }
+    // An empty key list means the statement matched nothing; reading back
+    // would return the whole table (see the `RETURNING` branch above).
+    if (keys.length > 0 && affectedKeys.length === 0) return { rows: [], count: 0 };
     // A table without a key to read the rows back by is read by the statement's
     // own filter instead, the way a `DELETE` without `RETURNING` reports its
     // rows (`UpdateSpec.hs` "with ordering on top-level resource" reads the

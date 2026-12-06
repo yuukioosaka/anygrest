@@ -415,6 +415,12 @@ function buildEmbeddedFilterMap(
   for (const [key, path] of ambientPaths ?? []) {
     if (map.has(key)) continue;
     if (path.length === 0) continue;
+    // A two-segment key (`name.not.is.null` inside `and=(…)`) names a column of
+    // the routed table, whatever relation it shares its name with: PostgREST
+    // reads it as a filter of the tree's own level (`pLogicTree` keeps the
+    // field, never a path). Only a deeper key (`projects.tasks.…`) names a step
+    // past the routed table.
+    if (path.length === 1) continue;
     let missing: string | undefined = path[0];
     let parent = '';
     let children = select;
