@@ -74,6 +74,9 @@ export interface RpcOptions extends RpcBody {
   object?: boolean;
   /** `Prefer: params=single-object` — the JSON body is the routine's one argument. */
   singleObject?: boolean;
+  /** The `Range` header's page, which replaces any `limit`/`offset` of the query. */
+  limit?: number;
+  offset?: number;
 }
 
 /**
@@ -101,6 +104,7 @@ export async function callFunction(
   method: string,
   options: RpcOptions = {},
 ): Promise<RpcResult> {
+  const window = { limit: options.limit, offset: options.offset };
   const upper = method.toUpperCase();
   const media = mediaOf(options.contentType ?? null);
 
@@ -159,6 +163,14 @@ export async function callFunction(
     defaultSelect: selectText === '' || selectText === '*',
   };
   const controls = args.query;
+  // The `Range` header's window replaces the query's own `limit`/`offset`: the
+  // header range is the root `range_` (`Plan.hs:1044-1052` `addRanges`), and a
+  // routine takes no `qsRanges` (`ApiRequest.hs:230-246`), so `RangeSpec.hs:70`
+  // reads two rows of `getitemrange` with `Range: 0-1`.
+  const page = {
+    limit: window.limit ?? controls.limit,
+    offset: window.offset ?? controls.offset,
+  };
   if (args.body.filters) {
     controls.filters = controls.filters
       ? ({ kind: 'logic', operator: 'and', negated: false, children: [controls.filters, args.body.filters] } as typeof controls.filters)
@@ -223,8 +235,8 @@ export async function callFunction(
           select: [{ kind: 'column', column: '*', alias: '*' }],
           filters: filterForEntity(controls.filters, new Set([SCALAR_COLUMN])),
           orders: controls.orders,
-          ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
-          ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+          ...(page.limit !== undefined ? { limit: page.limit } : {}),
+          ...(page.offset !== undefined ? { offset: page.offset } : {}),
           ...(options.count ? { count: options.count } : {}),
           single,
         },
@@ -254,8 +266,11 @@ export async function callFunction(
         select: controls.select,
         filters,
         orders: controls.orders,
-        ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
-        ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+        // The Range header's window wins over the query's limit/offset
+        // (Plan.hs:1044-1052 addRanges replaces the root range_), which is what
+        // RangeSpec.hs:70-130 asserts of a routine.
+        ...(page.limit !== undefined ? { limit: page.limit } : {}),
+        ...(page.offset !== undefined ? { offset: page.offset } : {}),
         ...(options.count ? { count: options.count } : {}),
         single,
       },
@@ -268,12 +283,16 @@ export async function callFunction(
     // orchestrator answers `rows`, not `scalar` (`SingularSpec.hs` "returns a
     // single object for json proc"). The singular 406 is decided on the rows
     // the call yielded (`MainTx.hs:140-145`), which is what `total` carries here.
+    // `rsTableTotal` is the count of the whole result -- the derived table's
+    // count, not the page's (`QueryBuilder.hs:193-238`) -- so `count=` reports
+    // the call's full size as the `Content-Range` denominator
+    // (`PostgREST/Response.hs:183-191`).
     return {
       rows: result.rows,
       scalar: false,
       void: false,
       negotiation,
-      total: options.count ? result.count : result.rows.length,
+      total: options.count ? result.count : null,
     };
   } catch (error) {
     if (error instanceof AnygrestError) throw error;

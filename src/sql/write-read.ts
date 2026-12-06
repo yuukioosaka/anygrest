@@ -139,12 +139,13 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
       status = body ? 200 : 204;
   }
 
+  const contentRange = input.kind === 'replace' ? null : contentRangeHeader(input);
   return {
     status,
     preferenceApplied: preferenceAppliedHeader(input),
     location: locationHeader(input),
     contentLocation: input.kind === 'replace' ? contentLocationHeader(input) : null,
-    contentRange: contentRangeHeader(input),
+    contentRange,
     sendBody: body,
     sendContentType: body,
   };
@@ -163,30 +164,39 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
  * - insert-or-replace: none (`Response.hs:148-164` sends no `Content-Range`).
  */
 function contentRangeHeader(input: WriteResponseInput): string | null {
-  // The header is sent on every insert, update and delete, whether or not a
-  // count was asked for (`Response.hs:109,132,168` put `contentRangeH` in the
-  // header list unconditionally). Only its total is gated: `shouldCount` leaves
-  // it out for `count=planned` and for no preference at all, which
+  // The header is sent on every update and delete, whether or not a count was
+  // asked for (`Response.hs:132,168` put `contentRangeH` in the header list
+  // unconditionally); an insert sends it only when the count was requested
+  // (`catMaybes` with `if shouldCount … then Just rsQueryTotal else Nothing`,
+  // `Response.hs:108-113`). Only the total is gated either way: `shouldCount`
+  // leaves it out for `count=planned` and for no preference at all, which
   // `outcome.count` being `null` already says.
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
-  // An insert is `contentRangeH 1 0` (`Response.hs:108-110`): `1 <= 0`, so the
-  // range is a star whatever the body returned, including an insert whose
-  // `?columns=` list made the rows read back. A delete is `contentRangeH 1 0`
-  // too (`Response.hs:168`) and for the same reason (`DeleteSpec.hs:26` `*/*`,
-  // `:35` `*/1`). An update is `contentRangeH 0 (rsQueryTotal-1)`
-  // (`Response.hs:130-131`): the range names the rows the request matched, even
-  // the ones the payload left alone, and its total is `shouldCount`'s. So an
-  // update without `count=` renders `0-0/*` (`UpdateSpec.hs:82,117`) and
-  // `0-1/*` over two rows (`UpdateSpec.hs:136`); with `count=` it is
-  // `0-{total-1}/{total}`; `contentRangeH` stars the range only when the total
-  // is zero or `lower > upper` (`RangeQuery.hs:113-122`), which an empty result
-  // set (`*/*`) or a starred count total yields.
+  // `shouldCount` (`Preferences.hs:245-247`): only `exact` and `estimated`
+  // put a total in the header, `planned` and no preference star it.
   const countRequested = input.prefer.count === 'exact' || input.prefer.count === 'estimated';
-  if (input.kind === 'insert' || input.kind === 'delete') return `*/${total === null ? '*' : total}`;
+  // An insert is `contentRangeH 1 0` (`Response.hs:108-110`): `fromInRange` is
+  // `1 <= 0`, so the range is a star whatever the body returned, including an
+  // insert whose `?columns=` list makes the rows read back. A delete is
+  // `contentRangeH 1 0` too (`Response.hs:168`) and for the same reason
+  // (`DeleteSpec.hs:20-29,52`). An update is `0 (total-1)`, which names the
+  // rows it wrote; a request that asked for no count leaves both bounds to the
+  // `Nothing` branch (`0 (-1)`, i.e. `*`), whatever the patch did
+  // (`UpdateSpec.hs:176-181`, `0-0/*` for one row).
+  if (input.kind === 'insert' || input.kind === 'delete') {
+    // A delete without `count=` stars its total (`DeleteSpec.hs:18-29` `*/*`,
+    // the counted form at `:32-41` `*/1`); an insert's total is the rows it
+    // wrote, which `shouldCount` gates the same way.
+    return `*/${countRequested && total !== null ? total : '*'}`;
+  }
+  // `rsQueryTotal` is `shouldCount`'s, so an update that asked for no count
+  // renders `0-0/*` for the one row it wrote (`UpdateSpec.hs:82,117,136`) and
+  // `*/*` when the count is absent altogether.
   if (total === null) return '*/*';
-  if (total === 0) return `*/${countRequested ? 0 : '*'}`;
-  return `0-${total - 1}/${countRequested ? total : '*'}`;
+  if (input.wroteColumns === false) return `*/${total}`;
+  const returned = Math.max(input.outcome.rows.length, total);
+  return `${returned > 0 ? `0-${returned - 1}` : '*'}/${countRequested ? total : '*'}`;
 }
 
 /**

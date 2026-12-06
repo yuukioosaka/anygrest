@@ -53,6 +53,13 @@ wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' $container psql -U 
 # The load leaves `projects` at heap `2, 3, 4, 5, 1`; see `fixtures/_heap_order.sql`.
 wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' $container psql -v ON_ERROR_STOP=1 -U postgres -d app -f /fixtures/_heap_order.sql
 
+# The plans `Prefer: count=planned` asks for are only as good as the planner's
+# statistics, and the upstream harness refreshes them right after loading
+# (`psql -c "VACUUM ANALYZE;"`, `nix/tools/withTools.nix:155`). Without it a
+# freshly loaded table has no statistics and every estimate is the planner's
+# default, `RangeSpec.hs:368-492` fails on `/items` alone.
+wsl -e docker exec $container psql -v ON_ERROR_STOP=1 -U postgres -d app -c 'VACUUM ANALYZE'
+
 # `_reset.sql` can abort part-way (`cache lookup failed for function`), and
 # `psql -f` still exits 0, so every step after `data.sql` would silently be
 # skipped and the run would measure a half-empty database. Assert the load

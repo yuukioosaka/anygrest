@@ -873,11 +873,13 @@ export function parseRangeHeader(request: Request): PageRange {
   const upper = match?.[2] === '' || match?.[2] === undefined ? null : Number(match[2]);
   if (!Number.isSafeInteger(lower) || (upper !== null && !Number.isSafeInteger(upper))) return ALL;
   if (upper !== null && lower > upper) {
+    // `ApiRequest.hs:232` raises `InvalidRange LowerGTUpper`, whose details
+    // `Error.hs:206-212` renders with this exact sentence (`RangeSpec.hs:136`).
     throw new AnygrestError(
       416,
       'PGRST103',
       'Requested range not satisfiable',
-      'The lower bound of the range is greater than the upper bound.',
+      'The lower boundary must be lower than or equal to the upper boundary in the Range header.',
     );
   }
   return { lower, upper };
@@ -890,15 +892,32 @@ export interface PageWindow {
 
 /**
  * Turns `Range` and `limit`/`offset` into the SQL window PostgREST uses
- * (`ApiRequest.hs:230-246`): the `Range` header and `limit` intersect, and the
- * offset is the start of that intersection.
+ * (`ApiRequest.hs:230-246`): the `Range` header and the `limit`/`offset` range
+ * intersect, and the SQL reads from the start of that intersection.
+ *
+ * - `?offset=n` alone starts at `n` with no bound;
+ * - `?limit=n` alone reads `n` rows from 0;
+ * - `?limit=n&offset=m` is the range `m … m+n-1`
+ *   (`QueryParams.hs:196-201` `ranges`, `RangeQuery.hs:66-72` `rangeOffset`);
+ * - a `Range: a-b` header is the range `a … b`, which covers the first `b+1`
+ *   rows *before* the offset applies (`QueryParams.hs:204-209`
+ *   `limitParams = restrictRange limit allRange`, `range_` then `rangeOffset`),
+ *   so `<limit=3&offset=2, Range: 0-1>` reads the one row at offset 2.
+ *   `Plan.hs:1044-1052` (`addRanges` → `updateNode`) replaces the root's
+ *   `range_` with that header range, so the offset is the range's own lower
+ *   bound and `limit` is absent whenever the header has no upper bound.
  */
 export function pageWindow(range: PageRange, limit: number | undefined, offset: number | undefined): PageWindow {
-  const base: PageWindow = { offset: offset ?? 0, limit };
-  if (range.lower === null) return base;
-  const rangeLimit = range.upper === null ? undefined : range.upper - range.lower + 1;
-  if (rangeLimit === undefined) return base;
-  return { offset: base.offset + range.lower, limit: Math.min(base.limit ?? rangeLimit, rangeLimit) };
+  const start = offset ?? 0;
+  if (range.lower === null) {
+    const bounded = limit === undefined || limit === 0 ? undefined : start + limit;
+    return { offset: start, limit: bounded === undefined ? undefined : bounded - start };
+  }
+  // The header range runs to its upper bound, narrowed by the row count
+  // `limit`/`offset` cover: their intersection keeps the tighter upper bound.
+  const limitUpper = limit === undefined || limit === 0 ? null : start + limit - 1;
+  const upper = range.upper === null ? limitUpper : limitUpper === null ? range.upper : Math.min(range.upper, limitUpper);
+  return { offset: range.lower, limit: upper === null ? undefined : Math.max(0, upper - range.lower + 1) };
 }
 
 export interface ReadStatus {
@@ -909,24 +928,30 @@ export interface ReadStatus {
 }
 
 /**
- * `rangeStatusHeader` (`RangeQuery.hs:96-113`): `206` when the returned page
+ * `rangeStatusHeader` (`RangeQuery.hs:96-111`): `206` when the returned page
  * is shorter than the table total, `416` when the page starts past the end,
  * `200` otherwise -- and `200` whenever the total is unknown (`rangeStatus _
  * _ Nothing = status200`).
  *
- * Only the table total decides: `partial` is the top-level `Range`/`limit`/
- * `offset` intersection PostgREST keeps as `vTopLevelRange`, which the status
- * never consults (it stays in the signature because callers build it for the
- * rest of the read: the window, the 416 check). `total` is `rsTableTotal`,
- * whose `Nothing` means no count was asked for (`countF`,
- * `SqlFragment.hs:521-532`): a bare `?limit=1` answers `200` with
- * `Content-Range: 0-0/*`, not `206`. Query totals are never substituted for
- * it, so an embedded request with a limit is `200` too.
+ * The lower bound is the start of the whole top-level range, not of the page:
+ * `lower = rangeOffset topLevelRange` (`RangeQuery.hs:98`), so `?offset=100`
+ * over 15 rows is `100 > 15` even though the page that came back is empty.
+ * An empty page whose range starts inside the table (`offset=1` over an empty
+ * `/menagerie`, `RangeSpec.hs:151`) still answers `416`: upstream renders
+ * `An offset of 1 was requested, but there are only 0 rows` for it, so a
+ * request that asked for a page past the end of what it could read is
+ * unsatisfiable. `limit=0` is the one range exempt from that check
+ * (`limitZeroRange`, `RangeQuery.hs:83-94`, `ApiRequest.hs:245`), which
+ * `Query/SqlFragment.hs:550-553` renders as `LIMIT 0`.
+ * `partial` says the request named a range (`Range` header, `limit` or
+ * `offset`); `total` is `rsTableTotal`, whose `Nothing` means no count was
+ * asked for (`countF`, `SqlFragment.hs:519-532`): a bare `?limit=1` answers
+ * `200` with `Content-Range: 0-0/*`, not `206`.
  */
 export function rangeStatus(lower: number, rows: number, total: number | null, partial: boolean): ReadStatus {
-  void partial;
   const upper = lower + rows - 1;
   if (total !== null && lower > total) throw invalidRange(lower, total);
+  if (total !== null && total === 0 && rows === 0 && partial) throw invalidRange(lower, total);
   const contentRange = contentRangeH(lower, upper, total);
   if (total === null) return { status: 200, contentRange, lower };
   const status = rows < total ? 206 : 200;
@@ -945,14 +970,18 @@ export function contentRangeH(lower: number, upper: number, total: number | null
 }
 
 /**
- * `rangeStatusHeader` (`RangeQuery.hs:96-111`, PostgREST 12.1+) over the whole
- * result: the page starts at the request's offset (`vTopLevelRange`,
- * `ApiRequest.hs:262-273`), and a page that is not the whole set is a `206`.
- * Unlike a table read, the total passed here is the one `count=` reported or, a
- * routine being called as a whole, the number of rows it returned
- * (`Response.hs` `CallReadPlan`), so `rows <= total` always holds.
+ * `rangeStatusHeader` (`RangeQuery.hs:96-111`) over the whole result: the page
+ * starts at the request's offset (`vTopLevelRange`, `ApiRequest.hs:262-273`),
+ * a page that is not the whole set is a `206`, and a page that starts past the
+ * total is a `416` (`rangeStatus lower upper (Just total) | lower > total`),
+ * which the caller turns into the `PGRST103` payload
+ * (`Response.hs:83-88`). Unlike a table read, the total passed here is the one
+ * `count=` reported or, a routine being called as a whole, the number of rows
+ * it returned (`Response.hs` `CallReadPlan`), so `rows <= total` always holds
+ * once the start is inside the collection.
  */
 export function wholeRangeStatus(lower: number, rows: number, total: number | null): ReadStatus {
   const contentRange = contentRangeH(lower, lower + rows - 1, total);
+  if (total !== null && lower > total) return { status: 416, contentRange, lower };
   return rows < (total ?? rows) ? { status: 206, contentRange, lower } : { status: 200, contentRange, lower };
 }

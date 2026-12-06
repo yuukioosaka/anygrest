@@ -60,6 +60,7 @@ import {
   finish,
   headResponse,
   infoResponse,
+  invalidRange,
   jsonResponse,
   isPreflight,
   methodNotAllowed,
@@ -80,6 +81,7 @@ import {
   stripNulls,
   type CorsOptions,
   type MediaType,
+  type PageRange,
   type ProtocolOptions,
   type ServerTimingPhase,
 } from './http/response.js';
@@ -98,7 +100,7 @@ import {
 } from './openapi.js';
 import type { PreferOptions, QueryAST } from './query/ast.js';
 import { QueryParseError } from './query/ast.js';
-import { parsePrefer } from './query/parser.js';
+import { hasLimitZero, parsePrefer, parameterRange, rangeIsEmpty } from './query/parser.js';
 import {
   legacyTargetNameWarning,
   legacyTargetNames,
@@ -1090,6 +1092,22 @@ async function handleRequest(
       const range = parseRangeHeader(state.request);
       const paged = range.lower !== null || query.limit !== undefined || query.offset !== undefined;
       const window = pageWindow(range, query.limit, query.offset);
+      // `vTopLevelRange` is the `Range`/`limit`/`offset` intersection
+      // (`ApiRequest.hs:236-246`); the status and the 416 check use the start
+      // of that whole range (`RangeQuery.hs:96-111` `rangeOffset`), which is
+      // also where the statement reads from. A `Range` header with a lower
+      // bound replaces the root's `range_` (`Plan.hs:1044-1052`), so its lower
+      // bound is the offset the response reports.
+      const lower = range.lower ?? window.offset;
+      // `vTopLevelRange == emptyRange` is refused before anything runs
+      // (`ApiRequest.hs:232`: `InvalidRange … NegativeLimit`), the only allowed
+      // empty range being `limit=0` (`hasLimitZero`, `ApiRequest.hs:245`). A
+      // mutation never reaches this check (`Plan.hs:549-551`, `addRanges`), and
+      // a non-integer `limit` is not a range at all.
+      const topLevel = parameterRange(search.get('limit'), search.get('offset'));
+      if (rangeIsEmpty(topLevel) && !hasLimitZero(topLevel)) {
+        throw new AnygrestError(416, 'PGRST103', 'Requested range not satisfiable', 'Limit should be greater than or equal to zero.', null);
+      }
       markPhase(state, 'parse');
       if (query.count) state.vars.countApplied = query.count;
       return inTransaction(state, async (handle) => {
@@ -1107,7 +1125,7 @@ async function handleRequest(
         return readResponse(
           state,
           result,
-          window.offset,
+          lower,
           paged,
           method === 'HEAD',
           { database: handle, schema, query, search },
@@ -1462,6 +1480,9 @@ async function handleRpc(
   // table's, and the header carries its offset (`Response.hs` `CallReadPlan`).
   const range = parseRangeHeader(state.request);
   const window = pageWindow(range, routineNumber(search, 'limit'), routineNumber(search, 'offset'));
+  // A routine call reads no `limit`/`offset` of its own (`qsRanges` belong to
+  // the rows the call yields), so only the `Range` header can name its range,
+  // and `parseRangeHeader` already refused an offside one (`ApiRequest.hs:232`).
   markPhase(state, 'parse');
   markPhase(state, 'plan');
   if (preferHeader.count) state.vars.countApplied = preferHeader.count;
@@ -1473,8 +1494,12 @@ async function handleRpc(
     ...(preferHeader ? { count: preferHeader.count } : {}),
     ...(wantsObject ? { object: true } : {}),
     ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
+    // The range is passed whole, not as its `pageWindow`: `qsRanges` is empty
+    // for a routine call (`ApiRequest.hs:230-246` keeps the header range only),
+    // so `limit` is the range's own length, and `0` for an open range standing
+    // for zero rows would be wrong -- `undefined` reads every remaining row.
     ...(window.offset !== 0 ? { offset: window.offset } : {}),
-    ...(window.limit !== undefined ? { limit: window.limit } : {}),
+    ...(range.lower !== null || range.upper !== null ? { limit: rangeLength(range) } : {}),
   }));
 
   // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
@@ -1518,13 +1543,14 @@ async function handleRpc(
     result.media !== undefined &&
     result.setScalar !== true &&
     sameMediaType(mediaType, { other: result.media });
-  // A function result is answered like a read (`Response.hs` `CallReadPlan`).
-  // The `count=` total only fills the denominator of `Content-Range`, and only
-  // when the request asked to count (`Response.hs:109`; `RpcSpec.hs:125-145`
-  // expects `0-0/1` with a `200`). A page that is shorter than the whole set is
-  // a `206` (`RangeQuery.hs:96-111`).
-  const denominator = preferHeader?.count ? (result.total ?? null) : null;
-  const { status, contentRange } = wholeRangeStatus(window.offset, result.rows.length, denominator);
+  // A function result is answered like a read (`Response.hs` `CallReadPlan`):
+  // the total is `rsTableTotal` and the page's status comes from
+  // `rangeStatusHeader vTopLevelRange rsQueryTotal rsTableTotal`
+  // (`Response.hs:183-191`), so a page that starts past the end is a `416`
+  // whose body is the `PGRST103` payload, not the routine's rows.
+  const total = preferHeader?.count ? (result.total ?? null) : null;
+  const { status, contentRange } = wholeRangeStatus(window.offset, result.rows.length, total);
+  if (status === 416) throw invalidRange(window.offset, total);
   const headers = new Headers({
     'content-type': contentTypeOf(mediaType),
     'content-range': contentRange,
@@ -1684,6 +1710,15 @@ function rawResponse(rows: ReadonlyArray<Record<string, unknown>>, mediaType: Me
         : new TextEncoder().encode(text);
   const headers = new Headers({ 'content-type': contentTypeOf(mediaType), 'content-length': String(bytes.byteLength) });
   return new Response(bytes, { status: 200, headers });
+}
+
+/**
+ * The number of rows a `Range` header asks for: its `upper - lower + 1`
+ * (`rangeStatus`'s `rangeSize`). An open range has no length, and `undefined`
+ * reads every row left rather than none.
+ */
+function rangeLength(range: PageRange): number | undefined {
+  return range.upper === null || range.lower === null ? undefined : range.upper - range.lower + 1;
 }
 
 /**
