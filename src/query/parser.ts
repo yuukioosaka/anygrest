@@ -391,10 +391,32 @@ function closingBraceAt(input: string, open: number): number {
 function isAggregateItem(item: string): boolean {
   const text = item.trim();
   // The cast written after the aggregate (`count()::text`) belongs to it, so it
-  // is not part of what decides the form.
-  const bare = text.replace(/(::[^:]*(::[^:]*)*)$/, '');
+  // is not part of what decides the form. Every `::`-separated segment is
+  // dropped at once: a group that repeats a body which can also match the empty
+  // string backtracks polynomially on input like `::::…`.
+  const bare = stripTrailingCast(text);
   if (bare === 'count()') return true;
   return /\.[a-z]+\(\)(?:::[\s\S]*)?$/i.test(text);
+}
+
+/**
+ * The item without a trailing `::type` or a chain of them.
+ *
+ * Found by scanning for the last `::` run instead of the repeated-group
+ * regular expression upstream used: a group whose body can also match the empty
+ * string backtracks polynomially on input like `::::…`, which a request can
+ * send. The scan is linear in the item's length.
+ */
+function stripTrailingCast(text: string): string {
+  let end = text.length;
+  // Walk back over `::type::type…`: each step is `::` followed by any run
+  // without a colon.
+  for (;;) {
+    let i = end;
+    while (i > 0 && text[i - 1] !== ':') i--;
+    if (i < 2 || text[i - 2] !== ':') return text.slice(0, end);
+    end = i - 2;
+  }
 }
 
 /** The `...rel(...)` form that lifts the related columns onto the parent row. */

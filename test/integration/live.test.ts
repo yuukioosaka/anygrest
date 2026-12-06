@@ -374,8 +374,9 @@ for (const target of targets) {
       it('serves the OpenAPI document', async () => {
         const { status, body } = await request('/');
         assert.equal(status, 200);
-        assert.equal((body as { openapi: string }).openapi, '3.0.3');
+        assert.equal((body as { swagger: string }).swagger, '2.0');
         assert.ok((body as { paths: Record<string, unknown> }).paths['/posts']);
+        assert.ok((body as { definitions: Record<string, unknown> }).definitions['posts']);
       });
     });
 
