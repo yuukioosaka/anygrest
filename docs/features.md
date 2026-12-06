@@ -70,7 +70,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | spread `...rel(cols)` | ⚠️ | 基本形は動作。M2M・入れ子 spread・順序で差（`SpreadQueriesSpec`） |
 | 空の spread | ❌ | 空埋め込みと同じ結果にならない |
 | 計算リレーション（computed relationship） | ⚠️ | 通常 embed 内・`/rpc` 経由で差 |
-| ビュー越しの外部キー推論 | ⚠️ | PG の単一テーブル越しのみ |
+| ビュー越しの外部キー推論 | ❌ | **設計上未対応**。ビュー定義 SQL（`pg_get_viewdef` 等）のパースは行わない方針（下記「スコープ外」参照） |
 | RPC 結果からの埋め込み | ❌ | `foreign entities embedding` 系 6 件未対応 |
 
 ## 3. 書き込み
@@ -140,6 +140,12 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | RPC の OpenAPI 出力 | ❌ | 関数自体は動作するがドキュメントに出ない |
 | スキーマキャッシュの再読込 | ❌ | 起動時 1 回。`NOTIFY pgrst` 相当なし |
 | `db-extra-search-path` | ✅ | |
+
+### スコープ外（意図的に対応しない）
+
+| 項目 | 理由 |
+| :--- | :--- |
+| ビュー定義 SQL のパース（`pg_get_viewdef` / `information_schema.views.view_definition` / `sqlite_master.sql` / `sys.sql_modules.definition`） | エンジンごとに構文が異なり、`WITH` / `UNION` / `LATERAL` / 方言クォートを正しく扱うには SQL パーサが必要になる。カタログから取れる情報（`pg_rewrite` + `pg_depend` によるビューの基底テーブル主キー）だけを使い、**ビューの関係（FK）推論は行わない** |
 
 ## 6. 認証・トランザクション
 
