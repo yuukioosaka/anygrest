@@ -96,16 +96,18 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
 | **1** | `RpcSpec` | 306 | 81 | 10 | **71** | 埋め込み・RAISE 詳細・引数解決 |
 | **2** | `SpreadQueriesSpec` | 86 | 44 | 4 | **40** | M2M spread・入れ子 spread の形状 |
-| **3** | `QuerySpec` | 430 | 52 | 20 | **32** | 埋め込み・キャスト・NULL の端ケース |
-| **4** | `EmbedDisambiguationSpec` | 86 | 34 | 6 | **28** | view 経由のヒント・複合キー |
+| **3** | `QuerySpec` | 430 | 40 | 20 | **20** | 埋め込み・キャスト・NULL の端ケース |
+| **4** | `EmbedDisambiguationSpec` | 86 | 28 | 6 | **22** | view 経由のヒント・複合キー |
 | 5 | `UpsertSpec` | 90 | 42 | 31 | **11** | `on_conflict` の解決 |
 | 6 | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
-| 7 | `InsertSpec` | 148 | 47 | 43 | **4** | 自己参照 FK・権限 |
+| 7 | `InsertSpec` | 148 | 46 | 43 | **3** | 自己参照 FK・権限 |
 | 8 | `UpdateSpec` | 116 | 33 | 29 | **4** | キャスト・権限 |
 | 9 | `OptionsSpec` | 30 | 2 | 0 | **2** | `OPTIONS` の権限反映 |
 | 10 | `EmbedInnerJoinSpec` | 40 | 18 | 16 | **2** | `!inner` と空埋め込み |
 | 11 | `AndOrParamsSpec` | 82 | 17 | 15 | **2** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **288** | |
+| | **合計** | | | | **268** | |
+
+`PlanSpec` を除くと **184** 件です。
 
 ### 2.4 上流と同数のみ失敗する spec（ギャップ 0）
 
@@ -166,8 +168,8 @@ anygrest の問題ではない。
 | :-- | :--- | ---: | :--- | :--: | :--- | :--- |
 | 1 | **RPC の埋め込み・RAISE 詳細** | 71 | 大 | 中 | 全 | `RpcSpec`。単一最大のギャップ |
 | 2 | **M2M / 入れ子 spread** | 40 | 小 | 中 | 全 | `SpreadQueriesSpec`。1 段ごとに 1 文増で対応可 |
-| 3 | **Query の埋め込み端ケース** | 32 | 大 | 中 | 全 | `QuerySpec` |
-| 4 | **view 経由の埋め込みヒント** | 28 | 小 | 中 | 全 | `EmbedDisambiguationSpec` |
+| 3 | **Query の埋め込み端ケース** | 20 | 大 | 中 | 全 | `QuerySpec` |
+| 4 | **view 経由の埋め込みヒント** | 22 | 小 | 中 | 全 | `EmbedDisambiguationSpec` |
 | 5 | **`on_conflict` の解決** | 11 | 中 | 小 | 全 | `UpsertSpec` |
 | 6 | **関連クエリ** | 8 | 中 | 大 | 全 | `RelatedQueriesSpec` |
 | 7 | **INSERT / UPDATE の権限・FK** | 8 | 中 | 中 | 全 | `InsertSpec` + `UpdateSpec` |
@@ -215,7 +217,8 @@ anygrest の問題ではない。
 | `ExtraSearchPathSpec` | PG の `search_path` GUC 固有 |
 | `UnicodeSpec` / `IgnorePrivOpenApiSpec` | カスタムスキーマキャッシュ要求（ハーネス制約） |
 | `PgSafeUpdateSpec` | 上流専用の安全更新拡張 |
-| ビューの外部キー推論（ビュー定義 SQL のパース） | エンジンごとに構文が異なり、`WITH` / `UNION` / `LATERAL` / 方言クォートを扱うには SQL パーサが要る。カタログ（`pg_rewrite` + `pg_depend`）から取れるビューの基底 PK だけを使う |
+| ビュー定義 SQL の TypeScript パース | ビューの関係は PostgreSQL 自身に解析させる（`allViewsKeyDependencies` の `replace()` 連鎖 + `json_array_elements`）。TS 側で SQL テキスト／`pg_node_tree` を読む実装は行わない |
+| 非公開スキーマ上の基底テーブルの FK 読み取り | `test.books` のようにビュー越しにしか見えない基底テーブル（`private.*`）へは到達していない。カタログ参照に `SET ROLE` が要るため、セッションスコープの管理と合わせて別途対応 |
 
 ---
 
@@ -256,7 +259,7 @@ anygrest の問題ではない。
 
 | 機能 | 状態 | 備考 |
 | :--- | :--: | :--- |
-| ビュー定義 SQL のパース | ❌ | **設計上対応しない**。ビュー経由の外部キー推論も同様に不可 |
+| ビュー経由の外部キー推論 | ⚠️ | PG のみ。`allViewsKeyDependencies` を移植済み（PG 側でパース）。非公開スキーマ上の基底テーブルは未対応 |
 | カラムコメントの公開 | ❌ | OpenAPI に出ない |
 | RPC の OpenAPI 出力 | ❌ | 関数自体は動作するがドキュメントに出ない |
 
@@ -276,11 +279,11 @@ anygrest の問題ではない。
 
 ```
 RpcSpec              81
-QuerySpec            52
-InsertSpec           47
-UpsertSpec           42
+QuerySpec            40
+InsertSpec           46
+UpsertSpec           31
 SpreadQueries        44
-EmbedDisambiguation  34
+EmbedDisambiguation  28
 UpdateSpec           33
 RelatedQueries       28
 EmbedInnerJoin       18
