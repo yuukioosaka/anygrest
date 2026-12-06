@@ -5,7 +5,9 @@ import {
   type EmbeddedControl,
   type FilterNode,
   type FilterOperator,
+  type JsonOperand,
   type JsonPath,
+  jsonPathLastKey,
   type LogicGroup,
   type LogicNode,
   type OrderNode,
@@ -348,21 +350,78 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
   if (isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
   // A spread embed (`...projects(name)`) is an embed whose columns are lifted
   // onto the parent row, so it is parsed exactly like one.
-  const spread = entry.trimStart().startsWith('...') || options.spread === true;
+  const spread = isSpreadItem(entry) || options.spread === true;
   const head = spread ? entry.trimStart().slice(3) : entry;
   const braceIndex = findEmbedBrace(head);
-  if (braceIndex !== -1 && head.endsWith(')')) {
-    const relation = parseRelationItem(head.slice(0, braceIndex), head.slice(braceIndex + 1, -1), options);
+  // A trailing character after the closing brace (`projects(count)'`, as the
+  // spec writes it) does not make the item a column: PostgREST's parser reads
+  // the relation and stops at the brace (`ApiRequest.hs` `pRequestSelect`).
+  const embed = braceIndex === -1 ? -1 : closingBraceAt(head, braceIndex);
+  if (embed !== -1) {
+    const relation = parseRelationItem(head.slice(0, braceIndex), head.slice(braceIndex + 1, embed), options);
     return spread ? { ...relation, spread: true } : relation;
   }
   return parseColumnItem(entry);
 }
 
+/** Index of the brace closing the embed that opens at `open`, or `-1`. */
+function closingBraceAt(input: string, open: number): number {
+  let depth = 0;
+  let quote: string | null = null;
+  for (let index = open; index < input.length; index += 1) {
+    const char = input[index]!;
+    if (quote) {
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"') {
+      quote = char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    else if (char === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
 /** `true` when the item is an aggregate rather than an embed. */
 function isAggregateItem(item: string): boolean {
   const text = item.trim();
-  if (text === 'count()') return true;
+  // The cast written after the aggregate (`count()::text`) belongs to it, so it
+  // is not part of what decides the form. Every `::`-separated segment is
+  // dropped at once: a group that repeats a body which can also match the empty
+  // string backtracks polynomially on input like `::::…`.
+  const bare = stripTrailingCast(text);
+  if (bare === 'count()') return true;
   return /\.[a-z]+\(\)(?:::[\s\S]*)?$/i.test(text);
+}
+
+/**
+ * The item without a trailing `::type` or a chain of them.
+ *
+ * Found by scanning for the last `::` run instead of the repeated-group
+ * regular expression upstream used: a group whose body can also match the empty
+ * string backtracks polynomially on input like `::::…`, which a request can
+ * send. The scan is linear in the item's length.
+ */
+function stripTrailingCast(text: string): string {
+  let end = text.length;
+  // Walk back over `::type::type…`: each step is `::` followed by any run
+  // without a colon.
+  for (;;) {
+    let i = end;
+    while (i > 0 && text[i - 1] !== ':') i--;
+    if (i < 2 || text[i - 2] !== ':') return text.slice(0, end);
+    end = i - 2;
+  }
+}
+
+/** The `...rel(...)` form that lifts the related columns onto the parent row. */
+function isSpreadItem(entry: string): boolean {
+  return entry.trimStart().startsWith('...');
 }
 
 /**
@@ -402,12 +461,14 @@ function splitAggregate(entry: string): { rest: string; cast?: string; aggregate
   }
   for (const name of names) {
     const suffix = `.${name}()`;
-    // The aggregate's own cast follows the call, never an earlier one such as
-    // the cast of an accessed key (`->>key::int.sum()`).
+    // An aggregate is the last thing the item reads: its call is followed by
+    // its own cast and nothing else, never by an access (`->>key::int.sum()`
+    // only matches through the `int` of the cast, so the call must end the
+    // item). A JSON path cannot hold one: `pJsonKeyIdentifier` refuses `.`.
     const at = trimmed.indexOf(suffix);
     if (at === -1) continue;
     const after = trimmed.slice(at + suffix.length);
-    if (after !== '' && !after.startsWith('::')) continue;
+    if (after !== '' && !/^::[^:]*$/.test(after)) continue;
     const rest = trimmed.slice(0, at);
     if (rest.trim() === '') continue;
     const cast = after.startsWith('::') ? after.slice(2).split('::')[0]!.trim() : '';
@@ -513,28 +574,152 @@ function findOutsideQuotes(input: string, text: string): number {
 }
 
 /**
- * Splits the first JSON access out of a column item (`data->>name`).
+ * The JSON path grammar of `select` and `order`, a port of `pJsonPath`
+ * (`ApiRequest/QueryParams.hs:443-472`): an operation is `->` / `->>` and an
+ * operand, an operand is a signed number that ends the operation (an index) or
+ * a key (`pJsonKeyName`), and the operations run left to right.
  *
- * PostgREST compiles only one level: a second access is applied to the result of
- * the first (`data->>a->>b` becomes `(data->>a) ->> b`). The key is emitted as
- * written and reaches the engine, so an unknown key is not an error.
+ * `whole` is the item as written and `position` where the path starts in it:
+ * the positions the messages report are those of `pFieldName`'s parser, which
+ * is never reset, so the `(` of `data->(!@#` is at column 7 of the item.
+ */
+function jsonPathAt(
+  whole: string,
+  name: 'select' | 'order',
+  position: number,
+): { jsonPath: JsonPath; end: number } {
+  const operations: JsonPath['operations'] = [];
+  let pos = position;
+  while (whole.startsWith('->', pos)) {
+    const kind = whole.startsWith('->>', pos) ? 'text' : 'json';
+    pos += kind === 'text' ? 3 : 2;
+    // `pJsonOperand`: `try pJIdx <|> try pJKey`. The operand's text ends at the
+    // next arrow or at the cast that follows it (`pJIdx`'s `pEnd` looks for
+    // both, and for `.` and `,`).
+    const next = whole.slice(pos).search(/->|::/);
+    const end = next === -1 ? whole.length : pos + next;
+    const operand = jsonPathOperand(whole, pos, whole.slice(pos, end), name);
+    operations.push({ kind, operand: operand.operand });
+    pos = operand.end;
+  }
+  return { jsonPath: { operations }, end: pos };
+}
+
+/**
+ * One operand, read from `whole` at `at`, with `text` the part of the item
+ * `pJKey` would read (`pJsonOperand`). `end` is where the operand stops, which
+ * a rejected index leaves in the middle of the item.
+ */
+function jsonPathOperand(
+  whole: string,
+  at: number,
+  text: string,
+  name: 'select' | 'order',
+): { operand: JsonOperand; end: number } {
+  const sign = text[0] === '-' || text[0] === '+' ? 1 : 0;
+  const digits = /^\d+/.exec(text.slice(sign))?.[0] ?? '';
+  // A signed number that ends the operand is an index (`pJIdx`); any other text
+  // is a key, so `0xy1` is a key (`JsonOperatorSpec.hs`, "only treats well formed
+  // numbers as indexes"). The whole operand stays the key's text, dashes
+  // included: `sepByDash` joins them into one name, so `23-xy-45` is that key.
+  if (digits !== '' && sign + digits.length === text.length) {
+    return {
+      operand: { key: text.slice(sign), index: true, ...(text[0] === '-' ? { negative: true } : {}) },
+      end: at + text.length,
+    };
+  }
+  // A sign with no digits is the failure Megaparsec reports: `->>--34` and
+  // `->>-xy-4` are both `unexpected "-"` / `unexpected "x" expecting digit`.
+  if (sign === 1 && digits === '') {
+    const bad = whole[at + sign];
+    jsonPathFailure(whole, name, at + sign, bad === undefined ? undefined : `"${bad}"`, ['digit']);
+  }
+  // `try pJIdx <|> try pJKey` leaves the key a plain `many1` of the operand
+  // when it starts with digits but carries a sign (`->-2`), and then `pEnd` of
+  // the following cast is what the path stops at: `data->0->>-2::int` reads the
+  // key `-2` and casts it, while `data->-2->>a` has no cast and the operand is
+  // all there is.
+  const key = jsonPathKey(whole, at, text, name);
+  const indexLike = sign + digits.length > 0 && sign + digits.length === text.length;
+  return {
+    operand: { key: indexLike ? `${text[0] === '-' ? '-' : ''}${key}` : key, index: false },
+    end: indexLike && whole.startsWith('::', at + key.length) ? at + key.length : at + text.length,
+  };
+}
+
+/**
+ * The `PGRST100` of a rejected JSON path: the message of `splitCast`'s error is
+ * the source position `pFieldName` reports (`"failed to parse select parameter
+ * (<item>)" (line 1, column <n>)`) and the details are Parsec's.
+ */
+function jsonPathFailure(
+  whole: string,
+  name: 'select' | 'order',
+  position: number,
+  unexpected: string | undefined,
+  expecting: string[],
+): never {
+  const rendered = [unexpectedDescription([unexpected ?? 'end of input']), mergeExpectations(expecting, true)]
+    .filter((part) => part !== '')
+    .join(' ');
+  throw new QueryParseError(
+    `"failed to parse ${name} parameter (${whole})" (line 1, column ${position + 1})`,
+    400,
+    'PGRST100',
+    rendered,
+  );
+}
+
+/** `pJsonKeyName`: a quoted key as written, else an identifier up to a reserved character. */
+function jsonPathKey(whole: string, at: number, text: string, name: 'select' | 'order'): string {
+  if (text[0] === '"') {
+    const close = text.indexOf('"', 1);
+    return close === -1 ? text.slice(1) : text.slice(1, close);
+  }
+  // `pJsonKeyIdentifier` reads up to `(`, `:`, `.`, `,` or `>`; a `-` only
+  // separates the parts of a key, which `sepByDash` joins again.
+  const reserved = text.search(/[(:.,>]/);
+  const end = reserved === -1 ? text.length : reserved;
+  if (end === 0) {
+    const bad = whole[at];
+    jsonPathFailure(whole, name, at, bad === undefined ? undefined : `"${bad}"`, [
+      // `pJKey` and `pJIdx` are alternatives, so both of their expectations are
+      // reported (`"-", digit or ...`), and a lone sign is the key's own
+      // separator (`->>-34`).
+      '"-"',
+      'digit',
+      'any non reserved character different from: .,>()',
+    ]);
+  }
+  return text.slice(0, end).trim();
+}
+
+/**
+ * Splits the JSON path out of a filter key (`data->>name`).
+ *
+ * A filter key is a tree path (`pTreePath`, `QueryParams.hs:312-314`): a field
+ * name and the JSON path `pJsonPath` reads after it, so a filter's path follows
+ * the same grammar as a select's and an index is one where a select writes one
+ * (`data->0=eq.{"d":"test"}`). What follows the path is the cast
+ * (`col->>x::integer=eq.1`), which applies to the accessed value.
  */
 export function splitJsonPath(input: string): { column: string; jsonPath?: JsonPath; cast?: string } {
   const arrow = findOutsideQuotes(input, '->');
   if (arrow === -1) return { column: input };
-  const column = input.slice(0, arrow);
-  const rest = input.slice(arrow + (input[arrow + 2] === '>' ? 3 : 2));
-  // The key ends at the next access or at the cast that follows it.
-  const end = rest.search(/->|::/);
-  const key = end === -1 ? rest : rest.slice(0, end);
-  if (key === '') {
-    throw new QueryParseError(`failed to parse JSON path in '${input}'`);
-  }
-  // `col->>key::integer` casts the accessed value, so the cast belongs to the
-  // item rather than to the key.
-  const after = end === -1 ? '' : rest.slice(end);
+  const { jsonPath, end } = jsonPathAt(input, 'select', arrow);
+  const after = input.slice(end);
   const cast = after.startsWith('::') ? after.slice(2).split('::')[0]!.trim() : '';
-  return { column, jsonPath: { kind: input[arrow + 2] === '>' ? 'text' : 'json', key }, ...(cast ? { cast } : {}) };
+  return { column: input.slice(0, arrow), jsonPath, ...(cast ? { cast } : {}) };
+}
+
+/**
+ * The output name a JSON path item with no alias is projected under: the last
+ * key, or the column when the path ends on an index (an index has no name, so
+ * `data->0` keeps `data`; `JsonOperatorSpec.hs`, "can get array of objects").
+ */
+function jsonPathOutputName(path: JsonPath, column: string): string {
+  const key = [...path.operations].reverse().find((operation) => !operation.operand.index);
+  return key?.operand.key ?? column;
 }
 
 function parseColumnItem(entry: string): ColumnNode {
@@ -578,7 +763,7 @@ function parseColumnItem(entry: string): ColumnNode {
     // is the name as written (`Plan.hs:336-344` `resolveTableFieldName`,
     // `Query.hs` `pgStmt` projection).
     ...(notQualifiedColumn ? { qualifiedName: unquoteIdentifier(source) } : {}),
-    alias: alias ?? (aggregate ? aggregate : jsonPath ? jsonPath.key : column),
+    alias: alias ?? (aggregate ? aggregate : jsonPath ? jsonPathOutputName(jsonPath, column) : column),
     ...(aggregate ? { aggregate } : {}),
     ...(jsonPath ? { jsonPath } : {}),
     ...(outputCast ? { cast: outputCast } : {}),
@@ -618,6 +803,17 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   // `col.count()` is an aggregate on a column, never an embed; the aggregate is
   // stripped before this point, so a dot left here names no relation.
   const table = rest;
+  if (options.spread === true) {
+    // A spread names its table directly (`...projects(...)`): the schema
+    // qualifier of `...other_schema.table(...)` is not a relation path.
+    const name = table.includes('.') ? table.slice(table.lastIndexOf('.') + 1) : table;
+    return {
+      ...parseSpreadName(name, name, body, options, options.depth ?? 0),
+      joinType,
+      ...(cardinality ? { cardinality } : {}),
+      ...(hints.length > 0 ? { hints } : {}),
+    };
+  }
   if (table.indexOf('.') !== -1) {
     throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
   }
@@ -645,6 +841,9 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   }
   const relatedTable = related?.table ?? table;
   const relatedHints = related?.hints ?? hints;
+  // A spread's columns are read by the table it embeds (`...projects`), while
+  // an embed's are read by the relation: only the embed answers an aggregate
+  // shorthand (`comments(count)`) by resolving the related table of a hint.
   const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
   // An embed borrows the `col:rel(...)` alias form for its aggregate shorthand
   // (`count` or JSON keys in place of a column), so an unaliased item that
@@ -670,7 +869,7 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     // The shorthand names a JSON key as well as a column (`data->>name`), so
     // the last path segment decides.
     if (isColumn(child.column)) continue;
-    if (child.jsonPath && isColumn(child.jsonPath.key)) continue;
+    if (child.jsonPath && isColumn(jsonPathLastKey(child.jsonPath))) continue;
     child.aggregate = 'count';
     child.alias = child.column;
     child.column = '';
@@ -680,14 +879,6 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   // empty list (`name()`) means the embed selects no column.
   if (children.length === 0 && body.trim() === '*') children.push({ kind: 'column', column: '*', alias: '*' });
   if (body.trim() === '') children.length = 0;
-  // An aggregate embed aggregates its related rows, so it groups by nothing: a
-  // nested embed would need those rows to be both grouped and joined
-  // (`AggregateFunctionsSpec.hs` only aggregates plain columns).
-  const aggregates = children.filter((node) => node.kind === 'column' && node.aggregate).length;
-  if (aggregates > 0 && children.some((node) => node.kind === 'relation')) {
-    throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
-  }
-
   return {
     kind: 'relation',
     alias: alias ?? table,
@@ -697,6 +888,50 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     ...(cardinality ? { cardinality } : {}),
     orders: [],
     ...(relatedHints.length > 0 ? { hints: relatedHints } : {}),
+  };
+}
+
+/**
+ * A spread written with a schema qualifier (`...test.budget_categories(...)`).
+ *
+ * The item names a table (`Plan.hs` `parseSpreadRelation`), not a relation
+ * between the parent and it: PostgREST embeds the table itself and lets
+ * `getJoinConditions` decide how the two are joined. The relation is therefore
+ * not resolved against the parent here — a name this schema has no relation
+ * for is still a valid spread — so its columns come from the table the
+ * qualifier names (the qualifier is the schema, which this file never
+ * resolves) and only the select is kept: the join, its hints and its
+ * cardinality belong to the planner (`read.ts` `embedRelation`).
+ */
+function parseSpreadName(
+  name: string,
+  relatedTable: string,
+  body: string,
+  options: ParseOptions,
+  depth: number,
+): RelationNode {
+  const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
+  const isColumn = options.isColumn && options.hasTable?.(relatedTable)
+    ? (column: string) => options.isColumn!(relatedTable, column)
+    : undefined;
+  // The aggregate shorthand (`...rel(count)`), exactly as a regular embed reads
+  // it (`ApiRequest.hs` `pRequestSelect`).
+  for (const child of children) {
+    if (child.kind !== 'column' || child.aggregate || child.column === '*' || !isColumn) continue;
+    if (isColumn(child.column) || (child.jsonPath && isColumn(jsonPathLastKey(child.jsonPath)))) continue;
+    child.aggregate = 'count';
+    child.alias = child.column;
+    child.column = '';
+    child.jsonPath = undefined;
+  }
+  return {
+    kind: 'relation',
+    alias: name,
+    table: relatedTable,
+    children,
+    joinType: 'left',
+    orders: [],
+    spread: true,
   };
 }
 
@@ -1539,6 +1774,7 @@ class OrderOrderParser {
         : this.nullsWhenEnd();
     return {
       column,
+      ...(this.lastJsonPath ? { jsonPath: this.lastJsonPath } : {}),
       ascending: direction !== 'desc',
       ...(nulls ? { nulls } : {}),
       sourceStart: start,
@@ -1778,34 +2014,31 @@ class OrderOrderParser {
     );
   }
 
+  /** The JSON path of the last `field()`, which an `order` term carries. */
+  private lastJsonPath: JsonPath | undefined;
+
   /** `pJsonPath = many pJsonOperation`; its operand names never include `.,()`. */
   private jsonPath(): void {
-    for (;;) {
-      if (this.input.startsWith('->>', this.pos)) this.pos += 3;
-      else if (this.input.startsWith('->', this.pos)) this.pos += 2;
-      else return;
-      const start = this.pos;
-      const quoted = this.quotedValue();
-      if (quoted !== null) continue;
-      // The next key starts with one of the characters pJsonKeyIdentifier refuses.
-      if (this.pos < this.input.length && !'(-:.,>)'.includes(this.input[this.pos]!)) {
-        while (this.pos < this.input.length && !'(-:.,>)'.includes(this.input[this.pos]!)) this.pos += 1;
-        continue;
-      }
-      const sign = this.input[this.pos] === '+' || this.input[this.pos] === '-' ? 1 : 0;
-      let digits = this.pos + sign;
-      while (digits < this.input.length && /[0-9]/.test(this.input[digits]!)) digits += 1;
-      if (digits > this.pos + sign) {
-        this.pos = digits;
-        continue;
-      }
-      this.pos = start;
-      this.fail([
-        { kind: 'unexpected', text: this.charAt(this.pos) },
-        { kind: 'expecting', text: 'digit' },
-      ]);
-    }
+    this.jsonPathAtCursor();
+    // The grammar and `select`'s are one (`splitJsonPath`), so a rejected path
+    // fails here exactly as it does there.
   }
+
+  /** `pJsonPath` read by `splitJsonPath`, whose errors carry their own position. */
+  private jsonPathAtCursor(): JsonPath | undefined {
+    this.lastJsonPath = undefined;
+    if (!this.input.startsWith('->', this.pos)) return undefined;
+    // The path ends where `pEnd` of its last operation does, at the `.` of the
+    // direction, so only what precedes it is read.
+    const rest = this.input.slice(this.pos);
+    const end = rest.search(/\.|,/);
+    const span = end === -1 ? rest : rest.slice(0, end);
+    const { jsonPath } = jsonPathAt(span, 'order', 0);
+    this.pos += span.length;
+    this.lastJsonPath = jsonPath;
+    return jsonPath;
+  }
+
 
   /** `pDelimiter = char '.' <?> "delimiter (.)"`. */
   private delimiter(): void {
@@ -1950,8 +2183,11 @@ function wantsEndOfInputOnly(items: ParseItem[]): boolean {
  * `showTokens` through `colourise`).
  */
 function unexpectedDescription(tokens: string[]): string {
-  if (tokens.length === 1) return `unexpected ${quoteToken(tokens[0]!)}`;
-  return `unexpected ${tokens.map(quoteToken).join(',')}`;
+  // A token the JSON path grammar already `show`n keeps its own quotes, and
+  // `mergeExpectations` reads that spelling as the label it is.
+  const shown = (token: string): string => (/^".+"$/.test(token) ? token : quoteToken(token));
+  if (tokens.length === 1) return `unexpected ${shown(tokens[0]!)}`;
+  return `unexpected ${tokens.map(shown).join(',')}`;
 }
 
 function quoteToken(token: string): string {
@@ -2205,6 +2441,11 @@ function splitFilterKey(
   // before any of the unquoted alternatives, `QueryParams.hs:385-398`).
   const segments = splitOutsideQuotes(key, '.').map((segment) => segment.trim());
   const column = unquoteIdentifier(segments.pop() ?? key);
+  // The request's own embeds are not this cache's relations: a computed
+  // relationship is named by the function the select embedded
+  // (`designer:computed_designers`), which no table of the parent carries, so a
+  // segment that names a column of a table is the column and not a path. Only
+  // a key that is dotted throughout the schema is read as a path into an embed.
   const path: string[] = [];
   let current = table;
   for (const segment of segments) {
@@ -2215,6 +2456,10 @@ function splitFilterKey(
     path.push(segment);
     current = segment;
   }
+  // A first segment that is the parent's own column is the parent's: an embed
+  // of the request is never named by one of the parent's columns, and reading
+  // it as a path would make `id=eq.3` a `PGRST204` for a relationship.
+  if (columnsOf(table, schema, exact)?.has(keyOf(segments[0] ?? ''))) return { path: [], column: key };
   return { path, column };
 }
 
@@ -2613,4 +2858,3 @@ function parseOptionalList(input: string | null): string[] | undefined {
   const items = splitTopLevel(input).map((item) => unquote(item));
   return items.length > 0 ? items : undefined;
 }
-

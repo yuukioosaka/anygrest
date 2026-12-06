@@ -193,8 +193,8 @@ describe('RPC call construction (K1)', () => {
     );
     assert.equal(
       call.sql,
-      'select * from json_to_record(?::json) as pgrst_body("a" integer, "b" text)' +
-        ', lateral "public"."mix"(pgrst_body."a", pgrst_body."b") "t"',
+      'with pgrst_payload as (select * from json_to_record(?::json) as pgrst_payload("a" integer, "b" text))' +
+        ' select "t".* from pgrst_payload, lateral "public"."mix"(pgrst_payload."a", pgrst_payload."b") "t"',
     );
     assert.deepEqual(call.bindings, ['{"a":1,"b":"x"}']);
   });

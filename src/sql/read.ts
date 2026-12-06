@@ -1,7 +1,8 @@
 import type { Knex as KnexInstance } from 'knex';
 import { caseInsensitiveKeys, defineSafeProperty, type DbHandle as DatabaseClient } from '../db/knex.js';
-import type { RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
+import type { ComputedRelationMeta, LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
+import type { MediaType } from '../http/response.js';
 import type {
   ColumnNode,
   ConditionNode,
@@ -12,9 +13,12 @@ import type {
   RelationNode,
   SelectNode,
 } from '../query/ast.js';
+import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { relationNameResolution } from '../query/request.js';
+import { hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
+"/** A PostgreSQL JSON column type, whose value is read back as the JSON it spells. */"
+const PG_JSON = /^(json|jsonb)$/;
 import { matchesFilter } from './matcher.js';
 import { rowSerializer } from './serialize.js';
 import {
@@ -23,9 +27,12 @@ import {
   columnFormatter,
   columnType,
   computedExpression,
+  findColumn,
   findComputedColumn,
   isComputedColumn,
   isProjectedColumn,
+  jsonColumnToJson,
+  jsonExpression,
   projectedTypes,
   shapeSelectOrder,
   splitAggregates,
@@ -67,6 +74,13 @@ export interface ReadOptions {
   dbAggregates?: boolean;
   /** Filters for embedded relations, keyed by relation alias. */
   embeddedFilters?: Map<string, FilterNode>;
+  /**
+   * The root filters as written, before they are resolved against this table's
+   * columns: a filter naming a spread (`processes=is.null`) is not this
+   * table's, so the spread reads it from here rather than from the resolved
+   * tree.
+   */
+  parentFilters?: FilterNode | null;
   /**
    * Filters every embed whose name matches gets, regardless of how it was
    * nested (`comments.author_id=eq.1` applies to `posts?select=posts(...)` too),
@@ -120,7 +134,11 @@ interface Constraints {
    * spread runs as its own call, so the values it reads are collected here
    * for the level that rendered the row to fold into it.
    */
-  liftedValues?: Map<Record<string, unknown>, Map<string, unknown[]>>;
+  liftedValues?: Map<Record<string, unknown>, Map<string, unknown>>;
+  /** The alias of the nested spread each nested lift came from, keyed the same way. */
+  liftedFrom?: Map<Record<string, unknown>, string>;
+  /** The values each nested spread keeps for the row itself, keyed the same way. */
+  liftedOwn?: Map<Record<string, unknown>, unknown>;
   /** This level's own filter tree, so a spread can find its own name in it. */
   parentFilters?: FilterNode | null;
   /** The scalars each to-one nested spread lifted, keyed the same way. */
@@ -141,6 +159,8 @@ interface EntityOptions {
   count?: 'exact' | 'planned' | 'estimated';
   /** Columns fetched only so a filter can target them (never returned). */
   extraColumns?: string[];
+  /** The request's own filter tree, as written, before it was resolved here. */
+  parentFilters?: FilterNode | null;
 }
 
 /**
@@ -152,6 +172,101 @@ interface EntityOptions {
  * resolved level by level, so the number of queries is proportional to the
  * number of relation edges rather than the number of rows (no N+1).
  */
+/**
+ * The one-row statement a custom media handler reads
+ * (`Query/SqlFragment.hs:627-635` `handlerF`): `SELECT <handler>(<subquery>)`,
+ * where the subquery reads the relation — its filters, order, `limit` and
+ * `offset` — with every column projected, the default select PostgREST plans
+ * before it negotiates (`Plan.hs:219-249`).
+ *
+ * A builtin handler (the `geojson`/`csv`/`json` ones `SchemaCache.hs` adds) is
+ * not reachable here: it renders the builtin way, never through an aggregate.
+ */
+export function handlerStatement(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  relation: string,
+  /** The handler function, already quoted and schema-qualified (`fromQi`). */
+  handlerSql: string,
+  query: QueryAST,
+  /** Which builtin rendering the handler expands to, or a custom aggregate. */
+  handler: { builtin: LegacyHandler['kind']; anyElement?: boolean } = { builtin: 'aggregate' },
+): { sql: string; bindings: never[] } {
+  const { knex } = database;
+  const table = schema.table(relation);
+  if (!table) throw AnygrestError.notFound(relation, schema.schema);
+  const filters = query.filters
+    ? filterForEntity(resolvePlaceholder(query.filters), new Set(table.columns.map((column) => column.name)))
+    : null;
+  // The projection the request asked for: a handler over a relation's rows
+  // aggregates whatever the select yields (`handlerF` wraps the plan's own
+  // select, `Query/SqlFragment.hs:627-635`), so `select=id,name` gives the
+  // two-column composite.
+  const quote = (name: string): string => String(knex.client.wrapIdentifier(name, {}));
+  const inner = knex(table.name).select(
+    buildSelectList(table, query.select, knex, undefined, [], false, columnFormatter(schema), database.dialect),
+  );
+  applyFilters(inner, filters, tableFilterOptions(database, table, schema));
+  applyOrders(database, table, inner, query.orders);
+  if (query.limit !== undefined) inner.limit(query.limit);
+  if (query.offset !== undefined) inner.offset(query.offset);
+  // `sourceCTE`: the aggregate reads the page from a `pgrst_source` CTE, not a
+  // subquery, so its row type is the relation's own.
+  const page = inner.toSQL();
+  const sql =
+    `WITH pgrst_source AS (${page.sql}) ` +
+    `SELECT ${handlerExpression(handlerSql, table, schema.schema, quote, handler.builtin, handler.anyElement === true)} ` +
+    `FROM pgrst_source AS _postgrest_t`;
+  return { sql, bindings: page.bindings as never[] };
+}
+
+/**
+ * The aggregate call a handler expands to (`handlerF`, `Query/SqlFragment.hs:183-215`).
+ *
+ * - `application/geo+json` builds a `FeatureCollection` from the rows with
+ *   PostGIS' `ST_AsGeoJSON`.
+ * - `text/csv` writes the header from the first row and the body with
+ *   `COPY … CSV`, which is what `asCsvF` composes.
+ * - `application/json` and the wildcard collect the rows with `json_agg`, the
+ *   same document the builtin JSON rendering produces.
+ * - Anything else is the custom aggregate: the row as its relation's composite
+ *   type (`test.tsv_agg(_postgrest_t::test.projects)`), or `_postgrest_t`
+ *   itself for a handler over `anyelement` (`customFuncF`).
+ */
+function handlerExpression(
+  handlerSql: string,
+  table: TableMeta,
+  relationSchema: string,
+  quote: (name: string) => string,
+  handler: LegacyHandler['kind'],
+  anyElement = false,
+): string {
+  const builtin = handler === 'aggregate' ? undefined : handler;
+  if (builtin === 'geojson') {
+    return "json_build_object('type', 'FeatureCollection', 'features', coalesce(json_agg(ST_AsGeoJSON(_postgrest_t)::json), '[]'))";
+  }
+  if (builtin === 'csv') {
+    // `asCsvF`: the header is the keys of the first row (empty when there is
+    // none), the body each row's own composite text without its parentheses.
+    const header =
+      "(SELECT coalesce(string_agg(a.k, ','), '') FROM (SELECT json_object_keys(r)::text AS k FROM (SELECT row_to_json(hh) AS r FROM pgrst_source AS hh LIMIT 1) AS s) AS a)";
+    const body =
+      "coalesce(string_agg(substring(_postgrest_t::text, 2, length(_postgrest_t::text) - 2), chr(10)), '')";
+    return `${header} || chr(10) || ${body}`;
+  }
+  if (builtin === 'json') {
+    return "coalesce(json_agg(_postgrest_t), '[]')";
+  }
+  // `customFuncF` (`Query/SqlFragment.hs:250-252`): an `anyelement` aggregate
+  // takes the row itself, a relation-typed one the row cast to its type. The
+  // result is read as text so the domain's own spelling reaches the body byte
+  // for byte instead of being re-encoded from a parsed value.
+  const call = anyElement
+    ? `${handlerSql}(_postgrest_t)`
+    : `${handlerSql}(_postgrest_t::${quote(relationSchema)}.${quote(table.name)})`;
+  return `(${call})::text`;
+}
+
 export async function executeRead(
   database: DatabaseClient,
   schema: SchemaCache,
@@ -167,6 +282,7 @@ export async function executeRead(
       options.embeddedFilters ??
       buildEmbeddedFilterMap(
         schema,
+        table,
         query.select,
         query.embeddings,
         options.ambientFilters,
@@ -178,7 +294,6 @@ export async function executeRead(
   };
 
   const select = options.select ?? query.select;
-
   return readEntity(
     database,
     schema,
@@ -190,6 +305,7 @@ export async function executeRead(
       limit: options.limit ?? query.limit,
       offset: options.offset ?? query.offset,
       count: options.count ?? query.count,
+      ...(options.parentFilters ? { parentFilters: options.parentFilters } : {}),
       ...(options.extraColumns ? { extraColumns: options.extraColumns } : {}),
     },
     constraints,
@@ -198,6 +314,8 @@ export async function executeRead(
 
 function buildEmbeddedFilterMap(
   schema: SchemaCache,
+  /** The routed table: the parent a computed embed's call is made on. */
+  table: TableMeta,
   select: SelectNode[],
   controls: EmbeddedControl[] | undefined,
   ambient: Map<string, FilterNode> | undefined,
@@ -211,8 +329,31 @@ function buildEmbeddedFilterMap(
     // PostgREST refuses a control that names no embedded resource (`PGRST108`),
     // quoting the name the request used (`the_tasks.order` on an alias).
     if (!relation) throw notAnEmbeddedResource(control.requestedName ?? control.table);
+    // An embed that is not a table of the schema is one of the parent's
+    // relations; that lookup is what reports a name it does not have.
     const target = schema.table(relation.table);
-    if (!target) continue;
+    if (!target) {
+      // A computed relationship answers to its function's name, whose result
+      // type this embed reads (`computedEmbed`).
+      const computed = computedEmbed(schema, table, relation);
+      if (!computed) throw notAnEmbeddedResource(control.requestedName ?? control.table);
+      // The embed's filter names the columns its call reads (`designer.name`),
+      // and the request may name it by the table the call returns
+      // (`videogames.name`) instead of the function it embedded.
+      const own = (control.filterList ?? []).map(([key, value]) => {
+        const head = key.slice(0, key.indexOf('.'));
+        if (head === '' || key.indexOf('.') === -1) return [key, value] as [string, string];
+        if (head === relation.alias || head === control.table) return [`${relation.alias}.${key.slice(head.length + 1)}`, value] as [string, string];
+        return [key, value] as [string, string];
+      });
+      const filters = filtersFromParams(
+        control.filters,
+        new Set(computed.child.columns.map((column) => column.name)),
+        own,
+      );
+      if (filters) map.set(relation.alias, andAll([map.get(relation.alias) ?? null, filters]));
+      continue;
+    }
     const columns = new Set(target.columns.map((column) => column.name));
     const key = relation.alias;
     // The map carries the column filters (`?comments.body=eq.x`), a repeated
@@ -236,7 +377,13 @@ function buildEmbeddedFilterMap(
       // Every step up to the filtered column must be an embed of this request;
       // the first the select lacks is the resource PostgREST names.
       for (let index = 0; index < segments.length; index += 1) {
-        if (!findFilteredRelation(schema, relation.table, relation.children, segments.slice(0, index + 1))) {
+        const steps = segments.slice(0, index + 1);
+        if (
+          !findFilteredRelation(schema, table.name, select, steps) &&
+          !computedFilteredRelation(schema, table.name, select, steps) &&
+          !findFilteredRelation(schema, relation.table, relation.children, steps) &&
+          !computedFilteredRelation(schema, relation.table, relation.children, steps)
+        ) {
           throw notAnEmbeddedResource(segments[index]!);
         }
       }
@@ -272,7 +419,8 @@ function buildEmbeddedFilterMap(
     let parent = '';
     let children = select;
     for (const segment of path) {
-      const found = findFilteredRelation(schema, parent, children, [segment]);
+      const found = findFilteredRelation(schema, parent, children, [segment])
+        ?? computedFilteredRelation(schema, parent, children, [segment]);
       if (!found) break;
       missing = undefined;
       parent = found.table;
@@ -326,17 +474,29 @@ function relationNodes(nodes: SelectNode[]): RelationNode[] {
   return found;
 }
 
-function missingRelation(parent: TableMeta, name: string, schema?: Pick<SchemaCache, 'table'> & { schema?: string }): AnygrestError {
+function missingRelation(
+  parent: TableMeta,
+  name: string,
+  schema?: Pick<SchemaCache, 'table'> & { schema?: string },
+  /**
+   * The `!hint` the request wrote (`Error.hs:260` `NoRelBetween parent child
+   * embedHint schema`), or `undefined` when it wrote none.
+   */
+  hint?: string,
+): AnygrestError {
   const detail =
     schema === undefined
       ? null
-      : `Searched for a foreign key relationship between '${parent.name}' and '${name}' in the schema '${schema.schema ?? ''}', but no matches were found.`;
+      : `Searched for a foreign key relationship between '${parent.name}' and '${name}'${hint !== undefined ? ` using the hint '${hint}'` : ''} in the schema '${schema.schema ?? ''}', but no matches were found.`;
+  // A request that wrote a hint gets no fuzzy suggestion: its problem is the
+  // hint, not a typo of the relation (`Error.hs:324-337` `noRelBetweenHint`
+  // only runs when the parent and child both name relations).
   return new AnygrestError(
     400,
     'PGRST200',
     `Could not find a relationship between '${parent.name}' and '${name}' in the schema cache`,
     detail,
-    missingRelationHint(parent, name, schema),
+    hint !== undefined ? null : missingRelationHint(parent, name, schema),
   );
 }
 
@@ -553,7 +713,7 @@ function safeReference(
     const parent = schema.table(table);
     if (error instanceof AnygrestError && error.code === 'PGRST200' && parent) {
       if (!throwOnMissing) return undefined;
-      throw missingRelation(parent, alias, schema);
+      throw missingRelation(parent, alias, schema, hints?.length ? hints[hints.length - 1] : undefined);
     }
     throw error;
   }
@@ -622,7 +782,7 @@ function spreadColumnNames(relation: RelationNode): string[] {
   // `spreadStar`); a bare `*` left over names nothing.
   const names = relation.children
     .filter((node): node is ColumnNode => node.kind === 'column' && node.column !== '*')
-    .map((node) => node.alias || node.jsonPath?.key || node.column);
+    .map((node) => shapeName(node));
   // A spread nested inside this one lifts onto the very row this one reads, so
   // its names travel with them (`...child_entities(a,...entities(b))` answers
   // `a` and `b` side by side, `SpreadQueriesSpec.hs`).
@@ -638,6 +798,108 @@ function spreadColumnNames(relation: RelationNode): string[] {
  * the embed selects what a top-level `*` would and `spreadColumnNames` names
  * them (`SpreadQueriesSpec.hs`, "should work when selecting all columns").
  */
+/**
+ * Rebuilds a row so a hoisted spread's lifted names sit where the request wrote
+ * the spread. The upstream matcher compares object keys in order, and PostgREST
+ * emits the hoisted items at the spread's own position in the select
+ * (`AggregateFunctionsSpec.hs`, "supports the use of aggregates on spreaded
+ * fields": `..., ...budget_categories(budget_owner,total_budget:...)` answers
+ * `total_expenses`, `budget_owner`, `total_budget`).
+ */
+function reorderHoisted(
+  row: Record<string, unknown>,
+  select: SelectNode[],
+  spreads: HoistedSpread[],
+): Record<string, unknown> {
+  const liftedBy = new Map<SelectNode, string[]>(spreads.map((spread) => [spread.relation, liftNames(spread.relation)]));
+  const order: string[] = [];
+  for (const node of select) {
+    const lifted = liftedBy.get(node);
+    if (lifted) order.push(...lifted);
+    else if (node.kind === 'relation') order.push(node.alias);
+    else if (node.kind === 'column') order.push(shapeName(node));
+  }
+  const rebuilt: Record<string, unknown> = {};
+  for (const name of order) {
+    if (!Object.hasOwn(row, name) || Object.hasOwn(rebuilt, name)) continue;
+    rebuilt[name] = row[name];
+  }
+  // A name this ordering does not know (a nested embed's key) keeps its place
+  // at the end rather than being dropped.
+  for (const name of Object.keys(row)) {
+    if (!Object.hasOwn(rebuilt, name)) rebuilt[name] = row[name];
+  }
+  return rebuilt;
+}
+
+/**
+ * Puts a row's embeds into request order, one level at a time: a spread nested
+ * in a normal embed answers its names on that embed's row, and upstream emits
+ * them where the request wrote the spread, beside the embed's other items.
+ * `shapeSelectOrder` leaves a row untouched as soon as it holds a relation, so
+ * every level is ordered here, innermost first.
+ */
+function orderEmbeds(row: Record<string, unknown>, nodes: SelectNode[]): void {
+  for (const node of nodes) {
+    if (node.kind !== 'relation' || node.spread === true) continue;
+    const held = row[node.alias];
+    if (!held || typeof held !== 'object') continue;
+    const each = (one: unknown): unknown => {
+      if (!one || typeof one !== 'object' || Array.isArray(one)) return one;
+      orderEmbeds(one as Record<string, unknown>, node.children);
+      const shown = one as Record<string, unknown>;
+      // A spread nested in this row renders no key of its own, so the row still
+      // holds the columns it lifts beside this embed's own items: the select
+      // orders them, and only the items it names are kept.
+      const ordered: Record<string, unknown> = {};
+      // A spread renders no key of its own: the names it lifts answer in its
+      // place, and the raw list it read never reaches the payload
+      // (SpreadQueriesSpec.hs, "can include or exclude attributes of the
+      // junction on a m2m"). A spread settles the row even when a `*` would
+      // otherwise keep it as the driver returned it.
+      const spreadsHere = node.children.filter(
+        (child): child is RelationNode => child.kind === 'relation' && child.spread === true,
+      );
+      for (const child of node.children) {
+        if (child.kind === 'relation') {
+          if (child.spread === true) {
+            // The names the spread lifts answer in its place; a spread that
+            // answers its own key instead keeps the list it lifted there
+            // (`[['Alan']]`, one list per row of a to-many embed).
+            const lifted = liftNames(child).filter((name) => Object.hasOwn(shown, name));
+            if (lifted.length > 0) {
+              for (const name of lifted) if (!Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
+            } else if (Object.hasOwn(shown, child.alias)) {
+              setOwn(ordered, child.alias, shown[child.alias]);
+            }
+            continue;
+          }
+          if (Object.hasOwn(shown, child.alias)) setOwn(ordered, child.alias, shown[child.alias]);
+          continue;
+        }
+        if (child.column === '*') {
+          // `*` keeps every column the driver returned except the raw lists a
+          // spread read, which it replaced above.
+          for (const name of Object.keys(shown))
+            if (!Object.hasOwn(ordered, name) && !spreadsHere.some((spread) => spread.alias === name)) setOwn(ordered, name, shown[name]);
+          return ordered;
+        }
+        const name = shapeName(child);
+        if (Object.hasOwn(shown, name) && !Object.hasOwn(ordered, name)) setOwn(ordered, name, shown[name]);
+      }
+      return Object.keys(ordered).length === 0 && spreadsHere.length === 0 ? shown : ordered;
+    };
+    setOwn(row, node.alias, Array.isArray(held) ? held.map(each) : each(held));
+  }
+}
+
+/** The output names a spread's own items lift onto its parent's row. */
+function liftNames(relation: RelationNode): string[] {
+  return relation.children.flatMap((node) =>
+    node.kind === 'column' ? [shapeName(node)] : [],
+  );
+}
+
 /** True for a spread written as `...rel(*)`, which lifts every child column. */
 function hasSpreadStar(relation: RelationNode): boolean {
   return relation.spread === true && relation.children.some((node) => node.kind === 'column' && node.column === '*');
@@ -703,7 +965,7 @@ function findRelationNode(nodes: SelectNode[], aliasOrTable: string): RelationNo
  * (QuerySpec.hs:630-638).
  */
 export function findFilteredRelation(
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
   parentTable: string,
   nodes: SelectNode[],
   path: readonly string[],
@@ -722,6 +984,34 @@ export function findFilteredRelation(
 }
 
 /**
+ * The relation a filter path names when the select embeds it as a computed
+ * relationship, which this lookup does not resolve: such an embed is named by
+ * the table its call reads (`designer:computed_designers`), so the path reaches
+ * it under either name while the parent has the call as a relation.
+ */
+function computedFilteredRelation(
+  schema: SchemaLookup,
+  parentTable: string,
+  nodes: SelectNode[],
+  path: readonly string[],
+): RelationNode | undefined {
+  const [head, ...rest] = path;
+  if (head === undefined) return undefined;
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    const computed = schema.table(node.table) === undefined && hasComputedRelation(parentTable, node.table, schema as never);
+    if (!computed) continue;
+    if (node.alias !== head && node.table !== head) continue;
+    if (rest.length === 0) return node;
+    if (schema.table(node.table) === undefined) return undefined;
+    const deeper = findFilteredRelation(schema, node.table, node.children, rest)
+      ?? computedFilteredRelation(schema, node.table, node.children, rest);
+    if (deeper) return deeper;
+  }
+  return undefined;
+}
+
+/**
  * The `GROUP BY` keys of an aggregate select: every projected column that is
  * not aggregated (`Query/SqlFragment.hs` `pgFmtGroup`). A key that the select
  * does not project is still projected by PostgREST, so it is added here.
@@ -730,10 +1020,126 @@ function groupKeys(table: TableMeta, select: SelectNode[]): string[] {
   const keys: string[] = [];
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate || node.column === '*' || node.column === '') continue;
-    if (!table.columns.some((column) => column.name === node.column)) continue;
-    if (!keys.includes(node.column)) keys.push(node.column);
+    const column = node.column;
+    if (!table.columns.some((entry) => entry.name === column)) continue;
+    if (!keys.includes(column)) keys.push(column);
   }
   return keys;
+}
+
+/**
+ * True when the node, or any node below one of its embeds, aggregates. Mirrors
+ * `Plan.hs` `validateAggFunctions`, which walks the whole plan tree: an
+ * aggregate is refused wherever it sits, not only at the level that reads it.
+ */
+function hasAggregateDeep(node: SelectNode): boolean {
+  if (node.kind === 'column') return node.aggregate !== undefined;
+  return node.children.some(hasAggregateDeep);
+}
+
+/**
+ * A to-one spread whose aggregates are hoisted onto this level
+ * (`Plan.hs` `hoistSpreadAggFunctions`).
+ *
+ * PostgREST's global `order` names the spread and the relation it goes through:
+ * `order=budget_categories(budget_owner)` on `/budget_expenses` reaches the
+ * column `...budget_categories(budget_owner)` lifted (`Query/QueryBuilder.hs`
+ * `orderTerm`). A left-to-many relation is `json_agg`ed by the normal embed and
+ * has no such column, so only a to-one spread is hoisted: the to-many case is
+ * aggregated per parent by the embed itself.
+ */
+interface HoistedSpread {
+  relation: RelationNode;
+  reference: RelationReference;
+  /** The related table the spread reads, whose columns its aggregates aggregate. */
+  child: TableMeta;
+  /** The table name the join adds (`budget_categories`). */
+  related: string;
+  /** The join keys, qualified by the table they belong to. */
+  local: string;
+  localColumn: string;
+  foreign: string;
+  foreignColumn: string;
+  /** A plain column lifted from the spread, as a group key of the joined read. */
+  groupKey: string | undefined;
+}
+
+function hoistedSpreads(
+  schema: SchemaCache,
+  table: TableMeta,
+  select: SelectNode[],
+  aggregatesSelected: boolean,
+): HoistedSpread[] {
+  if (!aggregatesSelected) return [];
+  const spreads: HoistedSpread[] = [];
+  for (const node of select) {
+    if (node.kind !== 'relation') continue;
+    if (node.spread !== true) continue;
+    const child = schema.table(node.table);
+    if (!child) continue;
+    // Every to-one spread of a grouped read is hoisted, not only the ones that
+    // aggregate: a spread lifting a plain field contributes that field as a
+    // group key, which is what
+    // `/processes?select=...process_costs(cost.sum()),...process_categories(name)`
+    // groups and orders by (`Plan.hs` `hoistSpreadAggFunctions` hoists the whole
+    // spread once the read aggregates). A read that aggregates nothing keeps its
+    // spreads as embeds (`SpreadQueriesSpec.hs`).
+    const reference = schema.reference(table.name, node.table);
+    if (!reference) continue;
+    // A junction spread reads through the junction table, which no single join
+    // reaches here: it stays an embed (`Plan.hs` `hoistSpreadAggFunctions` only
+    // hoists a direct relationship).
+    if (reference.meta.junction) continue;
+    const { forward } = reference;
+    const local = forward ? reference.meta.sourceColumn : reference.meta.targetColumn;
+    const foreign = forward ? reference.meta.targetColumn : reference.meta.sourceColumn;
+    const related = forward ? reference.meta.targetTable : reference.meta.sourceTable;
+    // A plain field lifted from the spread groups by the spread's own column,
+    // exactly as `order=spread(column)` does (`Query/SqlFragment.hs` `pgFmtGroup`).
+    // A spread that lifts nothing plain still contributes its `order` term as a
+    // key: `/processes?select=...process_costs(cost.sum()),...process_categories(name)`
+    // groups by `name` (`AggregateFunctionsSpec.hs`, "supports aggregates from a
+    // spread relationships grouped by spreaded fields from other relationships").
+    const plain = node.children.find((item): item is ColumnNode => item.kind === 'column' && !item.aggregate);
+    spreads.push({
+      relation: node,
+      reference,
+      child,
+      related,
+      local: `${table.name}.${local}`,
+      localColumn: local,
+      foreign: `${related}.${foreign}`,
+      foreignColumn: foreign,
+      groupKey: plain ? `${related}.${plain.column}` : undefined,
+    });
+  }
+  return spreads;
+}
+
+/**
+ * The to-one spreads of an aggregate embed that contribute their items to it
+ * (`Plan.hs` `hoistSpreadAggFunctions` runs on the whole plan, so a spread
+ * nested in an aggregate select hoists its aggregates into that select).
+ */
+function nestedAggregateSpreads(schema: SchemaCache, table: TableMeta, select: SelectNode[]): HoistedSpread[] {
+  return hoistedSpreads(schema, table, select, true);
+}
+
+/** The spreads nested inside a hoisted spread's own select, hoisted here too. */
+function nestedSpreadsOf(schema: SchemaCache, spread: HoistedSpread): HoistedSpread[] {
+  return nestedAggregateSpreads(schema, spread.child, spread.relation.children).filter(
+    (nested) => nested.relation.spread === true,
+  );
+}
+
+/** The group keys a hoisted spread contributes: its lifted plain columns. */
+function nestedSpreadKeys(spread: HoistedSpread): string[] {
+  return [
+    ...(spread.groupKey ? [spread.groupKey] : []),
+    ...spread.relation.children.flatMap((node) =>
+      node.kind === 'column' && !node.aggregate ? [`${spread.related}.${node.column}`] : [],
+    ),
+  ].filter((key, index, all) => all.indexOf(key) === index);
 }
 
 /** The `GROUP BY` columns a grouped select does not project itself. */
@@ -753,6 +1159,8 @@ async function readEntity(
   select: SelectNode[],
   options: EntityOptions,
   constraints: Constraints,
+  /** The name the level's table answers to (an embed's alias, else its name). */
+  fromAlias: string = table.name,
 ): Promise<ReadResult> {
   const { knex } = database;
   const columns = new Set(table.columns.map((column) => column.name));
@@ -767,8 +1175,7 @@ async function readEntity(
   // in for it; only the value differs, never its presence (RangeSpec.hs:368).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
-    const [raw] = await countQuery;
+    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));    const [raw] = await countQuery;
     // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
     count = Number(row?.c ?? 0);
@@ -784,43 +1191,198 @@ async function readEntity(
     ...(options.extraColumns ?? []).filter((column) => columns.has(column) && !isProjected(table, select, column)),
   ];
   const hidden = new Set(required);
-  const qb = knex(table.name).select(buildSelectList(table, select, knex, undefined, required, false, columnFormatter(schema), database.dialect));
+  // A computed relationship is joined with the parent's query (see
+  // `computedEmbed`): its `LATERAL` call contributes a `SELECT *` beside this
+  // level's own columns, folded back once the level is read.
+  const computedJoins = select
+    .map((node) => (node.kind === 'relation' ? computedEmbed(schema, table, node, database, constraints.embeddedFilters.get(node.alias) ?? null) : undefined))
+    .filter((join): join is ComputedJoin => join !== undefined);
+  // A computed embed puts the level's own row into scope beside the joined
+  // value, so the level is read under its own table name. That is what lets the
+  // call name it (`computed_designers(videogames)`) while a filter, an order or
+  // a projection still addresses its columns the way the rest of the query does
+  // (`id`, `videogames.id`). A stand-in name would be read as a different table
+  // altogether, and a filter over it would reach the engine as `42703`.
+  const joinedComputed = computedJoins.length > 0;
+  const computedLevelAlias = joinedComputed ? table.name : undefined;
+  // A joined call's own columns are in scope of the whole query, so a shared
+  // name (`id`, or a filter's `name`) must be qualified with the level's alias.
+  const joinQualifier = joinQualifierOf(computedLevelAlias !== undefined, computedLevelAlias ?? fromAlias);
   // A select carrying an aggregate is a grouped read: every projected column
   // without an aggregate is a group key (`Query/SqlFragment.hs` `pgFmtGroup`),
   // and an aggregate over an empty relation is one row of NULLs.
   // Only a select that actually aggregates is grouped; `required` carries the
   // join keys an embed stitches with, which are not group keys on their own.
-  const aggregatesSelected = select.some((node) => node.kind === 'column' && node.aggregate);
+  // An aggregate written inside a to-one spread counts as one too: it is
+  // hoisted onto this level and this read is the one that groups
+  // (`Plan.hs` `hoistSpreadAggFunctions`).
+  const aggregatesSelected =
+    select.some((node) => hasAggregateDeep(node) && (node.kind === 'column' || node.spread === true));
   // Aggregates are a disabled feature unless the server turns them on
-  // (`ApiRequest.hs`, `configDbAggregates`; `AggregateFunctionsSpec.hs`).
-  if (aggregatesSelected && !constraints.dbAggregates) {
+  // (`Plan.hs` `validateAggFunctions`: `AggregatesNotAllowed` for *any*
+  // `csAggFunction` in the plan tree, whatever level of the tree it sits at).
+  // The check is therefore structural — an aggregated column at this level, or
+  // anywhere below one of its embeds — and it runs before any SQL is built, so
+  // a nested aggregate is refused before its parent read is issued.
+  if (!constraints.dbAggregates && (aggregatesSelected || select.some(hasAggregateDeep))) {
     throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
   }
-  const grouping = aggregatesSelected
-    ? [...new Set([...groupKeys(table, select), ...required.filter((name) => columns.has(name))])]
-    : [];
-  if (grouping.length > 0) {
-    const extra = unprojectedGroupKeys(select, grouping);
-    if (extra.length > 0) qb.select(buildSelectList(table, extra, knex, undefined, required, false, columnFormatter(schema), database.dialect));
-    qb.groupBy(grouping);
+  // A to-one spread's aggregates are read from the spread's related table but
+  // projected here (`Plan.hs` `hoistSpreadAggFunctions` moves the aggregate —
+  // not its join — onto the parent's plan), so this read joins every such table
+  // and the hoisted items are built against it. Every to-one spread with an
+  // aggregate is hoisted, not just the first: a query may group one spread's
+  // aggregate by another spread's field (`AggregateFunctionsSpec.hs`, "supports
+  // aggregates from a spread relationships grouped by spreaded fields from other
+  // relationships").
+  const hoisted = hoistedSpreads(schema, table, select, aggregatesSelected);
+  // The spreads' own join keys are not keys of the group: they only reach the
+  // related row (`budget_expenses` is grouped by `budget_categories.budget_owner`
+  // alone, `AggregateFunctionsSpec.hs`).
+  const spreadJoinKeys = new Set(hoisted.map((spread) => spread.localColumn));
+  // A hoisted spread joins the related row itself and projects only what the
+  // request names, so the join keys are not added to the select: in a grouped
+  // read they would become group keys of their own. This level's own columns
+  // are qualified while a spread is joined, because the related table may share
+  // their names (`tasks` has a `name` too, and `projects?select=name,...tasks(count())`
+  // would otherwise be `42702`).
+  // A computed embed puts the level's own row into scope twice (once as the
+  // query's `from`, once as the row the call is made on), so the level is given
+  // a private name whenever it carries one. That is what lets the call read it
+  // while Knex still names the `from` (a raw `from` swallows its following
+  // `select`, so the table name is set on the builder itself).
+  const qb: FilterQueryBuilder = computedLevelAlias !== undefined
+    ? knex.select(knex.raw('??.*', [computedLevelAlias])).from({ [computedLevelAlias]: table.name })
+    : knex(table.name);
+  qb.select(buildSelectList(table, select, knex, joinQualifier ?? (hoisted.length > 0 ? table.name : undefined), hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
+  for (const join of computedJoins) {
+    qb.select(knex.raw('??.?? AS ??', [joinJoinAlias(join), 'anygrest_value', computedColumnAlias(join)]));
+    // The filters the join renders are the ones the request wrote, which the
+    // level's shaped map may hold under a different key.
+    const ownFilters = embedFiltersOf(constraints, schema, table.name, select, computedJoins, join.relation.alias);
+    if (ownFilters) join.filters = ownFilters;
+    // The filters narrow the call itself (`filtered`), where they can name the
+    // function's own columns; the join only has to keep the row.
+    const joinFrom = join.from(computedLevelAlias ?? fromAlias, join.filters);
+    // The join is written whole, with no placeholder of its own: knex numbers a
+    // raw join's bindings against its own list, so a `?` inside the lateral would
+    // be renumbered against the statement's.
+    qb.joinRaw(`LEFT JOIN ${joinFrom} AS ${quoteIdentifier(joinJoinAlias(join))} ON TRUE`);
   }
+  const grouping = aggregatesSelected
+    ? [
+        ...new Set([
+          ...groupKeys(table, select),
+          ...required.filter((name) => columns.has(name) && !spreadJoinKeys.has(name)),
+        ]),
+      ]
+    : [];
+  // The keys this read groups by: every spread's own lifted column, plus every
+  // key this level requested.
+  const hoistedKeys: string[] = [...grouping];
+  for (const spread of [...hoisted].reverse()) {
+    if (spread.groupKey) hoistedKeys.unshift(spread.groupKey);
+  }
+  for (const spread of hoisted) {
+    // The related table is joined under its own name so its columns can be
+    // read qualified (`budget_categories.budget_owner`), which is how the
+    // lifted names and the group key address them.
+    qb.leftJoin(
+      { [spread.related]: spread.related },
+      spread.local,
+      knex.raw('??', [`${spread.related}.${spread.foreignColumn}`]),
+    );
+    // A spread nested inside this one hoists its items here too
+    // (`hoistSpreadAggFunctions` walks the whole tree), so
+    // `...processes(factory_id,...process_costs(cost.sum()))` sums
+    // `process_costs.cost` in this read.
+    for (const nested of nestedSpreadsOf(schema, spread)) {
+      qb.leftJoin(
+        { [nested.related]: nested.related },
+        nested.local,
+        knex.raw('??', [`${nested.related}.${nested.foreignColumn}`]),
+      );
+      qb.select(buildSelectList(nested.child, nested.relation.children, knex, undefined, [], false, columnFormatter(schema), database.dialect, nested.child, `${nested.related}.`));
+      hoistedKeys.push(...nestedSpreadKeys(nested));
+    }
+    qb.select(buildSelectList(spread.child, spread.relation.children, knex, undefined, [], false, columnFormatter(schema), database.dialect, spread.child, `${spread.related}.`));
+  }
+  if (hoistedKeys.length > 0) {
+    const extra = unprojectedGroupKeys(select, hoistedKeys.filter((key) => !key.includes('.')));
+    if (extra.length > 0) {
+      qb.select(buildSelectList(table, extra, knex, hoisted.length > 0 ? table.name : undefined, hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
+    }
+    for (const key of hoistedKeys) {
+      // `groupByRaw` for every key: knex replaces a raw `GROUP BY` with the
+      // typed list, so mixing the two would drop one of them. A key of this
+      // level's own table is qualified while a spread is joined, so it names
+      // this table rather than the related one.
+      qb.groupByRaw('??', [hoisted.length > 0 && !key.includes('.') ? `${table.name}.${key}` : key]);
+    }
+  }
+  // An aggregate-only select needs no `GROUP BY` at all: one aggregate over the
+  // whole table is already a single row, and every engine rejects grouping by
+  // the aggregate's own position (`GROUP BY ()` is PostgreSQL-only).
   // A filter written against a spread's own name (`processes=is.null`) belongs
   // to the spread, not to this table: it decides which parents the spread keeps
   // (`SpreadQueriesSpec.hs`, "works with inner joins or not.is.null filters").
+  // `filterForEntity` reads it with a placeholder standing for the spread, so
+  // a filter the spread's columns do not name is here too and is moved to the
+  // spread itself.
   const spreadNames = new Set(
     select.filter((node): node is RelationNode => node.kind === 'relation' && node.spread === true).map((node) => node.alias),
   );
-  if (spreadNames.size > 0) constraints.parentFilters = filters;
+  if (spreadNames.size > 0) constraints.parentFilters = options.parentFilters ?? filters;
   const tableFilters =
     spreadNames.size === 0 ? filters : [...spreadNames].reduce((current, name) => withoutOwnName(current, name), filters);
-  applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema));
-  applyOrders(database, table, qb, options.orders);
+  applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema, joinQualifier));
+  // A computed embed's filters are rendered inside its own call (`computedEmbed`
+  // reads `embedFiltersOf`), which is where they can name the function's
+  // columns: the join's alias is not in scope of this level's `WHERE`.
+  // A hoisted spread runs no query of its own, so an order naming it has no
+  // embed left to apply to: its column *is* the group key this read groups by,
+  // and `order=spread(column)` therefore orders this read by that column
+  // (`QueryBuilder.hs` `orderTerm` resolves the path to the lifted column).
+  // Any spread this read joined serves, whether or not it aggregates: a spread
+  // lifting a plain field is joined for its column too.
+  const joinedSpreads = new Map(hoisted.map((spread) => [spread.relation.alias, spread.related]));
+  const ownOrders: OrderNode[] = [];
+  // A term that reads through a joined spread is qualified by that table; every
+  // other term addresses this read's own columns.
+  const spreadQualifiers = new Map<string, string>();
+  for (const order of options.orders ?? []) {
+    // A term written `spread(column)` carries the spread as its foreign table;
+    // the spread is joined into this read, so the term belongs to this level
+    // (`foreignTable` would make `applyOrders` skip it). The column lives on the
+    // joined table, so it is read through it (`pgFmtOrderTerm` in
+    // `Query/SqlFragment.hs` writes the join alias).
+    const related = order.foreignTable === undefined ? undefined : joinedSpreads.get(order.foreignTable);
+    if (related === undefined) {
+      ownOrders.push(order);
+      // This level's own columns share names with the joined related tables, so
+      // they are qualified while a spread is joined too — and so are they while a
+      // computed call is joined beside them (`joinQualifier`).
+      if (joinQualifier !== undefined) spreadQualifiers.set(order.column, joinQualifier);
+      else if (hoisted.length > 0) spreadQualifiers.set(order.column, table.name);
+      continue;
+    }
+    spreadQualifiers.set(order.column, related);
+    ownOrders.push({ ...order, foreignTable: undefined });
+  }
+  applyOrders(database, table, qb, ownOrders, spreadQualifiers.size > 0 ? { qualified: spreadQualifiers } : undefined);
   // Without an `order`, PostgREST reads the rows in primary key order: the
   // window an embed uses to stitch parents is ordered by it, and so is the
   // whole result (`Query.hs` `readPlan` orders by the primary key when the
-  // request asks for nothing else).
-  if ((options.orders ?? []).length === 0 && table.primaryKey.length > 0) {
-    for (const name of table.primaryKey) qb.orderBy(knex.raw('??', [name]), 'asc');
+  // request asks for nothing else). A grouped read has no row order to
+  // stabilise and a key that is not a group key is `42803`, so a select that
+  // aggregates is left unordered (`Query.hs` `readPlan` drops `orderByPK` when
+  // `isJust . head $ select` is an aggregate).
+  if ((options.orders ?? []).length === 0 && table.primaryKey.length > 0 && !aggregatesSelected) {
+    // A joined call's own columns are in scope of the whole query, so a shared
+    // name (`id`) must be qualified with the level table's (`joinQualifier`).
+    for (const name of table.primaryKey) {
+      qb.orderBy(knex.raw('??', [joinQualifier !== undefined ? `${joinQualifier}.${name}` : name]), 'asc');
+    }
   }
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
@@ -830,36 +1392,120 @@ async function readEntity(
   foldKeys(rows);
   const relations = select.filter((node): node is RelationNode => node.kind === 'relation');
   let result: Record<string, unknown>[] = rows;
-  const serialize = rowSerializer(database.dialect, table, projectedTypes(table, select));
+  // Each name a spread lifts answers an array of the child column's own type,
+  // whatever this table names a column of the same name
+  // (`...processes(name)` answers `["Process A1"]`, not the factory's `name`).
+  const liftedTypes = new Map(
+    relations.flatMap((relation): Array<[string, string]> => {
+      if (relation.spread !== true) return [];
+      const child = schema.table(relation.table);
+      const type = child ? columnType(child) : () => undefined;
+      return liftNames(relation).flatMap((note): Array<[string, string]> => {
+        const own = type(note);
+        return own ? [[note, PG_JSON.test(own) ? 'json' : `${own}[]`]] : [];
+      });
+    }),
+  );
+  const serialize = rowSerializer(
+    database.dialect,
+    table,
+    // The spread's aggregates carry the types of the table they aggregate
+    // (`sum` a numeric), so they are read from that table's own select.
+    new Map([
+      ...(projectedTypes(table, select) ?? new Map<string, string>()),
+      ...hoisted.flatMap((spread) => [
+        ...(projectedTypes(spread.child, spread.relation.children) ?? new Map<string, string>()),
+        // A spread nested in this one projects here too, so its aggregate types
+        // are read from the table it aggregates.
+        ...nestedSpreadsOf(schema, spread).flatMap((nested) => [
+          ...(projectedTypes(nested.child, nested.relation.children) ?? new Map<string, string>()),
+        ]),
+      ]),
+      // A lifted name answers an array built from the child's own column, so it
+      // is given that column's array type here and never this table's column of
+      // the same name (which the serializer would otherwise flatten it into).
+      ...liftedTypes,
+    ]),
+    // A lifted name shadows this table's own column of that name: its value is
+    // the array the spread answers, not that column.
+    liftedTypes,
+  );
 
   // Relations are independent: fetch each batch in parallel.
   const embedded = await Promise.all(
     relations.map((relation) =>
-      embedRelation(database, schema, table, rows, relation, constraints, undefined, undefined, undefined, rows),
+      // A hoisted spread read its values in this query already: there is no
+      // embed left to fetch (`Plan.hs` `hoistSpreadAggFunctions`).
+      hoisted.some((spread) => spread.relation === relation)
+        ? null
+        : embedRelation(database, schema, table, rows, relation, constraints, undefined, undefined, undefined, rows),
     ),
   );
   const ED = embedded as Array<Set<Record<string, unknown>> | null>;
 
+  // A computed embed's `!inner` keeps only the parents whose call matched, as
+  // its `LEFT JOIN LATERAL ... ON <filters>` would (`QueryBuilder.hs`
+  // `getJoinSelects`).
+  const computedInner = computedJoins.filter((join) => join.relation.joinType === 'inner');
+  const keptByCall = (row: Record<string, unknown>): boolean =>
+    computedInner.every(
+      (join) => computedJoinRows(join, row[computedColumnAlias(join)]).length > 0,
+    );
   // `!inner` keeps only the rows that have a match, like PostgREST's inner join.
   // An aggregate embed is itself a join with the parent, so it drops the rows
   // it could not count (`matchesInner` reads the aggregate's missing value).
   // An empty embed renders no key, so its `!inner` join decides its parents
   // instead: it returns the rows it kept (`embedRelation`).
+  // A spread renders no key of its own, so its `!inner` join is decided by the
+  // embed it performs, which reports the parents it kept.
   const filtered = relations.some(
-    (relation) => (relation.joinType === 'inner' || hasAggregate(relation.children)) && !isEmptyEmbed(relation),
+    (relation) =>
+      (relation.joinType === 'inner' ||
+        hasAggregate(relation.children) ||
+        computedInner.some((join) => join.relation === relation)) &&
+      !isEmptyEmbed(relation) &&
+      relation.spread !== true,
   );
-  const joined = embedded.some((survivors) => survivors !== null);
-  if (filtered || joined) {
-    // The rows an empty embed's `!inner` join kept are decided by SQL; the
+  const jointed = ED.some((survivors) => survivors !== null);
+  if (filtered || jointed) {
+    // The rows decided by SQL are reported by the embed that decided them; the
     // other relations are read off the payload. An embed that decided its
     // parents is not read again (it renders no key).
+    //
+    // A spread renders no key at all: its values are lifted onto the parent
+    // row, so it never decides its parents here (a `!inner` spread already
+    // narrowed the rows it was read for).
+    const survivors = relations
+      .map((relation, index) => ({ relation, rows: ED[index] }))
+      .filter((each) => each.rows !== null);
     const kept = new Set<Record<string, unknown>>();
-    relations.forEach((_, index) => {
-      for (const row of embedded[index] ?? []) kept.add(row);
+    for (const { rows } of survivors) for (const row of rows ?? []) kept.add(row);
+    const decided = new Set(survivors.map((each) => each.relation));
+    // An empty `!inner` embed renders no key, so it is decided from the payload;
+    // a `!inner` spread lifts its names instead and was narrowed by its own
+    // embed (`...processes!inner(name)` answers no key to inspect).
+    const observable = relations.filter((relation) => relation.spread !== true && !decided.has(relation));
+    // A computed embed renders its own key, which `matchesInner` reads after
+    // folding: it is decided by its call's rows instead (`keptByCall`), like
+    // the inner joins SQL already resolved.
+    const filterable = observable.filter((relation) => !retainedComputed(computedJoins, relation));
+    result = rows.filter((row) => {
+      if (kept.has(row)) return true;
+      if (observable.length === 0) return false;
+      // A computed embed, whose call decides it, is not observable until folding.
+      return matchesInner(row, filterable) && keptByCall(row);
     });
-    const observable = relations.filter((_, index) => embedded[index] === null);
-    result = rows.filter((row) => kept.has(row) || matchesInner(row, observable));
   }
+
+    // A computed relationship renders its own key (`QueryBuilder.hs:85-129`
+    // `getJoinSelects`: `row_to_json` for a to-one embed,
+    // `COALESCE(alias.alias, '[]')` for a to-many one).
+  for (const join of computedJoins) foldComputedJoin(join, result);
+  // A level carrying a computed join is read as `SELECT *` under its own name
+  // (`computedLevelAlias`), so the row arrives with every column and only the
+  // ones the request names belong to the response. The embeds above have
+  // already consumed the keys they needed.
+  if (joinedComputed) stripUnrequested(result, select);
 
   // An embed whose branch selects nothing at all renders no value, and a key
   // with only empty embeds under it renders as the aggregate of nothing: `[]`
@@ -870,29 +1516,67 @@ async function readEntity(
       for (const row of result) deleteOwn(row, relation.alias);
     }
   }
+  // A hoisted spread's values are already on the row under the names it lifts
+  // (they joined the read as its own select list), so there is no embed key to
+  // stitch and only the parent key the join needed is dropped.
+  if (hoisted.length > 0) {
+    // The key is only dropped when the request does not select it itself: it is
+    // the parent's own column, added for the join.
+    const requested = new Set(
+      select.flatMap((node) => (node.kind === 'column' ? [shapeName(node)] : [])),
+    );
+    for (const spread of hoisted) {
+      const key = spread.local.slice(spread.local.indexOf('.') + 1);
+      if (requested.has(key)) continue;
+      for (const row of result) deleteOwn(row, key);
+    }
+    // A lifted name takes the position the request wrote the spread in. The
+    // upstream matcher compares object keys in order, and PostgREST hoists the
+    // spread's items after this level's own aggregate but before its aliased
+    // ones, so the row is rebuilt in select order (AggregateFunctionsSpec.hs,
+    // "supports the use of aggregates on spreaded fields": `budget_owner` and
+    // `total_budget` follow `total_expenses`).
+    for (let index = 0; index < result.length; index += 1) result[index] = reorderHoisted(result[index]!, select, hoisted);
+  }
 
   // Strip internal keys only after embeds consumed them. Embeds may add
   // properties to rows, but the returned objects are the same references.
   shapeTopLevel(result, select, hidden);
+  // The lateral call's own columns are read under private aliases beside the
+  // level's (`computedColumnAlias`) and never belong to the response.
+  stripComputedColumns(computedJoins, result);
   // A column kept under a private alias (it would have shadowed, or been
-  // shadowed by, another name) goes back to its request position.
-  // A spread `(*)` lifts the parent's own columns beside the relation's, which
+  // shadowed by, another name) goes back to its request position.  // A spread `(*)` lifts the parent's own columns beside the relation's, which
   // the select never names: `shapeSelectOrder` would keep only the items it
-  // lists, so the lifted names are carried over.
+  // lists, so the lifted names are carried over at the spread's own position
+  // (`AggregateFunctionsSpec.hs`, "supports aggregates from a spread
+  // relationships grouped by spreaded fields from other relationships").
   const liftedNames = relations.flatMap((relation) => {
     if (relation.spread !== true) return [];
     const names = hasSpreadStar(relation) ? spreadColumnNames(relation) : [];
-    // A plain embed nested inside the spread keeps its own key on the row.
-    return [...names, ...childEmbeds(relation).filter((node) => node.spread !== true).map((node) => node.alias)];
+    // A plain embed nested inside the spread keeps its own key on the row; the
+    // names a spread nested in it lifts sit on that embed's own row, which
+    // `shapeSelectOrder` already ordered.
+    return [...names, ...spreadWritten(relation)];
   });
+  // A spread nested in a normal embed answers its names on that embed's row,
+  // and upstream emits them where the request wrote the spread, beside the
+  // embed's other items. `shapeSelectOrder` runs per row, so the nested spread
+  // is given back the items it merged.
   result = result.map((row) => {
+    orderEmbeds(row, select);
     const ordered = shapeSelectOrder(row, select);
     for (const name of liftedNames) if (name in row && !(name in ordered)) setOwn(ordered, name, row[name]);
     return ordered;
   });
+  // A cast item is projected with no alias at all, so PostgreSQL names its
+  // column after the cast. The request's own name is restored once the row is
+  // in request order: a cast of a column keeps the column's name, a cast of a
+  // JSON path is named after the path's last key (`settings->>foo::json` is
+  // `foo`), and an explicit alias already names it.
+  renameCastItems(result, select);
   // This level's own values become their JSON form before anything is stitched
   // or read again (a join key is compared as its text, see `uniqueValues`).
-  // PostgREST reads this through its `return=representation` CTE; `serialize`
   // makes the payload of a write the representation read back of it.
   for (const row of result) serialize(row);
 
@@ -969,7 +1653,7 @@ async function embedJunction(
     reference = safeReference(schema, parentTable.name, relation.table, relation.hints, relation.alias);
   }
   const junction = reference?.meta.junction;
-  if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema);
+  if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   // From the reverse side of the pair the parent is the junction's target, and
   // the related table is the junction's source table.
   const forward = parentTable.forward.includes(reference.meta);
@@ -1168,9 +1852,14 @@ async function embedJunction(
     }
     // Any narrowing — an `!inner` join or a filter on the spread's own name —
     // is reported so the payload keeps only the parents that survived.
-    return keptNarrowed.size !== parents.length ? keptNarrowed : null;
+    if (keptNarrowed.size !== parents.length) return keptNarrowed;
+    const presence = spreadPresence(constraints, relation);
+    const narrowed = parents.filter((parent) => presence((grouped.get(String(parent[parentKey])) ?? []).length));
+    return narrowed.length !== parents.length ? new Set(narrowed) : null;
   }
   const keptParents = new Set<Record<string, unknown>>();
+  const presence = spreadPresence(constraints, relation);
+  let narrowed = false;
   for (const parent of parents) {
     const matches =
       junctionColumns.length === 1
@@ -1182,10 +1871,36 @@ async function embedJunction(
       // (`QuerySpec.hs:1651-1700`). A `left` embed keeps every parent, so it
       // reports no survivors at all and cannot narrow anything.
       deleteOwn(parent, relation.alias);
-      if (relation.joinType !== 'inner' || matches.length > 0) keptParents.add(parent);
+      if (relation.joinType !== 'inner') {
+        keptParents.add(parent);
+      } else if (matches.length > 0) {
+        keptParents.add(parent);
+      } else {
+        // The `!inner` join drops this parent, which is a narrowing.
+        narrowed = true;
+      }
+    } else if (relation.spread) {
+      // A spread renders no key of its own; a filter on its name decides
+      // whether the parent survives (`processes=is.null`), and a `!inner` one
+      // keeps the parents that have a related row.
+      if (presence(matches.length) && (relation.joinType !== 'inner' || matches.length > 0)) keptParents.add(parent);
+      narrowed = narrowed || !presence(matches.length) || (relation.joinType === 'inner' && matches.length === 0);
     } else setOwn(parent, relation.alias, isSingle ? matches[0] ?? null : matches);
   }
-  return emptyEmbed && relation.joinType === 'inner' ? keptParents : null;
+  // Only a narrowing - a filter on the spread's own name - reports survivors;
+  // a `!left` spread keeps every parent, which the embed then reads itself.
+  return narrowed ? keptParents : null;
+}
+
+/**
+ * Whether a filter written against a spread's own name narrows its parents: the
+ * spread has no key of its own, so the values it lifts are what the payload
+ * check reads (`processes=is.null`, `SpreadQueriesSpec.hs`).
+ */
+function spreadNamesPresent(constraints: Constraints, spreads: RelationNode[]): boolean {
+  return (
+    constraints.parentFilters != null || spreads.some((relation) => constraints.embeddedFilters.has(relation.alias))
+  );
 }
 
 /**
@@ -1200,14 +1915,20 @@ function spreadPresence(constraints: Constraints, relation: RelationNode): (matc
   // The spread's own name is filtered either as an embed control or, at the
   // top level, as a plain key of the request's own filter tree.
   const filters = constraints.embeddedFilters.get(relation.alias) ?? constraints.parentFilters ?? null;
+  // A `!inner` spread keeps only the parents that have related rows, the way
+  // an inner join does (`...processes!inner(name)`).
+  if (relation.joinType === 'inner') return (count) => count > 0;
   if (!filters) return () => true;
-  const conditions = filterConditions(filters).filter((condition) => condition.column === relation.alias);
-  if (conditions.length === 0) return () => true;
-  if (!conditions.every((condition) => condition.column === relation.alias && condition.operator === 'is')) {
-    return () => true;
-  }
-  // `not.is.null` is parsed as a `not` around an `is.null` condition.
-  const negated = filters.kind === 'not';
+  // The condition may sit under `not` (`not.is.null`) or inside an `and`/`or`
+  // with the rest of the request's filters, so the tree is walked rather than
+  // read from its root.
+  const own = ownConditions(filters, relation.alias);
+  if (own.length === 0) return () => true;
+  // A `!inner` spread keeps only the parents that have related rows, which is
+  // what a `not.is.null` filter on it means too.
+  if (!own.every(({ condition }) => condition.operator === 'is')) return () => true;
+  // `not.is.null` is an `is.null` condition under a negation.
+  const negated = own[0]!.negated;
   // The parents that stay are the ones the filter accepts; a spread lifts one
   // element per related row, so "has no rows" is an empty array.
   return negated ? (count) => count > 0 : (count) => count === 0;
@@ -1260,6 +1981,43 @@ function orderBy(
 }
 
 /**
+ * Puts a cast item's value under the name the request gives it.
+ *
+ * A cast is written as the bare `CAST( ... AS type )`: `pgFmtApplyCast` is
+ * followed by `pgFmtAs`, which is empty when the request names no alias, so
+ * PostgreSQL names the output column after the type and a named item is the
+ * only one renamed. `Item` keeps the request's own name, so a cast of a column
+ * keeps the column's name and a cast of a JSON path is named after the path's
+ * last key (`settings->>foo::json` is the key `foo`).
+ */
+function renameCastItems(rows: Record<string, unknown>[], select: SelectNode[]): void {
+  for (const node of select) {
+    if (node.kind !== 'column' || !node.cast) continue;
+    const from = node.alias ?? node.cast;
+    const to = node.alias ?? (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column);
+    if (from === to) continue;
+    for (const row of rows) {
+      if (!Object.hasOwn(row, from)) continue;
+      const value = row[from];
+      deleteOwn(row, from);
+      if (!Object.hasOwn(row, to)) setOwn(row, to, value);
+    }
+  }
+}
+
+/**
+ * The output name a select item renders in the response.
+ *
+ * A plain column keeps its own name or its alias, and a JSON path is named after
+ * its last key — unless the request casts it, where the output name is decided
+ * after the read (see `renameCastItems`).
+ */
+function shapeName(node: ColumnNode): string {
+  if (node.jsonPath) return node.alias || jsonPathLastKey(node.jsonPath);
+  return node.alias || node.column;
+}
+
+/**
  * Removes internal columns (join / filter / order keys) that were only fetched
  * to stitch or filter embedded relations but were not explicitly selected.
  * Columns used to match this level's parent (`keys`) are kept.
@@ -1276,7 +2034,7 @@ function shapeTopLevel(
   const requested = new Set(
     select
       .filter((node): node is ColumnNode => node.kind === 'column')
-      .map((node) => node.alias || node.jsonPath?.key || node.column),
+      .map((node) => shapeName(node)),
   );
   // An embedded resource is not a hidden column: its key is part of the
   // response even when the select names it only through the relation node.
@@ -1323,8 +2081,10 @@ function hasAggregate(select: SelectNode[]): boolean {
  * alias of the embed it joined (see `embedRelation`).
  */
 function matchesInner(row: Record<string, unknown>, relations: RelationNode[]): boolean {
+  // A level whose only inner joins are computed ones is kept by its calls
+  // (`keptByCall`), which the payload does not carry before folding.
   if (relations.length === 0) {
-    return false;
+    return true;
   }
   const verdict = relations.every((relation) => {
     if (isEmptyEmbed(relation)) return true;
@@ -1396,11 +2156,27 @@ async function embedRelation(
   const junctionRelation =
     relationMeta?.meta.junction !== undefined &&
     (relationMeta.forward || parentTable.forward.includes(relationMeta.meta));
+  // A spread's `(*)` is every column of the *child* table, which is the same
+  // expansion `buildSelectList` gives a top-level `*`. It is spelled out before
+  // the embed is routed, so every path — a junction, a to-one or a to-many
+  // relation — reads, shapes and lifts the same columns.
+  const starTable = schema.table(relation.table);
+  if (starTable && relation.spread === true && hasSpreadStar(relation)) {
+    relation = { ...relation, children: spreadStar(relation, starTable) };
+  }
   if (junctionRelation) {
     return embedJunction(database, schema, parentTable, parents, relation, constraints, emptyEmbed, owners);
   }
 
-  const childTable = schema.table(relation.table);
+  // The embedded table is the one the relation points at: a written name that is
+  // also a table of its own (`client`, alongside the `client` foreign key) still
+  // names the relationship when the cache resolves it (`Plan.hs` `findRel` looks
+  // the relation up first and the table only when no relation matches).
+  const childTable =
+    relationMeta !== undefined && relationMeta.meta.junction === undefined
+      ? (schema.table(relationMeta.forward ? relationMeta.meta.targetTable : relationMeta.meta.sourceTable) ??
+        schema.table(relation.table))
+      : schema.table(relation.table);
   // An embed listed after a column of this table names the relation that column
   // keys: a one-to-one pair lists the foreign key on the side holding it and the
   // primary key on the other (`country?select=capital_country_id_fkey(name)`,
@@ -1437,9 +2213,11 @@ async function embedRelation(
   // An embed name that is a relation (a hint such as `fk_users_tasks`) embeds
   // the table that relation points to; a name that is neither a table nor a
   // relation of the parent is `PGRST200` before any SQL is built.
-  const viaRelation = childTable === undefined && hasRelation(parentTable, relation.table);
+  const viaRelation =
+    childTable === undefined &&
+    (hasRelation(parentTable, relation.table) || hasComputedRelation(parentTable.name, relation.table, schema));
   const targetTable = childTable ?? (viaRelation ? schema.table(relation.table) : undefined);
-  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema);
+  if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   // A many-to-many embed is the pair itself, junction table or not: its rows
   // are the junction's (`addM2MRels` replaces the two plain keys with the pair,
   // `SchemaCache.hs:515`), so it is resolved before the plain relations and is
@@ -1455,13 +2233,18 @@ async function embedRelation(
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
     (childTable && m2mReference?.meta.junction === undefined
-      ? schema.plainReference(parentTable.name, relation.table, relation.hints)
+      ? schema.plainReference(parentTable.name, relation.table, relation.hints, relation.alias)
       : undefined) ??
     m2mReference ??
     schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
   if (!relationMeta) {
-    throw missingRelation(parentTable, relation.table, schema);
+    throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
+  // A computed relation is joined onto the parent's own query, not read as a
+  // query of its own (`readEntity` and `readRows` fold its columns back). It is
+  // resolved before the embed is redirected to its target table, which for an
+  // embed of the same name would re-resolve the very same function.
+  if (relationMeta.computed) return null;
   // The reverse side of a many-to-many pair is the junction table's rows seen
   // one-to-many; the pair keeps its source table in the metadata, so the
   // direction comes from this table's own relation list instead. A plain
@@ -1488,26 +2271,36 @@ async function embedRelation(
   }
   if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
 
+  // A computed relation is joined onto the parent's own query, not read as a
+  // query of its own (`readEntity` and `readRows` fold its columns back). A
+  // computed embed nested inside another embed is likewise read by the parent
+  // level's own query, which resolves it as a sibling of its parent embed, so
+  // it contributes no child rows here (`Plan.hs` `getJoinSelect`).
+  if (relationMeta.computed) return null;
+
   // Forward relation (many-to-one): parent.fk -> child.pk
   // Reverse relation (one-to-many): parent.pk <- child.fk
   const isForward = relationMeta.forward;
   const meta = relationMeta.meta;
   // The parent's key is the first column of the foreign key: a composite key's
-  // later columns are not part of the parent row's identity.
   const parentKey = isForward ? meta.sourceColumn : meta.targetColumn;
   // The child's side of the key, as its own column (the parent's fk column is
   // usually the child's pk name; a self-relationship reuses the fk's name).
   const childColumn = isForward ? meta.targetColumn : meta.sourceColumn;
   const childKey = childColumn;
   // `!one` / `!many` win over the inferred direction (PostgREST lets a request
-  // force the shape of the embed).
+  // force the shape of the embed). A self reference has both sides on the same
+  // table, so its side comes from the resolved direction, which reads the
+  // written name (`SchemaCache.reference`).
   let isSingle =
-    relation.cardinality !== undefined ? relation.cardinality === 'one' : isForward || meta.cardinality === 'one';
-  // An empty embed keeps its `!inner` join, which is a join on the relation's
-  // own columns and does not depend on the embed being read as one row or many.
+    relation.cardinality !== undefined
+      ? relation.cardinality === 'one'
+      : isForward || meta.cardinality === 'one';
   const isSingleRow = isSingle && !emptyEmbed;
   if (parents.length === 0) return null;
 
+  // An empty embed keeps its `!inner` join, which is a join on the relation's
+  // own columns and does not depend on the embed being read as one row or many.
   const isSpread = relation.spread === true;
   const parentValues = uniqueValues(parents, parentKey);
   if (parentValues.length === 0) {
@@ -1519,9 +2312,11 @@ async function embedRelation(
   const keys = childTable.columns.map((column) => column.name);
   // A spread collects its rows by the parent's own column, so that column is
   // projected under its own name instead of the child key's name it would
-  // otherwise be merged into.
-
-  const childHiddenKeys = [childKey, parentKey].filter((key) => keys.includes(key));
+  // otherwise be merged into. A star keeps it: `parent(*)` on `family_tree`
+  // writes the key's column, which renders as the embed's own value (an
+  // explicit `null` when the join matched no row).
+  const starSelect = relation.children.some((node) => node.kind === 'column' && node.column === '*');
+  const childHiddenKeys = starSelect ? [] : [childKey, parentKey].filter((key) => keys.includes(key));
 
   // A filter written against the spread's own name (`processes=is.null`) is
   // not a condition on the related rows: it decides the parent by whether it
@@ -1544,16 +2339,20 @@ async function embedRelation(
    * map to the `GROUP BY` error PostgREST produces for the same query.
    */
   const aggregates = splitAggregates(relation.children);
-  if (aggregates.counts.length > 0 && !constraints.dbAggregates) {
+  // A to-one spread nested here aggregates this embed even though the embed
+  // itself names no aggregate (`Plan.hs` `hoistSpreadAggFunctions`).
+  const nestedAggregate = relation.children.some(
+    (node) => node.kind === 'relation' && node.spread === true && node.children.some(hasAggregateDeep),
+  );
+  if ((aggregates.counts.length > 0 || nestedAggregate) && !constraints.dbAggregates) {
     throw new AnygrestError(400, 'PGRST123', 'Use of aggregate functions is not allowed');
   }
-  if (aggregates.counts.length > 0) {
+  if (aggregates.counts.length > 0 || nestedAggregate) {
     // The grouped embed keeps the plain columns as group keys beside its
     // aggregates (`Query/SqlFragment.hs` `pgFmtGroup`).
     const aggregateItems = relation.children.filter(
       (node) => node.kind === 'relation' || (node.kind === 'column' && !node.column.includes('*')),
-    );
-    await embedCounts(
+    );    await embedCounts(
       database,
       schema,
       childTable,
@@ -1581,7 +2380,15 @@ async function embedRelation(
     ? isForward
       ? meta.junction.sourcePairs
       : meta.junction.targetPairs
-    : (meta.columns ?? []);
+    : meta.sourceTable === meta.targetTable
+      ? // A self reference pairs the parent's key with the child's, and the
+        // child read here is the parent's own table.
+        (meta.columns ?? []).map((pair) => (isForward ? pair : { column: pair.foreignColumn, foreignColumn: pair.column }))
+      : (meta.columns ?? []);
+  // A key of more than one column joins on all of them: `sourcePairs` holds a
+  // many-to-many pair's whole join condition on one side and a junction's
+  // inner embed keeps the related table's own key, so the side this table
+  // stands on is the one to join by (`Plan.hs` `getJoinConditions`).
   const compositeKeys = junctionPairs.length > 1 ? junctionPairs : null;
   // A composite key joins on every column of the pair, so the values it reads
   // are the parent's own columns: `column` for a plain foreign key (the source
@@ -1692,16 +2499,14 @@ async function embedRelation(
       continue;
     }
     const leaf = Array.isArray(parent) ? parent[parent.length - 1] : parent;
-    joinTerms.push('?? = ?');
     joinBindings.push(childKey, leaf as string | number | boolean);
+    joinTerms.push('?? = ?');
   }
-  // Every parent row was missing a column of the pair: nothing can match.
   if (joinTerms.length === 0) {
     for (const parent of parents) setOwn(parent, relation.alias, isSingle ? null : []);
     return null;
   }
   childQuery.whereRaw(`(${joinTerms.join(' or ')})`, joinBindings);
-
   // `limit` / `offset` of an embed apply to each parent, not to the whole child
   // set: a global `LIMIT` gives the first parent `n` children and the rest a
   // truncated or empty list. The range becomes a `row_number()` window
@@ -1828,14 +2633,13 @@ async function embedRelation(
   // A composite junction key stitches the parent on every column of the pair;
   // a plain relation groups by its single key. The parent's own side of the pair
   // is fetched only for the join, so it stays hidden unless it was requested.
-  const stitchKeys = compositeChildColumns;
-  // A spread reads one parent at a time, so its rows are keyed by the parent's
+  const stitchKeys = compositeChildColumns;  // A spread reads one parent at a time, so its rows are keyed by the parent's
   // own side of the join; every other embed groups by its child's foreign key.
   const grouped = isSpread
     ? groupByRows(children, parentKey, childKey)
     : compositeKeys
-      ? groupByRows(children, stitchKeys!)
-      : groupByRows(children, parentKey, childKey);
+        ? groupByRows(children, stitchKeys!)
+        : groupByRows(children, parentKey, childKey);
   // A `(*)` embed is an expanded select of the child table (`Plan.hs`
   // `expandStars`), so the child's own values become their JSON form under the
   // same serializer a top-level read uses: `id` is an int8 and stays the JSON
@@ -1875,19 +2679,40 @@ async function embedRelation(
   // embeds wrote are stitched on now. A nested spread parks its values in a
   // holder on the child instead of writing a key there; they are regrouped
   // below, once every key of the row is in place.
-  const liftedAliases = new Set(lifted.map((node) => node.alias));
-  const holders = new Map<Record<string, unknown>, Record<string, unknown[]>>();
+  // A spread nested here renders no key of its own: the names it lifts are
+  // answered on its parent's row, and a plain embed it holds keeps its own key.
+  const liftedAliases = new Set(lifted.flatMap((node) => node.spread === true ? spreadWritten(node) : [node.alias]));
+  const holders = new Map<Record<string, unknown>, Record<string, unknown>>();
   for (const child of children) {
     const copy = shaped.get(child);
     if (!copy) continue;
     // Each nested spread recorded what it lifted for this child; the values
     // become a list, so the child contributes a nested array rather than the
     // column names directly.
-    const liftedHere = constraints.liftedValues?.get(child);
+    const liftedHere = constraints.liftedValues?.get(child) as Map<string, unknown[]> | undefined;
     if (liftedHere) {
-      const holder: Record<string, unknown[]> = {};
-      for (const [alias, values] of liftedHere) setOwn(holder, alias, values);
-      holders.set(copy, holder);
+      const own = constraints.liftedFrom?.get(child);
+      const liftedValues = constraints.liftedOwn?.get(child);
+      // A spread nested in the spread that read this row keeps the list it
+      // lifted, which the enclosing spread answers per row, while the names it
+      // lifts are answered with their values.
+      const holder: Record<string, unknown> = {};
+      for (const [alias, cells] of liftedHere) {
+        // A spread nested in the spread that read this row keeps the list it
+        // lifted on the row, which the enclosing spread answers per row of its
+        // own, while the values it lifts are answered directly.
+        if (alias === own) {
+          // This call read one row, so the list the nested spread lifted is
+          // that row's entry in the embed's own list, which the enclosing
+          // level answers as an array of arrays.
+          setOwn(holder, alias, cells);
+          continue;
+        }
+        // A spread nested one level further down answers one entry per row it
+        // read, so its list is pushed onto the holder rather than merged.
+        if (nestedSpreads(relation).some((node) => node.alias === alias)) continue;
+      }
+    holders.set(copy, holder);
     }
     // A spread lifted through a to-one embed below this row is a scalar of that
     // row, so it is written onto it directly rather than wrapped in a list.
@@ -1903,19 +2728,23 @@ async function embedRelation(
   // related rows carried (`...processes(process:name,process_costs(cost))`
   // answers `"process_costs":[[150,200],…]`, `SpreadQueriesSpec.hs`).
   for (const [row, holder] of holders) {
-    for (const [alias, values] of Object.entries(holder)) {
+    for (const [alias, cells] of Object.entries(holder)) {
+      // The holder keeps what a spread nested in this embed lifted for this one
+      // row; an embed answers an array of those, one list per row of its own
+      // (`...comments(who:author_name)` answers `[["Alan"], [null]]`).
       const list = (row[alias] as unknown[]) ?? [];
-      list.push(values);
+      list.push(cells);
       setOwn(row, alias, list);
     }
     for (const alias of liftedAliases) if (!(alias in row)) setOwn(row, alias, []);
   }
   const spreadColumns = isSpread ? spreadColumnNames(relation) : [];
+  const nestedSpreadNames = new Set(lifted.flatMap((node) => spreadColumnNames(node)));
   // A plain embed nested inside a spread renders its own key on the row the
   // spread reads, beside the names it lifts (`...processes(process:name,
   // process_costs(cost))` answers a `process_costs` array,
   // `SpreadQueriesSpec.hs`).
-  const nestedKeys = isSpread ? plainNested.map((node) => node.alias) : [];
+  const nestedKeys = isSpread ? spreadNestedKeys(relation) : [];
   const presence = isSpread ? spreadPresence(constraints, relation) : () => true;
   // A row is lifted onto once: two rows may share a join key.
   const claimed = new Set<Record<string, unknown>>();
@@ -1926,8 +2755,10 @@ async function embedRelation(
     if (isSpread) {
       // A call made for one child reads that child's rows alone, not the level's.
       const pool = children.filter((child) => rowValue(child, childKey) === rowValue(parent, parentKey));
-      // A filter on the spread's own name decides the parent by its row count.
+      // A filter on the spread's own name decides the parent by its row count;
+      // a `!inner` spread skips a parent it found no related row for.
       if (!presence(pool.length)) continue;
+      if (relation.joinType === 'inner' && pool.length === 0) continue;
       // The spread's own `order` decides the order of every array it lifts
       // (`SpreadQueriesSpec.hs`, "orders all the resulting arrays according to
       // the spread relationship ordering columns").
@@ -1944,28 +2775,55 @@ async function embedRelation(
         (column) => column,
       );
       const rows = ordered.map((child) => shaped.get(child) ?? {});
+      // A spread of a to-one relation (`...clients(name)`) has one value, not a
+      // list, whatever this call was asked for.
+      const isScalarSpread = relation.cardinality === 'one';
       if (liftOwner) {
         // A call made for one child hands its list to the enclosing level, which
         // folds it into the row it renders for that child.
         const row = rows[0] ?? {};
-        // A spread reached through a to-one embed below its parent lifts a
-        // scalar of that parent's row, so it is not wrapped in a list.
+        const keys = [...spreadColumns.filter((name) => !nestedSpreadNames.has(name)), ...spreadNestedKeys(relation)];
+        // A plain embed answers the list it holds, one entry per row of the
+        // spread, not the single object of its single row.
+        const nestedKeysHere = spreadNestedKeys(relation);
+        // A list of one is that one value, which is what the nested spread of a
+        // single related row answers.
+        const cell = (name: string): unknown => {
+          const held = row[name] ?? null;
+          return Array.isArray(held) && held.length === 1 && !(held[0] instanceof Array) ? held[0] : held;
+        };
+        const value = (name: string): unknown =>
+          nestedKeysHere.includes(name) ? row[name] ?? null : cell(name);
+        // The enclosing level lists the values of every key once per row of this
+        // spread, and answers the row's own embed keys as the array they are.
+        const output = new Map<string, unknown>([
+          [relation.alias, keys.map(value)],
+          ...keys.map((name): [string, unknown] => [name, value(name)]),
+        ]);
         if (isSingle) {
           const scalars = (constraints.liftedScalars ??= new Map());
-          const byChild = scalars.get(liftOwner) ?? new Map<string, unknown>();
-          for (const name of spreadColumns) byChild.set(name, row[name] ?? null);
-          scalars.set(liftOwner, byChild);
+          scalars.set(liftOwner, output);
         } else {
           const store = (constraints.liftedValues ??= new Map());
-          const byChild = store.get(liftOwner) ?? new Map<string, unknown[]>();
-          byChild.set(relation.alias, spreadColumns.map((name) => row[name] ?? null));
-          store.set(liftOwner, byChild);
+          store.set(liftOwner, output);
+          (constraints.liftedFrom ??= new Map()).set(liftOwner, relation.alias);
+          (constraints.liftedOwn ??= new Map()).set(liftOwner, keys.map(value));
         }
       } else if (target) {
-        // A spread directly inside a to-one embed lifts scalars onto the object
-        // that embed renders, since there is at most one related row.
-        const row = rows[0] ?? {};
-        for (const name of spreadColumns) setOwn(target, name, row[name] ?? null);
+        // A spread directly inside a to-one embed lifts what it read onto the
+        // object that embed renders, since there is at most one related row.
+        // A value that is a list of one is that one value (that is what a list
+        // per row answers for the one row of a to-one embed).
+        const collapseOne = (value: unknown): unknown =>
+          Array.isArray(value) && value.length === 1 && !(value[0] instanceof Array) ? value[0] : value;
+        if (isSingle && rows.length <= 1) {
+          const row = rows[0] ?? {};
+          for (const name of spreadColumns) setOwn(target, name, collapseOne(row[name] ?? null));
+          for (const key of spreadNestedKeys(relation)) setOwn(target, key, collapseOne(row[key] ?? null));
+        } else {
+          for (const name of spreadColumns) setOwn(target, name, rows.map((each) => each[name] ?? null));
+          for (const key of spreadNestedKeys(relation)) setOwn(target, key, rows.map((each) => each[key] ?? null));
+        }
       } else if (owners) {
         // A top-level spread writes into the row of this call's own parent. The
         // value is an array through a to-many relation and a scalar through a
@@ -1975,23 +2833,62 @@ async function embedRelation(
             !claimed.has(candidate) &&
             String(rowValue(candidate, parentKey)) === String(rowValue(parent, parentKey)),
         );
+        // A `!inner` spread answers only the parents that have related rows,
+        // and lists nothing for a parent without them.
+        if (relation.joinType === 'inner' && rows.length === 0) continue;
         if (!owner) continue;
         claimed.add(owner);
-        for (const name of spreadColumns) {
+        for (const name of [...spreadColumns, ...nestedSpreadNames]) {
+          // The list a nested spread lifted on the row is already in the shape
+          // the enclosing spread answers, an array of values.
+          if (Array.isArray(owner[name])) continue;
           setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
-        for (const key of nestedKeys) {
-          setOwn(owner, key, isSingle ? (rows[0]?.[key] ?? null) : rows.map((row) => row[key] ?? null));
+        // A plain embed the spread holds answers the key of each row it read, the
+        // way the columns beside it do (`...processes(process:name,
+        // process_costs(cost))` answers a `process_costs` array,
+        // `SpreadQueriesSpec.hs`).
+        for (const name of spreadWritten(relation)) {
+          if (name in owner) continue;
+          setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
+        // A nested spread renders no key of its own: what it lifted stays on the
+        // rows, where the enclosing level answers it per row.
+        // A spread nested in this one renders the key of the nested embed it
+        // holds, which is what the enclosing level answers per row.
+        const held = holders.get(owner);
+        for (const alias of liftedAliases) {
+          if (alias in owner) continue;
+          setOwn(owner, alias, held?.[alias] ?? []);
+        }
+        // The keys of a plain embed a nested spread holds are answered once per
+        // row of that spread, like the columns it lifts
+        // (`...processes(process:name,process_costs(cost))` answers a
+        // `process_costs` array, `SpreadQueriesSpec.hs`).
       } else {
-        for (const name of spreadColumns) setOwn(parent, name, rows.map((row) => row[name] ?? null));
+        // A `!inner` spread of a parent without related rows renders nothing.
+        const emptyInner = relation.joinType === 'inner' && !presence(rows.length);
+        for (const name of spreadColumns) {
+          if (emptyInner) continue;
+          setOwn(parent, name, isScalarSpread ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
+        }
+        // A nested spread's own key is a list per parent, whatever the relation
+        // to it is: `...processes!inner(name)` answers `name` as the array of
+        // every related row.
+        for (const name of nestedSpreadNames) {
+          if (emptyInner) continue;
+          setOwn(parent, name, rows.map((row) => row[name] ?? null));
+        }
+        for (const name of spreadWritten(relation)) {
+          if (emptyInner) continue;
+          setOwn(parent, name, isScalarSpread ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
+        }
       }
       continue;
     }
-    const matches = (grouped.get(key) ?? []).filter(keepsInner).filter(keepsChildren);
+    const matches = grouped.get(key) ?? [];
     if (isSingle) {
-      const match = matches[0];
-      setOwn(parent, relation.alias, match ? shaped.get(match) ?? null : null);
+      setOwn(parent, relation.alias, matches[0] ? (shaped.get(matches[0]) ?? null) : null);
     } else {
       setOwn(parent, relation.alias, matches.map((match) => shaped.get(match) ?? {}));
     }
@@ -2001,6 +2898,472 @@ async function embedRelation(
   if (nestedSurvivors.size === 0) return null;
   return new Set([...grouped.values()].flat().filter(keepsChildren));
 }
+
+/**
+ * Refuses a computed relationship on a dialect that cannot express it. The
+ * lateral call `schema.fn(parent)` that embeds it (`QueryBuilder.hs:315`) has no
+ * equivalent elsewhere, so the embed is reported rather than silently dropped.
+ */
+function unsupportedComputedRelation(dialect: string): AnygrestError {
+  return new AnygrestError(
+    400,
+    'PGRST200',
+    `Computed relationships are not supported by the ${dialect} dialect`,
+    'A computed relationship calls its function with the parent row through a LATERAL join, which only PostgreSQL provides.',
+  );
+}
+
+/**
+ * A computed embed to join onto a level's own query (see `computedEmbed`): the
+ * lateral call, the columns the level has to select for it, and the rows the
+ * call returned once the level's query ran.
+ */
+export interface ComputedJoin {
+  /** The embed node of this level that reads the call. */
+  relation: RelationNode;
+  /** The function's result type: the embed reads its columns. */
+  child: TableMeta;
+  /** `true` for a single row (`ROWS 1` / a non-`SETOF` result). */
+  single: boolean;
+  /** The lateral call, reading the level's row as its argument. */
+  call: (fromAlias: string) => string;
+  /** The bindings the join's rendering produced, in the order they appear. */
+  havingBindings: () => unknown[];
+  /** The embed's filters, as the shaped constraint map or the select holds them. */
+  filters?: FilterNode | null;
+  /** The join expression: the call as a subquery named by the result type. */
+  from: (fromAlias: string, active?: FilterNode | null) => string;
+}
+
+/**
+ * A computed relationship an entity read embeds.
+ *
+ * PostgREST joins it with the parent's own query: `LEFT JOIN LATERAL (<fn
+ * call>)` (`QueryBuilder.hs:315` `fromQi relFunction <> "(" <> pgFmtIdent
+ * relTableAlias <> "::" <> fromQi relTable <> ")"`, rendered by `getJoin` of
+ * `QueryBuilder.hs`), so a read of this level selects the call's `SELECT *`
+ * beside its own columns and folds them back afterwards.
+ */
+export function computedEmbed(
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  relation: RelationNode,
+  database?: DatabaseClient,
+  computedFilters?: FilterNode | null,
+): ComputedJoin | undefined {
+  // An embed whose name is a table of its own is that table's rows, unless the
+  // cache resolved it to a function before (`reference()` puts the computed
+  // relationships first). A name of neither kind is reported as a missing
+  // relation further down (`Plan.hs` `findRel`), so only a resolved function
+  // is read here.
+  const computed = computedRelationOf(schema, parentTable, relation);
+  if (!computed) return undefined;
+  const child = schema.table(computed.targetTable);
+  if (!child) throw AnygrestError.notFound(computed.targetTable);
+  // The parent row is handed to the call as a row of its own type: by the name
+  // the level is read under (`QueryBuilder.hs:315`,
+  // `fromQi relFunction <> "(" <> pgFmtIdent relTableAlias <> "::" <> fromQi relTable <> ")"`).
+  // Naming the type is what tells a name shared by several functions which
+  // overload to take (`#2963`).
+  const rowType = `${quoteIdentifier(computed.sourceSchema ?? schema.schema)}.${quoteIdentifier(parentTable.name)}`;
+  // The row the call takes. A level read from a table names its own row; a
+  // routine's result is the derived table's row, cast to the return type
+  // (`anygrest_rpc::test.items`, the cast `QueryBuilder.hs:312-315` writes for
+  // the same reason) — its columns carry no type of their own.
+  const derivedRow = parentTable.name.includes('::');
+  const call = (fromAlias: string): string => {
+    const fn = `${quoteIdentifier(computed.functionSchema ?? schema.schema)}.${quoteIdentifier(computedFunctionName(computed.function))}`;
+    if (derivedRow) {
+      const cast = `cast(${quoteIdentifier(fromAlias)} as ${rowType})`;
+      return computed.overloaded ? `${fn}(${cast})` : `${fn}(${cast})`;
+    }
+    const row = `ROW(${parentTable.columns
+      .map((column) => `${quoteIdentifier(fromAlias)}.${quoteIdentifier(column.name)}`)
+      .join(', ')})::${quoteIdentifier(computed.sourceSchema ?? schema.schema)}.${quoteIdentifier(parentTable.name)}`;
+    // A function whose name is unambiguous takes the level's row as it stands:
+    // the row is written plain, quoted only when it has to be.
+    // A name shared with another function of the schema is ambiguous unless the
+    // row's type is written out (`#2963`, `QueryBuilder.hs:312-315`).
+    const shared = [...schema.functions.values()].some(
+      (list) => list.filter((routine) => relationName(routine.name) === computedName(computed)).length > 1,
+    );
+    if (computed.overloaded || shared) return `${fn}(${row})`;
+    return `${fn}(${quoteQualifier(fromAlias)})`;
+  };
+  const single = relation.cardinality !== undefined ? relation.cardinality === 'one' : computed.single;
+  // A filter on the embed keeps the parents whose block of rows holds one it
+  // matches, and narrows the block to those rows. It is written against the
+  // call (`<embed>.<column>`), which `Plan.hs` matches to the relation the
+  // function reads, so it is rendered here over the call's own scan
+  // (`QueryBuilder.hs` `getJoin`).
+  const havingBindings: unknown[] = [];
+  // The filters are read on every render rather than captured: a computed
+  // embed is built once while the select is shaped and again when the read
+  // resolves its filters, so a captured list would be the earlier one.
+  const filters = relation.filters ?? computedFilters ?? null;
+  return {
+    relation,
+    child,
+    single,
+    call,
+    filters,
+    havingBindings: () => havingBindings,
+    // What the join hands back is the embed's own JSON: a row object for a
+    // to-one relationship, an array of rows for a to-many one. A to-many
+    // result is tagged with its source row's `ctid` too, so a level with
+    // several parent rows can tell the blocks apart
+    // (`QueryBuilder.hs:85-129` `getJoinSelects`).
+    // `active` is the filter list the level resolved, which the shaped
+    // constraint map may know and this construction did not.
+    from: (fromAlias, active = filters) => {
+      // The filter narrows the call itself: a `WHERE` on a function scan can
+      // name its own alias, while the join's `ON` below cannot name the
+      // relation it joins.
+      const filtered = (alias: string): string => {
+      const own = active;
+        const condition =
+          own && database ? filterSqlFor(alias, own, schema, database, child) : { sql: '', bindings: [] };
+        if (condition.sql === '') return `${call(fromAlias)} AS ${quoteIdentifier(alias)}`;
+        // The condition's values are inlined: the whole lateral is written as one
+        // raw join, which cannot carry this statement's placeholders
+        // (`inlineBindings`).
+        return `(SELECT * FROM ${call(fromAlias)} AS ${quoteIdentifier(alias)} WHERE ${fillPlaceholders(condition.sql, condition.bindings)}) AS ${quoteIdentifier(alias)}`;
+      };
+      // A to-one result is one row: its `to_jsonb` is the embed's value.
+      if (single) return `LATERAL (SELECT to_jsonb(anygrest_cr) AS anygrest_value FROM ${filtered('anygrest_cr')} LIMIT 1)`;
+      // A to-many result is aggregated per parent. The call is already
+      // correlated (`LATERAL`), so its scan is aggregated as it stands, and an
+      // empty result is `[]` rather than a row of `NULL`s.
+      return `LATERAL (SELECT ${COMPUTED_AGGREGATE} AS anygrest_value FROM ${filtered('anygrest_cr')})`;
+    },
+  };
+}
+
+/**
+ * The name a level's own columns must be qualified with: a query carrying a
+ * computed embed has the joined relation in scope beside the level, so leaving
+ * them bare would be ambiguous (`select "name" … join … AS "designers"`).
+ */
+function joinQualifierOf(joined: boolean, levelAlias: string): string | undefined {
+  return joined ? levelAlias : undefined;
+}
+
+/**
+ * A rendered `WHERE` with its `$n` placeholders replaced by the values they
+ * stand for. A lateral join is written whole (see `joinRaw`), so its condition
+ * cannot carry the statement's own bindings: the values are written as
+ * literals instead, which the engine reads exactly as a bound parameter.
+ */
+function fillPlaceholders(sql: string, bindings: readonly unknown[]): string {
+  let next = 0;
+  return sql.replace(/\?(?![?])/g, () => literalOf(bindings[next++], `$${next}`));
+}
+
+function inlineBindings(sql: string, bindings: readonly unknown[]): string {
+  return sql.replace(/\$(\d+)/g, (match, index: string) => literalOf(bindings[Number(index) - 1], match));
+}
+
+/** A value as a PostgreSQL literal, falling back to the placeholder itself. */
+function literalOf(value: unknown, placeholder: string): string {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (typeof value === 'string') return `'${value.replace(/'/g, "''")}'`;
+  return placeholder;
+}
+
+/** One identifier, quoted: a computed relation's call names the schema too. */
+function quoteIdentifier(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * A reference to an identifier that need not be spelled: PostgreSQL keeps a
+ * quoted name's case and hides its type from a call that takes the row, so a
+ * plain name is written as it is.
+ */
+function quoteQualifier(name: string): string {
+  return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : quoteIdentifier(name);
+}
+
+/** The function name without its schema (`test.fn` is called as `fn` in `test`). */
+function computedFunctionName(fn: string): string {
+  return fn.slice(fn.lastIndexOf('.') + 1);
+}
+
+/** The dialects that can express a computed relationship (`LATERAL`, `ROW`). */
+const COMPUTED_RELATION_DIALECTS: ReadonlySet<string> = new Set(['postgres', 'cockroachdb', 'redshift']);
+
+/**
+ * The private name the join hands a computed embed's JSON under. A shared
+ * name is what a `SELECT *` of the level and its join would render once, so
+ * the value is read here and put back under its own name when folding.
+ */
+/**
+ * The name a computed join's lateral is joined under. It is not the result
+ * table's name: a call may return the row type of the level it is embedded in
+ * (a self-reference), and a `FROM` cannot name one table twice.
+ */
+export function joinJoinAlias(join: ComputedJoin): string {
+  return `anygrest_join_${join.relation.alias}`;
+}
+
+/** The private alias a computed embed's JSON reaches the level under. */
+export function computedColumnAlias(join: ComputedJoin): string {
+  return `anygrest_cr_${join.relation.alias}`;
+}
+
+/** The to-many join's aggregate: the call's rows as one array per parent. */
+const COMPUTED_AGGREGATE = `COALESCE(jsonb_agg(to_jsonb(anygrest_cr)), '[]'::jsonb)`;
+
+/** Drops the private aliases a computed join projected (`computedColumnAlias`). */
+export function stripComputedColumns(joins: readonly ComputedJoin[], rows: Record<string, unknown>[]): void {
+  if (joins.length === 0) return;
+  for (const row of rows) {
+    for (const join of joins) deleteOwn(row, computedColumnAlias(join));
+  }
+}
+
+/**
+ * The function an embed names, when it names one.
+ *
+ * A request may spell the function's name or the name of the relation it
+ * returns, and the cache resolves both before any foreign key of the same
+ * name (`reference()`), which is what makes `designers` a computed
+ * relationship here although `designers` is also a table.
+ */
+export function computedRelationOf(
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  relation: RelationNode,
+): ComputedRelationMeta | undefined {
+  // A function reads the row type of its argument, which is the level's own
+  // table: an embed written inside a plain embed is still called on that row
+  // (`Plan.hs` `getJoinSelect`), so a name the level's own schema does not
+  // resolve is looked up on the parent table the call takes.
+  // A function is reached by its own name or by the name of the relation it
+  // returns (`relF`, `Plan.hs:702-712`), and only when it takes this level's
+  // row: `computed_projects` reads a `clients` row, so it is not embedded in
+  // `projects` even though it returns `projects` rows.
+  const name = relationName(relation.table);
+  const own = schema
+    .computedRelations(parentTable.name)
+    .filter((entry) => computedName(entry) === name || entry.targetTable === name);
+  const chosen =
+    own.find((entry) => computedName(entry) === name) ??
+    own.find((entry) => entry.targetTable === name && !hasPlainRelation(schema, parentTable, name));
+  if (!chosen) {
+    // A name the level's own relation list knows is reported by the plain
+    // lookup below; a name it does not know is not a computed embed either.
+    return undefined;
+  }
+  if (!COMPUTED_RELATION_DIALECTS.has(schema.dialect)) throw unsupportedComputedRelation(schema.dialect);
+  return chosen;
+}
+
+function relationName(name: string): string {
+  return name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+}
+
+function computedName(relation: ComputedRelationMeta): string {
+  return relationName(relation.function);
+}
+
+/** `true` when `name` is a foreign key of `parent`, in either direction. */
+function hasPlainRelation(schema: SchemaCache, parent: TableMeta, name: string): boolean {
+  return [...parent.forward, ...parent.reverse].some(
+    (relation) => relation.junction === undefined && (relation.targetTable === name || relation.sourceTable === name),
+  );
+}
+
+/**
+ * Removes a level's own columns the request does not name. A level carrying a
+ * computed join is read as `SELECT *` under its own name (the call needs the
+ * row), so the row arrives with every column; the response keeps only what the
+ * select lists — a spread `*` keeps them all — while an embed's keys stay
+ * until the embeds have consumed them.
+ */
+export function stripUnrequested(rows: Record<string, unknown>[], select: SelectNode[]): void {
+  stripUnrequestedLevel(rows, select);
+}
+
+/**
+ * One level of `stripUnrequested`. A `*` in the select subsumes everything the
+ * level reads, so such a row is kept whole and never walked: the columns it
+ * carries are the ones the request asked for, wherever it appears in the tree.
+ */
+function stripUnrequestedLevel(rows: Record<string, unknown>[], select: SelectNode[]): void {
+  const keep = new Set<string>();
+  let all = false;
+  for (const node of select) {
+    // A `*` names every column of the level (`select=*,rel(*)`), exactly as an
+    // empty select does.
+    if (node.kind === 'column') {
+      if (node.column === '*') all = true;
+      else keep.add(shapeName(node));
+    } else if (node.kind === 'relation') keep.add(node.alias);
+    if (node.kind === 'relation' && node.spread === true && hasSpreadStar(node)) all = true;
+  }
+  if (all) return;
+  for (const row of rows) {
+    for (const name of Object.keys(row)) if (!keep.has(name)) deleteOwn(row, name);
+    // An embed is stripped by its own items (`Plan.hs` `getJoinSelect`), so a
+    // level read as `SELECT *` for a computed join keeps exactly what the
+    // request named inside it.
+    for (const node of select) {
+      if (node.kind !== 'relation') continue;
+      const held = row[node.alias];
+      if (Array.isArray(held)) stripUnrequestedLevel(held as Record<string, unknown>[], node.children);
+      else if (held !== null && typeof held === 'object') stripUnrequestedLevel([held as Record<string, unknown>], node.children);
+    }
+  }
+}
+
+/**
+ * Folds a computed embed into the parent rows: one JSON object for a to-one
+ * relationship, an array for a to-many one, and no key for an empty embed
+ * (`QueryBuilder.hs:85-129` `getJoinSelects`, `Plan.hs:735-748`).
+ *
+ * The join is correlated (`LATERAL`), so the level's query carries one joined
+ * value per parent row, in the level's own order, and a to-many join
+ * aggregates the call's rows once per parent.
+ */
+/** `true` for an embed read through a computed call, which renders its own key. */
+function retainedComputed(joins: readonly ComputedJoin[], relation: RelationNode): boolean {
+  return joins.some((candidate) => candidate.relation === relation);
+}
+
+export function foldComputedJoin(join: ComputedJoin, parents: Record<string, unknown>[]): void {
+  const relation = join.relation;
+  // The level's query carries one joined value per parent row, in the level's
+  // own order; its rows are the ones the query returned, so a row's block is
+  // the one at its own position.
+  const key = computedColumnAlias(join);
+  // An empty embed renders no key, and its `!inner` join is what kept its
+  // parents: the `LEFT JOIN` already decided that (`Plan.hs:735-748`).
+  if (isEmptyEmbed(relation)) {
+    for (const parent of parents) deleteOwn(parent, relation.alias);
+    return;
+  }
+  parents.forEach((parent) => {
+    const rows = computedJoinRows(join, parent[key]);
+    if (rows.length === 0) {
+      // A to-many embed of a parent the function answered nothing for renders
+      // `[]` (`COALESCE(<alias>.<alias>, '[]')`); a to-one one renders no key.
+      if (join.single) deleteOwn(parent, relation.alias);
+      else setOwn(parent, relation.alias, []);
+      return;
+    }
+    const shaped = rows.map((row) => shapeSelectOrder(row, relation.children));
+    setOwn(parent, relation.alias, join.single ? (shaped[0] ?? null) : shaped);
+  });
+}
+
+/**
+ * Reads a computed embed that was written inside a plain embed.
+ *
+ * `Plan.hs` `getJoinSelect` resolves every embed of a level into one `SELECT`
+ * over the level's `FROM`, so a computed relationship written inside a plain
+ * embed is called on the level's own row. The level's query already returned
+ * its own rows, though, so the blocks are read back here: the level's query is
+ * matched by its primary key against the parents this read returned, and the
+ * call is made on that row. A level read from a routine's result has no key to
+ * match on, which is why such an embed is not resolved (a routine's rows carry
+ * no identity of their own).
+ */
+/**
+ * The rows one parent's block of a computed join contributed. A to-one join
+ * hands back a row object (the result's columns under their own names); a
+ * to-many one hands back the array of the rows the call returned.
+ */
+function computedJoinRows(
+  join: ComputedJoin,
+  value: unknown,
+): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  const push = (row: Record<string, unknown>): void => {
+    // A `LEFT JOIN` of a parent the function answered nothing for is all NULL.
+    if (Object.values(row).every((column) => column === null || column === undefined)) return;
+    found.push(row);
+  };
+  if (Array.isArray(value)) {
+    for (const row of value as Array<Record<string, unknown>>) push(row);
+    return found;
+  }
+  if (value !== null && value !== undefined && typeof value === 'object') push(value as Record<string, unknown>);
+  return found;
+}
+
+/**
+ * A computed embed's filters as the request wrote them: upstream matches the
+ * filter's path against the embed's own key (`target == qiName relFunction`,
+ * `Plan.hs:702-712`), while the shaped constraint map only files a filter it
+ * could resolve as a relation of the parent table, which a function is not.
+ */
+export function embedFiltersOf(
+  constraints: Constraints,
+  schema: SchemaCache,
+  parentTable: string,
+  select: SelectNode[],
+  relations: readonly { relation: RelationNode }[],
+  alias: string,
+): FilterNode | null {
+  return constraints.embeddedFilters.get(alias) ?? embeddedFilterFor(constraints, schema, parentTable, select, relations, alias);
+}
+
+export function embeddedFilterFor(
+  constraints: Constraints,
+  schema: SchemaLookup,
+  parentTable: string,
+  select: SelectNode[],
+  relations: readonly { relation: RelationNode }[],
+  alias: string,
+): FilterNode | null {
+  const head = findFilteredRelation(schema, parentTable, select, [alias]);
+  const node = head ?? relations.find((join) => join.relation.alias === alias)?.relation ?? null;
+  return node?.filters ?? null;
+}
+
+/**
+ * A computed embed's filters as the `WHERE` of a query reading the function's
+ * result type: the keys are the embed's own (`<alias>.<column>`), which is how
+ * upstream writes them (`Plan.hs:702-712`), and they are read against the call
+ * under the alias the join gives it.
+ */
+/** Marks the alias a computed join's filter is written against (`filterSqlFor`). */
+const SCOPED = '__anygrest_scope__';
+
+/** One identifier, quoted the way the engine quotes it (`filters.ts` does the same). */
+function wrapComputedColumn(database: DatabaseClient, column: string): string {
+  if (database.dialect === 'mysql') return `\`${column.replace(/`/g, '``')}\``;
+  if (database.dialect === 'mssql') return `[${column.replace(/]/g, ']]')}]`;
+  return `"${column.replace(/"/g, '""')}"`;
+}
+
+function filterSqlFor(
+  alias: string,
+  filters: FilterNode,
+  schema: SchemaCache,
+  database: DatabaseClient,
+  table: TableMeta,
+): { sql: string; bindings: unknown[] } {
+  // The filter is written the way the request put it: `<alias>.<column>`, which
+  // is the key the embed's own filters carry (`Plan.hs:702-712`).
+  const probe = database.knex({}).from(database.knex.raw('(select * from ?? as ??) AS ??', [table.name, alias, alias]));
+  const bare = tableFilterOptions(database, table, schema);
+  // The call is scanned under `alias`, so the filter names it as PostgreSQL
+  // spells it: a private name is one quoted identifier beside the column.
+  const opts = { ...bare, prefix: `${SCOPED}${quoteQualifier(alias)}` };
+  applyFilters(probe, filters, opts);
+  const { sql, bindings } = probe.toSQL().toNative();
+  const text = sql.replace(/^select[\s\S]*? where /i, '');
+  // The statement reads the call under the marker + the alias; the join's own
+  // `FROM` names it already, so only the marker goes.
+  const unmarked = text.split(SCOPED).join('');
+  return { sql: `(${unmarked.replace(/\$(\d+)/g, '?')})`, bindings: [...bindings] };
+}
+
+
 
 async function innerSurvivors(
   database: DatabaseClient,
@@ -2133,11 +3496,33 @@ async function embedCounts(
   // `pgFmtGroup`). One `count(*)` is kept beside the requested aggregates so a
   // parent with no matching child still counts zero.
   const aggregated = children.filter((node): node is ColumnNode => node.kind === 'column');
+  // A to-one spread nested in this aggregate select contributes its own
+  // aggregates here, beside the ones this level names: PostgREST hoists them
+  // through `Plan.hs` `hoistSpreadAggFunctions`, so
+  // `/process_supervisor?select=...processes(factory_id,...process_costs(cost.sum()))`
+  // groups `processes` by `factory_id` and sums `process_costs.cost`
+  // (`AggregateFunctionsSpec.hs`, "supports aggregates on spreaded fields from
+  // nested relationships").
+  const spreadSources = nestedAggregateSpreads(schema, childTable, children);
+  const hoistedItems = spreadSources.flatMap((spread) =>
+    spread.relation.children.filter((node): node is ColumnNode => node.kind === 'column' && node.aggregate !== undefined),
+  );
   // The parent join key is always grouped by, even when the embed does not
   // project it: it is what tells one parent's aggregate row from another's.
-  const grouping = [childKey, ...aggregated.filter((node) => !node.aggregate).map((node) => node.column)].filter(
+  const grouping = [
+    childKey,
+    ...aggregated.filter((node) => !node.aggregate).map((node) => node.column),
+    // A plain field the spread lifts is a group key of its own, exactly as it is
+    // at the top level (`...processes(...process_costs(cost.sum()),...process_categories(name))`).
+    ...spreadSources.flatMap((spread) =>
+      spread.relation.children.flatMap((node) =>
+        node.kind === 'column' && !node.aggregate ? [`${spread.related}.${node.column}`] : [],
+      ),
+    ),
+  ].filter(
     (name, index, all) =>
-      all.indexOf(name) === index && childTable.columns.some((column) => column.name === name),
+      all.indexOf(name) === index &&
+      (name.includes('.') || childTable.columns.some((column) => column.name === name)),
   );
   // A projected aggregate never carries the join key, so it is added here; a
   // requested column of the same name already does.
@@ -2145,11 +3530,34 @@ async function embedCounts(
   const selectList: Array<string | KnexInstance.Raw> = [
     knex.raw('count(*) as ??', ['anygrest_count']),
     ...buildSelectList(childTable, aggregated, knex, undefined, [], false, columnFormatter(schema), database.dialect),
+    ...spreadSources.flatMap((spread) =>
+      buildSelectList(
+        spread.child,
+        spread.relation.children,
+        knex,
+        undefined,
+        [],
+        false,
+        columnFormatter(schema),
+        database.dialect,
+        spread.child,
+        `${spread.related}.`,
+      ),
+    ),
     ...(projectKey ? [knex.raw('??', [key])] : []),
   ];
   const countQuery = knex(childTable.name).select(selectList);
+  for (const spread of spreadSources) {
+    countQuery.leftJoin(
+      { [spread.related]: spread.related },
+      spread.local,
+      knex.raw('??', [`${spread.related}.${spread.foreignColumn}`]),
+    );
+  }
   if (grouping.length > 0) {
-    countQuery.groupBy(knex.raw(grouping.map(() => '??').join(', '), grouping));
+    // `groupByRaw` for every key: knex replaces a raw `GROUP BY` with the typed
+    // list, so mixing the two would drop one of them.
+    for (const name of grouping) countQuery.groupByRaw('??', [name]);
     // A grouped read is ordered by its group keys, which is the order
     // PostgREST returns its groups in.
     for (const name of grouping) countQuery.orderBy(knex.raw('??', [name]), 'asc');
@@ -2172,12 +3580,20 @@ async function embedCounts(
   // An aggregate is read as text by the PostgreSQL driver, so its value goes
   // through the same conversion a plain column's does (`count` is a bigint, a
   // `sum` a numeric); otherwise it would reach the response as a string.
-  const serialize = rowSerializer(database.dialect, childTable, projectedTypes(childTable, aggregated));
+  const serialize = rowSerializer(database.dialect, childTable, new Map([
+    ...(projectedTypes(childTable, aggregated) ?? new Map<string, string>()),
+    ...spreadSources.flatMap((spread) => [
+      ...(projectedTypes(spread.child, spread.relation.children) ?? new Map<string, string>()),
+    ]),
+  ]));
   for (const row of rows) serialize(row);
 
   // Nested embeds inside an aggregate select are resolved per child row, so the
-  // child rows are fetched only when the select asks for them.
-  const nested = children.filter((node): node is RelationNode => node.kind === 'relation');
+  // child rows are fetched only when the select asks for them. A hoisted spread
+  // is not fetched: its items were read with this aggregate.
+  const nested = children.filter(
+    (node): node is RelationNode => node.kind === 'relation' && node.spread !== true,
+  );
   const groupedChildren = new Map<string, Record<string, unknown>[]>();
   if (nested.length > 0) {
     const childRequired = [...requiredJoinKeys(schema, childTable, nested)];
@@ -2213,6 +3629,18 @@ async function embedCounts(
     }
     const entry: Record<string, unknown> = {};
     for (const node of aggregated) {
+      const name = node.alias || node.aggregate || node.column;
+      if (!node.aggregate) {
+        setOwn(entry, name, matches[0]?.[name] ?? null);
+        continue;
+      }
+      const aggregate = node.aggregate;
+      setOwn(entry, name, matches.length === 0
+        ? (aggregate === 'count' ? 0 : null)
+        : matches[0]![name] ?? (aggregate === 'count' ? 0 : null));
+    }
+    // The hoisted spread's own items follow this level's, in request order.
+    for (const node of hoistedItems) {
       const name = node.alias || node.aggregate || node.column;
       if (!node.aggregate) {
         setOwn(entry, name, matches[0]?.[name] ?? null);
@@ -2267,7 +3695,10 @@ function shapeRow(
   const requested = new Set<string>();
   for (const node of relation.children) {
     if (node.kind !== 'column' || node.column === '*') continue;
-    requested.add(node.alias || node.jsonPath?.key || node.column);
+    // A JSON path item is named after its key, or after its cast when the
+    // request casts it, whose value is restored under the key by
+    // `renameCastItems` once the row is in request order.
+    requested.add(shapeName(node));
   }
   const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
   // A nested spread lifts names derived from the child's own columns, which are
@@ -2281,8 +3712,23 @@ function shapeRow(
     // Nested embeds were already stitched onto the row.
     if (nested.some((child) => child.alias === key)) setOwn(copy, key, value);
   }
-  for (const child of nested) if (!(child.alias in copy)) setOwn(copy, child.alias, []);
+  // A spread's plain embeds are resolved after the row is shaped, so their key
+  // is not there yet and the spread answers it per related row.
+  for (const child of nested) {
+    if (relation.spread === true && child.spread !== true) continue;
+    if (!(child.alias in copy)) setOwn(copy, child.alias, []);
+  }
   return copy;
+}
+
+/**
+ * The conditions a filter tree holds for one name, each with whether a
+ * negation encloses it (an odd number of `not` nodes counts as negated).
+ */
+function ownConditions(filters: FilterNode, name: string): Array<{ condition: ConditionNode; negated: boolean }> {
+  if (filters.kind === 'condition') return filters.column === name ? [{ condition: filters, negated: false }] : [];
+  if (filters.kind === 'not') return ownConditions(filters.child, name).map((own) => ({ ...own, negated: !own.negated }));
+  return filters.children.flatMap((child) => ownConditions(child, name));
 }
 
 /** Every condition of a filter tree, negation and logic included. */
@@ -2365,9 +3811,17 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
   return keys;
 }
 
-/** `isProjectedColumn`, with the names of `table`'s computed columns resolved. */
+/**
+ * `isProjectedColumn`, with the names of `table`'s computed columns resolved.
+ * A select carrying a star reads its stored columns where they are, which a
+ * level served under a private name (`computedLevelAlias`) already projects:
+ * every stored column is then projected, so none is added a second time.
+ */
 function isProjected(table: TableMeta, select: SelectNode[], name: string): boolean {
-  return isProjectedColumn(select, name, (column) => isComputedColumn(table, column));
+  const starred = select.some(
+    (node) => node.kind === 'column' && node.column === '*' && (node.alias === undefined || node.alias === '*'),
+  );
+  return isProjectedColumn(select, name, (column) => isComputedColumn(table, column), starred);
 }
 
 /** Drops the accumulated `order by` of a builder (`clear` keeps its shape). */
@@ -2377,30 +3831,59 @@ function clearOrders(qb: FilterQueryBuilder): void {
 }
 
 /**
- * Applies the request's order. `qualifier` names the sub-query an outer select
- * reads from, so its `order by` is not ambiguous with the inner one.
+ * Applies the request's order. `qualifier` names the window an embed reads from,
+ * and `qualified` names the joined table an individual column is read through
+ * (a spread this read joined), so the `order by` is not ambiguous.
  */
 function applyOrders(
   database: DatabaseClient,
   table: TableMeta,
   qb: FilterQueryBuilder,
   orders: OrderNode[],
-  qualifier?: string,
+  options: { qualifier?: string; qualified?: ReadonlyMap<string, string> } = {},
 ): void {
+  const { qualifier } = options;
   // One term per column: SQL Server refuses a column repeated in `order by`, and
   // a column that merely names the window's partition key adds nothing.
   const seen = new Set<string>();
   for (const order of orders) {
     if (order.foreignTable) continue;
-    if (seen.has(order.column)) continue;
-    seen.add(order.column);
+    const dedupe = order.jsonPath ? `${order.column}${JSON.stringify(order.jsonPath)}` : order.column;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    if (order.jsonPath) {
+      // `order=<column>->>key` sorts by the accessed value, compiled like a
+      // select's (`pgFmtField` over `otTerm`, `SqlFragment.hs:399`,
+      // `Plan.hs:878-882`): the path is the whole field, so a composite or an
+      // array column is wrapped in `to_jsonb` first (`Plan.hs:352-357`). That
+      // wrap also decides the order's type: the JSON text of an array sorts
+      // lexicographically like upstream (`[11]` before `[9]`), while the
+      // column's own array type compares by element.
+      const column = findColumn(table, order.column, false);
+      const jsonTarget = options.qualified?.get(order.column) ?? qualifier;
+      const source = jsonTarget ? `${jsonTarget}.${column.name}` : column.name;
+      const expression = jsonExpression(
+        database.knex,
+        (database.knex.client.wrapIdentifier as (value: string, orig?: (value: string) => string) => string)(
+          source,
+          (value: string) => `"${value.replace(/"/g, '""')}"`,
+        ),
+        order.jsonPath,
+        database.dialect,
+        jsonColumnToJson(column),
+      );
+      const direction = order.ascending ? 'asc' : 'desc';
+      qb.orderByRaw(`(${expression}) ${direction}${order.nulls ? ` nulls ${order.nulls}` : ''}`);
+      continue;
+    }
+    const target = options.qualified?.get(order.column) ?? qualifier;
     const computed = isComputedColumn(table, order.column) ? findComputedColumn(table, order.column) : undefined;
     if (computed) {
       // `order=<computed column>` sorts by the function's value
       // (`QuerySpec.hs:593-597`). An unqualified name inside the derived tables
       // an embed's window reads (`from (<query>) as …`) is already ambiguous, so
       // there the order-by uses the projection's own output name instead.
-      const term = qualifier
+      const term = target
         ? database.knex.raw('??', [computed.name])
         : database.knex.raw(computedExpression(database.knex, undefined, table, computed));
       qb.orderBy(term, order.ascending ? 'asc' : 'desc');
@@ -2500,10 +3983,10 @@ async function fetchChildren(
     '<=',
     window.limit === undefined ? MAX_ROW : window.limit + window.offset,
   );
-  applyOrders(database, childTable, bounded, orders, WINDOW_SOURCE);
+  applyOrders(database, childTable, bounded, orders, { qualifier: WINDOW_SOURCE });
   if (window.offset === 0) return bounded as unknown as Promise<unknown[]>;
   const paged = from(bounded, WINDOW_PAGE).where(WINDOW_RANK, '>', window.offset);
-  applyOrders(database, childTable, paged, orders, WINDOW_PAGE);
+  applyOrders(database, childTable, paged, orders, { qualifier: WINDOW_PAGE });
   return paged as unknown as Promise<unknown[]>;
 }
 
@@ -2626,9 +4109,41 @@ function uniqueKeyTuples(
   return tuples;
 }
 
+/**
+ * The keys the plain embeds a spread holds write on the spread's own rows: the
+ * alias of each, which the enclosing level answers beside the spread's columns.
+ */
+function spreadNestedKeys(relation: RelationNode): string[] {
+  return childEmbeds(relation).map((child) => child.alias);
+}
 
+/** The spreads nested directly inside a spread. */
+function nestedSpreads(relation: RelationNode): RelationNode[] {
+  return relation.children.filter(
+    (node): node is RelationNode => node.kind === 'relation' && node.spread === true,
+  );
+}
 
+/**
+ * The keys the embeds a spread holds write on the spread's own rows. A plain
+ * embed keeps its alias; a spread nested in a spread writes the columns it
+ * lifts, then its own names.
+ */
+function spreadWrittenIn(relation: RelationNode): string[] {
+  return relation.children.flatMap((child): string[] => {
+    if (child.kind !== 'relation') return [];
+    if (child.spread !== true) return [child.alias];
+    return [...spreadColumnNames(child), child.alias, ...spreadWrittenIn(child)];
+  });
+}
 
-
-
-
+/**
+ * What a row answers for a spread: a spread nested in another spreads its own
+ * names there, so the enclosing one keeps them, hasSpreadStar's `(*)` names
+ * are already in `spreadColumnNames`.
+ */
+function spreadWritten(relation: RelationNode): string[] {
+  return relation.children
+    .filter((node): node is RelationNode => node.kind === 'relation' && node.spread !== true)
+    .map((node) => node.alias);
+}

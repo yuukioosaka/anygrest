@@ -6,6 +6,7 @@ import { sessionFor, supportsSessionContext } from '../src/db/session.ts';
 import { parseFilters } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
 import { castExpression, jsonExpression } from '../src/sql/select.ts';
+import type { JsonPath } from '../src/query/ast.ts';
 
 const CLIENTS: Record<Dialect, string> = {
   sqlite: 'sqlite3',
@@ -270,7 +271,7 @@ describe('session context support', () => {
 });
 
 describe('JSON path rendering', () => {
-  const path = { kind: 'text' as const, key: 'city' };
+  const path: JsonPath = { operations: [{ kind: 'text', operand: { key: 'city', index: false } }] };
 
   it('uses the arrow operators where the engine has them', () => {
     for (const dialect of ['postgres', 'cockroachdb', 'mysql'] as const) {
@@ -285,7 +286,7 @@ describe('JSON path rendering', () => {
   });
 
   it('reads the JSON form with JSON_QUERY on SQL Server and Oracle', () => {
-    const jsonPath = { kind: 'json' as const, key: 'city' };
+    const jsonPath: JsonPath = { operations: [{ kind: 'json', operand: { key: 'city', index: false } }] };
     for (const dialect of ['mssql', 'oracle'] as const) {
       assert.equal(jsonExpression(client(dialect), 'data', jsonPath, dialect), "JSON_QUERY(data, '$.city')");
     }
@@ -301,9 +302,32 @@ describe('JSON path rendering', () => {
 
   it('keeps the JSON (non-text) form unquoted on MariaDB', () => {
     assert.equal(
-      jsonExpression(client('mariadb'), 'data', { kind: 'json', key: 'city' }, 'mariadb'),
+      jsonExpression(client('mariadb'), 'data', { operations: [{ kind: 'json', operand: { key: 'city', index: false } }] }, 'mariadb'),
       "json_extract(data, '$.city')",
     );
+  });
+
+  it('compiles every operation of the path, in order (pgFmtJsonPath)', () => {
+    const nested: JsonPath = {
+      operations: [
+        { kind: 'json', operand: { key: 'foo', index: false } },
+        { kind: 'text', operand: { key: 'bar', index: false } },
+      ],
+    };
+    assert.equal(jsonExpression(client('postgres'), 'settings', nested, 'postgres'), "settings -> 'foo' ->> 'bar'");
+  });
+
+  it('emits an index as ::int and a negative one as written (pgFmtJsonOperand)', () => {
+    const indexed: JsonPath = { operations: [{ kind: 'text', operand: { key: '-1', index: true } }] };
+    assert.equal(jsonExpression(client('postgres'), 'data', indexed, 'postgres'), "data ->> '-1'::int");
+  });
+
+  it('wraps a column that is not json/jsonb in to_jsonb (SqlFragment.hs:288-291)', () => {
+    assert.equal(jsonExpression(client('postgres'), 'num', path, 'postgres', true), "to_jsonb(num) ->> 'city'");
+    // The other engines have no to_jsonb; their columns are read as they are.
+    assert.equal(jsonExpression(client('mssql'), 'num', path, 'mssql'), "JSON_VALUE(num, '$.city')");
+    assert.equal(jsonExpression(client('cockroachdb'), 'num', path, 'cockroachdb', true), "to_jsonb(num) ->> 'city'");
+    assert.equal(jsonExpression(client('mysql'), 'num', path, 'mysql'), "num ->> 'city'");
   });
 });
 

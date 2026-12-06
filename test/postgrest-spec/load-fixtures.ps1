@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Re-runs the upstream `test/spec/fixtures` load against `anygrest-spec-postgres`.
+Re-runs the upstream `test/spec/fixtures` load against a worker database (`SPEC_PG_CONTAINER`, default `anygrest-spec-postgres`).
 
 .DESCRIPTION
 The fixtures live in the postgrest checkout (`POSTGREST_DIR`, default
@@ -23,16 +23,35 @@ if (-not (Test-Path $fixtures)) {
   throw "PostgREST fixtures not found at $fixtures; set POSTGREST_DIR to the postgrest checkout."
 }
 
+$container = if ($env:SPEC_PG_CONTAINER) { $env:SPEC_PG_CONTAINER } else { 'anygrest-spec-postgres' }
+
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Get-ChildItem (Join-Path $here 'fixtures\_*.sql') | ForEach-Object { Copy-Item $_.FullName (Join-Path $fixtures $_.Name) -Force }
 
+# `_roles.sql` grants the fixture roles to the login anygrest switches roles
+# from. The image only ships it when it was created at provisioning time, so a
+# database recreated with plain `docker run` lacks it and every load would abort
+# at `_roles.sql` (leaving a half-empty database that reads as dozens of spec
+# failures). Create it idempotently instead of relying on the image's state.
+@'
+do $$
+begin
+  if not exists (select 1 from pg_roles where rolname = 'Postgrest_Test_Authenticator') then
+    create role "Postgrest_Test_Authenticator" login password 'postgres';
+  end if;
+end $$;
+'@ | wsl -e docker exec -i $container psql -v ON_ERROR_STOP=1 -U postgres -d app | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  throw "Could not create the Postgrest_Test_Authenticator role in '$container'."
+}
+
 $linuxFixtures = (wsl -e wslpath -u $fixtures).Trim()
-wsl -e docker exec anygrest-spec-postgres sh -c 'rm -rf /fixtures'
-wsl -e docker cp "${linuxFixtures}" anygrest-spec-postgres:/fixtures
-wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -U postgres -d postgres -f /fixtures/_load.sql
+wsl -e docker exec $container sh -c 'rm -rf /fixtures'
+wsl -e docker cp "${linuxFixtures}" "${container}:/fixtures"
+wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' $container psql -U postgres -d app -f /fixtures/_load.sql
 
 # The load leaves `projects` at heap `2, 3, 4, 5, 1`; see `fixtures/_heap_order.sql`.
-wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres -f /fixtures/_heap_order.sql
+wsl -e docker exec -e PGOPTIONS='-c search_path=public,test' $container psql -v ON_ERROR_STOP=1 -U postgres -d app -f /fixtures/_heap_order.sql
 
 # `_reset.sql` can abort part-way (`cache lookup failed for function`), and
 # `psql -f` still exits 0, so every step after `data.sql` would silently be
@@ -58,7 +77,7 @@ begin
   end if;
 end $$;
 '@
-$check | wsl -e docker exec -i -e PGOPTIONS='-c search_path=public,test' anygrest-spec-postgres psql -v ON_ERROR_STOP=1 -U postgres -d postgres
+$check | wsl -e docker exec -i -e PGOPTIONS='-c search_path=public,test' $container psql -v ON_ERROR_STOP=1 -U postgres -d app
 if ($LASTEXITCODE -ne 0) {
   throw 'Fixture load verification failed; see the psql output above.'
 }

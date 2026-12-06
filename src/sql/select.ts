@@ -3,7 +3,9 @@ import { defineSafeProperty } from '../db/knex.js';
 import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import { isCaseInsensitive } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
-import type { ColumnNode, JsonPath, SelectNode } from '../query/ast.js';
+import type { ColumnNode, JsonOperand, JsonPath, RelationNode, SelectNode } from '../query/ast.js';
+import { jsonPathLastKey } from '../query/ast.js';
+import { isCompositeType } from './serialize.js';
 
 /**
  * A column name as it can reach the engine.
@@ -364,6 +366,8 @@ export function computedExpression(
   prefix: string | undefined,
   table: { name: string },
   computed: { functionName: string },
+  /** The column's data representation (`text -> json`), applied to the value. */
+  formatter?: string | null,
 ): string {
   const quote = (name: string): string => wrapIdentifier(knex, name);
   // The row is the relation's own variable, which PostgREST leaves unquoted
@@ -372,13 +376,20 @@ export function computedExpression(
   // a `row` that is not a bare identifier is a cast (`anygrest_rpc::items`) and
   // is SQL as written.
   const row = prefix ? `${quote(prefix)}.${quote(table.name)}` : table.name;
-  return `${quote(computed.functionName)}(${row})`;
+  const call = `${quote(computed.functionName)}(${row})`;
+  // A computed column has no stored form, so its text representation is applied
+  // to the function's value (`pgFmtTableCoerce` over the computed item).
+  return formatter ? `${formatter}(${call})` : call;
 }
 
 /**
  * Quotes one identifier through the dialect's own wrapper, without Knex's
- * dot-splitting (`??` reads `a.b` as two parts). The same call sql/filters.ts`r
+ * dot-splitting (`??` reads `a.b` as two parts). The same call sql/filters.ts
  * `wrap` makes: Knex's `wrapIdentifier` runs its own callback.
+ *
+ * A dialect quotes identifiers its own way (backticks on MySQL), so the wrapper
+ * is always asked; only the dot-splitting is undone, by quoting each part of a
+ * `table.column` name on its own.
  */
 function wrapIdentifier(knex: KnexInstance, name: string): string {
   const client = knex.client as unknown as {
@@ -391,6 +402,27 @@ function wrapIdentifier(knex: KnexInstance, name: string): string {
     return `"${value.replace(/"/g, '""')}"`;
   };
   return client.wrapIdentifier(name, orig);
+}
+
+/**
+ * Quotes one name that is a single identifier even when it holds dots: a column
+ * really called `a.dotted.column` must stay one name, while `wrapIdentifier`
+ * reads its dots as qualifiers.
+ */
+function oneIdentifier(knex: KnexInstance, name: string): string {
+  // A name already quoted by a caller is content, and is quoted as written.
+  const bare = name.length >= 2 && name.startsWith('"') && name.endsWith('"') ? name.slice(1, -1) : name;
+  if (!bare.includes('.')) return wrapIdentifier(knex, bare);
+  const client = knex.client as unknown as {
+    wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
+    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+  };
+  const compiler = client.queryCompiler?.({} as never);
+  const quote = (part: string): string => (compiler && typeof compiler.wrapString === 'function'
+    ? compiler.wrapString(part)
+    : `"${part.replace(/"/g, '""')}"`);
+  // One part, so the dots stay inside one name.
+  return client.wrapIdentifier(bare.replace(/"/g, '""'), quote);
 }
 
 /** A column name as a request writes it: lower-case, without a table qualifier. */
@@ -478,7 +510,12 @@ function renamedProjection(name: string, list: Array<string | KnexInstance.Raw>)
 }
 
 /**
- * Renders the JSON access of a column (`data->>name`).
+ * Renders the JSON path of a column (`data->>name`, `data->foo->>bar`).
+ *
+ * Every operation of the path is compiled in the order it was written
+ * (`pgFmtJsonPath`, `Query/SqlFragment.hs:477-488`), so a key is read as a
+ * key (`'foo'`) and an index as an integer (`'0'::int`); a signed index keeps
+ * its sign, which is how PostgreSQL counts from the end of an array.
  *
  * PostgreSQL, CockroachDB and MySQL accept `->` / `->>`. MariaDB gained `->`
  * but not `->>` (11.4 answers `ERROR 1064` on it), and SQLite's `->` is a
@@ -508,26 +545,122 @@ export function jsonExpression(
   source: string,
   path: JsonPath,
   dialectHint?: string,
+  /**
+   * PostgREST wraps a column that is not `json`/`jsonb` in `to_jsonb` before
+   * the arrows (`SqlFragment.hs:288-291`), so a composite, an array or an
+   * `unknown` type takes the same path (`fav_numbers?select=num->>i`).
+   */
+  toJson = false,
 ): string {
   // `source` is already quoted by the caller unless it is qualified.
-  const key = path.key.replace(/'/g, "''");
   // `knex.client.dialect` is plain `mysql` even on MariaDB and `pg` on
   // CockroachDB, so a caller that knows the real engine passes it; otherwise
   // the knex name is all there is.
   const dialect = dialectHint ?? knexDialect(knex);
+  // `toJson` comes from `jsonColumnToJson`, which is the whole of
+  // `Plan.hs:352-357`: every column whose type is not `json`/`jsonb` is
+  // wrapped, a composite and an array included, because the arrows have no
+  // operator for those types.
+  const base = toJson && !isSqlite(knex) ? `to_jsonb(${source})` : source;
+  let expression = base;
+  path.operations.forEach((operation, index) => {
+    const last = index === path.operations.length - 1;
+    expression = jsonStep(knex, dialect, expression, operation.kind, jsonOperand(dialect, operation.operand), last);
+  });
+  return expression;
+}
+
+/**
+ * The identity `to_jsonb` a column's JSON path needs: `false` when the column
+ * is already `json`/`jsonb` (`Plan.hs:352-357` `resolveTypeOrUnknown`), `true`
+ * for every other type.
+ */
+export function jsonColumnToJson(column: Pick<ColumnMeta, 'dataType'> | undefined): boolean {
+  const type = (column?.dataType ?? '').toLowerCase();
+  return type !== 'json' && type !== 'jsonb';
+}
+
+/**
+ * One operand as it is written in SQL: a key is a plain string and an index
+ * `'1'::int` (`pgFmtJsonPath`, `Query/SqlFragment.hs:477-488`). A signed
+ * index keeps its sign - `pJIdx` drops the one it reads, so `->>-1` counts
+ * from the end of an array, which its positive key would not.
+ */
+function jsonOperand(dialect: string, operand: JsonOperand): string {
+  if (!operand.index) return `'${operand.key.replace(/'/g, "''")}'`;
+  // `pJIdx` drops the sign it reads, but the operand PostgreSQL gets is the
+  // whole signed number (`pgFmtJsonOperand`, `SqlFragment.hs`), so `->>-1`
+  // counts from the end of the array.
+  return `'${operand.negative ? '-' : ''}${operand.key}'::int`;
+}
+
+/**
+ * A JSON path item with a cast (`->>foo::json`, `->>int::integer`), compiled
+ * like `pgFmtApplyCast (pgFmtTableCoerce ...)`: the accessed value is cast.
+ *
+ * The item is written with no `AS` alias when the request names none,
+ * exactly as `pgFmtSelectItem` writes it (`pgFmtAs Nothing` is empty), so the
+ * output column is named after the cast by PostgreSQL itself
+ * (`settings->>foo::json` is the column `json`), and `read.ts`
+ * `renameCastItems` restores the request's own name. An explicit alias is the
+ * only way to rename it in SQL (`myFoo:settings->>foo::json`).
+ *
+ * A cast to `json` is followed by `::jsonb`: a `json` cast result reaches the
+ * response as the text the driver hands over, while `jsonb` is the value.
+ */
+function jsonCastItem(
+  knex: KnexInstance,
+  source: string,
+  path: JsonPath,
+  cast: string,
+  alias: string | undefined,
+  dialect?: string,
+  column?: ColumnMeta,
+): string {
+  const expression = `(${jsonExpression(knex, source, path, dialect, jsonColumnToJson(column))})`;
+  const lower = cast.trim().toLowerCase();
+  // `CAST(x AS json)` is read back as its text, so a `json` cast is written
+  // `::jsonb`, which PostgreSQL reads as the value itself.
+  const item = lower === 'json'
+    ? `CAST( ${expression} AS ${castTarget(knex, 'json', dialect)} )::${castTarget(knex, 'jsonb', dialect)}`
+    : `CAST( ${expression} AS ${castTarget(knex, cast, dialect)} )`;
+  return alias === undefined ? item : `${item} as ${wrapIdentifier(knex, alias)}`;
+}
+
+/** One JSON access, `->` / `->>`, on `expression`. */
+function jsonStep(
+  knex: KnexInstance,
+  dialect: string,
+  expression: string,
+  kind: JsonPath['operations'][number]['kind'],
+  operand: string,
+  last: boolean,
+): string {
   if (isSqlite(knex)) {
-    return `json_extract(${source}, '$.${key}')`;
+    // SQLite's `json_extract` yields JSON, so the text form unwraps it last.
+    const stepped = `json_extract(${expression}, '${jsonPathOf(operand)}')`;
+    return kind === 'text' ? `json_extract(${expression}, '${jsonPathOf(operand)}')` : stepped;
   }
   if (dialect === 'mariadb') {
-    const extracted = `json_extract(${source}, '$.${key}')`;
-    return path.kind === 'text' ? `json_unquote(${extracted})` : extracted;
+    return kind === 'text' ? `json_unquote(json_extract(${expression}, '${jsonPathOf(operand)}'))` : `json_extract(${expression}, '${jsonPathOf(operand)}')`;
   }
   if (dialect === 'mssql' || dialect === 'oracle') {
-    const reader = path.kind === 'text' ? 'JSON_VALUE' : 'JSON_QUERY';
-    return `${reader}(${source}, '$.${key}')`;
+    // `JSON_VALUE` takes the whole path in one string, `'$.key'` for a key and
+    // `'$[0]'` for an index, so the path is built once here rather than per
+    // step; each step of the path above is already read as JSON.
+    const reader = kind === 'text' ? 'JSON_VALUE' : 'JSON_QUERY';
+    return `${reader}(${expression}, '${jsonPathOf(operand)}')`;
   }
-  const arrow = path.kind === 'text' ? '->>' : '->';
-  return `${source} ${arrow} '${key}'`;
+  const arrow = kind === 'text' || dialect !== 'postgres' ? '->>' : '->';
+  return `${expression} ${arrow} ${operand}`;
+}
+
+/** `$.key` / `$[0]`, the path syntax of the engines without the arrow operators. */
+function jsonPathOf(operand: string): string {
+  const indexed = operand.endsWith('::int');
+  const key = operand.slice(1, indexed ? operand.length - 6 : operand.length - 1);
+  var prefix = '$';
+  return indexed ? `[${key}]` : `${prefix}.${key}`;
 }
 
 function isSqlite(knex: KnexInstance): boolean {
@@ -553,13 +686,13 @@ function outputNameTaken(
   node: ColumnNode,
   list: Array<string | KnexInstance.Raw>,
 ): boolean {
-  const name = (node.alias || node.jsonPath?.key || node.column).toLowerCase();
+  const name = (node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column)).toLowerCase();
   // A JSON path (`data->>name`) may be written for a column that does not exist
   // (`note` need not be a column of `data`'s row), so the parser only marks it
   // on the node's own alias; one that aliases a real column compares its column.
   const clash = select.some((other) => {
     if (other === node || other.kind !== 'column') return false;
-    if (other.jsonPath) return (other.alias || other.jsonPath.key).toLowerCase() === name;
+    if (other.jsonPath) return (other.alias || jsonPathLastKey(other.jsonPath)).toLowerCase() === name;
     return (other.alias || other.column).toLowerCase() === name;
   });
   return clash || list.some((item) => projectedAlias(item) === (node.alias || node.column));
@@ -649,13 +782,43 @@ function projected(
 ): string | KnexInstance.Raw {
   const source = prefix ? `${prefix}.${column.name}` : column.name;
   const formatterFunction = formatter?.(column) ?? null;
-  if (formatterFunction) return knex.raw(`${formatterFunction}(??) as ??`, [knex.raw(source), name]);
+  // A qualified name is two identifiers, each quoted separately (`"a"."b"`);
+  // wrapping the whole dotted string would quote it as one name.
+  const quoted = prefix
+    ? `${wrapIdentifier(knex, prefix)}.${wrapIdentifier(knex, column.name)}`
+    : oneIdentifier(knex, source);
+  if (formatterFunction) return knex.raw(`${formatterFunction}(${quoted}) as ??`, [name]);
+  // A composite is only a JSON object once `to_jsonb` wrapped it.
+  const composite = compositeJsonProjection(knex, quoted, column, name);
+  if (composite) return knex.raw(composite);
   // The column is always one identifier: it is quoted here rather than left as
   // a bare string, because Knex reads a bare `a.b` as the qualified name `b`
   // of `a`, and a column really called `a.dotted.column` must stay one name.
   // It is returned as raw SQL, since a string would be quoted a second time.
-  const quoted = wrapIdentifier(knex, source);
   return name === column.name ? knex.raw(quoted) : knex.raw(`${quoted} as ??`, [name]);
+}
+
+/**
+ * A composite column's projection, or `undefined` for any other column.
+ *
+ * A composite has no arrow operator and no JSON text form, so PostgreSQL would
+ * send its text (`(0.5,0.5)`); PostgREST answers the JSON object `to_json` of it
+ * (`{"i":0.5,"r":0.5}`). The value is wrapped in `to_jsonb` here, which yields
+ * the object — the wrap spelled `CAST(col AS type)` first, or a row whose value
+ * comes from a row variable would be rendered with its fields numbered
+ * (`{"f1":…}`). The column is already quoted by the caller.
+ */
+export function compositeJsonProjection(
+  knex: KnexInstance,
+  selected: string,
+  column: ColumnMeta,
+  name: string,
+): string | undefined {
+  if (!isCompositeType(column.dataType) && !isCompositeType(column.baseType)) return undefined;
+  const spelling = column.dataType || column.baseType || '';
+  // The type is the engine's own spelling from the catalogue, not a request's
+  // cast name, so it reaches `CAST` as it is.
+  return `to_jsonb(CAST(${selected} AS ${spelling})) as ${wrapIdentifier(knex, name)}`;
 }
 
 /**
@@ -692,7 +855,9 @@ function aggregateItem(
   const column = findColumn(table, node.column, looseCase);
   const source = prefix ? `${prefix}.${column.name}` : column.name;
   let expression = knex.client.wrapIdentifier(source, {}) as string;
-  if (node.jsonPath) expression = `(${jsonExpression(knex, source, node.jsonPath, dialect)})`;
+  if (node.jsonPath) {
+    expression = `(${jsonExpression(knex, source, node.jsonPath, dialect, jsonColumnToJson(column))})`;
+  }
   // A cast written before the aggregate (`x::int.sum()`) converts the value the
   // aggregate reads; the one after it (`sum()::text`) converts its result.
   if (node.inputCast) expression = `CAST(${expression} AS ${castTarget(knex, node.inputCast, dialect)})`;
@@ -717,6 +882,13 @@ export function buildSelectList(
    * MariaDB from MySQL, and the two disagree on the JSON arrow operators.
    */
   dialect?: string,
+  /** The table an aggregate reads its column from, when the select hoisted one from a spread. */
+  aggregateTable?: TableMeta,
+  /**
+   * Qualifier for the hoisted spread's plain columns (`budget_categories.`), so
+   * the grouped read names them in the joined relation.
+   */
+  hoistedPrefix?: string,
 ): Array<string | KnexInstance.Raw> {
   const list: Array<string | KnexInstance.Raw> = [];
   const seen = new Set<string>();
@@ -736,9 +908,11 @@ export function buildSelectList(
       if (node.kind !== 'column' || node.column === '*') continue;
       if (node.aggregate) {
         if (ignoreAggregates) continue;
-        list.push(aggregateItem(knex, table, node, prefix, looseCase, dialect));
-        continue;
-      }
+        // A hoisted spread aggregate reads its own table's column, qualified by
+        // the joined relation (`read.ts` `hoistedSpread`).
+        const source = node.hoisted === true && aggregateTable ? aggregateTable : table;
+        list.push(aggregateItem(knex, source, node, node.hoisted === true ? prefix : undefined, looseCase, dialect));
+        continue;      }
       // A name with a `.` is a computed column looked up by its whole written
       // name (`Plan.hs:336-344` `resolveTableFieldName`), never a stored one.
       const wanted = node.qualifiedName ?? node.column;
@@ -748,6 +922,19 @@ export function buildSelectList(
       // row type's functions.
       const stored = !node.qualifiedName && isStoredColumn(table, node.column, looseCase);
       const computed = stored ? undefined : findComputedColumn(table, wanted);
+      // A hoisted spread's plain column belongs to the joined relation, which
+      // this select list was built for (`hoistedPrefix`): it is projected
+      // qualified (`budget_categories.budget_owner`) so the group key and the
+      // lifted output name both resolve there. The column is this table's own,
+      // so `stored` is true here; the prefix decides where it is read from.
+      if (hoistedPrefix !== undefined) {
+        list.push(knex.raw(`?? as ??`, [knex.raw(`${hoistedPrefix}${node.column}`), node.alias || node.column]));
+        continue;
+      }
+      // An aggregate reads the table passed for it (`aggregateTable`), which is
+      // another table's when a spread hoisted the aggregate but this level
+      // projects the join key: a name this table lacks is left to the engine
+      // (`42703`), as PostgREST lets the engine answer it.
       if (!stored && !computed) {
         const written = node.qualifiedName ? node.column : requestName(node.column);
         throw new AnygrestError(400, '42703', `column ${table.name}.${written} does not exist`);
@@ -757,7 +944,10 @@ export function buildSelectList(
         // (`QueryBuilder.hs:302-316`). Its output name is its alias, which the
         // parser fills with the column name when no alias is written.
         const name = node.alias || wanted;
-        const expression = computedExpression(knex, prefix, table, computed);
+        // A computed column has no stored form, so its text representation is
+        // applied to the function's value like any projected column's.
+        const formatterFunction = formatter?.(computed as unknown as ColumnMeta) ?? null;
+        const expression = computedExpression(knex, prefix, table, computed, formatterFunction);
         const target = list.some((item) => projectedAlias(item) === name) ? uniqueAlias(name, list) : name;
         list.push(knex.raw(`?? as ??`, [knex.raw(expression), target]));
         continue;
@@ -780,8 +970,14 @@ export function buildSelectList(
         // `name`) and always aliases it: the expression has no usable name. A
         // name already taken is qualified (`name_1`) instead of being dropped,
         // so `select=note,data->>note` keeps both values.
-        const expression = jsonExpression(knex, source, node.jsonPath, dialect);
+        const expression = jsonExpression(knex, prefix ? wrapIdentifier(knex, source) : source, node.jsonPath, dialect, jsonColumnToJson(column));
         const name = duplicateTarget ? uniqueAlias(target, list) : target;
+        // A cast of a path applies to the value the path reads, before the
+        // output name is given to it (`pgFmtApplyCast (pgFmtTableCoerce ...)`).
+        if (node.cast) {
+          list.push(knex.raw(jsonCastItem(knex, source, node.jsonPath, node.cast, name, dialect, column)));
+          continue;
+        }
         list.push(knex.raw('?? as ??', [knex.raw(expression), name]));
         continue;
       }
@@ -794,11 +990,18 @@ export function buildSelectList(
         // the formatter's JSON text, `"\"#000000\""`, not the domain's `0`.
         const formatterFunction = formatter?.(column) ?? null;
         const target = node.alias || column.name;
+        // A JSON path with a cast (`->>foo::integer`, `->>int::integer`) casts
+        // the value the path reads (`pgFmtApplyCast (pgFmtTableCoerce ...)`,
+        // `Query/SqlFragment.hs:316-332`).
+        if (node.jsonPath) {
+          list.push(knex.raw(jsonCastItem(knex, source, node.jsonPath, node.cast, node.alias, dialect, column)));
+          continue;
+        }
         const expression = castExpression(
           knex,
           formatterFunction
-            ? `${formatterFunction}(${knex.client.wrapIdentifier(source, {}) as string})`
-            : (knex.client.wrapIdentifier(source, {}) as string),
+            ? `${formatterFunction}(${oneIdentifier(knex, source)})`
+            : oneIdentifier(knex, source),
           node.cast,
           target,
           dialect,
@@ -853,6 +1056,20 @@ export function buildSelectList(
 }
 
 /**
+ * The names a spread lifts onto its parent row, in request order. A nested
+ * spread inside it lifts onto the same row, so its names travel with them
+ * (`...child_entities(a,...entities(b))` answers `a` and `b` side by side).
+ */
+function liftedBySpread(relation: RelationNode): string[] {
+  const names: string[] = relation.children.flatMap((node): string[] => {
+    if (node.kind === 'relation') return node.spread === true ? liftedBySpread(node) : [];
+    if (node.column === '*') return [];
+    return [node.alias || (node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.aggregate || node.column)];
+  });
+  return [...new Set(names)];
+}
+
+/**
  * Puts a fetched row into the order the select asked for.
  *
  * The select list keeps every requested value under a unique alias, so a column
@@ -862,7 +1079,12 @@ export function buildSelectList(
  * keeps both the column and the JSON value (the later one qualified as
  * `note_1`, since JSON object keys are unique).
  *
- * `*` selects and aggregate selects return the row as fetched.
+ * `*` selects and aggregate selects return the row as fetched; a spread's
+ * lifted names are placed where the request wrote the spread, since PostgREST
+ * emits the hoisted items at that position (`AggregateFunctionsSpec.hs`,
+ * "supports aggregates from a spread relationships grouped by spreaded fields
+ * from other relationships": `...process_costs(cost.sum())` then
+ * `...process_categories(name)` answers `name` before `sum`).
  */
 export function shapeSelectOrder(
   row: Record<string, unknown>,
@@ -873,13 +1095,23 @@ export function shapeSelectOrder(
   }
   const ordered: Record<string, unknown> = {};
   for (const node of select) {
-    if (node.kind !== 'column') continue;
-    const name = node.alias || (node.aggregate ? node.aggregate : node.jsonPath?.key || node.column);
+
+    if (node.kind !== 'column') {
+      // A spread's lifted names sit where the request wrote the spread.
+      if (node.kind === 'relation' && node.spread === true) {
+        for (const name of liftedBySpread(node)) {
+          if (!(name in row) || Object.hasOwn(ordered, name)) continue;
+          defineSafeProperty(ordered, name, row[name]);
+        }
+      }
+      continue;
+    }
+    const name = node.alias || (node.aggregate ? node.aggregate : node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column);
+
     // A selected item is fetched under `name` itself: a plain column keeps its
-    // own name, an alias is its `AS`, and a cast is given `AS <name>` (see
-    // `buildSelectList`). A JSON path is projected under its key whatever the
-    // node's own alias says.
-    const source = node.jsonPath ? name : node.alias || node.column;
+    // own name, an alias is its `AS`, and a JSON path is aliased with its last
+    // key (what `buildSelectList` writes), a cast included.
+    const source = node.alias || (node.aggregate ? node.aggregate : node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column);
     if (!(source in row)) continue;
     // A name already used by an earlier item is dropped, as PostgREST does:
     // `pgFmtAs` (`Query/SqlFragment.hs`) emits the requested alias verbatim and
@@ -902,14 +1134,28 @@ export function isProjectedColumn(
   select: SelectNode[],
   name: string,
   isComputed: (column: string) => boolean,
+  /**
+   * `true` when a star renders this level's stored columns where they are read
+   * under a private name (`anygrest_from_<table>.*`): the star's item already
+   * fetches the column, so a second plain item would name it twice.
+   */
+  starHidesNames = false,
 ): boolean {
   return select.some(
     (node) =>
       node.kind === 'column' &&
+      (!starHidesNames ||
+        node.column === '*' ||
+        !(node.alias === undefined && node.jsonPath === undefined && node.cast === undefined && isComputed(name))) &&
       // A star is written with `alias: '*'` by the parser, which is not an
       // alias: the column keeps the name it was selected under.
       ((node.column === '*' && (node.alias === undefined || node.alias === '*')) ||
-        ((node.alias ?? node.column) === name && !(node.alias === undefined && isComputed(node.column)))),
+        // A JSON path item is named after its key, or after its cast when the
+        // request casts it (PostgREST writes the bare `CAST( ... AS type )`,
+        // whose column PostgreSQL names after the cast).
+        (node.jsonPath !== undefined
+          ? (node.alias || (node.cast ? node.cast : jsonPathLastKey(node.jsonPath))) === name
+          : (node.alias ?? node.column) === name && !(node.alias === undefined && isComputed(node.column)))),
   );
 }
 
@@ -924,11 +1170,19 @@ export function projectedTypes(
   select: SelectNode[],
 ): Map<string, string> | null {
   const types = new Map<string, string>();
+  // A item with no type of its own is recorded too: its name is then left out of
+  // the serializer's map, so a column of the same name keeps its own type only
+  // where the select names it literally.
+  let typed = false;
   for (const node of select) {
     if (node.kind !== 'column' || node.column === '*') continue;
-    // A JSON path's own value type is the engine's (`->>` yields text unless it
-    // is cast), but an aggregate over one has the aggregate's type.
-    if (node.jsonPath && !node.aggregate) continue;
+    // A JSON path's value is read from the engine's JSON: `->` yields the JSON
+    // value itself and `->>` its text, unless the request casts it. A
+    // `json`/`jsonb` column is rendered as the JSON it spells; a column
+    // wrapped in `to_jsonb` yields `jsonb`, whose scalars are JSON text
+    // (`"0.5"`, `"baz"`) and are read back as values; the text form
+    // (`->>`) is the value's own text either way. An aggregate over a path has
+    // the aggregate's type.
     const name = node.alias || node.aggregate || node.column;
     // `count` is a bigint, `sum`/`avg` a numeric, and `min`/`max` keep the type
     // of the column they aggregate (`Query/SqlFragment.hs` `pgFmtAggregate`).
@@ -944,9 +1198,25 @@ export function projectedTypes(
     if (computed) continue;
     const column = table.columns.find((candidate) => candidate.name === requestName(node.column));
     if (!column) continue;
+    if (node.jsonPath) {
+      const last = node.jsonPath.operations[node.jsonPath.operations.length - 1];
+      // A `->>` step reads the value's own text, while `->` yields the JSON
+      // value: `jsonb` from a `to_jsonb` wrap, the text a `json` column holds.
+      // `json` names both, and the value is read as the JSON it spells.
+      const lastKind = last ? last.kind : undefined;
+      if (node.cast) {
+        // The cast decides what PostgreSQL writes into the response
+        // (`->>int::integer` is `1`), and the value is read back as that type.
+        types.set(name.toLowerCase(), node.cast);
+      } else if (lastKind !== 'text') {
+        types.set(name.toLowerCase(), 'json');
+      }
+      typed = true;
+      continue;
+    }
     types.set(name.toLowerCase(), node.cast ?? (column.dataType || column.baseType || ''));
   }
-  return types.size > 0 ? types : null;
+  return types.size > 0 || typed ? types : null;
 }
 
 /** Columns referenced by a select clause, used for validation and column hints. */

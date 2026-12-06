@@ -47,6 +47,12 @@ export interface ColumnNode {
    * the whole written name (`Plan.hs:336-344`), never a stored column.
    */
   qualifiedName?: string;
+  /**
+   * A to-one spread's field, hoisted onto the level that splits its parent rows
+   * (`Plan.hs` `hoistSpreadAggFunctions`). It aggregates the spread's own
+   * related table, which that level joins, not the level's table.
+   */
+  hoisted?: true;
 }
 
 export interface RelationNode {
@@ -87,14 +93,45 @@ export interface RelationNode {
 export type SelectNode = ColumnNode | RelationNode;
 
 /**
- * A single JSON access written on a column: `data->>name` (`->>` extracts text)
- * or `data->name` (`->` keeps JSON). Only one level is compiled, like
- * PostgREST: a second access is applied to the already-extracted value.
+ * One operand of a JSON path: the key (`->'key'`) or the array index
+ * (`->'1'::int`) it reads (`ApiRequest/Types.hs:181-195` `JsonPath` /
+ * `JsonOperand`). A well formed number — signed, ending the operand — is an
+ * index; anything else is a key (`QueryParams.hs:453-459` `pJsonOperand`).
+ */
+export interface JsonOperand {
+  key: string;
+  index: boolean;
+  /**
+   * The index was written with a sign (`data->>-1`). `pJIdx` drops the sign, so
+   * the arrow operator still reads a key (`SqlFragment.hs:483-484`
+   * `pgFmtJsonPath`), and PostgreSQL counts from the end of the array.
+   */
+  negative?: boolean;
+}
+
+/**
+ * The whole JSON path written on a column, order preserved:
+ * `data->foo->>bar` is two operations (`ApiRequest/Types.hs:184-186`
+ * `JArrow` / `J2Arrow`), compiled left to right. Every path renders the JSON
+ * value; the text form (`->>`) and a cast apply to the last step only
+ * (`SqlFragment.hs:477-484`, `pgFmtApplyCast`).
  */
 export interface JsonPath {
-  /** `text` for `->>`, `json` for `->`. */
-  kind: 'text' | 'json';
-  key: string;
+  operations: Array<{
+    /** `text` for `->>`, `json` for `->`. */
+    kind: 'text' | 'json';
+    operand: JsonOperand;
+  }>;
+}
+
+/**
+ * The output name a JSON path is projected under: the last operand's key
+ * (`data->>name` is `name`; `SqlFragment.hs` `pgFmtSelectItem` with no alias
+ * leaves the engine to name the expression). An index keeps its digits
+ * (`data->0` is a column the engine calls `0`).
+ */
+export function jsonPathLastKey(path: JsonPath): string {
+  return path.operations[path.operations.length - 1]!.operand.key;
 }
 
 // ---------------------------------------------------------------------------
@@ -247,6 +284,8 @@ export type FilterNode = ConditionNode | LogicNode | NotNode;
 
 export interface OrderNode {
   column: string;
+  /** JSON path written on the column (`order=data->>id.asc`), compiled like one in a select. */
+  jsonPath?: JsonPath;
   ascending: boolean;
   /** `nullsfirst` / `nullslast`. */
   nulls?: 'first' | 'last';
@@ -348,6 +387,13 @@ export interface PreferOptions {
    * that type, even when the routine declares several.
    */
   singleObject?: boolean;
+  /**
+   * `Accept: application/vnd.pgrst.object+json` on a write (with or without
+   * `nulls=stripped`): `ApiRequest.hs` derives `pMedia` from `Accept`, and
+   * `MainTx.hs:140-145` fails every write whose query total is not 1. Kept on
+   * the parsed preferences so `write-read.ts` `assertSingular` enforces it.
+   */
+  acceptSingular?: 'singular' | 'singular-strip';
   /** `db-max-rows` from the server options (not a header preference). */
   maxRows?: number;
 }
@@ -415,3 +461,4 @@ export class QueryParseError extends Error {
     this.details = details;
   }
 }
+

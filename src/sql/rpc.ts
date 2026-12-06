@@ -45,7 +45,14 @@ export interface RpcResult {
    * The media type of the value when the routine answers it as itself: the
    * `text`, `xml` or `bytea` of its return type (`SchemaCache.hs:996-1002`).
    */
-  media?: 'text' | 'xml' | 'octet-stream';
+  media?: string;
+  /**
+   * How `Plan/Negotiate.hs` sees the call's result: the relation its rows are
+   * read from (`relIdentifier`), the scalar type it returns (a handler over
+   * that type renders `f(sum(...))`), and whether the select is the default
+   * one — a custom aggregate needs it to cover the whole result set.
+   */
+  negotiation?: { relation?: string; returnType?: string; defaultSelect: boolean };
   /** How many rows the call produced (the total for `Prefer: count=`). */
   total: number | null;
 }
@@ -125,7 +132,12 @@ export async function callFunction(
   // `RETURNS record` with no OUT parameters names no relation: its row shape is
   // unknown until it runs, so the call is read as one JSON value
   // (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`).
-  const table = match.fn.returnsRecord ? undefined : returnTable(schema, match.fn);
+  // A `RETURNS TABLE(...)` routine has `pg_catalog.record` as its return type
+  // too, but `SchemaCache.hs:407-410` counts any `t,b,o` argument mode as a
+  // composite row: `reveal_big_jwt` would otherwise lose every column and
+  // answer an empty object.
+  const declaresRow = match.fn.returnsRecord === true && (match.fn.tableColumns ?? []).length === 0;
+  const table = declaresRow ? undefined : returnTable(schema, match.fn);
   // `funcReturnsVoid`: a `void` routine answers 204 with no body (`Response.hs`
   // `CallReadPlan`), so its result is never read as rows.
   if ((match.fn.returnType ?? '').toLowerCase() === 'void') {
@@ -137,6 +149,15 @@ export async function callFunction(
   // which the read path can filter, order and paginate but not project from.
   const scalarResult = !table;
   const pseudo = scalarResult && match.fn.setReturning ? SCALAR_COLUMN : undefined;
+  // The select PostgREST negotiates against is the plan's, which is the default
+  // `*` unless the request names other columns (`hasDefaultSelect`,
+  // `Plan.hs:257-259`).
+  const selectText = (query.get('select') ?? '').trim();
+  const negotiation: RpcResult['negotiation'] = {
+    ...(table ? { relation: table.name } : {}),
+    ...(scalarResult ? { returnType: catalogTypeName(match.fn.returnType) } : {}),
+    defaultSelect: selectText === '' || selectText === '*',
+  };
   const controls = args.query;
   if (args.body.filters) {
     controls.filters = controls.filters
@@ -191,6 +212,7 @@ export async function callFunction(
           scalar: true,
           void: false,
           ...(media !== undefined ? { media } : {}),
+          negotiation,
           total: found.length,
         };
       }
@@ -215,6 +237,7 @@ export async function callFunction(
         setScalar: true,
         void: false,
         ...(media !== undefined ? { media } : {}),
+        negotiation,
         total: result.count ?? null,
       };
     }
@@ -239,11 +262,18 @@ export async function callFunction(
       table,
       schema,
     );
+    // A table-returning call yields rows of its row type whether or not the
+    // request is singular: the singular shape (`Response.hs` `CallReadPlan` with
+    // a singular `pMedia`) is one object of that row, not a bare scalar, so the
+    // orchestrator answers `rows`, not `scalar` (`SingularSpec.hs` "returns a
+    // single object for json proc"). The singular 406 is decided on the rows
+    // the call yielded (`MainTx.hs:140-145`), which is what `total` carries here.
     return {
       rows: result.rows,
-      scalar: single,
+      scalar: false,
       void: false,
-      total: options.count ? result.count : (result.count ?? null),
+      negotiation,
+      total: options.count ? result.count : result.rows.length,
     };
   } catch (error) {
     if (error instanceof AnygrestError) throw error;
@@ -342,14 +372,30 @@ function catalogTypeName(formatted: string): string {
  * `xml` and `bytea` are served as `text/plain`, `text/xml` and
  * `application/octet-stream` (`decodeMediaType`, `MediaType.hs:151-186`).
  */
-function scalarMediaType(fn: FunctionMeta): 'text' | 'xml' | 'octet-stream' | undefined {
-  switch ((fn.returnType ?? '').toLowerCase()) {
+function scalarMediaType(fn: FunctionMeta): string | undefined {
+  // `NOT proretset` (`SchemaCache.hs:1064-1080`): a `setof <domain>` has no
+  // handler over its domain, so its rows are negotiated as JSON only.
+  if (fn.setReturning) return undefined;
+  const returnType = (fn.returnType ?? '')
+    .toLowerCase()
+    .replace(/\[.*\]$/, '')
+    .replace(/^(?:"[^"]+"|[a-z_][a-z0-9_$]*)\./, '')
+    .replace(/^"(.*)"$/, '$1');
+  // A routine whose return type names a media type (`image/png`,
+  // `application/vnd.twkb`, `*` + `/` + `*`) answers its value in that type
+  // (`decodeMediaType`, `MediaType.hs:151-186`; `SchemaCache.hs:1064-1080`
+  // keys the handler on the type itself).
+  if (/^[a-z0-9.*+-]+\/[a-z0-9.*+-]+$/.test(returnType)) return returnType === '*/*' ? 'application/octet-stream' : returnType;
+  switch (returnType) {
     case 'text':
-      return 'text';
+    case 'text/plain':
+      return 'text/plain';
     case 'xml':
-      return 'xml';
+    case 'text/xml':
+      return 'text/xml';
     case 'bytea':
-      return 'octet-stream';
+    case 'application/octet-stream':
+      return 'application/octet-stream';
     default:
       return undefined;
   }

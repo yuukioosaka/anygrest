@@ -374,8 +374,9 @@ for (const target of targets) {
       it('serves the OpenAPI document', async () => {
         const { status, body } = await request('/');
         assert.equal(status, 200);
-        assert.equal((body as { openapi: string }).openapi, '3.0.3');
+        assert.equal((body as { swagger: string }).swagger, '2.0');
         assert.ok((body as { paths: Record<string, unknown> }).paths['/posts']);
+        assert.ok((body as { definitions: Record<string, unknown> }).definitions['posts']);
       });
     });
 
@@ -659,7 +660,7 @@ for (const target of targets) {
         claims: expectedRole ? claimsWithRole(claims, expectedRole) : claims,
         role: expectedRole,
         method: 'GET',
-        path: '/posts?select=id',
+        path: '/posts',
         headers: { 'User-Agent': 'it/1', cookie: 'sessionId=abc', host: 'localhost', authorization: token },
         cookies: { sessionId: 'abc' },
         ...(target.dialect === 'postgres' || target.dialect === 'cockroachdb' ? { timezone: 'Europe/Berlin' } : {}),
@@ -680,7 +681,7 @@ for (const target of targets) {
 
         assert.deepEqual(parseOrNull(values.claims), context.claims);
         assert.equal(values.method, 'GET');
-        assert.equal(values.path, '/posts?select=id');
+        assert.equal(values.path, '/posts');
         assert.deepEqual(parseOrNull(values.headers), {
           'user-agent': 'it/1',
           cookie: 'sessionId=abc',

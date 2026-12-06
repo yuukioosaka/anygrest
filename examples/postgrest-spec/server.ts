@@ -25,6 +25,8 @@
 import { serve } from '@hono/node-server';
 import { createAnygrest, type Anygrest } from '../../src/app.ts';
 import { connectDatabase } from '../../src/db/knex.ts';
+import type { ErrorVerbosity } from '../../src/errors.ts';
+import { parseLogLevel } from '../../src/log.ts';
 
 const url =
   process.env.DATABASE_URL ??
@@ -70,8 +72,19 @@ const anygrest: Anygrest = await createAnygrest(
           },
         }
       : {}),
+    // `client-error-verbosity` (`PGRST_CLIENT_ERROR_VERBOSITY`); `verbose` is
+    // the default, which is also `normal`'s shape.
+    ...(process.env.PGRST_CLIENT_ERROR_VERBOSITY
+      ? { clientErrorVerbosity: process.env.PGRST_CLIENT_ERROR_VERBOSITY as ErrorVerbosity }
+      : {}),
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
+    // `server-trace-header` (`PGRST_SERVER_TRACE_HEADER`); `ObservabilitySpec`
+    // starts the server with `X-Request-Id`, every other spec without one.
+    ...(process.env.PGRST_SERVER_TRACE_HEADER ? { traceHeader: process.env.PGRST_SERVER_TRACE_HEADER } : {}),
+    // `log-level`: the spec helper runs PostgREST at `crit` so its stdout stays
+    // the spec's own output (`SpecHelper.hs:183` `configLogLevel = LogCrit`).
+    logLevel: parseLogLevel(process.env.ANYGREST_LOG_LEVEL ?? 'crit'),
     // `db-tx-rollback-all`: every request's transaction is rolled back unless
     // it asked to commit (`MainTx.hs` `rollbackRequested`), which is how the
     // suite runs a write spec without the fixtures drifting.
@@ -93,6 +106,18 @@ const anygrest: Anygrest = await createAnygrest(
     // `AggregateFunctionsSpec` runs with `db-aggregates-enabled` on; only its
     // "disallowed" half asserts the default, so the flag defaults to on here.
     dbAggregates: process.env.DB_AGGREGATES_ENABLED !== 'false',
+    // `openapi-mode`, `db-root-spec`, `openapi-server-proxy-uri` and
+    // `openapi-security-active` are per-spec settings upstream; the remote
+    // suite cannot reload them, so each is measured with its own server start
+    // (`DisabledOpenApiSpec`, `RootSpec`, `ProxySpec`, `SecurityOpenApiSpec`).
+    ...(process.env.PGRST_OPENAPI_MODE ? { openApiMode: process.env.PGRST_OPENAPI_MODE as 'follow-privileges' | 'ignore-privileges' | 'disabled' } : {}),
+    ...(process.env.PGRST_DB_ROOT_SPEC ? { rootSpec: process.env.PGRST_DB_ROOT_SPEC } : {}),
+    ...(process.env.PGRST_OPENAPI_SERVER_PROXY_URI ? { openApiServerProxyUri: process.env.PGRST_OPENAPI_SERVER_PROXY_URI } : {}),
+    ...(process.env.PGRST_OPENAPI_SECURITY_ACTIVE === 'true' ? { openApiSecurityActive: true } : {}),
+    // `PGRST_OPENAPI_VERSION` is not an upstream setting: the suite asserts the
+    // documentation URL of the release it was built for (`Version.hs`
+    // `docsVersion`), which is `latest` for the `17` pre-release it ships as.
+    ...(process.env.PGRST_OPENAPI_VERSION ? { openApiVersion: process.env.PGRST_OPENAPI_VERSION } : {}),
   },
 );
 

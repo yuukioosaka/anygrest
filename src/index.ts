@@ -7,6 +7,22 @@ export {
 } from './app.js';
 export type { RequestListener } from './router.js';
 export {
+  apacheLogLine,
+  apacheTimestamp,
+  parseLogLevel,
+  shouldLogResponse,
+  stderrLogger,
+  type AccessLogRecord,
+  type Logger,
+  type LogLevel,
+} from './log.js';
+export {
+  applyGucHeaders,
+  decodeGucHeaders,
+  decodeGucStatus,
+  type GucHeader,
+} from './http/guc.js';
+export {
   claimsWithRole,
   createJwtVerifier,
   decodeClaims,

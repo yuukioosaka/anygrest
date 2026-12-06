@@ -6,7 +6,7 @@ import { applyFilters, filterForEntity, tableFilterOptions } from './filters.js'
 import { serializeValue, serializeWrittenRow } from './serialize.js';
 import { tableAllow } from '../http/response.js';
 import { executeRead } from './read.js';
-import { assertReplaceRequest } from './write-read.js';
+import { assertReplaceRequest, assertSingular } from './write-read.js';
 import { tuplesOf, valueOf } from './values.js';
 import {
   needsRowSelection,
@@ -29,6 +29,12 @@ export interface MutationResult {
    * `insertRows`/`replaceRows` report it; a `PATCH`/`DELETE` never creates.
    */
   created?: boolean;
+  /**
+   * The `RETURNING` row of a write without a body: a `return=headers-only`
+   * insert names its primary key in the `Location` from it
+   * (`SqlFragment.hs:255-266`).
+   */
+  locationRow?: Record<string, unknown>;
 }
 
 /**
@@ -199,6 +205,11 @@ export async function insertRows(
   // The keys the engine reported: one scalar per row for a single-column key,
   // one tuple of every key column for a composite key.
   let insertedKeys: Array<string | number> = [];
+  // The single row a `return=headers-only` insert names in its `Location`
+  // (`locationF` reads the first row of the insert's result set,
+  // `SqlFragment.hs:255-266`); the body is empty, so it cannot come from
+  // `rows`.
+  let locationRow: Record<string, unknown> | undefined;
   let insertedTuples: unknown[][] = [];
   // `true` when the statement wrote a row without reporting one back (a
   // `RETURNING` the driver did not deliver), which is still a create.
@@ -224,7 +235,27 @@ export async function insertRows(
   try {
     if (prefer.resolution) {
       columns = existingColumns;
-      const upsert = await upsertRows(ctx, table, written, prefer, query.onConflict ?? table.primaryKey, missing);
+      // `ON CONFLICT` has no `DEFAULT` keyword, so a `?columns=` column the row
+      // leaves out is written as its constant default there (the same rule
+      // `resolveDefaults` applies on the engines without `RETURNING`). A column
+      // whose default is an expression (`nextval`) has no constant: it is left
+      // out, so the engine applies its own default.
+      const resolutionRows = written.map((row) => {
+        if (!Object.values(row).some(isDefaultValue)) return row;
+        const values: Record<string, unknown> = {};
+        for (const [name, value] of Object.entries(row)) {
+          if (!isDefaultValue(value)) {
+            defineSafeProperty(values, name, value);
+            continue;
+          }
+          const column = table.columns.find((candidate) => candidate.name === name);
+          if (defaultLiteral(column?.defaultValue) !== undefined) {
+            defineSafeProperty(values, name, constantDefault(table, name));
+          }
+        }
+        return values;
+      });
+      const upsert = await upsertRows(ctx, table, resolutionRows, prefer, query.onConflict ?? table.primaryKey, missing);
       insertedKeys = upsert.keys;
       insertedTuples = upsert.tuples;
       conflictTarget = upsert.targets;
@@ -238,10 +269,21 @@ export async function insertRows(
       // The keys the rows were written with (or the whole row, on a PK-less
       // table) come back from `RETURNING`, which the count uses too.
       const keys = returningColumns(table);
-      const returned = await returningBatch(database, table, written, keys, ctx.schema);
+      const returned = await returningBatch(
+        database,
+        table,
+        written,
+        keys,
+        ctx.schema,
+        // Only PostgreSQL can name no column and still write a default row
+        // (`json_to_record`, `fromJsonBodyF`); `returningColumns` is what that
+        // statement names.
+        prepareEmptyObject(database, table, prepared),
+      );
       // A composite key needs every column, not only the first.
       insertedTuples = tuplesOf(returned.rows, keys).filter((tuple) => tuple.some((value) => value !== undefined));
       insertedKeys = primaryKeys(table).length > 1 ? [] : extractKeys(returned.rows, keys);
+      if (returned.rows.length === 1) locationRow = returned.rows[0];
       // An empty payload writes one row of defaults; on a PK-less table that is
       // the one write `RETURNING` cannot report (`returningBatch` skips it).
       writtenCount = returned.written;
@@ -297,8 +339,21 @@ export async function insertRows(
   // The count of a representation-less write (a `204`, or an insert without
   // `return=representation`) is the number of rows written; when it is unknown
   // the total is left out (`*`, as PostgREST does without the count).
+  // A singular request fails on any count but 1, whatever `return=` asks for,
+  // so the check runs before the representation is chosen (`MainTx.hs:140-145`).
+  assertSingular(prefer, total);
   if (!wantsRepresentation) {
-    return { rows: [], count: countsTotal(prefer) ? total : null, created };
+    // A `return=headers-only` insert still names its key in the `Location`,
+    // which is the first row of the statement's result set
+    // (`locationF`, `SqlFragment.hs:255-266`): the keys it returned travel
+    // even though the body is empty. A `return=minimal` insert sends no
+    // `Location` (`Response.hs`).
+    return {
+      rows: [],
+      count: countsTotal(prefer) ? total : null,
+      created,
+      ...(locationRow !== undefined ? { locationRow } : {}),
+    };
   }
   // A resolution that wrote nothing has no rows to return: an empty payload, an
   // `ignore-duplicates` `DO NOTHING` of every row (`succeeds if not a single
@@ -373,9 +428,12 @@ export async function insertRows(
   // The `Location` names the created row, which PostgREST takes from the payload
   // (`locationF` reads the first row of the inserted CTE): a single-row request
   // whose select omits the key still gets one.
-  const [first] = selected.rows;
   const replaces = prefer.resolution === 'merge-duplicates' && (query.onConflict?.length ?? 0) > 0;
-  if (keyColumns.length === 0 || replaces || (first && rowCovers(first, keyColumns))) {
+  // The read-back is the representation whenever it returned the rows: it
+  // carries the columns the payload only named as `DEFAULT` (`?columns=`) and
+  // the values the engine computed. The payload is the fallback for a select
+  // that leaves the key out (`locationF`) or a read that found nothing.
+  if (keyColumns.length === 0 || replaces || selected.rows.length > 0) {
     return { rows: selected.rows, count: selected.count, created };
   }
   // The payload of a multi-row insert names no single row.
@@ -385,6 +443,9 @@ export async function insertRows(
   // rendered from their text like the columns of a read.
   const serialized: Record<string, unknown> = {};
   for (const [name, value] of Object.entries(row)) {
+    // A `?columns=` column the row leaves out is the `DEFAULT` keyword, not a
+    // value: its representation comes from the read-back row.
+    if (isDefaultValue(value)) continue;
     const column = table.columns.find((candidate) => candidate.name === name);
     defineSafeProperty(serialized, name, serializeValue(column, value));
   }
@@ -427,6 +488,23 @@ function withPlannedDefaults(
     defineSafeProperty(filled, column.name, plannedDefault(column));
   }
   return filled;
+}
+
+/**
+ * A column default that is an expression (`now()`, `nextval(…)`) rather than a
+ * constant. It cannot be bound as a value, so it is written into the statement
+ * as SQL — the same way `UNBOUND_DEFAULT` becomes the `DEFAULT` keyword.
+ */
+interface ExpressionDefault {
+  sql: string;
+}
+
+/** `true` when `value` is an expression default rather than a client value. */
+function isExpressionDefault(value: unknown): value is ExpressionDefault {
+  return typeof value === 'object'
+    && value !== null
+    && Object.keys(value).length === 1
+    && typeof (value as ExpressionDefault).sql === 'string';
 }
 
 /** The default a missing column takes (`NULL` when it declares none). */
@@ -1045,9 +1123,9 @@ export async function updateRows(
       // `RETURNING` reads the columns as text (see `applyPostgresTextParsers`),
       // so the values are converted like a read's before they are rendered.
       for (const row of result) serializeWrittenRow(database, table, row);
-      // `RETURNING` cannot join the embeds, so relation columns of the select
-      // are validated and then dropped (PostgREST reads the row back and can
-      // join them; anygrest does not).
+      // `RETURNING` cannot join the embeds, so a select that names a relation
+      // is always served from a read-back of the updated rows, like a select
+      // naming a column `RETURNING` did not project.
       assertSelectedEmbeds(ctx.schema, table, query.select);
       const selected = result.map((row) => shapeSelected(row, query.select, new Set()));
       const keyColumn = primaryKeys(table)[0];
@@ -1056,15 +1134,21 @@ export async function updateRows(
       // without `RETURNING` do.
       const projected = new Set(selected.flatMap((row) => Object.keys(row)));
       const wantsWholeRow = selectedColumns(query.select).length === 0;
+      const wantsEmbed = (query.select ?? []).some((node) => node.kind !== 'column');
       const complete = wantsWholeRow
-        || selectedColumns(query.select).every((node) => projected.has(node.alias || node.column));
+        || (!wantsEmbed && selectedColumns(query.select).every((node) => projected.has(node.alias || node.column)));
       const count = result.length < matched ? 0 : result.length;
+      // A singular request fails on any count but 1, before the row is turned
+      // into a representation (`MainTx.hs:140-145`).
+      assertSingular(prefer, count);
       if (!keyColumn || complete) return { rows: selected, count };
       const updated = result
         .map((row) => row[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
-      return { rows: read.rows, count: read.count ?? count };
+      const readCount = read.count ?? count;
+      assertSingular(prefer, readCount);
+      return { rows: read.rows, count: readCount };
     }
 
     // Engines without `RETURNING` re-read the updated rows by the keys that
@@ -1080,9 +1164,18 @@ export async function updateRows(
     if (keys.length > 0 && affectedKeys.length > 0) {
       qb.whereIn(keys[0]!, affectedKeys);
     }
-    await qb;
+    const updated = await runUpdate(database, qb, values);
 
-    if (!wantsRepresentation) return { rows: [], count: affectedKeys.length };
+    // The count of the rows the statement touched: the selection when the
+    // request bounded it, otherwise the key list, or the driver's affected-row
+    // count (a table without a primary key has no key list to read back).
+    const affected = selection ? selection.rows.length : Math.max(affectedKeys.length, updated);
+    if (!wantsRepresentation) {
+      // A singular request fails on any count but 1, even without a body
+      // (`MainTx.hs:140-145`, "raises an error regardless of return=minimal").
+      assertSingular(prefer, affected);
+      return { rows: [], count: affected };
+    }
     return readReturnedRows(ctx, table, query, affectedKeys);
   } catch (error) {
     throw translateWriteError(error, database.dialect);
@@ -1096,6 +1189,12 @@ async function updateWithoutColumns(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
+  // A singular request still fails unless exactly one row matched; the select
+  // writes nothing, so the filter's count is the query total (`MainTx.hs:140-145`).
+  assertSingular(
+    prefer,
+    await countMatching(ctx, table, filterForEntity(query.filters, new Set(table.columns.map((column) => column.name))), null),
+  );
   // The statement is `SELECT … FROM t WHERE false` (QueryBuilder.hs), so
   // the rows it matches are unknown: the range is `*/*`.
   return { rows: [], count: null };
@@ -1204,6 +1303,14 @@ export async function deleteRows(
     // The driver's affected-row count (`RETURNING` is not usable here without a
     // result set), used when every row of the table was deleted.
     const taskCount = Math.max(0, Number(await qb) || 0);
+
+    // Every branch below then turns the count into an answer; a singular
+    // request fails unless it is exactly 1, however `return=` is set
+    // (`MainTx.hs:140-145`). The rows the statement touched are the driver's
+    // count (or the selection's), which is the number of rows it deleted: a
+    // count of the filters after the statement cannot see them any more.
+    const matched = selection ? selection.rows.length : taskCount;
+    assertSingular(prefer, matched);
 
     return awaitWithCount(ctx, table, query, deleted, prefer, wantsRepresentation, taskCount, selection);
   } catch (error) {
@@ -1322,6 +1429,10 @@ async function insertStatements(
   table: TableMeta,
   rows: Record<string, unknown>[],
 ): Promise<unknown> {
+  // An empty array is no row, not a row of defaults (`SqlFragment.hs:362-367`
+  // `fromJsonBodyF` reads an array body through `json_to_recordset`, which
+  // yields no row for `[]`; only the `{}` object form yields the one row).
+  if (rows.length === 0) return [];
   const keys = primaryKeys(table);
   if (database.dialect === 'mssql' && keys.length > 0) {
     const qb = database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows).returning(keys);
@@ -1352,6 +1463,8 @@ async function oracleInserts(
 ): Promise<unknown> {
   const name = wrap(database, table.name);
   const results: unknown[] = [];
+  // An empty array is no row (`SqlFragment.hs:362-367`), never `default values`.
+  if (rows.length === 0) return results;
   for (const row of rows) {
     const entry = Object.entries(row);
     const columns = entry.map(([key]) => wrap(database, key)).join(', ');
@@ -1387,15 +1500,66 @@ async function oracleInserts(
  * correct on every engine (Knex's `insert(rows, returning)` overload is not
  * available on all clients, and SQLite drops it for deletes).
  */
+/** `true` when the column's PostgreSQL type is `json` or `jsonb`. */
+function isJsonColumn(column: Pick<TableMeta['columns'][number], 'dataType'> | undefined): boolean {  if (!column) return false;
+  return /^(json|jsonb)$/i.test(column.dataType.trim());
+}
+
+/**
+ * The text a data representation's parser reads out of a body value: what
+ * `json_to_record` yields for it, i.e. the JSON document's scalar content
+ * (`"#001100"` → `#001100`, `12` → `12`) — `color($1 #>> '{}')`,
+ * `Query/SqlFragment.hs:342-360`.
+ */
+function jsonScalarText(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === 'string') return value;
+  // `sanitizeWriteValues` turns an ISO string into a `Date` before it reaches
+  // here; the parser reads the timestamp the client sent, not a re-rendered one.
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (typeof value === 'object') return JSON.stringify(value);
+  return String(value);
+}
+
+/**
+ * The columns an empty-object insert names: each primary key column lists no
+ * value, so `json_to_record('{}')` makes it a `NULL` the column default fills
+ * (`fromJsonBodyF`'s `emptyFieldsSource`). `null` on the engines without
+ * that, which fall back to a `default values` insert.
+ */
+function prepareEmptyObject(
+  database: DatabaseClient,
+  table: TableMeta,
+  rows: Record<string, unknown>[],
+): Array<{ key: string; dataType: string; definition: unknown }> | undefined {
+  if (database.dialect !== 'postgres') return undefined;
+  if (!rows.every((row) => Object.keys(row).length === 0)) return undefined;
+  // A PK-less table names no column, and `json_to_record('{}') as _()` is a
+  // syntax error: `default values` is what writes its default row.
+  if (primaryKeys(table).length === 0) return undefined;
+  return primaryKeys(table).map((key) => {
+    const column = table.columns.find((candidate) => candidate.name === key);
+    return { key, dataType: column?.dataType ?? 'text', definition: column?.defaultValue ?? null };
+  });
+}
 async function returningInsert(
   database: DatabaseClient,
   table: TableMeta,
   rows: Record<string, unknown>[],
   columns: string[],
   schema: SchemaCache,
+  /**
+   * PostgreSQL: also write an empty object as one row of defaults via
+   * `json_to_record`, which names the primary key without naming a column
+   * (`fromJsonBodyF`, `Query/SqlFragment.hs:342-395`).
+   */
+  emptyObject?: Array<{ key: string; dataType: string; definition: unknown }>,
 ): Promise<Record<string, unknown>[]> {
   const name = wrap(database, table.name);
   const returning = columns.map((column) => wrap(database, column)).join(', ');
+
+  // An empty array is no row, not `insert … default values` (`SqlFragment.hs:362-367`).
+  if (rows.length === 0) return [];
 
   if (database.dialect === 'oracle') {
     // No multi-row VALUES: one statement per row, first row only is returned.
@@ -1414,43 +1578,85 @@ async function returningInsert(
     return results;
   }
 
-  if (rows.length === 0 || rows.every((row) => Object.keys(row).length === 0)) {
-    const raw = await database.knex.raw(`insert into ${name} default values returning ${returning}`);
+  // An empty payload writes nothing, so the empty-object path below cannot
+  // take it (`InsertSpec.hs` "returns empty array when no items inserted").
+  if (rows.every((row) => Object.keys(row).length === 0)) {
+    // `json_to_record('{}')` names no column and still yields one row, which is
+    // how PostgREST inserts an empty object (`fromJsonBodyF`'s
+    // `emptyFieldsSource`); a `default values` insert cannot also `RETURNING`
+    // the key it generated.
+    // Each entry is one primary key column of a `json_to_record('{}')` row,
+    // which is `NULL` without a matching key, so the `coalesce` restores the
+    // column default the empty object would have taken.
+    const named = emptyObject
+      ? emptyObject.map((entry) => `coalesce(${wrap(database, entry.key)}, ${entry.definition}) as ${wrap(database, entry.key)}`).join(', ')
+      : null;
+    const keys = emptyObject ? emptyObject.map((entry) => wrap(database, entry.key)).join(', ') : '';
+    const types = emptyObject ? emptyObject.map((entry) => `${wrap(database, entry.key)} ${entry.dataType}`).join(', ') : '';
+    const statement = named !== null && database.dialect === 'postgres'
+      ? `insert into ${name} (${keys}) select ${named} from json_to_record('{}'::json) as _(${types}) returning ${returning}`
+      : `insert into ${name} default values returning ${returning}`;
+    const raw = await database.knex.raw(statement);
     return unwrapReturning(raw);
   }
-  // A domain column whose type has a `json -> <domain>` representation is
-  // written through it (`pgFmtCoerceNamed`, `Query/SqlFragment.hs:299-301`):
-  // `fmt(<json>)`, so a body value is accepted in the JSON form the response
-  // shows (`"#001100"`, an epoch integer) instead of only in the domain's own
-  // input syntax. PostgREST hands the parser the whole row as one JSON
-  // document; a single value is the same thing JSON-encoded, so the bound
-  // parameter is the value's JSON text. Every other column binds unchanged.
+  // A domain column that a data representation maps from JSON is written
+  // through its parser (`pgFmtCoerceNamed`, `Query/SqlFragment.hs:299-301`):
+  // PostgREST reads the body with `json_to_record(... ) AS _(col <cfIRType>)`
+  // and then applies the parser to that value, so `"#001100"` in the body
+  // reaches `color` as the text `#001100`. The parser is called on the text
+  // directly here: `json_to_record` yields the domain's base type, and
+  // `color(CAST($1 AS json))` would resolve to the wrong overload — the value
+  // is the JSON text's content, which is what the `text -> <domain>`
+  // representation takes.
   // A row may omit a column another row of the batch sends, so the placeholder
   // list the values are flattened against is the batch's.
   const batchEntry = [...new Set(rows.flatMap((row) => Object.keys(row)))];
-  const placeholders = batchEntry.map((key) => {
-    const column = table.columns.find((candidate) => candidate.name === key);
-    const parser = column ? schema.jsonParser(column) : null;
-    return parser ? `${parser}(CAST(? AS json))` : '?';
-  });
-  const isParser = batchEntry.map((key) => {
-    const column = table.columns.find((candidate) => candidate.name === key);
-    return column !== undefined && schema.jsonParser(column) !== null;
+  // How a column's value is bound: a domain with a `json -> <domain>` parser
+  // calls it on the value's JSON text (`fmt(<json>)`); a `json`/`jsonb` column
+  // takes the JSON text as well, because `pg` sends a JavaScript array as
+  // PostgreSQL's array literal otherwise (`[1,2,3]` would arrive as
+  // `{1,2,3}`, which `json` rejects); every other column binds the value as is.
+  const parsers = batchEntry.map((key) =>
+    schema.jsonParser(table.columns.find((candidate) => candidate.name === key) ?? { dataType: '' }),
+  );
+  const isJson = batchEntry.map((key) => isJsonColumn(table.columns.find((candidate) => candidate.name === key)));
+  const placeholders = batchEntry.map((key, index) => {
+    // `DEFAULT` is a keyword, not a value: a cast would make it
+    // `DEFAULT::json`, which PostgreSQL rejects (`?columns=` on a column the
+    // row leaves out).
+    if (parsers[index] !== null) return `${parsers[index]}(CAST(? AS text))`;
+    return isJson[index] ? '?::json' : '?';
   });
   const rowSql = `(${placeholders.join(', ')})`;
-  const values = rows.flatMap((row) =>
+  const valuesOf = (group: Record<string, unknown>[]): unknown[] => group.flatMap((row) =>
     batchEntry.map((key, index) => {
       const value = row[key];
       if (isDefaultValue(value)) return UNBOUND_DEFAULT;
-      return isParser[index] ? JSON.stringify(value ?? null) : (value ?? null);
+      if (parsers[index] !== null) return jsonScalarText(value);
+      return isJson[index] ? JSON.stringify(value ?? null) : (value ?? null);
     }),
   );
-  const raw = await rawQuery(
-    database,
-    `insert into ${name} (${batchEntry.map((key) => wrap(database, key)).join(', ')}) values ${rows.map(() => rowSql).join(', ')} returning ${returning}`,
-    values,
-  );
-  return unwrapReturning(raw);
+  const statement = (group: Record<string, unknown>[]): string =>
+    `insert into ${name} (${batchEntry.map((key) => wrap(database, key)).join(', ')}) values ${group.map(() => rowSql).join(', ')} returning ${returning}`;
+  // `DEFAULT` names a column the row leaves out, which PostgreSQL only allows
+  // in a `VALUES` list every row gives the same columns: PostgREST names no
+  // column at all and lets `json_to_record` fill the default
+  // (`fromJsonBodyF`, `Query/SqlFragment.hs:342-360`), so a row that omits one
+  // is written by its own statement. A payload of rows with the same columns is
+  // one statement, as before.
+  const groups = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const shape = JSON.stringify(Object.keys(row).sort());
+    const group = groups.get(shape);
+    if (group) group.push(row);
+    else groups.set(shape, [row]);
+  }
+  const returned: Record<string, unknown>[] = [];
+  for (const group of [...groups.values()].sort((left, right) => rows.indexOf(left[0]!) - rows.indexOf(right[0]!))) {
+    const raw = await rawQuery(database, statement(group), valuesOf(group));
+    returned.push(...unwrapReturning(raw));
+  }
+  return returned;
 }
 
 /**
@@ -1465,14 +1671,20 @@ async function returningBatch(
   rows: Record<string, unknown>[],
   columns: string[],
   schema: SchemaCache,
+  emptyObject?: Array<{ key: string; dataType: string; definition: unknown }>,
 ): Promise<{ rows: Record<string, unknown>[]; written: number }> {
-  const written = rows.reduce<number>((count, row) => count + (Object.keys(row).length > 0 ? 1 : 0), 0);
+  // An empty object is one row of defaults, which `json_to_record` writes
+  // (`fromJsonBodyF`'s `emptyFieldsSource`); it names no column, so counting
+  // the rows that do would report no write for it.
+  const written = emptyObject !== undefined
+    ? rows.length
+    : rows.reduce<number>((count, row) => count + (Object.keys(row).length > 0 ? 1 : 0), 0);
   if (database.dialect === 'oracle') {
     const returned: Record<string, unknown>[] = [];
-    for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns, schema)));
+    for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns, schema, emptyObject)));
     return { rows: returned, written };
   }
-  return { rows: await returningInsert(database, table, rows, columns, schema), written };
+  return { rows: await returningInsert(database, table, rows, columns, schema, emptyObject), written };
 }
 
 /** `UPDATE ... RETURNING` for the engines that support it. */
@@ -1484,24 +1696,40 @@ async function returningUpdate(
 ): Promise<Record<string, unknown>[]> {
   const { sql, bindings } = qb.update(values).toSQL();
   const returning = columns.length === 1 && columns[0] === '*' ? '*' : columns.map((column) => wrap(database, column)).join(', ');
-  const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);
-  return unwrapReturning(raw);
+  const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);  return unwrapReturning(raw);
 }
 
 /**
  * Replaces the bind of an omitted `?columns=` column with the `DEFAULT`
  * keyword: PostgREST calls the insert's function with `DEFAULT`, which
  * `Query/SqlFragment.hs:341-352` renders as the keyword, not as a value.
+ *
+ * An expression default (`now()`, `nextval(…)`) is `DEFAULT (…)` upstream and
+ * is likewise inlined rather than bound — a bound one would be stored as text.
  */
 function renderDefaults(sql: string, bindings: unknown[]): { sql: string; bindings: unknown[] } {
-  if (!bindings.some((binding) => binding === UNBOUND_DEFAULT)) return { sql, bindings };
+  if (!bindings.some((binding) => binding === UNBOUND_DEFAULT || isExpressionDefault(binding))) {
+    return { sql, bindings };
+  }
   const parts = sql.split('?');
   let rendered = parts[0] ?? '';
   const kept: unknown[] = [];
   for (let index = 0; index < bindings.length; index++) {
     const binding = bindings[index];
-    rendered += binding === UNBOUND_DEFAULT ? 'DEFAULT' : '?';
-    if (binding !== UNBOUND_DEFAULT) kept.push(binding);
+    if (binding === UNBOUND_DEFAULT) {
+      // `DEFAULT` is a keyword, so a cast the placeholder carried
+      // (`?::json`) must not stay on it: `DEFAULT::json` is a syntax error.
+      rendered += 'DEFAULT';
+      const rest = (parts[index + 1] ?? '').replace(/^::?\s*[A-Za-z_][\w ]*/u, '');
+      parts[index + 1] = rest;
+    } else if (isExpressionDefault(binding)) {
+      // An `UPDATE … SET` has no `DEFAULT (…)` form (`col = DEFAULT (0)` is a
+      // syntax error), so the expression stands in as the value itself.
+      rendered += `(${binding.sql})`;
+    } else {
+      rendered += '?';
+      kept.push(binding);
+    }
     rendered += parts[index + 1] ?? '';
   }
   return { sql: rendered, bindings: kept };
@@ -1510,6 +1738,29 @@ function renderDefaults(sql: string, bindings: unknown[]): { sql: string; bindin
 function rawQuery(database: DatabaseClient, sql: string, bindings: unknown[]): Promise<unknown> {
   ({ sql, bindings } = renderDefaults(sql, bindings));
   return database.knex.raw(sql, bindings as Array<string | number | boolean | null>) as Promise<unknown>;
+}
+
+/**
+ * Runs an `UPDATE` so that an expression default (see `plannedDefault`)
+ * renders as SQL instead of being bound: awaiting the builder directly would
+ * make Knex send `{ sql: 'now()' }` as a JSON object and store its text, which
+ * is what a `Prefer: missing=default` update used to do. `toSQL` is the only
+ * way to keep the filters Knex already compiled.
+ */
+async function runUpdate(
+  database: DatabaseClient,
+  qb: Parameters<typeof applyFilters>[0],
+  values: Record<string, unknown>,
+): Promise<number> {
+  if (!Object.values(values).some(isExpressionDefault)) {
+    return Number(await qb) || 0;
+  }
+  const { sql, bindings } = qb.update(values).toSQL();
+  const result = await rawQuery(database, sql, bindings as unknown[]);
+  // `knex.raw` answers `[rows, fields]`; a driver may also expose `rowCount`.
+  const first = Array.isArray(result) ? (result[0] as unknown) : undefined;
+  const count = Array.isArray(first) ? first.length : Number((result as { rowCount?: number })?.rowCount ?? 0);
+  return count;
 }
 
 /**
@@ -1841,10 +2092,11 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
       const named = table.columns.find((candidate) => candidate.name === key) ?? table.columns.find(
         (candidate) => candidate.name.toLowerCase() === key.toLowerCase(),
       );
-      // A generated column has no default of its own to apply: the statement
-      // omits it and the engine generates it (`fromJsonBodyF` sends `DEFAULT`
-      // only for the columns `applyDefaults` names, `Plan.hs:1150-1151`).
-      if (named?.isGenerated) continue;
+      // A generated column takes `DEFAULT` as well: PostgREST sends the
+      // keyword for every column `applyDefaults` names (`Plan.hs:1150-1151`),
+      // which is how a `?columns=` insert leaves an identity key to the engine
+      // (`InsertSpec.hs` "inserts a default on a generated by default as
+      // identity column").
       if (!named) {
         throw new AnygrestError(
           400,
@@ -1877,7 +2129,12 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
       continue;
     }
     if (/date|time/i.test(column.dataType) && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)) {
-      defineSafeProperty(output, column.name, new Date(value));
+      // A timestamp the engine accepts but `Date` cannot parse (`+00` without
+      // minutes, `2021-01-01 00:00:00+02`) is left to the engine as text: an
+      // invalid `Date` would be written as `NULL` (`InsertSpec.hs` "Data
+      // representations" sends `2018-01-03T11:00:00+00`).
+      const parsed = new Date(value);
+      defineSafeProperty(output, column.name, Number.isNaN(parsed.getTime()) ? value : parsed);
       continue;
     }
     defineSafeProperty(output, column.name, value);

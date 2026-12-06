@@ -1,5 +1,5 @@
 import { createHmac, createPublicKey, timingSafeEqual, verify as cryptoVerify, type KeyObject } from 'node:crypto';
-import { AnygrestError } from '../errors.js';
+import { AnygrestError, type ErrorDetails } from '../errors.js';
 
 export type Claims = Record<string, unknown>;
 
@@ -70,6 +70,8 @@ const NO_SUITABLE_KEY_DETAILS = 'No suitable key was found to decode the JWT';
 
 /** The Jose error when its header `alg` is not an accepted signing algorithm. */
 export const ALG_HEADER_MISMATCH = "The expected 'alg' was not found in the JWT header";
+/** The Jose error for an `alg: none` header (`ErrorSpec.hs:203-211`). */
+const UNPROTECTED_HEADER = "JWT is unsecured but expected 'alg' was not 'none'";
 const ALG_ALGORITHM_NOT_ENABLED = "The JWT algorithm is not enabled";
 
 function decodeRejection(message: string, details: string | null = null): JwtRejection {
@@ -114,16 +116,23 @@ export function decodeJwt(
   try {
     header = JSON.parse(base64UrlToBuffer(segments[0]!).toString('utf8'));
   } catch {
-    return { error: { code: 'PGRST303', details: null, message: CLAIMS_NOT_AN_OBJECT } };
+    // The header is decoded before any signature check, and a header that is
+    // not JSON is a decoding error (jose's `Jwt.decode`, PGRST301), not a
+    // claims error.
+    return { error: decodeRejection(CRYPTO_FAILED) };
   }
   if (!header || typeof header !== 'object' || Array.isArray(header)) {
-    return { error: { code: 'PGRST303', details: null, message: CLAIMS_NOT_AN_OBJECT } };
+    return { error: decodeRejection(CRYPTO_FAILED) };
   }
   const headerObject = header as { alg?: unknown };
 
   // Unsecured tokens (`alg: none`, or no `alg` at all) are never accepted
-  // (jose `Jwt.decode`: `BadAlgorithm "JWT is unsecured but expected 'alg' was not 'none'"`).
-  if (headerObject.alg === 'none' || typeof headerObject.alg !== 'string') {
+  // (jose `Jwt.decode`: `BadAlgorithm "JWT is unsecured but expected 'alg' was not 'none'"`,
+  // `ErrorSpec.hs:203-211`).
+  if (headerObject.alg === 'none') {
+    return { error: decodeRejection(UNSUPPORTED_ALGORITHM, UNPROTECTED_HEADER) };
+  }
+  if (typeof headerObject.alg !== 'string') {
     return { error: decodeRejection(UNSUPPORTED_ALGORITHM, ALG_HEADER_MISMATCH) };
   }
 
@@ -667,7 +676,7 @@ export class JwtAuthError extends AnygrestError {
     status: number,
     code: string,
     message: string,
-    details: string | null,
+    details: ErrorDetails,
     headers: Record<string, string>,
   ) {
     super(status, code, message, details, null);

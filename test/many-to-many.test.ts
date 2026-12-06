@@ -53,6 +53,8 @@ describe('many-to-many relations', () => {
     const forward = users?.forward.find((relation) => relation.targetTable === 'projects');
     assert.ok(forward);
     assert.equal(forward.junction?.table, 'users_projects');
+    // The pair is listed from both directions of the junction, and every row
+    // names its source table even when it also mirrors the other side.
     assert.equal(users?.reverse.some((relation) => relation.sourceTable === 'projects'), true);
   });
 
@@ -354,7 +356,7 @@ describe('many-to-many over composite foreign keys', () => {
 
   it('embeds the pair in the reverse direction', async () => {
     const { status, body } = await fetch(
-      '/files?project_id=eq.2&select=project_id,filename,tasks(user_id,id)',
+      '/files?project_id=eq.2&select=project_id,filename,tasks(user_id,id)&order=filename',
     );
     assert.equal(status, 200);
     assert.deepEqual(body, [

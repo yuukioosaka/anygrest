@@ -1,4 +1,4 @@
-import type { SchemaCache } from '../db/schema.js';
+import type { LegacyHandler, SchemaCache } from '../db/schema.js';
 import { defineSafeProperty } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 
@@ -103,11 +103,20 @@ export const SINGULAR_JSON_CONTENT_TYPE = 'application/vnd.pgrst.object+json; ch
  * (`text/plain; charset=UTF-8`), so a string would lose the JSON media type and
  * its charset.
  */
-export function jsonResponse(value: unknown, init: { status: number; headers?: HeadersInit }): Response {
+export function jsonResponse(
+  value: unknown,
+  init: { status: number; headers?: HeadersInit; statusText?: string },
+): Response {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   const headers = new Headers(init.headers);
   headers.set('content-length', String(bytes.byteLength));
-  return new Response(bytes, { status: init.status, headers });
+  // A custom `RAISE sqlstate 'PGRST'` may name its own status text
+  // (`status_text`, `Error.hs:482-490`).
+  return new Response(bytes, {
+    status: init.status,
+    ...(init.statusText === undefined ? {} : { statusText: init.statusText }),
+    headers,
+  });
 }
 
 /**
@@ -265,6 +274,8 @@ export function finish(
   extra: {
     corsAlways?: boolean;
     serverTiming?: ReadonlyArray<[string, number]>;
+    /** `server-trace-header` (`Config.hs` `configServerTraceHeader`). */
+    traceHeader?: string;
   } = {},
 ): Response {
   const headers = new Headers(response.headers);  // The INFO answer carries its own `*` (`Response.hs`), which a CORS policy
@@ -279,6 +290,12 @@ export function finish(
   if (!headers.has('vary')) headers.set('vary', VARY);
   if (!headers.has('content-profile') && options.schemaName && options.negotiatedByProfile === true) {
     headers.set('content-profile', options.schemaName);
+  }
+  // `server-trace-header` echoes the request's own id (`ObservabilitySpec.hs`);
+  // a request without it gets no header.
+  if (extra.traceHeader) {
+    const trace = request.headers.get(extra.traceHeader);
+    if (trace !== null) headers.set(extra.traceHeader, trace);
   }
   // `Server-Timing: jwt;dur=0.42` (`App.hs` `serverTimingHeader`): the measured
   // phase durations, in milliseconds.
@@ -301,14 +318,44 @@ export type MediaType =
   /** A routine's own `text`/`xml`/`bytea` value, returned as the body itself. */
   | 'text'
   | 'xml'
-  | 'octet-stream';
+  | 'octet-stream'
+  /**
+   * The OpenAPI document `GET /` serves (`MediaType.hs` `MTOpenAPI`): the root
+   * answers `application/openapi+json` whatever `Accept` carried.
+   */
+  | 'openapi'
+  /** `application/geo+json`, which no engine but PostgreSQL can build. */
+  | 'geojson'
+  /**
+   * `MTOther` (`MediaType.hs:40,90`): a media type PostgREST knows by name but
+   * cannot render itself, served only when an aggregate over the relation or an
+   * anyelement aggregate produces it (`SchemaCache.hs:996-1060`).
+   */
+  | { readonly other: string };
 
 export const CSV_CONTENT_TYPE = 'text/csv; charset=utf-8';
 export const JSON_STRIP_CONTENT_TYPE = 'application/vnd.pgrst.array+json;nulls=stripped; charset=utf-8';
 export const SINGULAR_JSON_STRIP_CONTENT_TYPE = 'application/vnd.pgrst.object+json;nulls=stripped; charset=utf-8';
 
-/** `MediaType.toContentType`: the mime type, then `; charset=utf-8`. */
+/**
+ * `MediaType.toContentType` (`MediaType.hs:68-74`): the mime type, then
+ * `; charset=utf-8` — but not for `MTOctetStream` and `MTOther`, which carry
+ * no charset.
+ */
 export function contentTypeOf(mediaType: MediaType): string {
+  if (typeof mediaType === 'object') {
+    // `toMime`/`toContentType` (`MediaType.hs:68-89`): the routine's own
+    // `text/plain` and `text/xml` are the text types PostgREST spells a
+    // charset for; any other `MTOther` carries none.
+    switch (mediaType.other) {
+      case 'text/plain':
+        return 'text/plain; charset=utf-8';
+      case 'text/xml':
+        return 'text/xml; charset=utf-8';
+      default:
+        return mediaType.other;
+    }
+  }
   switch (mediaType) {
     case 'singular-json':
       return 'application/vnd.pgrst.object+json; charset=utf-8';
@@ -324,6 +371,10 @@ export function contentTypeOf(mediaType: MediaType): string {
       return 'text/xml; charset=utf-8';
     case 'octet-stream':
       return 'application/octet-stream';
+    case 'openapi':
+      return 'application/openapi+json; charset=utf-8';
+    case 'geojson':
+      return 'application/geo+json; charset=utf-8';
     default:
       return 'application/json; charset=utf-8';
   }
@@ -354,9 +405,17 @@ export function negotiateMediaType(
   const entries = parseHttpAccept(accept);
   for (const entry of entries) {
     const type = decodeMediaType(entry);
-    if (type !== null && available.includes(type)) return type;
+    if (type !== null && available.some((candidate) => sameMediaType(candidate, type))) return type;
   }
   throw unsupportedAccept(entries);
+}
+
+/** Whether two media types are the same, `MTOther` comparing its mime string. */
+export function sameMediaType(left: MediaType, right: MediaType): boolean {
+  if (typeof left === 'object' || typeof right === 'object') {
+    return typeof left === 'object' && typeof right === 'object' && left.other === right.other;
+  }
+  return left === right;
 }
 
 /**
@@ -373,8 +432,11 @@ export function acceptMediaType(accept: string | null): MediaType | null {
   return null;
 }
 
-
-/** The media types a table endpoint produces: JSON in both shapes, and CSV. */
+/**
+ * The media types a table endpoint produces: JSON in both shapes, and CSV. The
+ * PGRST vendor types are `BuiltinAggSingleJson`/`BuiltinAggArrayJsonStrip`,
+ * which `SchemaCache.hs:996-1020` keeps in every relation's handler map.
+ */
 export const JSON_MEDIA_TYPES: readonly MediaType[] = [
   'json',
   'singular-json',
@@ -382,6 +444,187 @@ export const JSON_MEDIA_TYPES: readonly MediaType[] = [
   'array-json-strip',
   'csv',
 ];
+
+/** A custom media handler of the schema (`SchemaCache.hs:996-1060`). */
+export interface MediaHandlerTable {
+  /** `reltype` of a relation, `anyelement`, or the type a routine returns. */
+  target: { readonly relation?: string; readonly anyElement?: true; readonly type?: string };
+  media: MediaType;
+  handler: LegacyHandler | { readonly builtin: 'json' | 'geojson' | 'csv' };
+  /** `not proretset`: a function handler over a scalar return type. */
+  scalarFunction?: boolean;
+  /** The routine a wildcard-domain handler belongs to (`(RelId fn, MTAny)`). */
+  function?: string;
+  /** Set when the handler's domain is the wildcard `*` + `/` + `*`. */
+  wildcard?: true;
+  /** Set on the `initialMediaHandlers` entries, which render the builtin way. */
+  initial?: true;
+  /** {@link MediaHandlerMeta.jsonbBody}. */
+  jsonbBody?: true;
+}
+
+/** What a relation or routine can be rendered as on this schema. */
+export interface Negotiable {
+  /** The relation's exposed name (`RelId identifier`), when it has one. */
+  relation?: string;
+  /** A routine's return type, spelled like `ColumnMeta.dataType`. */
+  returnType?: string;
+  /** The routine's exposed name, for the wildcard-domain probe. */
+  function?: string;
+  /** `hasDefaultSelect rPlan` (`Plan.hs:257-259`). */
+  defaultSelect: boolean;
+}
+
+/**
+ * `negotiateContent` (`Plan/Negotiate.hs:56-85`): the first acceptable media
+ * type, in `Accept` order, that the relation or routine can be rendered as.
+ *
+ * - The vendored types are `BuiltinAggSingleJson`/`BuiltinAggArrayJsonStrip`
+ *   and cannot be overridden.
+ * - Any other type is looked up only with the relation's default select — a
+ *   custom aggregate yields one value for the whole result set, so a projection
+ *   would change what it aggregates.
+ * - The wildcard type takes the relation's own handler for it (a table without
+ *   one stays JSON), and a type with no handler of its own falls back to the
+ *   anyelement handler (`RelAnyElement`).
+ *
+ * `null` when nothing matches, which the caller answers as `406 PGRST107`
+ * listing the `Accept` entries.
+ */
+export function negotiateHandler(accept: string | null, schema: SchemaCache, subject: Negotiable): MediaType | null {
+  for (const entry of parseHttpAccept(accept)) {
+    const type = decodeMediaType(entry);
+    if (type === null) continue;
+    if (typeof type === 'string' && (type === 'singular-json' || type === 'singular-json-strip' || type === 'array-json-strip')) {
+      return type;
+    }
+    const handler = lookupHandler(
+      schema.mediaHandlers.map((entry) => ({ ...entry, media: decodeHandlerMedia(entry.media) })),
+      subject,
+      type,
+    );
+    // The value is the handler's own type: an overridable builtin
+    // (`application/json`, the wildcard) resolves to its media type, a custom
+    // one to itself.
+    if (handler !== null) return handler.media;
+  }
+  return null;
+}
+
+/**
+ * The handler a relation's media type resolves to: its own first, then the
+ * anyelement one (`lookupHandler`, `Plan/Negotiate.hs:79-82`), looking past
+ * `hasDefaultSelect` because the body is rendered from the request's own rows.
+ * `undefined` when only the builtin rendering applies.
+ */
+export function customHandlerOf(
+  schema: SchemaCache,
+  relation: string,
+  media: MediaType,
+): { handler: LegacyHandler; anyElement: boolean; jsonbBody: boolean } | undefined {
+  // The builtin renderings (JSON, CSV) need no aggregate query; the GeoJSON one
+  // is selected but rendered by the builtin path as well — unless the schema
+  // overrode it for this relation, which is what `customHandlerOf` reports.
+  const handlers = schema.mediaHandlers.map((entry) => ({
+    ...entry,
+    media: decodeHandlerMedia(entry.media),
+  }));
+  const entry = lookupHandlerEntry(handlers, { relation, defaultSelect: true }, media);
+  const handler = entry?.handler;
+  // The `initialMediaHandlers` entries render the body the builtin way, so only
+  // a handler the schema added overrides it (`SchemaCache.hs:152`).
+  if (handler === undefined || (typeof handler === 'object' && 'builtin' in handler)) return undefined;
+  // A builtin rendering is never an aggregate, whatever the entry's origin.
+  if (handler.kind === 'json' || handler.kind === 'csv') return undefined;
+  if (entry === null || entry.initial === true) return undefined;
+  // `customFuncF`: an over-`anyelement` aggregate takes the row itself, a
+  // handler over the relation's type takes it cast to that type
+  // (`Query/SqlFragment.hs:250-252`).
+  return { handler, anyElement: entry.target.anyElement === true, jsonbBody: entry.jsonbBody === true };
+}
+
+/**
+ * Whether a handler's state type names the routine's return type. The handler's
+ * type is the domain's own name (`text/plain`, `*` + `/` + `*`), while the
+ * catalogue spells the return type out with its schema and quotes the name
+ * (`test."text/plain"`), so the schema and the quotes come off first.
+ */
+function sameTypeName(handlerType: string | undefined, returnType: string): boolean {
+  if (handlerType === undefined) return false;
+  const normalized = returnType
+    .trim()
+    .toLowerCase()
+    .replace(/\[.*\]$/, '')
+    .replace(/^(?:"[^"]+"|[a-z_][a-z0-9_$]*)\./, '')
+    .replace(/^"(.*)"$/, '$1')
+    .replace(/^"(.*)"$/, '$1');
+  return handlerType.toLowerCase() === normalized;
+}
+
+function lookupHandler(
+  handlers: readonly MediaHandlerTable[],
+  subject: Negotiable,
+  media: MediaType,
+): MediaHandlerTable | null {
+  return lookupHandlerEntry(handlers, subject, media);
+}
+
+function lookupHandlerEntry(
+  handlers: readonly MediaHandlerTable[],
+  subject: Negotiable,
+  media: MediaType,
+): MediaHandlerTable | null {
+  const match = (candidate: MediaHandlerTable, onDefaultOnly: boolean): MediaHandlerTable | null => {
+    if (!sameMediaType(candidate.media, media)) return null;
+    // A custom handler aggregates the result set, so it is only reachable
+    // through the default select (`when' defaultSelect …`, `Plan/Negotiate.hs:83-85`).
+    if (onDefaultOnly && !subject.defaultSelect) return null;
+    return candidate;
+  };
+  // A raw scalar value (`text`, `xml`, `bytea`) needs no aggregate: its type
+  // already names its media type, so the owner and the anyelement lookups are
+  // tied (`lookupHandler … <|> RelAnyElement …`); the pair's order changes
+  // nothing because the second only fills a missing override.
+  // `HM.lookup (RelId identifier, MTAny)` (`Plan/Negotiate.hs:83`): a routine
+  // whose return type is the wildcard domain answers that type whatever the
+  // request names — the routine itself decides the `Content-Type`.
+  if (subject.function !== undefined) {
+    for (const candidate of handlers) {
+      if (candidate.function === subject.function && candidate.wildcard === true) {
+        if (subject.defaultSelect) return candidate;
+      }
+    }
+  }
+  if (subject.relation !== undefined) {
+    for (const candidate of handlers) {
+      if (candidate.target.relation === subject.relation && candidate.target.anyElement !== true) {
+        // A relation handler over the wildcard domain answers any request too
+        // (`HM.lookup (RelId identifier, MTAny)`, `Plan/Negotiate.hs:83`).
+        if (candidate.wildcard === true) {
+          if (subject.defaultSelect) return candidate;
+          continue;
+        }
+        const hit = match(candidate, true);
+        if (hit) return hit;
+      }
+    }
+  }
+  if (subject.returnType !== undefined) {
+    for (const candidate of handlers) {
+      if (candidate.scalarFunction === true && sameTypeName(candidate.target.type, subject.returnType)) {
+        const hit = match(candidate, false);
+        if (hit) return hit;
+      }
+    }
+  }
+  for (const candidate of handlers) {
+    if (candidate.target.anyElement === true) {
+      const hit = match(candidate, false);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
 
 /**
  * The media types an `/rpc` call produces. A call's rows are a JSON document
@@ -426,26 +669,20 @@ function qualityOf(entry: string): number {
 }
 
 /**
- * `MediaType.decodeMediaType` (`MediaType.hs:151-186`), `null` when the request
- * names a type anygrest never produces.
+ * `MediaType.decodeMediaType` (`MediaType.hs:143-186`). Its `MTOther` arm
+ * (`MediaType.hs:165,40`) keeps any other token of the grammar
+ * (`MediaType.hs:200-207`) as itself, so a custom `application/vnd.*` handler
+ * can serve it; `null` only for what the grammar rejects.
  */
 function decodeMediaType(entry: string): MediaType | null {
   const [type] = entry.split(';');
   const [mainType, subType] = (type ?? '').trim().toLowerCase().split('/');
   if (subType === undefined) return null;
-  // `decodeMediaType` (`MediaType.hs:151-186`): the media types a routine or
-  // relation can produce with their own content (`text/plain`, `text/xml`,
-  // `application/octet-stream`) come back as themselves.
-  switch (`${mainType}/${subType}`) {
-    case 'text/plain':
-      return 'text';
-    case 'text/xml':
-      return 'xml';
-    case 'application/octet-stream':
-      return 'octet-stream';
-  }
   const stripped = isStripped(entry);
   switch (`${mainType}/${subType}`) {
+    case 'application/openapi+json':
+    case 'application/openapi':
+      return 'openapi';
     case 'application/json':
     case 'application/vnd.pgrst.array+json':
     case 'application/vnd.pgrst.array':
@@ -456,9 +693,28 @@ function decodeMediaType(entry: string): MediaType | null {
       return stripped ? 'singular-json-strip' : 'singular-json';
     case 'text/csv':
       return 'csv';
+    case 'application/geo+json':
+      return 'geojson';
     default:
-      return null;
+      // `tokenizeMediaType` (`MediaType.hs:200-207`): `alphaNum`/`. *` for the
+      // main type, `alphaNum`/`. * + -` for the subtype.
+      return /^[a-z0-9.*]+$/.test(mainType ?? '') && /^[a-z0-9.*+-]+$/.test(subType)
+        ? { other: `${mainType}/${subType}` }
+        : null;
   }
+}
+
+/**
+ * A handler's media type from its state type's name. Unlike `decodeMediaType`,
+ * which folds a request's entry into the builtin rendering of the same type, a
+ * handler is identified by the exact type it produces, so `text/xml` stays
+ * `text/xml` rather than becoming the scalar's `xml`.
+ */
+function decodeHandlerMedia(entry: string): MediaType {
+  // `resolved_media_type` (`SchemaCache.hs:1035-1042`): the wildcard domain
+  // resolves to the generic byte stream, any other to its own name.
+  if (entry === '*/*') return { other: 'application/octet-stream' };
+  return entry.includes('/') ? (decodeMediaType(entry) ?? { other: entry.toLowerCase() }) : { other: entry.toLowerCase() };
 }
 
 function isStripped(entry: string): boolean {
@@ -491,7 +747,10 @@ export function stripNulls(value: unknown): unknown {
 export function contentLocation(pathname: string, search: URLSearchParams): string {
   const pairs = [...search.keys()].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   if (pairs.length === 0) return pathname;
-  return `${pathname}?${pairs.map((key) => `${key}=${search.get(key) ?? ''}`).join('&')}`;
+  // The query string is written back percent-encoded: a header value is a byte
+  // string, so a decoded non-ASCII filter (`?k=eq.圍棋`) cannot be sent as is.
+  const query = pairs.map((key) => `${encodeURIComponent(key)}=${encodeURIComponent(search.get(key) ?? '')}`);
+  return `${pathname}?${query.join('&')}`;
 }
 
 /**
