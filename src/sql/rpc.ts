@@ -86,13 +86,6 @@ export interface RpcOptions extends RpcBody {
    * string stands in for both.
    */
   argumentKeys?: string[];
-  /**
-   * The `Range` header's page (`vTopLevelRange`), which replaces any
-   * `limit`/`offset` of the query (`Plan.hs:1044-1052` `addRanges` replaces the
-   * root `range_`), as `RangeSpec.hs:70-130` asserts of a routine.
-   */
-  limit?: number;
-  offset?: number;
 }
 
 /**
@@ -120,7 +113,6 @@ export async function callFunction(
   method: string,
   options: RpcOptions = {},
 ): Promise<RpcResult> {
-  const window = { limit: options.limit, offset: options.offset };
   const upper = method.toUpperCase();
   const media = mediaOf(options.contentType ?? null);
 
@@ -194,14 +186,6 @@ export async function callFunction(
     defaultSelect: selectText === '' || selectText === '*',
   };
   const controls = args.query;
-  // The `Range` header's window replaces the query's own `limit`/`offset`: the
-  // header range is the root `range_` (`Plan.hs:1044-1052` `addRanges`), and a
-  // routine takes no `qsRanges` (`ApiRequest.hs:230-246`), so `RangeSpec.hs:70`
-  // reads two rows of `getitemrange` with `Range: 0-1`.
-  const page = {
-    limit: window.limit ?? controls.limit,
-    offset: window.offset ?? controls.offset,
-  };
   if (args.body.filters) {
     controls.filters = controls.filters
       ? ({ kind: 'logic', operator: 'and', negated: false, children: [controls.filters, args.body.filters] } as typeof controls.filters)
@@ -301,8 +285,8 @@ export async function callFunction(
           select: [{ kind: 'column', column: '*', alias: '*' }],
           filters: filterForEntity(controls.filters, new Set([SCALAR_COLUMN])),
           orders: controls.orders,
-          ...(page.limit !== undefined ? { limit: page.limit } : {}),
-          ...(page.offset !== undefined ? { offset: page.offset } : {}),
+          ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
+          ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
           ...(options.count ? { count: options.count } : {}),
           single,
         },
@@ -338,11 +322,8 @@ export async function callFunction(
         select: controls.select,
         filters,
         orders: controls.orders,
-        // The Range header's window wins over the query's limit/offset
-        // (Plan.hs:1044-1052 addRanges replaces the root range_), which is what
-        // RangeSpec.hs:70-130 asserts of a routine.
-        ...(page.limit !== undefined ? { limit: page.limit } : {}),
-        ...(page.offset !== undefined ? { offset: page.offset } : {}),
+        ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
+        ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
         ...(options.count ? { count: options.count } : {}),
         single,
       },
@@ -355,17 +336,25 @@ export async function callFunction(
     // orchestrator answers `rows`, not `scalar` (`SingularSpec.hs` "returns a
     // single object for json proc"). The singular 406 is decided on the rows
     // the call yielded (`MainTx.hs:140-145`), which is what `total` carries here.
+    //
     // `rsTableTotal` is the count of the whole result -- the derived table's
     // count, not the page's (`QueryBuilder.hs:193-238`) -- so `count=` reports
     // the call's full size as the `Content-Range` denominator
     // (`PostgREST/Response.hs:183-191`).
+    //
+    // A row that is the call's one object (`funcReturnsSingle`) is rendered as
+    // one object (`asJsonSingleF`, `Query/SqlFragment.hs:232-236`): the
+    // orchestrator reads `single` for that, and `setScalar` keeps a scalar row
+    // (`RETURNS TABLE(id integer)`) an object rather than a bare value.
+    const object = table.singleObject === true;
     return {
       rows: result.rows,
       scalar: false,
+      ...(object ? { setScalar: true } : {}),
       void: false,
-      single: singleRow,
+      single: object || singleRow,
       negotiation,
-      total: options.count ? result.count : null,
+      total: options.count ? result.count : result.rows.length,
     };
   } catch (error) {
     if (error instanceof AnygrestError) throw error;
@@ -393,6 +382,20 @@ function requestArguments(
   }
   const raw = text ?? (media === 'json' && body !== undefined && body !== null ? JSON.stringify(body) : null);
   return { query: parsed, body: bodyArguments(raw, media), media, method };
+}
+
+/**
+ * `funcReturnsSingle` (`Catalog/Routine.hs:109-112`): the routine answers one
+ * row rather than a set. A `RETURNS TABLE(...)` declaring a single column is
+ * read upstream as one row holding a scalar (`Single (Scalar …)`, `:119-122`),
+ * so `asJsonSingleF` sends one object — `{"id":2}`, not `[{"id":2}]`.
+ */
+function rowsAreSingle(fn: FunctionMeta, columns: Array<{ name: string | null; type: string }>): boolean {
+  // A set-returning routine answers many rows whatever its columns are.
+  if (fn.setReturning) return false;
+  // A row of `OUT`/`INOUT` parameters is one row (`funcReturnsSingle`).
+  if (fn.outParam) return true;
+  return columns.length === 1;
 }
 
 /** A call whose row is its OUT/INOUT parameters results in a single object, not a set (`QueryBuilder.hs:240`). */
@@ -520,6 +523,8 @@ function returnTable(
   computedColumns?: ComputedColumnMeta[];
   /** Whether the call returns a set (so an all-NULL row is still a row). */
   setReturning: boolean;
+  /** The call's row is one object (`funcReturnsSingle`), not a set. */
+  singleObject?: boolean;
 } | undefined {
   if (!fn.setReturning && !fn.composite) return undefined;
   // `RETURNS TABLE(...)` declares its columns instead of naming a table: its
@@ -536,6 +541,10 @@ function returnTable(
         dataType: catalogTypeName(column.type),
       })),
       setReturning: fn.setReturning,
+      // A row of `OUT`/`INOUT` parameters (or a one-column `RETURNS TABLE`) is
+      // the call's own row: `funcReturnsSingleComposite` reads it as
+      // `pgrst_call` and `asJsonSingleF` sends one object, not an array of one.
+      ...(rowsAreSingle(fn, fn.tableColumns ?? []) ? { singleObject: true as const } : {}),
     };
   }
   const raw = (fn.returnType ?? '').toLowerCase().replace(/^setof\s+/, '');
