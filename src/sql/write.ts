@@ -511,8 +511,13 @@ function isExpressionDefault(value: unknown): value is ExpressionDefault {
 function plannedDefault(column: TableMeta['columns'][number]): unknown {
   const declared = column.defaultValue;
   if (declared === null || declared === undefined) return null;
-  const literal = defaultLiteral(declared);
-  return literal === undefined ? { sql: String(declared) } : literal;
+  // A default that is no literal (`now()`, `nextval(…)`) is written as SQL. The
+  // engine shows it with its typecasts (`'Default'::character varying`), which
+  // PostgreSQL does not read back as a `SET` value, so the casts are dropped
+  // (`Query/SqlFragment.hs:107-112` `pgFmtColumnDefaultValue`'s `removePgTypeCasts`).
+  const text = String(declared).trim().replace(/::(?:\w+\.)?\w+(?:\s+varying)?(?:\[\])?/g, '');
+  const literal = defaultLiteral(text);
+  return literal === undefined ? { sql: text } : literal;
 }
 
 /**
@@ -1214,7 +1219,11 @@ export async function updateRows(
       assertSingular(prefer, affected);
       return { rows: [], count: affected };
     }
-    const written = await readReturnedRows(ctx, table, query, affectedKeys);
+    // A table without a key to read the rows back by is read by the statement's
+    // own filter instead, the way a `DELETE` without `RETURNING` reports its
+    // rows (`UpdateSpec.hs` "with ordering on top-level resource" reads the
+    // updated `no_pk` rows with the request's `order=`).
+    const written = await readReturnedRows(ctx, table, query, keys.length > 0 ? affectedKeys : undefined);
     return { rows: written.rows, count: affected };
   } catch (error) {
     throw translateWriteError(error, database.dialect);
@@ -1748,18 +1757,20 @@ async function returningUpdate(
   // output function the whole target is returned (`pgrst_tbl.*`), and with the
   // payload joined every column is named through the target's alias so that it
   // stays unambiguous.
-  const render = (column: string): string => {
+  // Without a joined payload the statement names no relation, so its columns
+  // are spelled bare; with one they take the target's alias.
+  const qualify = (column: string): string => (loaders === null ? wrap(database, column) : `${UPDATE_ALIAS}.${wrap(database, column)}`);
+  const rendered = (column: string): string => {
+    const reference = qualify(column);
     const meta = table?.columns.find((candidate) => candidate.name === column);
     const representation = schema === undefined || meta === undefined ? null : schema.jsonRenderer(meta);
-    const reference = `${UPDATE_ALIAS}.${wrap(database, column)}`;
     if (representation !== null) return `${representation}(${reference}) AS ${wrap(database, column)}`;
     if (meta !== undefined && isArrayType(meta.dataType)) return `to_jsonb(${reference}) AS ${wrap(database, column)}`;
     return reference;
   };
-  const whole = columns.length === 1 && columns[0] === '*';
-  const returning = loaders === null && !whole && columns.every((column) => render(column) === `${UPDATE_ALIAS}.${wrap(database, column)}`)
-    ? columns.map((column) => wrap(database, column)).join(', ')
-    : whole ? `${UPDATE_ALIAS}.*` : columns.map(render).join(', ');
+  const returning = columns.length === 1 && columns[0] === '*'
+    ? (loaders === null ? '*' : `${UPDATE_ALIAS}.*`)
+    : columns.map(rendered).join(', ');
   const raw = await rawQuery(database, `${sql} returning ${returning}`, bindings as unknown[]);
   return unwrapReturning(raw);
 }
