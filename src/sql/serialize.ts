@@ -98,7 +98,7 @@ function kindOf(dataType: string | undefined): Kind | null {
   // `text` is not a catalogue type under that name, but it is what a cast
   // (`id::text`) and a JSON path's text form (`data->>name`) hand over, and it
   // is already the response's text.
-  if (base === 'text') return 'text';
+  if (base === 'text') return isArray ? 'array' : 'text';
   if (PG_INTEGRAL.test(base)) return isArray ? 'array' : 'integer';
   if (PG_NUMBER_TEXT.test(base)) return isArray ? 'array' : 'number';
   // An array of temporal or bytea values keeps the elements' own text form
@@ -106,6 +106,9 @@ function kindOf(dataType: string | undefined): Kind | null {
   if (PG_TEMPORAL.test(base)) return isArray ? 'array' : 'temporal';
   if (PG_BYTEA.test(base)) return isArray ? 'array' : 'bytea';
   if (PG_TEXTUAL.test(base)) return 'text';
+  // An array whose text form is the driver's own (`text[]` reads as
+  // `{a,b}`) is still an array: its elements are strings, not numbers.
+  if (isArray) return 'array';
   return null;
 }
 
@@ -144,6 +147,11 @@ export function serializerFor(
    * over the column's own type when a select casts it (`id::text`).
    */
   projected?: Map<string, string> | null,
+  /**
+   * Output name → type of the array a spread lifts onto the row, which is the
+   * child column's type and never this table's own column of that name.
+   */
+  lifted?: Map<string, string> | null,
 ): RowSerializer {
   if (!table) return identity;
   const kinds = new Map<string, Kind>();
@@ -157,6 +165,10 @@ export function serializerFor(
     const kind = kindOf(computed.returnType);
     if (kind) kinds.set(computed.name.toLowerCase(), kind);
   }
+  // A serializer that knows no type cannot convert anything, and handing the
+  // row to one that knows none of its names would leave the driver's raw text
+  // in place (`text[]` reads as `Process A1,Process A2`).
+  if (kinds.size === 0) return identity;
   const columnKinds = new Map(kinds);
   // An output name is compared without its case, like a column name (`Foo` and
   // `foo` are one key of the response object).
@@ -172,7 +184,11 @@ export function serializerFor(
     for (const [name, value] of Object.entries(row)) {
       const lower = name.toLowerCase();
       let kind: Kind | null | undefined;
-      if (shapes) {
+      // A lifted name answers an array the read path built from the child's own
+      // column, so a same-named column of this table must not re-type it.
+      if (lifted?.has(lower)) {
+        kind = kindOf(lifted.get(lower)!);
+      } else if (shapes) {
         if (shapes.has(lower)) kind = kinds.get(lower);
         else kind = columnKinds.get(lower);
       } else {
@@ -194,8 +210,9 @@ export function rowSerializer(
   dialect: DialectInfo,
   table: SerializedTable | undefined,
   projected?: Map<string, string> | null,
+  lifted?: Map<string, string> | null,
 ): RowSerializer {
-  return table && isPostgresFamily(dialect) ? serializerFor(table, projected) : identity;
+  return table && isPostgresFamily(dialect) ? serializerFor(table, projected, lifted) : identity;
 }
 
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */
