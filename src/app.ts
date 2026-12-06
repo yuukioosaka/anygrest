@@ -1647,11 +1647,12 @@ async function handleRpc(
     // a row of `OUT` parameters or a one-column `RETURNS TABLE` is
     // `{"num":3}`, not `[{"num":3}]`.
     const singularOutput = result.single;
-    const payload = result.scalar
-      ? scalarValue(result.rows[0])
-      : singularOutput
-        ? (result.rows[0] ?? null)
-        : result.rows;
+    const payload =
+      result.scalar && result.setScalar !== true
+        ? scalarValue(result.rows[0])
+        : singularOutput
+          ? (result.rows[0] ?? null)
+          : result.rows.map((row) => (result.scalar ? row.t : row));
     response =
       mediaType === 'csv'
         ? csvResponse(result.rows, { status, headers })

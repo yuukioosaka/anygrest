@@ -260,6 +260,24 @@ describe('RPC call construction (K1)', () => {
     assert.equal(call.sql, 'select * from "public"."varied"("varchar" := ?, "integer" := ?) as "t"');
     assert.deepEqual(call.bindings, ['hi', '1']);
   });
+
+  it('encodes a RETURNS record result as JSON', () => {
+    // `record` names no columns, so the catalogue does not mark it composite,
+    // but the driver still hands back its `(1,"Windows 7",1)` text form; only
+    // `to_jsonb` turns it into the object PostgREST sends (`RpcSpec.hs`
+    // "returns a record type").
+    const record = fn({ name: 'returns_record', returnType: 'record', returnsRecord: true });
+    const match = resolveFunction(schema([record]), 'returns_record', matchQueryString(new URLSearchParams(''), schema([record]), 'returns_record'), 'POST');
+    const call = buildCall(callDb('postgres'), match, 'public', 't', true);
+    assert.equal(call.sql, 'select (to_jsonb("public"."returns_record"())) as "t"');
+  });
+
+  it('leaves a scalar result unencoded', () => {
+    const scalar = fn({ name: 'ret_integer', returnType: 'integer' });
+    const match = resolveFunction(schema([scalar]), 'ret_integer', matchQueryString(new URLSearchParams(''), schema([scalar]), 'ret_integer'), 'POST');
+    const call = buildCall(callDb('postgres'), match, 'public', 't', true);
+    assert.equal(call.sql, 'select ("public"."ret_integer"()) as "t"');
+  });
 });
 
 describe('RPC result projection (K4)', () => {
