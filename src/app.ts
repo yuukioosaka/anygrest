@@ -1629,7 +1629,11 @@ async function handleRpc(
     // `CallReadPlan`, `SingularSpec.hs` "returns a single object for json proc");
     // the 406 for any other row count comes from `callFunction`
     // (`MainTx.hs:140-145`).
-    const singularOutput = mediaType === 'singular-json' || mediaType === 'singular-json-strip';
+    // `funcReturnsSingle` (`Catalog/Routine.hs:109-112`) renders one object
+    // whatever the `Accept` says (`asJsonSingleF`, `Query/SqlFragment.hs:232-236`):
+    // a row of `OUT` parameters or a one-column `RETURNS TABLE` is
+    // `{"num":3}`, not `[{"num":3}]`.
+    const singularOutput = result.single;
     const payload = result.scalar
       ? scalarValue(result.rows[0])
       : singularOutput
