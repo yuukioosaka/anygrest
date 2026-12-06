@@ -324,16 +324,17 @@ export async function insertRows(
     throw translateDbError(error, database.dialect);
   }
   const total = writtenCount ?? insertedTuples.length;
-  // `isInsertIfGTZero` (`Response.hs:105-113`): `201` when the insert
-  // wrote a row, `200` when a `merge-duplicates` upsert wrote none; an insert
-  // that writes nothing (an empty payload, `ON CONFLICT DO NOTHING`) is still
-  // `201`.
-  // An empty payload is not a write of nothing: PostgREST does not consult
-  // `response_inserted` for it and answers `201` (`Response.hs:105-113`
-  // `Nothing -> status201`), even though the default row it inserts is counted.
-  let created = wroteUnreported || total > 0 || rows.every((row) => Object.keys(row).length === 0);
-  if (prefer.resolution === 'merge-duplicates' && rows.length > 0) {
-    created = upsertCreated;
+  // `isInsertIfGTZero` (`Response.hs:113-118`): only a `merge-duplicates`
+  // upsert that inserted nothing answers `200`; every other insert is `201`,
+  // including an empty payload and an `ignore-duplicates` `DO NOTHING` of every
+  // row (`UpsertSpec.hs` "succeeds if not a single resource is created"), which
+  // `writeResponse` derives from this `false` and the resolution.
+  let created = true;
+  if (prefer.resolution === 'merge-duplicates') {
+    // An empty payload inserts nothing (`UpsertSpec.hs` "succeeds when the
+    // payload has no elements" answers `200`); a non-empty one inserts when
+    // one of its rows did not match beforehand (`upsertRows`).
+    created = rows.length > 0 && upsertCreated;
   }
 
   // The count of a representation-less write (a `204`, or an insert without
@@ -394,6 +395,23 @@ export async function insertRows(
   const keyFilters = keyFilter(table, tuplesByIdentity, keyColumns);
   if (!keyFilters) {
     return { rows: [], count: 0, created };
+  }
+  const embeds = (query.select ?? []).some((node) => node.kind !== 'column');
+  if (embeds) {
+    // A select that embeds a resource cannot read its representation from the
+    // statement's result set: it is read back by the keys the statement wrote,
+    // keeping the request's `select`, its embed filters and its `order=`
+    // (`UpsertSpec.hs` "works with batch upserts and embedded resource").
+    const read = await readReturnedRows(
+      ctx,
+      table,
+      query,
+      (insertedKeys.length > 0 ? insertedKeys : tuplesByIdentity.map((tuple) => tuple[0])).filter(
+        (value): value is string | number => typeof value === 'string' || typeof value === 'number',
+      ),
+      { count: prefer.count ?? undefined },
+    );
+    return { rows: read.rows, count: read.count, created };
   }
   const identity = new Map<string, number>();
   tuplesByIdentity.forEach((tuple, index) => {
@@ -887,9 +905,19 @@ function upsertWithOnConflict(
           const column = wrap(database, key);
           return `${column} = excluded.${column}`;
         });
-      // A row made only of conflict columns has nothing to update.
-      if (assignments.length === 0) statement = `insert into ${name} (${columns}) values (${values}) on conflict (${conflict}) do nothing`;
-      else statement += ` ${assignments.join(', ')}`;
+      // A row made only of conflict columns still updates them with themselves
+      // (`QueryBuilder.hs:154` names every written column, `pgrst_body`'s
+      // included): a self-assignment marks the row written, so `RETURNING`
+      // reports it and the create is counted, unlike `DO NOTHING` which would
+      // drop it (`UpsertSpec.hs` "succeeds if the table has only PK cols and
+      // no other cols" reads every payload row back and answers `201`).
+      if (assignments.length === 0) {
+        assignments.push(...[...new Set(targets)].map((target) => {
+          const column = wrap(database, target);
+          return `${column} = excluded.${column}`;
+        }));
+      }
+      statement += ` ${assignments.join(', ')}`;
     }
     const binds = entry.map(([, value]) => value);
     if (needsKeyFilter) {
@@ -1285,6 +1313,7 @@ export async function replaceRows(
   prefer: PreferOptions,
 ): Promise<MutationResult> {
   assertReplaceRequest(table, query, rows);
+  if (wantsEmbeddedRepresentation(query, prefer)) return replaceRowsReadBack(ctx, table, rows, query, prefer);
   const request: QueryAST = { ...query, onConflict: primaryKeys(table) };
   const single = rows.slice(0, 1);
   // A `?select=` that leaves out the key still gets a `Location` when the row
@@ -1305,6 +1334,49 @@ export async function replaceRows(
     ? outcome.rows
     : outcome.rows.map((row) => Object.fromEntries(Object.entries(row).filter(([name]) => selected.has(name))));
   return { ...outcome, rows: keep, created: outcome.created === true };
+}
+
+/** `true` for a write whose `return=representation` reads an embedded resource. */
+function wantsEmbeddedRepresentation(query: QueryAST, prefer: PreferOptions): boolean {
+  return (prefer.returnRepresentation ?? false)
+    && (query.select ?? []).some((node) => node.kind !== 'column');
+}
+
+/**
+ * Insert-or-replace with a select that embeds a resource. `RETURNING` cannot
+ * join the embed, so the row is written and then read back by its primary key,
+ * the way an insert's representation is (`insertRows`), keeping the request's
+ * `select`, its embed filters and its `order` (`UpsertSpec.hs` "works with
+ * request method PUT and embedded resource").
+ *
+ * The request is the one `replaceRows` builds for the plain case: a
+ * `merge-duplicates` upsert on the primary key (the only way a PUT can replace
+ * the row its filter names, `Plan.hs:1127`).
+ */
+async function replaceRowsReadBack(
+  ctx: WriteContext,
+  table: TableMeta,
+  rows: Record<string, unknown>[],
+  query: QueryAST,
+  prefer: PreferOptions,
+): Promise<MutationResult> {
+  const key = primaryKeys(table)[0]!;
+  const single = rows.slice(0, 1);
+  const written = await insertRows(
+    ctx,
+    table,
+    single,
+    { ...query, onConflict: primaryKeys(table) },
+    { ...prefer, resolution: 'merge-duplicates', returnRepresentation: false },
+  );
+  const value = valueOf(single[0] ?? {}, key);
+  if (value === undefined) {
+    // Nothing names the row to read: the response is the write's own (empty)
+    // rows, with its status.
+    return { ...written, rows: [], created: written.created === true };
+  }
+  const read = await readReturnedRows(ctx, table, { ...query, filters: null }, [String(value)]);
+  return { rows: read.rows, count: read.count, created: written.created === true };
 }
 
 /** The output names of a select (an alias, or the column's own), without `*`. */
@@ -2263,14 +2335,20 @@ async function readReturnedRows(
   table: TableMeta,
   query: QueryAST,
   keys?: Array<string | number>,
+  /**
+   * The count the request asked for (`count=exact`), which the read-back
+   * reports instead of the `null` an unbounded read leaves out.
+   */
+  options: { count?: 'exact' | 'planned' | 'estimated' } = {},
 ): Promise<MutationResult> {
   const pk = primaryKeys(table)[0];
   const filters = keys && keys.length > 0 && pk ? keyFilter(table, keys.map((key) => [key]), [pk]) : query.filters;
-  // The rows come back in the order a read of the same query gives: the key
-  // list arrives ascending (it is read with an `ORDER BY` of its own), so a
-  // select without `order=` reports the rows in primary-key order, which an
-  // `IN` list does not (`Order.hs:42-46` appends the primary key to a plan's
-  // `order`), and a select with one keeps the primary key as its tie-break.
+  // The rows come back in the order a read of the same query gives: the
+  // request's own `order=` (`UpsertSpec.hs` "works with batch upserts and
+  // embedded resource"), with the primary key appended as its tie-break
+  // (`Order.hs:42-46`). Without one, the key list arrives ascending (it is read
+  // with an `ORDER BY` of its own), so a select without `order=` reports the
+  // rows in primary-key order, which an `IN` list does not.
   const orders = pk === undefined
     ? query.orders
     : [...query.orders, { column: pk, ascending: true, sourceStart: 0 }];
@@ -2279,7 +2357,12 @@ async function readReturnedRows(
     ctx.schema,
     table.name,
     { ...query, filters: null },
-    { filters, orders, ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}) },
+    {
+      filters,
+      orders,
+      ...(options.count !== undefined ? { count: options.count } : {}),
+      ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}),
+    },
   );
 }
 

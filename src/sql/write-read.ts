@@ -9,7 +9,7 @@
  * the data it consumes, so the decisions live in the write layer, are engine
  * independent and can be tested directly.
  */
-import type { FilterNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
+import type { ConditionNode, FilterNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import type { TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import { valueOf } from './values.js';
@@ -110,6 +110,21 @@ export interface WriteResponse {
 }
 
 /**
+ * `Response.hs:113-118` (`isInsertIfGTZero`): every insert answers `201`
+ * except a `merge-duplicates` upsert that inserted nothing (`200`). An
+ * `ignore-duplicates` payload whose rows all conflict inserted nothing either,
+ * but PostgREST still answers `201` for it (`UpsertSpec.hs` "succeeds if not a
+ * single resource is created"), and so does an empty payload; only
+ * `merge-duplicates` carries the "inserted nothing" signal, which is how
+ * `created` decides it for the upsert that does.
+ */
+function insertStatus(input: WriteResponseInput): number {
+  const created = input.created ?? input.outcome.created === true;
+  if (!created && input.prefer.resolution === 'merge-duplicates') return 200;
+  return 201;
+}
+
+/**
  * Decides the response of a write from what the write reported.
  *
  * Status (`Response.hs:88-215`):
@@ -130,7 +145,7 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
   let status: number;
   switch (input.kind) {
     case 'insert':
-      status = (input.created ?? input.outcome.created === true) ? 201 : 200;
+      status = insertStatus(input);
       break;
     case 'replace':
       status = body ? (input.outcome.created === true ? 201 : 200) : 204;
@@ -335,26 +350,36 @@ function preferenceAppliedHeader(input: WriteResponseInput): string | null {
 /**
  * The insert-or-replace (`PUT`) checks PostgREST applies before writing
  * (`Plan.hs:1104-1133`): `limit` / `offset` are rejected (`PGRST114`), the
- * filters must be `eq` on all and only the primary key columns (`PGRST105`,
- * which a PK-less table fails too), and the payload must agree with them on
- * the key (`PGRST115`).
+ * filters must be a flat `AND` of `eq`s on all and only the primary key columns
+ * (`PGRST105`, which a PK-less table fails too), and the payload must agree
+ * with them on the key (`PGRST115`).
+ *
+ * The filter check runs here, before the request's filters are resolved
+ * against the schema cache: PostgREST plans the update before it reads the
+ * filters (`Plan.hs:1104-1133` `MutationSingleUpsert` only inspects
+ * `qsFilters`), so a PUT whose key filter is not an `eq` is refused with
+ * `PGRST105` even when it also names a column the table lacks
+ * (`UpsertSpec.hs` "rejects every other filter than pk cols eq's",
+ * `?id=not.eq.Java` and `?id=in.(Go)`).
  */
 export function assertReplaceRequest(table: TableMeta, query: QueryAST, rows: Record<string, unknown>[]): void {
   if (query.limit !== undefined || query.offset !== undefined) {
     throw replaceError(400, 'PGRST114', 'limit/offset querystring parameters are not allowed for PUT');
   }
   const keys = table.primaryKey;
-  const filters = flatConditions(query.filters);
-  const filtered = new Set(filters.map((node) => node.column));
+  const root = topLevelConditions(query.filters);
+  const filtered = new Set(root.map((node) => node.column));
   const expected = new Set(keys);
   const same =
     keys.length > 0
     && filtered.size === expected.size
     && [...expected].every((key) => filtered.has(key))
-    && filters.length === keys.length;
+    && root.length === keys.length
+    && root.every((node) => node.operator === 'eq');
   if (!same) {
     throw replaceError(405, 'PGRST105', "Filters must include all and only primary key columns with 'eq' operators");
   }
+  const filters = root as Array<FilterNode & { kind: 'condition' }>;
   const [first = {}] = rows;
   for (const key of keys) {
     const filter = filters.find((node) => node.column === key)!;
@@ -365,11 +390,16 @@ export function assertReplaceRequest(table: TableMeta, query: QueryAST, rows: Re
   }
 }
 
-/** The `eq` conditions of a filter tree, when it is a flat `and` of them. */
-function flatConditions(node: FilterNode | null): Array<FilterNode & { kind: 'condition' }> {
+/**
+ * The filters of a PUT's `WHERE` (`QueryBuilder.hs:139` `putConditions`), a
+ * flat `AND` of the root's own conditions. A filter tree (`and=(…)`, `or=(…)`)
+ * is a single condition of the root that no `Filter` carries, so PostgREST
+ * cannot read it as a key equality and refuses it.
+ */
+function topLevelConditions(node: FilterNode | null): ConditionNode[] {
   if (!node) return [];
-  if (node.kind === 'condition') return node.operator === 'eq' ? [node] : [];
-  if (node.kind === 'logic' && node.operator === 'and' && !node.negated) return node.children.flatMap(flatConditions);
+  if (node.kind === 'condition') return [node];
+  if (node.kind === 'logic' && node.operator === 'and' && !node.negated) return node.children.flatMap(topLevelConditions);
   return [];
 }
 

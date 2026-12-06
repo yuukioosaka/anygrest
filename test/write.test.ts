@@ -108,6 +108,33 @@ describe('write response decisions', () => {
       (error: { code: string; status: number }) => error.code === 'PGRST105' && error.status === 405,
     );
   });
+
+  it('rejects every non-eq filter of a PUT with PGRST105 instead of resolving it', () => {
+    const meta = { name: 'users', primaryKey: ['id'], columns: [] } as never;
+    // `Plan.hs:1104-1133` validates the shape of the filters before they are
+    // resolved, so an unknown operator or column is a 405, never a 42703/204.
+    for (const filters of [
+      { kind: 'condition', column: 'id', operator: 'not.eq', value: 'Java', raw: 'Java' },
+      { kind: 'condition', column: 'id', operator: 'in', value: ['Go'], raw: '(Go)' },
+      { kind: 'condition', column: 'nope', operator: 'not.eq', value: '1', raw: '1' },
+    ]) {
+      assert.throws(
+        () => assertReplaceRequest(meta, { filters } as never, [{}]),
+        (error: { code: string; status: number }) => error.code === 'PGRST105' && error.status === 405,
+        JSON.stringify(filters),
+      );
+    }
+  });
+
+  it('accepts a PUT whose filters are only the primary key equality, and checks the payload agrees', () => {
+    const meta = { name: 'users', primaryKey: ['id'], columns: [] } as never;
+    const filters = { kind: 'condition', column: 'id', operator: 'eq', value: '3', raw: '3' };
+    assert.doesNotThrow(() => assertReplaceRequest(meta, { filters } as never, [{ id: 3 }]));
+    assert.throws(
+      () => assertReplaceRequest(meta, { filters } as never, [{ id: 4 }]),
+      (error: { code: string; status: number }) => error.code === 'PGRST115' && error.status === 400,
+    );
+  });
 });
 
 describe('upsert conflict target resolution', () => {
