@@ -233,7 +233,14 @@ export interface AnygrestOptions {
    * Honour `Prefer: tx=commit` / `Prefer: tx=rollback` (PostgREST
    * `db-tx-allow-override`, default `true`). With it off, `tx=` is not a
    * preference at all: it is neither applied nor echoed back, and only
-   * `txRollbackAll` decides (`Preferences.hs` `fromHeaders`).
+   * `txRollbackAll` decides (`Preferences.hs:135` `fromHeaders`).
+   *
+   * PostgREST spells the two switches as one `db-tx-end`
+   * (`commit | commit-allow-override | rollback | rollback-allow-override`,
+   * `Config.hs` `TxEnd`): `commit` and `rollback` each turn the override *off*.
+   * The spec suite runs that mode (`start-worker.ps1 -NoRollbackOverride`), so
+   * `UpdateSpec.hs:131` "can update multiple items" sends `Prefer: tx=commit`
+   * without expecting it back.
    */
   txAllowOverride?: boolean;
   /** Called for every request; return `false` to reject with 401. */
@@ -1167,6 +1174,12 @@ async function handleRequest(
         : {}),
     };
     const maximum = options.maxRows;
+    // With `db-tx-allow-override` off, `tx=` is accepted but never read
+    // (`Preferences.hs:135`), so it must not reach `Preference-Applied`.
+    const txAllowOverride = state.vars.txAllowOverride !== false;
+    const prefer = txAllowOverride
+      ? mutation.base.prefer
+      : { ...mutation.base.prefer, transaction: undefined };
     // `Plan.hs:191-198`: a plan over a relation or a routine is `Db`, so it
     // needs no transaction of its own before its statement runs.
     markPhase(state, 'plan');
@@ -1188,7 +1201,7 @@ async function handleRequest(
       const written = writeResponse({
         kind,
         table,
-        prefer: mutation.base.prefer,
+        prefer,
         ...(mutation.base.onConflict ? { onConflict: mutation.base.onConflict } : {}),
         outcome: {
           rows: result.rows,
@@ -1263,7 +1276,7 @@ async function handleRequest(
       const written = writeResponse({
         kind: 'update',
         table,
-        prefer: mutation.base.prefer,
+        prefer,
         // A patch that names no column selects `WHERE false` (`QueryBuilder.hs:181-196`).
         ...(Object.keys(mutation.patch ?? {}).length > 0 ? {} : { wroteColumns: false }),
         outcome: { rows: result.rows, count: result.count ?? null },
@@ -1300,7 +1313,7 @@ async function handleRequest(
     const written = writeResponse({
       kind: 'delete',
       table,
-      prefer: mutation.base.prefer,
+      prefer,
       outcome: { rows: result.rows, count: result.count ?? null },
       dialect: database.dialect,
     });

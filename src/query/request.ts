@@ -1575,14 +1575,17 @@ function payloadColumnNames(
   if (!schema) return items;
   const meta = schema.table(table);
   if (!meta) return items;
-  const known = new Set(meta.columns.map((column) => column.name));
+  // A name is the column's own or its folded form: a `?columns=` entry is a
+  // field name, compared with the lower-cased catalogue names the schema cache
+  // keys a relation by (`Plan.hs:1141-1143` resolves it like a select's).
+  const known = new Set(meta.columns.flatMap((column) => [column.name, column.name.toLowerCase()]));
   for (const name of items) {
     // `resolveOrError` (`Plan.hs:1141-1143`) reports every unknown name as a
     // missing column of the schema cache.
-    if (!known.has(name)) throw AnygrestError.columnNotFound(table, name);
+    if (!known.has(name) && !known.has(name.toLowerCase())) throw AnygrestError.columnNotFound(table, name);
   }
   void body;
-  return items;
+  return items.map((name) => meta.columns.find((column) => column.name.toLowerCase() === name.toLowerCase())?.name ?? name);
 }
 
 /**

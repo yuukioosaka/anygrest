@@ -173,6 +173,9 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
   // `outcome.count` being `null` already says.
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
+  // `shouldCount` (`Preferences.hs:245-247`): only `exact` and `estimated`
+  // put a total in the header, `planned` and no preference star it.
+  const countRequested = input.prefer.count === 'exact' || input.prefer.count === 'estimated';
   // An insert is `contentRangeH 1 0` (`Response.hs:108-110`): `fromInRange` is
   // `1 <= 0`, so the range is a star whatever the body returned, including an
   // insert whose `?columns=` list makes the rows read back. A delete is
@@ -181,11 +184,19 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
   // rows it wrote; a request that asked for no count leaves both bounds to the
   // `Nothing` branch (`0 (-1)`, i.e. `*`), whatever the patch did
   // (`UpdateSpec.hs:176-181`, `0-0/*` for one row).
-  if (input.kind === 'insert' || input.kind === 'delete') return `*/${total === null ? '*' : total}`;
+  if (input.kind === 'insert' || input.kind === 'delete') {
+    // A delete without `count=` stars its total (`DeleteSpec.hs:18-29` `*/*`,
+    // the counted form at `:32-41` `*/1`); an insert's total is the rows it
+    // wrote, which `shouldCount` gates the same way.
+    return `*/${countRequested && total !== null ? total : '*'}`;
+  }
+  // `rsQueryTotal` is `shouldCount`'s, so an update that asked for no count
+  // renders `0-0/*` for the one row it wrote (`UpdateSpec.hs:82,117,136`) and
+  // `*/*` when the count is absent altogether.
   if (total === null) return '*/*';
   if (input.wroteColumns === false) return `*/${total}`;
   const returned = Math.max(input.outcome.rows.length, total);
-  return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total}`;
+  return `${returned > 0 ? `0-${returned - 1}` : '*'}/${countRequested ? total : '*'}`;
 }
 
 /**
@@ -277,14 +288,15 @@ function renderLocationValue(value: unknown, dialect: string): string {
 
 /**
  * `Preference-Applied` (`Preferences.hs:174-192`, restricted by
- * `responsePreferences`, `Response.hs:277-302`), in this order:
+ * `responsePreferences`, `Response.hs:277-302`), in the order `prefsVals`
+ * lists them (`Preferences.hs:180-192`):
  * - `resolution=…` — inserts only, and only with a conflict target (a primary
  *   key or `on_conflict=`);
  * - `missing=…` — inserts and updates only, when it was asked for;
- * - `tx=…` — when `db-tx-allow-override` let it apply;
  * - `return=representation|headers-only` — a mutation, when it was asked for
  *   (never `return=minimal`, never the default, never `return=*`);
  * - `count=…` — when it was asked for;
+ * - `tx=…` — when `db-tx-allow-override` let it apply;
  * - `handling=…` — as asked.
  */
 function preferenceAppliedHeader(input: WriteResponseInput): string | null {
@@ -309,7 +321,12 @@ function preferenceAppliedHeader(input: WriteResponseInput): string | null {
   if (representation === 'full') parts.push('return=representation');
   else if (representation === 'headers-only') parts.push('return=headers-only');
   else if (prefer.returnMinimal) parts.push('return=minimal');
+  // `prefsVals` puts `count=` ahead of `tx=` (`Preferences.hs:180-192`), so a
+  // `Prefer: count=exact, tx=commit` names them in that order
+  // (`UpdateSpec.hs:131` "can update multiple items").
   if (prefer.count) parts.push(`count=${prefer.count}`);
+  // `preferTransaction` is already cleared by the caller when
+  // `db-tx-allow-override` is off (`Preferences.hs:135` `fromHeaders`).
   if (prefer.transaction) parts.push(`tx=${prefer.transaction}`);
   if (prefer.handling) parts.push(`handling=${prefer.handling}`);
   return parts.length > 0 ? parts.join(', ') : null;

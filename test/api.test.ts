@@ -835,7 +835,9 @@ describe('mutations', () => {
       headers: { 'content-type': 'application/json', prefer: 'count=exact' },
     });
     assert.equal(status, 204);
-    assert.match(headers.get('content-range') ?? '', /\/3$/);
+    // An update pages over the rows it wrote, over the total it was asked to
+    // count (`Response.hs:130-131` `contentRangeH 0 (rsQueryTotal-1)`).
+    assert.equal(headers.get('content-range'), '0-2/3');
   });
 
   // An insert is `201` without a representation; an update and a delete are
