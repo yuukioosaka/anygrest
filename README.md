@@ -569,13 +569,19 @@ runs on PostgreSQL.
 
 ### Schema and metadata
 
-- **A view's foreign keys are not inferred.** Relations are read from the
-  engine's catalog, so embedding through a view works only where that catalog
-  reports the key (PostgreSQL over a single table with matching column names).
-  Views themselves are fully supported as *targets*: they are introspected with
-  their kind and their `INSERT` / `UPDATE` / `DELETE` capability, and an
-  auto-updatable view is addressed by `PUT` using the payload's columns where
-  it has no primary key.
+- **A view's relations are inferred on PostgreSQL only, and never by parsing
+  SQL in TypeScript.** The engine parses for us: `pg_rewrite`'s `_RETURN`
+  `pg_node_tree` is turned into JSON by `replace()` inside the query, and
+  `json_array_elements(...->0->'targetList')` yields each base column, mirroring
+  PostgREST's `allViewsKeyDependencies`. `addViewM2OAndO2ORels` then derives a
+  relation per view column name. Embedding through a view therefore works as on
+  upstream, with two limits: a base table in a schema that is not exposed (a view
+  over `private.*`) is not reached, because its constraints need a catalogue
+  read under another role; and the other engines infer nothing here, as their
+  catalogues expose no comparable lineage. Views themselves are fully supported
+  as *targets*: they are introspected with their kind and their `INSERT` /
+  `UPDATE` / `DELETE` capability, and an auto-updatable view is addressed by
+  `PUT` using the payload's columns where it has no primary key.
 - **OpenAPI lacks column-level detail** — descriptions (column comments),
   `format` and `enum` are not emitted.
 - **RPC metadata is not in OpenAPI.** Functions themselves are served and

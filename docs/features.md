@@ -70,7 +70,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | spread `...rel(cols)` | ⚠️ | 基本形は動作。M2M・入れ子 spread・順序で差（`SpreadQueriesSpec`） |
 | 空の spread | ❌ | 空埋め込みと同じ結果にならない |
 | 計算リレーション（computed relationship） | ⚠️ | 通常 embed 内・`/rpc` 経由で差 |
-| ビュー越しの外部キー推論 | ❌ | **設計上未対応**。ビュー定義 SQL（`pg_get_viewdef` 等）のパースは行わない方針（下記「スコープ外」参照） |
+| ビュー越しの外部キー推論 | ⚠️ | PG のみ。`allViewsKeyDependencies` をそのまま移植（PG 側で `pg_node_tree`→JSON、TS はパースしない）。非公開スキーマ上の基底テーブルは未対応 |
 | RPC 結果からの埋め込み | ❌ | `foreign entities embedding` 系 6 件未対応 |
 
 ## 3. 書き込み
@@ -145,7 +145,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 
 | 項目 | 理由 |
 | :--- | :--- |
-| ビュー定義 SQL のパース（`pg_get_viewdef` / `information_schema.views.view_definition` / `sqlite_master.sql` / `sys.sql_modules.definition`） | エンジンごとに構文が異なり、`WITH` / `UNION` / `LATERAL` / 方言クォートを正しく扱うには SQL パーサが必要になる。カタログから取れる情報（`pg_rewrite` + `pg_depend` によるビューの基底テーブル主キー）だけを使い、**ビューの関係（FK）推論は行わない** |
+| ビュー定義 SQL のパース（`pg_get_viewdef` / `information_schema.views.view_definition` / `sqlite_master.sql` / `sys.sql_modules.definition`） | エンジンごとに構文が異なり、`WITH` / `UNION` / `LATERAL` / 方言クォートを正しく扱うには SQL パーサが必要になる。ビューの関係は PostgreSQL 自身に解析させる（`allViewsKeyDependencies`: `pg_node_tree` を SQL の `replace()` で JSON 化し、`ev_action` の `targetList` を読む）。anygrest 側はその JSON を読むだけで、SQL テキストは一切パースしない |
 
 ## 6. 認証・トランザクション
 
@@ -245,18 +245,18 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | 1 | `PlanSpec` | 88 | 84 | 0 | **84** | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
 | 2 | `RpcSpec` | 306 | 81 | 10 | **71** | 埋め込み・RAISE 詳細・引数解決 |
 | 3 | `SpreadQueriesSpec` | 86 | 44 | 4 | **40** | M2M spread・入れ子 spread の形状 |
-| 4 | `QuerySpec` | 430 | 52 | 20 | **32** | 埋め込み・キャスト・NULL の端ケース |
-| 5 | `EmbedDisambiguationSpec` | 86 | 34 | 6 | **28** | view 経由のヒント・複合キー |
+| 4 | `QuerySpec` | 430 | 40 | 20 | **20** | 埋め込み・キャスト・NULL の端ケース |
+| 5 | `EmbedDisambiguationSpec` | 86 | 28 | 6 | **22** | view 経由のヒント・複合キー |
 | 6 | `UpsertSpec` | 90 | 42 | 31 | **11** | `on_conflict` の解決 |
 | 7 | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
-| 8 | `InsertSpec` | 148 | 47 | 43 | **4** | 自己参照 FK・権限 |
+| 8 | `InsertSpec` | 148 | 46 | 43 | **3** | 自己参照 FK・権限 |
 | 9 | `UpdateSpec` | 116 | 33 | 29 | **4** | キャスト・権限 |
 | 10 | `OptionsSpec` | 30 | 2 | 0 | **2** | `OPTIONS` の権限反映 |
 | 11 | `EmbedInnerJoinSpec` | 40 | 18 | 16 | **2** | `!inner` と空埋め込み |
 | 12 | `AndOrParamsSpec` | 82 | 17 | 15 | **2** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **288** | |
+| | **合計** | | | | **268** | |
 
-`PlanSpec` を除くと **204** 件です。
+`PlanSpec` を除くと **184** 件です。
 
 ### 9.4 上流と同数以下しか落ちない spec
 
