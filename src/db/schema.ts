@@ -2215,11 +2215,6 @@ export interface DataRepresentation {
   castFunction: string;
   /** The function's name, schema-qualified (`public.isodate`). */
   castProcedure: string;
-  /**
-   * The type the cast converts, which says whether a cast is a domain's own
-   * declared form (the source is a domain) or the base type's (`json(color)`).
-   */
-  baseType?: string;
 }
 interface RawSchema {
   /** Keyed by the relation name the engine reports. */
