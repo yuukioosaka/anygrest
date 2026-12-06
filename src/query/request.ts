@@ -899,9 +899,14 @@ export function relationNameResolution(
   // (`QuerySpec.hs:843-861`). A column the parent owns is a plain column unless
   // it is the target of a select item, so `or=(id.eq.99)` stays a column.
   const ownColumn = !isEmbed && parent.columns.some((column) => column.name === name);
+  // `Plan.hs:652-663` `matchFKSingleCol` / `matchFKRefSingleCol` only match on a
+  // column when the far table is not a view (`not relFTableIsView`): a view
+  // standing in for a table repeats the key under the same constraint and
+  // column names, so counting it would make one key look like several.
   const byKey = [...parent.forward, ...parent.reverse].filter(
     (relation) =>
       relation.junction === undefined &&
+      !farIsView(parent, relation) &&
       (relation.name === name ||
         relation.sourceColumn === name ||
         (!ownColumn && relation.targetColumn === name)),
@@ -926,13 +931,28 @@ export function relationNameResolution(
     const table = relation.targetTable === parent.name ? relation.sourceTable : relation.targetTable;
     if (table === parent.name) continue;
     if (relation.name === name || relation.sourceColumn === name) {
-      candidates.push({ table, hint: relation.name || relation.sourceColumn });
+      // Same rule as `byKey`: a view standing in for the far table does not
+      // make its key name a relation of its own.
+      if (!farIsView(parent, relation)) candidates.push({ table, hint: relation.name || relation.sourceColumn });
     }
   }
   if (candidates.length === 0) return undefined;
   const tables = new Set(candidates.map((candidate) => candidate.table));
   if (tables.size !== 1) return undefined;
   return { table: candidates[0]!.table, hints: [candidates[0]!.hint] };
+}
+
+/**
+ * Whether the table at the far end of `relation`, seen from `parent`, is a view
+ * that stands in for a table (`Plan.hs:652-663`: `relFTableIsView`). A relation
+ * derived through a view carries the flag on the side the view occupies, which
+ * is `targetTable` for a forward row and `sourceTable` for a reverse one.
+ */
+function farIsView(parent: TableMeta, relation: RelationMeta): boolean {
+  if (relation.tableIsView !== true && relation.foreignTableIsView !== true) return false;
+  const far = farTableOf(parent, relation);
+  const farSideIsSource = far === relation.sourceTable;
+  return farSideIsSource ? relation.tableIsView === true : relation.foreignTableIsView === true;
 }
 
 /**
