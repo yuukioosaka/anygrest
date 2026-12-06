@@ -1172,6 +1172,9 @@ export async function updateRows(
       const updated = result
         .map((row) => (caseInsensitiveKeys(row) as Record<string, unknown>)[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+      // A select naming a relation is read back whole: `RETURNING` reported only
+      // the columns it projected, so the row is read with every column and the
+      // relation's embed is filled in from it.
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
       assertSingular(prefer, read.count ?? count);
       return { rows: read.rows, count };
@@ -1848,7 +1851,7 @@ async function updateStatement(
   const quote = (value: string): string =>
     (qb.client as unknown as { wrapIdentifier: (name: string) => string }).wrapIdentifier(value);
   const target = servedSchema === '' ? quote(schemaTable) : `${quote(servedSchema)}.${quote(schemaTable)}`;
-  const update = /^update (.*?) set /i.exec(sql);
+  const update = /^update (.*?) set /i.exec(sql) ?? /^update (.*?) as (.*?) set /i.exec(sql);
   const rewritten = update === null
     ? sql
     : `${sql.slice(0, update.index)}update ${target} ${UPDATE_ALIAS} set ${sql.slice(update.index + update[0].length)}`;
@@ -2240,12 +2243,20 @@ async function readReturnedRows(
 ): Promise<MutationResult> {
   const pk = primaryKeys(table)[0];
   const filters = keys && keys.length > 0 && pk ? keyFilter(table, keys.map((key) => [key]), [pk]) : query.filters;
+  // The rows come back in the order a read of the same query gives: the key
+  // list arrives ascending (it is read with an `ORDER BY` of its own), so a
+  // select without `order=` reports the rows in primary-key order, which an
+  // `IN` list does not (`Order.hs:42-46` appends the primary key to a plan's
+  // `order`), and a select with one keeps the primary key as its tie-break.
+  const orders = pk === undefined
+    ? query.orders
+    : [...query.orders, { column: pk, ascending: true, sourceStart: 0 }];
   return executeRead(
     ctx.database,
     ctx.schema,
     table.name,
     { ...query, filters: null },
-    { filters, orders: query.orders, ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}) },
+    { filters, orders, ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}) },
   );
 }
 
