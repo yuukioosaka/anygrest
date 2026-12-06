@@ -223,8 +223,8 @@ export async function callFunction(
     );
   }
 
-  const call = buildCall(database, match, schema.schema, pseudo ? SCALAR_COLUMN : 't', !pseudo && !table && !unnamedRows);
-  const single = options.object === true; // `Accept: application/vnd.pgrst.object+json`
+  const call = buildCall(database, match, schema.schema, pseudo ? SCALAR_COLUMN : 't', !pseudo && !table);
+  const single = options.object === true;
 
   try {
     if (!table) {
@@ -249,7 +249,14 @@ export async function callFunction(
           { name, columns: names.map((column) => ({ name: column })), setReturning: true, unnamed: true },
         );
         return {
-          rows: result.rows,
+          // `buildCall` puts the call in one `t` column, so each row of an
+          // unnamed `SETOF record` arrives wrapped in it; its columns are the
+          // object's own (`RpcSpec.hs` "returns a setof record type").
+          rows: result.rows.map((row) =>
+            typeof row.t === 'object' && row.t !== null && !Array.isArray(row.t)
+              ? (row.t as Record<string, unknown>)
+              : row,
+          ),
           scalar: false,
           void: false,
           single: false,
@@ -262,12 +269,14 @@ export async function callFunction(
         // A composite-returning function yields no row when it returns NULL
         // (RpcSpec.hs): a singular request needs one row to coerce, and a
         // set-returning one has an empty result.
-        // A call that produced no row is dropped; a NULL composite (decoded by
-        // the driver into a row of nulls) is an empty result too.
+        // A `NULL` scalar is a value, though: `RETURNS integer` with a NULL
+        // body answers `null` (`RpcSpec.hs` "returns null for an integer with
+        // null value"), so only a row-valued NULL is dropped.
+        const rowValued = match.fn.composite === true || match.fn.returnsRecord === true;
         const found = rows.filter(
           (row) =>
             't' in row
-              ? row.t !== null && row.t !== undefined
+              ? !rowValued || (row.t !== null && row.t !== undefined)
               : Object.values(row).some((value) => value !== null && value !== undefined),
         );
         if (single && found.length !== 1) {
@@ -284,12 +293,17 @@ export async function callFunction(
           // `Query/SqlFragment.hs:232-236`); a `Single (Scalar …)` renders its
           // value, which `asJsonSingleF` takes from `pgrst_scalar`.
           ...(found.length > 0 ? { rows: firstRow(found) } : { rows: [] }),
-          scalar: !recordReturn,
+          // `rawCall` wraps the result in its one `t` column, so a
+          // `RETURNS record` unwraps it the same way a scalar does.
+          scalar: true,
           void: false,
           single: true,
           ...(media !== undefined ? { media } : {}),
           negotiation,
-          total: found.length,
+          // `funcReturnsSingle` reports its page count as `1`
+          // (`pageCountSelectF`, `Query/SqlFragment.hs:534-538`), so a routine
+          // that answers one row never renders a `206`.
+          total: 1,
         };
       }
       const result = await readCall(
@@ -634,7 +648,16 @@ async function rawCall(
     if (value === null) return { t: null };
     if (value === undefined) return {};
     // Only a composite arrives as JSON text; a scalar is the value itself.
-    let parsed = typeof value === 'string' && /^\s*[[{]/.test(value) ? JSON.parse(value) : value;
+    // A range like `[10,20)` starts with `[` but is not JSON, so the text is
+    // only parsed when it really is a JSON object or array.
+    let parsed: unknown = value;
+    if (typeof value === 'string' && /^\s*[[{]/.test(value)) {
+      try {
+        parsed = JSON.parse(value);
+      } catch {
+        parsed = value;
+      }
+    }
     // A NULL composite arrives as an object whose members are all null.
     if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const entries = Object.values(parsed as Record<string, unknown>);

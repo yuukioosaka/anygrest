@@ -1793,6 +1793,11 @@ const PG_FUNCTIONS_SQL = `
          COALESCE(p.proargmodes::text[], ARRAY[]::text[]) && ARRAY['o', 'b']::text[] AS "outParam",
          ((p.prorettype IN (SELECT oid FROM pg_type WHERE typtype IN ('c', 'p'))
            AND p.prorettype <> 'pg_catalog.record'::regtype)
+           -- A domain over a composite is a row value too; the driver still
+           -- hands it back as its text form (RpcSpec "returns domain of
+           -- composite type").
+           OR (SELECT bt.typtype FROM pg_type d JOIN pg_type bt ON bt.oid = d.typbasetype
+               WHERE d.oid = p.prorettype) = 'c'
            OR (p.proargmodes IS NOT NULL
              AND p.proargmodes && ARRAY['o', 'b']::"char"[])) AS "composite",
          p.provolatile AS "volatility",
@@ -1804,7 +1809,7 @@ const PG_FUNCTIONS_SQL = `
   WHERE n.nspname = ANY(COALESCE(NULLIF(?::text[], ARRAY[]::text[]), ARRAY[current_schema()::text]))
     AND p.prokind = 'f'
     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
-  ORDER BY p.proname
+  ORDER BY p.proname, p.oid
 `;
 
 /**

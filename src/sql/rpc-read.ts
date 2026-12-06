@@ -1056,7 +1056,11 @@ export function buildCall(
   /** The call's result, JSON-encoded when it is a PostgreSQL composite (see above). */
   const invoked = (props: string): string => {
     const call = `${name}(${props})`;
-    return family === 'postgres' && fn.composite ? `to_jsonb(${call})` : call;
+    // A `RETURNS record` names no columns, but it is a row value all the same:
+    // the driver hands it back as its text form too, so it needs the same
+    // `to_jsonb` (`RpcSpec.hs` "returns a record type").
+    const rowValued = fn.composite || fn.returnsRecord === true;
+    return family === 'postgres' && rowValued ? `to_jsonb(${call})` : call;
   };
   // Oracle's `SELECT` requires a `FROM`; `dual` is its one-row table.
   const fromClause = family === 'oracle' ? ' from dual' : '';
