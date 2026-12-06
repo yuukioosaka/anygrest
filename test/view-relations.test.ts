@@ -61,9 +61,9 @@ test("derives view relations for a key exposed by a view on both sides", () => {
 
   const keyDeps: ViewKeyDependency[] = [
     // `personnages_role_id_fkey | f`: the view selecting the key's own column.
-    { baseTable: "personnages", viewTable: "personnages_view", constraint: "personnages_role_id_fkey", type: "f", columns: [{ column: "role_id", viewColumns: ["roleId"] }] },
+    { baseSchema: "test", baseTable: "personnages", viewTable: "personnages_view", constraint: "personnages_role_id_fkey", type: "f", columns: [{ column: "role_id", viewColumns: ["roleId"] }] },
     // `personnages_role_id_fkey | f_ref`: the view selecting the referenced column.
-    { baseTable: "actors", viewTable: "actors_view", constraint: "personnages_role_id_fkey", type: "f_ref", columns: [{ column: "id", viewColumns: ["actorId"] }] },
+    { baseSchema: "test", baseTable: "actors", viewTable: "actors_view", constraint: "personnages_role_id_fkey", type: "f_ref", columns: [{ column: "id", viewColumns: ["actorId"] }] },
   ];
 
   const tables = new Map<string, TableMeta>([
@@ -115,7 +115,7 @@ test("keeps one relation per view column selecting a key column", () => {
   const relations = addViewM2OAndO2ORels(
     [
       {
-        baseTable: "books",
+        baseSchema: "test", baseTable: "books",
         viewTable: "books_view",
         constraint: "books_author_id_fkey",
         type: "f",
