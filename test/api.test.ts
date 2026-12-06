@@ -958,15 +958,41 @@ describe('mutations', () => {
         prefer: 'resolution=ignore-duplicates,return=representation',
       }),
     });
-    // Nothing was written: the status follows what the statement did
-    // (`Response.hs:212-215`), like PostgREST.
-    assert.equal(ignored.status, 200);
+    // Nothing was written, but only `merge-duplicates` reports that with a
+    // 200 (`Response.hs:110-118` `isInsertIfGTZero`); every other resolution
+    // stays a 201, like PostgREST.
+    assert.equal(ignored.status, 201);
     // The rows the statement skipped are not in the representation
     // (`Response.hs` reads it back through `pgrst.inserted`).
     assert.deepEqual(ignored.body, []);
 
     const unchanged = await request('/users?email=eq.upsert@example.com&select=name');
     assert.deepEqual(unchanged.body, [{ name: 'After' }]);
+  });
+
+  it('answers 200 for a merge-duplicates upsert that inserts nothing', async () => {
+    const merged = await request('/users?select=id,name&on_conflict=email', {
+      ...json({ name: 'Duplicate', email: 'upsert@example.com' }, {
+        prefer: 'resolution=merge-duplicates,return=representation',
+      }),
+    });
+    assert.equal(merged.status, 200);
+    assert.deepEqual(merged.body, [{ id: 50, name: 'Duplicate' }]);
+  });
+
+  it('answers 200 for merge-duplicates with an empty payload and 201 for others', async () => {
+    const merged = await request('/users?on_conflict=email', {
+      ...json([], { prefer: 'resolution=merge-duplicates,return=representation' }),
+    });
+    // An empty payload creates nothing, so `isInsertIfGTZero` says 200.
+    assert.equal(merged.status, 200);
+    assert.deepEqual(merged.body, []);
+
+    const ignored = await request('/users?on_conflict=email', {
+      ...json([], { prefer: 'resolution=ignore-duplicates,return=representation' }),
+    });
+    assert.equal(ignored.status, 201);
+    assert.deepEqual(ignored.body, []);
   });
 
   it('rejects an unknown on_conflict column', async () => {

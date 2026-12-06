@@ -110,7 +110,7 @@ export function parseRequest(
     };
   }
 
-  const mutationBase = parseMutationBase(search, prefer, table, schema, true);
+  const mutationBase = parseMutationBase(search, prefer, table, schema, true, upper !== 'PUT');
   // `Prefer: resolution=...` only applies to inserts; on other methods the
   // parser drops it so `Preference-Applied` is not echoed back.
   if (upper !== 'POST') mutationBase.prefer.resolution = null;
@@ -1427,6 +1427,13 @@ function parseMutationBase(
   schema: Pick<SchemaCache, "table" | "key"> | undefined,
   /** `false` for an update: only plain columns and aliases can be selected. */
   embeds = true,
+  /**
+   * `false` for a PUT: PostgREST checks its key filter (`PGRST105`) before it
+   * resolves the filters, so one naming a column the table lacks is refused by
+   * that check rather than by the schema cache (`Plan.hs:1104-1133`,
+   * `UpsertSpec.hs` "rejects every other filter than pk cols eq's").
+   */
+  validatesFilters = true,
 ): MutationBase {
   const embeddings = parseEmbeddings(search, schema, table);
   const { options, applyControls } = selectOptions(table, schema);
@@ -1452,7 +1459,7 @@ function parseMutationBase(
   // A PATCH/DELETE filters the rows it writes: the filters are resolved before
   // the statement is built, so a key that is not a column cannot reach the
   // whole table (PostgREST plans the mutation's filters too, `Plan.hs:906-919`).
-  if (schema) {
+  if (schema && validatesFilters) {
     validateFilters(
       filters,
       table,
