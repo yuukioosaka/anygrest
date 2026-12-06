@@ -235,8 +235,30 @@ describe('RPC call construction (K1)', () => {
       'GET',
     );
     const call = buildCall(callDb('postgres'), match, 'public');
-    assert.equal(call.sql, 'select * from "public"."add"(a := ?, b := ?) as "t"');
+    assert.equal(call.sql, 'select * from "public"."add"("a" := ?, "b" := ?) as "t"');
     assert.deepEqual(call.bindings, ['1', '2']);
+  });
+
+  it('quotes a parameter named like a reserved word', () => {
+    // `varchar := 'x'` is `syntax error at or near ":="`, so a routine
+    // parameter spelled like a type name must still be quoted
+    // (`Security/QueryBuilder.hs` `pgFmtIdent (ppName a)`).
+    const varied = fn({
+      name: 'varied',
+      arguments: [
+        { name: 'varchar', type: 'character varying' },
+        { name: 'integer', type: 'integer' },
+      ],
+    });
+    const match = resolveFunction(
+      schema([varied]),
+      'varied',
+      matchQueryString(new URLSearchParams('varchar=hi&integer=1'), schema([varied]), 'varied'),
+      'GET',
+    );
+    const call = buildCall(callDb('postgres'), match, 'public');
+    assert.equal(call.sql, 'select * from "public"."varied"("varchar" := ?, "integer" := ?) as "t"');
+    assert.deepEqual(call.bindings, ['hi', '1']);
   });
 });
 

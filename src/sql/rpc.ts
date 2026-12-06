@@ -86,6 +86,13 @@ export interface RpcOptions extends RpcBody {
    * string stands in for both.
    */
   argumentKeys?: string[];
+  /**
+   * The `Range` header's page (`vTopLevelRange`), which replaces any
+   * `limit`/`offset` of the query (`Plan.hs:1044-1052` `addRanges` replaces the
+   * root `range_`), as `RangeSpec.hs:70-130` asserts of a routine.
+   */
+  limit?: number;
+  offset?: number;
 }
 
 /**
@@ -186,6 +193,13 @@ export async function callFunction(
     defaultSelect: selectText === '' || selectText === '*',
   };
   const controls = args.query;
+  // The `Range` header's window replaces the query's own `limit`/`offset`
+  // (`Plan.hs:1044-1052` addRanges replaces the root `range_`), which is what
+  // `RangeSpec.hs:70-130` asserts of a routine.
+  const page = {
+    ...(options.limit !== undefined ? { limit: options.limit } : controls.limit !== undefined ? { limit: controls.limit } : {}),
+    ...(options.offset !== undefined ? { offset: options.offset } : controls.offset !== undefined ? { offset: controls.offset } : {}),
+  };
   if (args.body.filters) {
     controls.filters = controls.filters
       ? ({ kind: 'logic', operator: 'and', negated: false, children: [controls.filters, args.body.filters] } as typeof controls.filters)
@@ -227,8 +241,8 @@ export async function callFunction(
             select: controls.select,
             filters: null,
             orders: controls.orders,
-            ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
-            ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+            ...(page.limit !== undefined ? { limit: page.limit } : {}),
+            ...(page.offset !== undefined ? { offset: page.offset } : {}),
             ...(options.count ? { count: options.count } : {}),
             single,
           },
@@ -285,8 +299,8 @@ export async function callFunction(
           select: [{ kind: 'column', column: '*', alias: '*' }],
           filters: filterForEntity(controls.filters, new Set([SCALAR_COLUMN])),
           orders: controls.orders,
-          ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
-          ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+          ...(page.limit !== undefined ? { limit: page.limit } : {}),
+          ...(page.offset !== undefined ? { offset: page.offset } : {}),
           ...(options.count ? { count: options.count } : {}),
           single,
         },
@@ -322,8 +336,8 @@ export async function callFunction(
         select: controls.select,
         filters,
         orders: controls.orders,
-        ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
-        ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+        ...(page.limit !== undefined ? { limit: page.limit } : {}),
+        ...(page.offset !== undefined ? { offset: page.offset } : {}),
         ...(options.count ? { count: options.count } : {}),
         single,
       },

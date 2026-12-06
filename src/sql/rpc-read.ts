@@ -253,9 +253,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** The name `findProc` is given for a body that names no argument. */
-const UNNAMED_ARGUMENT = 'pgrst_body';
-
 /** What the query string and body of one request contribute. */
 export interface RpcArguments {
   query: RpcQuery;
@@ -369,7 +366,6 @@ export function resolveFunction(
   // (`Payload.hs:60-61`).
   const keys = new Set<string>(args.argumentKeys ?? query.keys);
   if (body.isJsonObject) for (const key of body.named.keys()) keys.add(key);
-  if (keys.size === 0 && isInvokePost && body.isJsonObject) keys.add(UNNAMED_ARGUMENT);
 
   const matched: FunctionMeta[] = [];
   const fallback: FunctionMeta[] = [];
@@ -1089,12 +1085,12 @@ export function buildCall(
     fn.rawArgumentNames?.[params.indexOf(param)] ?? param.name!;
   /**
    * The name PostgreSQL is given: the declared spelling of a quoted parameter
-   * (`"fullName"`, `"SSN"`), and the lower-case name for every other, because an
-   * unquoted identifier is folded by the server (`QueryBuilder.hs:229`
-   * `pgFmtIdent (ppName a)`) — a request naming `fullname` must not become
-   * `"fullname"`.
+   * (`"fullName"`, `"SSN"`), and the lower-case name for every other. The name
+   * is always quoted (`QueryBuilder.hs:229`, `pgFmtIdent (ppName a)`), because
+   * a parameter may be spelled like a reserved word — `varchar`, `enum`,
+   * `integer` — and an unquoted one is a syntax error in a named call
+   * (`varchar := 'x'` is `syntax error at or near ":="`).
    */
-  const fold = (name: string): string => (name === name.toLowerCase() ? name : quote(name));
   const supplied = params.filter((param) => param.name !== null && match.named.has(param.name));
   if (supplied.length === 0) {
     return { sql: call(''), bindings: [] };
@@ -1113,7 +1109,7 @@ export function buildCall(
           .map((param) =>
             positional
               ? `${table}.${quote(param.name!)}`
-              : `${param === variadic ? 'variadic ' : ''}${fold(written(param))} := ${table}.${quote(param.name!)}`,
+              : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ${table}.${quote(param.name!)}`,
           )
           .join(', ');
       const json = jsonBodyText(match.named);
@@ -1191,7 +1187,7 @@ export function buildCall(
     const variadicType = param === variadic ? validatedType(param.type) : null;
     const elementType = param === variadic ? null : type;
     args.push(
-      `${param === variadic ? 'variadic ' : ''}${fold(written(param))} := ?${
+      `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ?${
         elementType === null ? '' : `::${elementType}`
       }${variadicType === null ? '' : `::${variadicType}`}`,
     );

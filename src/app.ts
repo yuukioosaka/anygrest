@@ -1434,19 +1434,32 @@ async function rpcBody(contentType: string | null, text: string | null): Promise
 }
 
 /**
- * `paramKeys` (`Plan.hs:217-241`): on an invoke (`POST`) the keys are the
- * `?columns=` list alone — a query-string filter such as `id=gt.1` filters the
- * result, it does not name an argument — while a `GET`/`HEAD` passes every
- * query-string key. `undefined` lets `rpcQueryParameters` decide.
+ * `iColumns` for `POST /rpc/:name` (`Plan.hs:217`, `ApiRequest.hs:116-137`):
+ * the `?columns=` list, and for a form body also the body's own keys, which
+ * `getPayload` folds into `columns` (`Payload.hs:60-61` parses a form body as
+ * query parameters). A JSON body's keys are added by `resolveFunction` itself.
+ * A query-string filter such as `id=gt.1` is never an argument key — it filters
+ * the result — while a `GET`/`HEAD` passes every query-string key, which
+ * `undefined` lets `rpcQueryParameters` decide.
  */
-function routineArgumentKeys(search: URLSearchParams, method: string): string[] | undefined {
+function routineArgumentKeys(
+  search: URLSearchParams,
+  method: string,
+  contentType: string | null,
+  body: string | null,
+): string[] | undefined {
   if (method !== 'POST') return undefined;
-  const columns = search.get('columns');
-  if (columns === null) return [];
-  return columns
+  const keys = (search.get('columns') ?? '')
     .split(',')
     .map((column) => column.trim().toLowerCase())
     .filter((column) => column !== '');
+  if (body !== null && (contentType ?? '').toLowerCase().includes('application/x-www-form-urlencoded')) {
+    for (const key of new URLSearchParams(body).keys()) {
+      const name = key.toLowerCase();
+      if (!keys.includes(name)) keys.push(name);
+    }
+  }
+  return keys;
 }
 
 /**
@@ -1498,7 +1511,7 @@ async function handleRpc(
   // `Plan.hs:217`: `paramKeys` is `iColumns` for `POST /rpc/:name`, i.e. the
   // `?columns=` list, and the query-string keys for `GET`/`HEAD` (a POST filter
   // such as `id=gt.1` is never an argument key of an invoke).
-  const argumentKeys = routineArgumentKeys(search, method);
+  const argumentKeys = routineArgumentKeys(search, method, contentType, text);
   // `vTopLevelRange` is the `Range`/`limit`/`offset` intersection of a `GET`
   // (`ApiRequest.hs:230-246`); a routine's rows are paged by it exactly like a
   // table's, and the header carries its offset (`Response.hs` `CallReadPlan`).
