@@ -75,6 +75,33 @@ export interface RelationMeta {
    * the order PostgREST does.
    */
   sortOrder?: number;
+  /**
+   * Derived through a view (`SchemaCache.hs` `addViewM2OAndO2ORels`): the
+   * source side of the relation is a view, not the table that owns the key.
+   */
+  tableIsView?: boolean;
+  /** The same for the target side: the relation points at a view. */
+  foreignTableIsView?: boolean;
+}
+
+/** Which key a view dependency names (`SchemaCache.hs` `KeyDep`). */
+export type ViewKeyDep = 'p' | 'f' | 'f_ref';
+
+/**
+ * A view column that selects a key column of a base table
+ * (`ViewKeyDependency` of `SchemaCache.hs`, `allViewsKeyDependencies`).
+ */
+export interface ViewKeyDependency {
+  /** The schema of the key's base table; a view may read one that is not exposed. */
+  baseSchema: string;
+  baseTable: string;
+  viewTable: string;
+  /** The constraint of the base table (`conname`). */
+  constraint: string;
+  /** `p` for a primary key, `f` for a foreign key's own columns, `f_ref` for the columns it references. */
+  type: ViewKeyDep;
+  /** The key columns in key order, each with every view column that selects it. */
+  columns: Array<{ column: string; viewColumns: string[] }>;
 }
 
 /** A junction table joining two tables through two of its foreign keys. */
@@ -873,12 +900,12 @@ function matchesUnhinted(schema: SchemaCache, table: TableMeta, rel: RelationMet
   }
   // `Plan.hs:700-712`: the constraint and the key column are only looked up on
   // a foreign table that is not a view.
-  if (alias === rel.name && !isView(schema.table(rel.sourceTable))) return true;
+  if (alias === rel.name && !isView(schema.table(rel.sourceTable)) && !rel.foreignTableIsView) return true;
   // `Plan.hs:652-663` `matchFKSingleCol`: a single-column key is also named by
   // its column, under the same rule.
   const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
   if (keyColumns.length !== 1) return false;
-  return alias === keyColumns[0]!.column && !isView(schema.table(rel.sourceTable));
+  return alias === keyColumns[0]!.column && !isView(schema.table(rel.sourceTable)) && !rel.foreignTableIsView;
 }
 
 /**
@@ -1200,7 +1227,37 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     target.reverse.push(relation);
   }
 
-  addManyToManyRelations(tables);
+  // Upstream (`SchemaCache.hs:142-143`) runs
+  // `addInverseRels $ addM2MRels tabsWViewsPks $ addViewM2OAndO2ORels keyDeps
+  // m2oRels`: the view-derived relations come first, so `addM2MRels` sees them
+  // as keys of their own, and every relation added after the foreign keys is
+  // listed as a forward and a reverse row (`addInverseRels`).
+  const viewKeyDeps = raw.viewKeyDeps ?? [];
+  addViewPrimaryKeys(tables, viewKeyDeps);
+  const viewRelations = addViewM2OAndO2ORels(viewKeyDeps, tables, raw.viewBaseForeignKeys ?? []);
+  // Snapshot the foreign keys before the view relations join them: `addM2MRels`
+  // reads its `rels` argument as the many-to-one/one-to-one set of the schema.
+  const foreignKeyRelations = [...tables.values()]
+    .filter((table) => !table.kind || table.kind === 'table')
+    .flatMap((table) => table.forward)
+    .filter((relation) => relation.junction === undefined);
+  // A view standing in for a table this server does not expose keeps that table
+  // as its other end: the relation is real (an embed through the view reads it)
+  // but the table is not a resource, so it never reaches a route of its own.
+  const known = (name: string): TableMeta | undefined => tables.get(name) ?? tables.get(name.toLocaleLowerCase());
+  for (const relation of viewRelations) {
+    const source = known(relation.sourceTable);
+    const target = known(relation.targetTable);
+    if (!source || !target) continue;
+    // `addInverseRels` lists every relation on both of its tables: the row
+    // itself on the table it starts from and the inverse on the other one. The
+    // inverse is a different direction of the same key, so it is not also added
+    // to that table's forward list — a view-as-source relation is
+    // many-to-one there and one-to-many on its target.
+    source.forward.push(relation);
+    target.reverse.push(relation);
+  }
+  addManyToManyRelations(tables, foreignKeyRelations);
 
   // A set-returning function reports its type name; when that type is one of
   // the exposed tables the result can be selected like an entity.
@@ -1746,6 +1803,17 @@ function functionSchemas(options: IntrospectOptions): string[] {
 }
 
 /**
+ * The schemas a view is resolved through (`configDbSchemas` plus
+ * `configDbExtraSearchPath` of `allViewsKeyDependencies`, `SchemaCache.hs:809`).
+ * They are bound as `regnamespace[]` arrays, so `current_schema()` stands in
+ * for an unset schema and the exposed schema is always searched first.
+ */
+function viewSearchSchemas(options: IntrospectOptions): string[] {
+  const schemas = functionSchemas(options);
+  return schemas.length > 0 ? schemas : [''];
+}
+
+/**
  * The `RETURNS TABLE(...)` columns of a function: the `t` (and `b`, for an
  * `INOUT`) modes of `proargmodes`, paired with `proallargtypes`. `allargtypes`
  * covers the input arguments too, so the two arrays line up by index.
@@ -1832,6 +1900,9 @@ function toArray(value: unknown): unknown[] {
 
 interface ForeignKeyRow {
   name: string;
+  /** The schema of each side; only the view-pairing read reports them. */
+  sourceSchema?: string;
+  targetSchema?: string;
   sourceTable: string;
   sourceColumn: string;
   targetTable: string;
@@ -1924,6 +1995,244 @@ function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
 }
 
 /**
+ * Every reference a view gives a key column: one per view column that selects
+ * it (`expandKeyDepCols` of `SchemaCache.hs`, `addViewM2OAndO2ORels`). A key
+ * whose column is not exposed by the view contributes nothing.
+ */
+function expandKeyDepCols(dependency: ViewKeyDependency): string[][] | undefined {
+  const lists: string[][] = [];
+  for (const key of dependency.columns) {
+    if (key.viewColumns.length === 0) return undefined;
+    lists.push(key.viewColumns);
+  }
+  if (lists.length === 0) return undefined;
+  // `traverse snd kdc`: the cartesian product, in key order.
+  return lists.reduce<string[][]>((built, next) => built.flatMap((prefix) => next.map((column) => [...prefix, column])), [[]]);
+}
+
+/**
+ * The view-over-key relations of `SchemaCache.hs` `addViewM2OAndO2ORels`,
+ * applied to the foreign key relations of `tables`. For a many-to-one (or a
+ * non-parent one-to-one) between a table and its foreign table:
+ *
+ * - a view that selects the key's own columns stands in for the source table,
+ *   joined `(view column, foreign column)`;
+ * - a view that selects the key's referenced columns stands in for the foreign
+ *   table, joined `(table column, view column)`;
+ * - when both exist, one relation reads view to view, joined
+ *   `(source view column, foreign view column)`.
+ *
+ * The source cardinality is kept (`buildCard` upstream): a many-to-one stays
+ * many-to-one, a one-to-one stays one-to-one.
+ */
+/**
+ * A table the schema does not expose, standing for the far end of a key that was
+ * read only so a view could pair with it (`PG_VIEW_BASE_FK_SQL`). It carries no
+ * columns and is never registered in the schema, so it is not a route: only its
+ * name is used, to keep a derived relation's other end addressable for embeds.
+ */
+function pseudoTable(name: string): TableMeta {
+  const table = { name, kind: 'table' as const, columns: [], primaryKey: [], forward: [], reverse: [] } as unknown as TableMeta;
+  // Not a route: only the far end of a derived relation.
+  (table as unknown as { hidden?: boolean }).hidden = true;
+  return table;
+}
+
+export function addViewM2OAndO2ORels(
+  keyDeps: readonly ViewKeyDependency[],
+  tables: Map<string, TableMeta>,
+  baseForeignKeys: readonly ForeignKeyRow[] = [],
+): RelationMeta[] {
+  if (keyDeps.length === 0) return [];
+  const exposed = (name: string): TableMeta | undefined => tables.get(name) ?? tables.get(name.toLocaleLowerCase());
+  // The far side of a derived pair. A view stands in for a table this server
+  // does not expose (`private.books`), so the table only exists through the key
+  // that was read for it; the pair keeps the base table as its other end and the
+  // caller drops the relation (the table is not a route).
+  const farSide = new Map<string, TableMeta>();
+  const lookup = (name: string): TableMeta | undefined => {
+    const table = exposed(name);
+    if (table) return table;
+    return farSide.get(name.toLowerCase());
+  };
+  const dependencies = new Map<string, ViewKeyDependency[]>();
+  for (const dependency of keyDeps) {
+    const key = `${dependency.baseTable.toLowerCase()}\u0000${dependency.constraint}\u0000${dependency.type}`;
+    const listed = dependencies.get(key);
+    if (listed) listed.push(dependency);
+    else dependencies.set(key, [dependency]);
+  }
+  const viewDeps = (baseTable: string, constraint: string, type: ViewKeyDep): ViewKeyDependency[] =>
+    dependencies.get(`${baseTable.toLowerCase()}\u0000${constraint}\u0000${type}`) ?? [];
+
+  // A key whose table this server does not expose (`private.books`, read only by
+  // the views over it) still pairs with those views: `PG_VIEW_BASE_FK_SQL` reads
+  // it for exactly this, and the relation built from it is the base table's own
+  // key, kept out of every table's lists by the caller.
+  const baseSchemaOf = new Map<string, string>();
+  for (const dependency of keyDeps) {
+    if (!baseSchemaOf.has(dependency.baseTable.toLowerCase())) {
+      baseSchemaOf.set(dependency.baseTable.toLowerCase(), dependency.baseSchema);
+    }
+  }
+  const relationFromForeignKey = (name: string, rows: readonly ForeignKeyRow[]): RelationMeta | undefined => {
+    const first = rows[0];
+    if (!first) return undefined;
+    return {
+      name,
+      sourceTable: String(first.sourceTable),
+      sourceColumn: String(first.sourceColumn),
+      targetTable: String(first.targetTable),
+      targetColumn: String(first.targetColumn),
+      cardinality: 'many',
+      columns: rows.map((row) => ({ column: String(row.sourceColumn), foreignColumn: String(row.targetColumn) })),
+    };
+  };
+  const baseRels: RelationMeta[] = [];
+  const groupedBaseKeys = new Map<string, ForeignKeyRow[]>();
+  for (const row of baseForeignKeys) {
+    const sourceSchema = String(row.sourceSchema ?? '');
+    const sourceTable = String(row.sourceTable ?? '');
+    if (!sourceSchema || !sourceTable) continue;
+    // A key of an exposed table is already a relation of the schema.
+    if (tables.has(sourceTable)) continue;
+    if (baseSchemaOf.get(sourceTable.toLowerCase()) !== sourceSchema) continue;
+    const key = `${sourceSchema}\u0000${sourceTable.toLowerCase()}\u0000${String(row.name ?? '')}`;
+    const rows = groupedBaseKeys.get(key);
+    if (rows) rows.push(row);
+    else groupedBaseKeys.set(key, [row]);
+  }
+  for (const rows of groupedBaseKeys.values()) {
+    const relation = relationFromForeignKey(String(rows[0]!.name ?? ''), rows);
+    if (!relation) continue;
+    baseRels.push(relation);
+  }
+
+  // `rels`: every many-to-one / one-to-one foreign key relation. A view's key
+  // is included too: the columns a view selects from its base table are pairs
+  // whose two sides may both be views (`odd_years_publications -> authors`),
+  // which upstream's `allM2OandO2ORels` also reaches because it selects from
+  // `pg_constraint` alone and looks the tables up afterwards.
+  const rels: RelationMeta[] = [];
+  for (const table of tables.values()) {
+    rels.push(...table.forward);
+  }
+  rels.push(...baseRels);
+  for (const relation of baseRels) {
+    if (!farSide.has(relation.targetTable.toLowerCase())) {
+      farSide.set(relation.targetTable.toLowerCase(), pseudoTable(relation.targetTable));
+    }
+    if (!farSide.has(relation.sourceTable.toLowerCase())) {
+      farSide.set(relation.sourceTable.toLowerCase(), pseudoTable(relation.sourceTable));
+    }
+  }
+
+  const derived: RelationMeta[] = [];
+  for (const relation of rels) {
+    if (relation.junction !== undefined) continue;
+    const cols = relationPairs(relation);
+    const cons = relation.name;
+    // A source view stands in for `relTable`; it must select the key's own
+    // columns (`(cons, FKDep)`).
+    const sourceViews = viewDeps(relation.sourceTable, cons, 'f');
+    // A target view stands in for `relForeignTable`; it must select the columns
+    // the key references (`(cons, FKDepRef)`).
+    const targetViews = viewDeps(relation.targetTable, cons, 'f_ref');
+
+    const sourcePairs = sourceViews.flatMap((dependency) =>
+      (expandKeyDepCols(dependency) ?? []).map((viewColumns) => ({ dependency, viewColumns })),
+    );
+    const targetPairs = targetViews.flatMap((dependency) =>
+      (expandKeyDepCols(dependency) ?? []).map((viewColumns) => ({ dependency, viewColumns })),
+    );
+
+    for (const { dependency, viewColumns } of sourcePairs) {
+      const view = lookup(dependency.viewTable);
+      if (!view) continue;
+      const pairs = cols.map((pair, index) => ({ column: viewColumns[index]!, foreignColumn: pair.foreignColumn }));
+      derived.push({
+        name: cons,
+        sourceTable: view.name,
+        sourceColumn: pairs[0]!.column,
+        targetTable: relation.targetTable,
+        targetColumn: pairs[0]!.foreignColumn,
+        cardinality: relation.cardinality,
+        columns: pairs,
+        tableIsView: true,
+      });
+    }
+    for (const { dependency, viewColumns } of targetPairs) {
+      const view = lookup(dependency.viewTable);
+      if (!view) continue;
+      const pairs = cols.map((pair, index) => ({ column: pair.column, foreignColumn: viewColumns[index]! }));
+      derived.push({
+        name: cons,
+        sourceTable: relation.sourceTable,
+        sourceColumn: pairs[0]!.column,
+        targetTable: view.name,
+        targetColumn: pairs[0]!.foreignColumn,
+        cardinality: relation.cardinality,
+        columns: pairs,
+        foreignTableIsView: true,
+      });
+    }
+    for (const first of sourcePairs) {
+      const view1 = lookup(first.dependency.viewTable);
+      if (!view1) continue;
+      for (const second of targetPairs) {
+        const view2 = lookup(second.dependency.viewTable);
+        if (!view2) continue;
+        const pairs = cols.map((pair, index) => ({ column: first.viewColumns[index]!, foreignColumn: second.viewColumns[index]! }));
+        derived.push({
+          name: cons,
+          sourceTable: view1.name,
+          sourceColumn: pairs[0]!.column,
+          targetTable: view2.name,
+          targetColumn: pairs[0]!.foreignColumn,
+          cardinality: relation.cardinality,
+          columns: pairs,
+          tableIsView: true,
+          foreignTableIsView: true,
+        });
+      }
+    }
+  }
+  return derived;
+}
+
+/**
+ * Gives a view the base table's primary key columns, taking the first
+ * reference per key column (`addViewPrimaryKeys` of `SchemaCache.hs`). Only
+ * columns the view actually exposes are named, and the base key has to be
+ * fully exposed (the SQL already rejects partial keys).
+ */
+function addViewPrimaryKeys(tables: Map<string, TableMeta>, keyDeps: readonly ViewKeyDependency[]): void {
+  if (keyDeps.length === 0) return;
+  const primaryDeps = new Map<string, ViewKeyDependency[]>();
+  for (const dependency of keyDeps) {
+    if (dependency.type !== 'p') continue;
+    const listed = primaryDeps.get(dependency.viewTable);
+    if (listed) listed.push(dependency);
+    else primaryDeps.set(dependency.viewTable, [dependency]);
+  }
+  for (const table of tables.values()) {
+    // PostgREST's `tableIsView` is `relkind IN ('v','m')`; a foreign table is
+    // not given a key it does not own.
+    if (table.kind !== 'view' && table.kind !== 'materialized view') continue;
+    const columns: string[] = [];
+    for (const dependency of primaryDeps.get(table.name) ?? []) {
+      for (const key of dependency.columns) {
+        const first = key.viewColumns[0];
+        if (first === undefined) continue;
+        if (!findColumnMeta(table, first)) continue;
+        columns.push(findColumnMeta(table, first)!.name);
+      }
+    }
+    if (columns.length > 0) table.primaryKey = columns;
+  }
+}
+
+/**
  * Many-to-many relations, as PostgREST's `addM2MRels` (`SchemaCache.hs:515-533`):
  * for every pair of foreign keys of a table that are distinct constraints and
  * whose columns are a subset of the table's primary key (`S.isSubsetOf jtCols
@@ -1937,16 +2246,26 @@ function isUniqueKey(table: TableMeta, columns: readonly string[]): boolean {
  * first, then the many-to-many ones are derived from the snapshot, so the
  * result cannot depend on the order the tables are visited.
  */
-function addManyToManyRelations(tables: Map<string, TableMeta>): void {
+function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: readonly RelationMeta[]): void {
   // Every foreign-key relation, before any many-to-many one is added — this is
-  // upstream's `rels` argument, a list it never appends to.
+  // upstream's `rels` argument, a list it never appends to. View-derived pairs
+  // are not foreign keys: a view's key is a projection of one (`addViewM2OAndO2ORels`
+  // runs before, as upstream does), and counting them would make a junction
+  // look like it had more keys than it has.
   const foreignKeys: RelationMeta[] = [];
-  for (const table of tables.values()) {
-    // PostgREST only looks at tables: relations come from `pg_constraint`.
-    if (table.kind && table.kind !== 'table') continue;
-    foreignKeys.push(...table.forward);
+  if (baseRelations) {
+    foreignKeys.push(...baseRelations);
+  } else {
+    for (const table of tables.values()) {
+      // PostgREST only looks at tables: relations come from `pg_constraint`.
+      if (table.kind && table.kind !== 'table') continue;
+      foreignKeys.push(
+        ...table.forward.filter(
+          (relation) => relation.junction === undefined && relation.tableIsView !== true && relation.foreignTableIsView !== true,
+        ),
+      );
+    }
   }
-
   // `indexedRels = HM.fromListWith (<>) $ fmap (relTable &&& pure) rels`.
   const byTable = new Map<string, RelationMeta[]>();
   for (const relation of foreignKeys) {
@@ -2238,6 +2557,17 @@ interface RawSchema {
   computedRelations?: Map<string, ComputedRelationMeta[]>;
   /** MySQL: no aggregates as media handlers, so this stays unset. */
   mediaHandlers?: MediaHandlerMeta[];
+  /**
+   * How a view's columns select the key columns of its base tables
+   * (`SchemaCache.hs` `allViewsKeyDependencies`).
+   */
+  viewKeyDeps?: ViewKeyDependency[];
+  /**
+   * The foreign keys of the tables `viewKeyDeps` shows a view reading, from
+   * any schema: they only let a view stand in for its base table and are never
+   * registered as relations of that table.
+   */
+  viewBaseForeignKeys?: ForeignKeyRow[];
 }
 
 /**
@@ -2549,6 +2879,349 @@ const PG_FK_SQL = `
 `;
 
 /*
+ * The foreign keys of the tables a view reads, for view pairing only.
+ *
+ * PostgREST reads every key of the exposed schema (`allM2OandO2ORels`) and
+ * looks the tables up afterwards, so a view over `private.books` still pairs
+ * with the key that stands on `private.books` (`QuerySpec.hs` "detects parent
+ * relations when having many views of a private table"). anygrest exposes one
+ * schema only and `PG_FK_SQL` reads just that schema, so this is a second read:
+ * `?1` is the `schema.table` reference of each base table a view selects from
+ * and `?2` the exposed schema. The keys of every table reachable from those
+ * bases are read too, so a key between two tables of one private schema comes
+ * back whole. Nothing is exposed from here: the rows only let a view stand in
+ * for its base table, and the caller never registers the hidden tables.
+ */
+const PG_VIEW_BASE_FK_SQL = `
+  -- The keys of every table reachable from the base tables a view reads, so a
+  -- key between two tables of a schema this server does not expose is found
+  -- whole ('books' and 'authors' both live in 'private'). Read in the catalog
+  -- owner's role: the request role may hold no grant on that schema, while the
+  -- view over it is a resource of this server. The role is switched back before
+  -- reaching this statement ('SET ROLE', not 'SET LOCAL ROLE', which does not
+  -- survive the statement that sets it).
+  WITH RECURSIVE reach(name, depth) AS (
+    SELECT unnest(COALESCE(?::text[], '{}')) COLLATE "C", 1
+    UNION
+    SELECT CASE
+             WHEN ns.nspname = ? THEN nf.nspname || '.' || dst.relname
+             ELSE ns.nspname || '.' || src.relname
+           END,
+           depth + 1
+    FROM reach
+    JOIN pg_class owner ON owner.oid = to_regclass(reach.name)
+    JOIN pg_constraint con ON con.conrelid = owner.oid AND con.contype = 'f' AND con.conparentid = 0
+    JOIN pg_class src ON src.oid = con.conrelid
+    JOIN pg_namespace ns ON ns.oid = src.relnamespace
+    JOIN pg_class dst ON dst.oid = con.confrelid
+    JOIN pg_namespace nf ON nf.oid = dst.relnamespace
+    WHERE reach.depth < 4
+  ),
+  keys AS (
+    SELECT con.*
+    FROM pg_constraint con
+    JOIN pg_class src ON src.oid = con.conrelid
+    JOIN pg_namespace ns ON ns.oid = src.relnamespace
+    WHERE con.contype = 'f' AND con.conparentid = 0
+      AND ns.nspname || '.' || src.relname IN (SELECT name FROM reach)
+  )
+  SELECT con.conname AS "name",
+         ns.nspname AS "sourceSchema",
+         src.relname AS "sourceTable",
+         sa.attname AS "sourceColumn",
+         nf.nspname AS "targetSchema",
+         dst.relname AS "targetTable",
+         da.attname AS "targetColumn"
+  FROM keys con
+  JOIN pg_class src ON src.oid = con.conrelid
+  JOIN pg_namespace ns ON ns.oid = src.relnamespace
+  JOIN pg_class dst ON dst.oid = con.confrelid
+  JOIN pg_namespace nf ON nf.oid = dst.relnamespace
+  -- One row per column of the key (a composite key pairs a column per position)
+  JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS k(scol, ord) ON true
+  JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.scol
+  JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = con.confkey[k.ord]
+  ORDER BY con.conname, k.ord
+`;
+
+/*
+ * How a view's columns select the key columns of its base tables, as
+ * PostgREST's `allViewsKeyDependencies` (`SchemaCache.hs:800-900`) reads them.
+ * The view's `_RETURN` rule is a `pg_node_tree`, which is converted into JSON by
+ * a chain of `replace()` calls in SQL -- the ordering of that chain is what makes
+ * the conversion work (node-list protection, one `regexp_replace` for the unused
+ * fields, then the cleanup passes) and it is copied from upstream verbatim.
+ * Only the `targetList` entries are used: `resno` is the view column, and
+ * `resorigtbl`/`resorigcol` the key column of the base table it selects.
+ *
+ * `?` is the schema to read; an empty string means `current_schema()`, which is
+ * also the extra search path a view is resolved through.
+ */
+async function readViewBaseForeignKeys(
+  db: Knex,
+  schema: string,
+  keyDeps: readonly ViewKeyDependency[],
+): Promise<ForeignKeyRow[]> {
+  // The base tables the key dependencies name in a schema this server does not
+  // serve; `queryRows` takes the array as one binding.
+  const bases = [
+    ...new Set(
+      keyDeps
+        .filter((dependency) => dependency.baseSchema !== '' && dependency.baseSchema !== schema)
+        .map((dependency) => `${dependency.baseSchema}.${dependency.baseTable}`),
+    ),
+  ];
+  if (bases.length === 0) return [];
+  const rows = await inCatalogOwnerRole(db, () => queryRows<Record<string, unknown>>(db, PG_VIEW_BASE_FK_SQL, [bases, schema]));
+  return rows.map((row) => ({
+    name: String(row.name),
+    sourceSchema: String(row.sourceSchema),
+    sourceTable: String(row.sourceTable),
+    sourceColumn: String(row.sourceColumn),
+    targetSchema: String(row.targetSchema),
+    targetTable: String(row.targetTable),
+    targetColumn: String(row.targetColumn),
+  }));
+}
+
+const PG_VIEW_KEY_DEPS_SQL = (searchSchemas: readonly string[]): string => {
+  // The schema names are written into the SQL rather than bound: knex' client-
+  // side formatter miscounts placeholders in this statement, and the driver's
+  // own parser then rejects it (the same reason `PG_MEDIA_HANDLERS_SQL` is
+  // built this way).
+  const literal = (name: string): string => `'${name.replace(/'/g, "''")}'`;
+  const schemas = searchSchemas.length > 0 ? searchSchemas : [''];
+  const viewNamespaces = `ARRAY[${schemas.map((name) => `COALESCE(NULLIF(${literal(name)}, '')::text, current_schema())`).join(', ')}]::regnamespace[]`;
+  const recursionNamespaces = `ARRAY[COALESCE(NULLIF(${literal(schemas[0]!)}, '')::text, current_schema())]::regnamespace[]`;
+  return `
+  WITH RECURSIVE
+  pks_fks AS (
+    SELECT contype::text AS contype,
+           conname,
+           array_length(conkey, 1) AS ncol,
+           conrelid AS resorigtbl,
+           col AS resorigcol,
+           ord
+    FROM pg_constraint
+    LEFT JOIN LATERAL unnest(conkey) WITH ORDINALITY AS _(col, ord) ON true
+    WHERE contype IN ('p', 'f')
+    UNION
+    SELECT concat(contype, '_ref') AS contype,
+           conname,
+           array_length(confkey, 1) AS ncol,
+           confrelid,
+           col,
+           ord
+    FROM pg_constraint
+    LEFT JOIN LATERAL unnest(confkey) WITH ORDINALITY AS _(col, ord) ON true
+    WHERE contype = 'f'
+  ),
+  views AS (
+    SELECT c.oid          AS view_id,
+           c.relnamespace AS view_schema_id,
+           n.nspname      AS view_schema,
+           c.relname      AS view_name,
+           r.ev_action    AS view_definition
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_rewrite r ON r.ev_class = c.oid
+    WHERE c.relkind IN ('v', 'm')
+      AND c.relnamespace = ANY (${viewNamespaces})
+  ),
+  transform_json AS (
+    SELECT
+      view_id, view_schema_id, view_schema, view_name,
+      replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        regexp_replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+        replace(
+          view_definition::text,
+        '<>'              , '()'
+        ), ','               , ''
+        ), E'\\\\{'           , ''
+        ), E'\\\\}'           , ''
+        ), ' :targetList '   , ',"targetList":'
+        ), ' :resno '        , ',"resno":'
+        ), ' :resorigtbl '   , ',"resorigtbl":'
+        ), ' :resorigcol '   , ',"resorigcol":'
+        ), '{'               , '{ :'
+        ), '(('              , '{(('
+        ), '({'              , '{({'
+        ), ' :[^}{,]+'       , ',"":'              , 'g'
+        ), ',"":}'           , '}'
+        ), ',"":,'           , ','
+        ), '{('              , '('
+        ), '{,'              , '{'
+        ), '('               , '['
+        ), ')'               , ']'
+        ), ' '               , ','
+      )::json AS view_definition
+    FROM views
+  ),
+  target_entries AS (
+    SELECT view_id, view_schema_id, view_schema, view_name,
+           json_array_elements(view_definition->0->'targetList') AS entry
+    FROM transform_json
+  ),
+  results AS (
+    SELECT view_id, view_schema_id, view_schema, view_name,
+           (entry->>'resno')::int AS view_column,
+           (entry->>'resorigtbl')::oid AS resorigtbl,
+           (entry->>'resorigcol')::int AS resorigcol
+    FROM target_entries
+  ),
+  recursion(view_id, view_schema_id, view_schema, view_name, view_column, resorigtbl, resorigcol, is_cycle, path) AS (
+    SELECT r.*, false, ARRAY[resorigtbl]
+    FROM results r
+    WHERE view_schema_id = ANY (${recursionNamespaces})
+    UNION ALL
+    SELECT view.view_id,
+           view.view_schema_id,
+           view.view_schema,
+           view.view_name,
+           view.view_column,
+           tab.resorigtbl,
+           tab.resorigcol,
+           tab.resorigtbl = ANY (path),
+           path || tab.resorigtbl
+    FROM recursion view
+    JOIN results tab ON view.resorigtbl = tab.view_id AND view.resorigcol = tab.view_column
+    WHERE NOT is_cycle
+  ),
+  repeated_references AS (
+    SELECT view_id, view_schema, view_name, resorigtbl, resorigcol,
+           array_agg(attname) AS view_columns
+    FROM recursion
+    JOIN pg_attribute vcol ON vcol.attrelid = view_id AND vcol.attnum = view_column
+    GROUP BY view_id, view_schema, view_name, resorigtbl, resorigcol
+  )
+  SELECT
+    sch.nspname AS "table_schema",
+    tbl.relname AS "table_name",
+    rep.view_schema AS "view_schema",
+    rep.view_name AS "view_name",
+    pks_fks.conname AS "constraint_name",
+    pks_fks.contype AS "constraint_type",
+    array_agg(ROW(col.attname, view_columns) ORDER BY pks_fks.ord) AS "column_dependencies"
+  FROM repeated_references rep
+  JOIN pks_fks USING (resorigtbl, resorigcol)
+  JOIN pg_class tbl ON tbl.oid = rep.resorigtbl
+  JOIN pg_attribute col ON col.attrelid = tbl.oid AND col.attnum = rep.resorigcol
+  JOIN pg_namespace sch ON sch.oid = tbl.relnamespace
+  GROUP BY sch.nspname, tbl.relname, rep.view_schema, rep.view_name, pks_fks.conname, pks_fks.contype, pks_fks.ncol
+  HAVING ncol = array_length(array_agg(ROW(col.attname, view_columns) ORDER BY pks_fks.ord), 1)
+  ORDER BY sch.nspname, tbl.relname, rep.view_schema, rep.view_name, pks_fks.conname, pks_fks.contype
+`;
+};
+
+/** A row of the view key dependency query, as `<relation>.<key column>` dependencies. */
+function viewKeyDepRow(row: {
+  table_schema: string;
+  table_name: string;
+  view_schema: string;
+  view_name: string;
+  constraint_name: string;
+  constraint_type: string;
+  column_dependencies: unknown;
+}): ViewKeyDependency {
+  return {
+    baseSchema: String(row.table_schema),
+    baseTable: String(row.table_name),
+    viewTable: String(row.view_name),
+    constraint: String(row.constraint_name),
+    type: String(row.constraint_type) === 'p' ? 'p' : String(row.constraint_type) === 'f' ? 'f' : 'f_ref',
+    columns: decodeColumnDependencies(row.column_dependencies),
+  };
+}
+
+/** The elements of a single-level composite array literal (`{"(a,b)","(c,d)"}`). */
+function splitCompositeArray(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return [];
+  const body = trimmed.slice(1, -1).trim();
+  if (body === '') return [];
+  const entries: string[] = [];
+  let current = '';
+  let depth = 0;
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index]!;
+    if (char === '(') depth += 1;
+    if (char === ')') depth -= 1;
+    // An element is a parenthesised composite, so the separator only breaks at
+    // depth 0 (`(a,{"b"})` never splits on its inner comma). Inside an element
+    // every quote and backslash is literal, kept for the field parser below.
+    if (depth === 0 && char === ',') {
+      entries.push(current);
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (current !== '') entries.push(current);
+  return entries;
+}
+
+/** The (column, view columns) pairs of one row of `array_agg(ROW(...))`. */
+export function decodeColumnDependencies(value: unknown): Array<{ column: string; viewColumns: string[] }> {
+  const rows = Array.isArray(value) ? value.map((entry) => String(entry)) : splitCompositeArray(String(value ?? ''));
+  return rows.map((entry) => {
+    let inner = entry.trim();
+    // The whole element may be quoted (`"(id,{id})"`), with its quotes escaped.
+    if (inner.startsWith('"') && inner.endsWith('"') && inner.length >= 2) {
+      inner = inner.slice(1, -1).replace(/\\"/g, '"');
+    }
+    inner = inner.replace(/^\(/, '').replace(/\)$/, '');
+    const separator = inner.indexOf(',');
+    if (separator < 0) return { column: inner.trim(), viewColumns: [] };
+    return { column: inner.slice(0, separator).trim(), viewColumns: parseTextArray(inner.slice(separator + 1)) };
+  });
+}
+
+/** The elements of a single-level text array (`{id}`, `{"A","b"}`). */
+function parseTextArray(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return trimmed === '' ? [] : [trimmed];
+  const body = trimmed.slice(1, -1);
+  if (body.trim() === '') return [];
+  const elements: string[] = [];
+  let current = '';
+  let quoted = false;
+  for (let index = 0; index < body.length; index += 1) {
+    const char = body[index]!;
+    if (char === '"') {
+      // Inside quotes the only special sequence is a doubled quote.
+      if (quoted && body[index + 1] === '"') {
+        current += '"';
+        index += 1;
+        continue;
+      }
+      quoted = !quoted;
+      continue;
+    }
+    // Padding outside quotes (`{a, b}`) is not part of a name.
+    if (!quoted && char === ' ' && current === '') continue;
+    current += char;
+  }
+  elements.push(current);
+  return elements;
+}
+
+/*
  * The data representations: an `IMPLICIT` cast function between a domain and
  * `json` or `text` (`Catalog/Query.hs` `dataRepresentations`). PostgREST reads
  * them as `castsourcetype -> casttargettype -> castfunc` and consults them for
@@ -2786,6 +3459,19 @@ async function readPostgresSchema(
   const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
   const baseTypes = new Map(baseTypeRows.map((row) => [String(row.name), String(row.baseType)] as const));
   const computedColumns = await readComputedColumns(db, schema, options.cockroach === true);
+  // CockroachDB does not implement the catalog reads this needs, so a view keeps
+  // the primary key the column query already resolves for it.
+  const viewKeyDeps = options.cockroach
+    ? []
+    : (await queryRows<Parameters<typeof viewKeyDepRow>[0]>(db, PG_VIEW_KEY_DEPS_SQL(viewSearchSchemas(options)))).map(
+        viewKeyDepRow,
+      );
+  // The keys of the tables those views read, which may live in a schema this
+  // server does not expose: they are read only so a view can stand in for its
+  // base table, never registered as relations of the hidden table.
+  const viewBaseForeignKeys = options.cockroach
+    ? []
+    : ([] as ForeignKeyRow[]);
   const computedRelations = options.cockroach
     ? new Map<string, ComputedRelationMeta[]>()
     : await readComputedRelations(db, functionSchemas(options));
@@ -2810,6 +3496,8 @@ async function readPostgresSchema(
     computedColumns,
     mediaHandlers,
     computedRelations,
+    viewKeyDeps,
+    viewBaseForeignKeys,
   );
   // The OpenAPI `format` / `enum` of each column (`pg_type`); a failure here
   // (an engine without `pg_enum`, privileges) only costs the document, never
@@ -3300,6 +3988,9 @@ function buildRawSchema(
   mediaHandlers: MediaHandlerMeta[] = [],
   /** Computed relationships of each relation, keyed by relation name. */
   computedRelations: Map<string, ComputedRelationMeta[]> = new Map(),
+  /** How a view's columns select the key columns of its base tables. */
+  viewKeyDeps: ViewKeyDependency[] = [],
+  viewBaseForeignKeys: ForeignKeyRow[] = [],
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -3328,11 +4019,36 @@ function buildRawSchema(
     baseTypes,
     computedColumns,
     computedRelations,
+    ...(viewKeyDeps.length > 0 ? { viewKeyDeps } : {}),
+    ...(viewBaseForeignKeys.length > 0 ? { viewBaseForeignKeys } : {}),
     ...(representations ? { representations } : {}),
     ...(mediaHandlers.length > 0 ? { mediaHandlers } : {}),
   };
 }
 
+/**
+ * Runs `read` as the role that owns the system catalogs, then restores the
+ * request role. PostgREST reads every key of the exposed schema as the role
+ * that owns the catalogs; anygrest serves as an authenticator that may hold no
+ * grant at all on the schema a view reads, so the keys of a view's base table
+ * are only reachable this way. `SET LOCAL ROLE` is not enough: it is undone at
+ * the end of the statement that sets it, before the read runs.
+ */
+async function inCatalogOwnerRole<T>(db: Knex, read: () => Promise<T>): Promise<T> {
+  const rows = await queryRows<{ name: string }>(db, 'SELECT rolname AS name FROM pg_roles ORDER BY oid LIMIT 1');
+  const owner = rows[0]?.name;
+  if (owner === undefined) return read();
+  // `SET ROLE` takes an identifier, not a parameter.
+  const quoted = `"${owner.replace(/"/g, '""')}"`;
+  await db.raw(`SET ROLE ${quoted}`);
+  try {
+    return await read();
+  } finally {
+    // The request role is the connection's own; `postgres` is the bootstrap
+    // superuser, the only role every key is guaranteed to be readable as.
+    await db.raw(`RESET ROLE`);
+  }
+}
 async function queryRows<T>(db: Knex, sql: string, bindings: readonly (string | string[])[] = []): Promise<T[]> {
   const result = await db.raw(sql, bindings);
   // knex 3 wraps the rows in the result array: `[[rows], fields]`.
