@@ -1141,14 +1141,16 @@ export async function updateRows(
       // A singular request fails on any count but 1, before the row is turned
       // into a representation (`MainTx.hs:140-145`).
       assertSingular(prefer, count);
+      // `Content-Range` only reports the total when `count=` was asked for
+      // (`Response.hs:130-131` `shouldCount`); the count itself still bounds the
+      // singular check and names the rows it wrote.
       if (!keyColumn || complete) return { rows: selected, count };
       const updated = result
         .map((row) => row[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
       const read = await readReturnedRows(ctx, table, { ...query, filters: null }, updated);
-      const readCount = read.count ?? count;
-      assertSingular(prefer, readCount);
-      return { rows: read.rows, count: readCount };
+      assertSingular(prefer, read.count ?? count);
+      return { rows: read.rows, count };
     }
 
     // Engines without `RETURNING` re-read the updated rows by the keys that
@@ -1176,7 +1178,8 @@ export async function updateRows(
       assertSingular(prefer, affected);
       return { rows: [], count: affected };
     }
-    return readReturnedRows(ctx, table, query, affectedKeys);
+    const written = await readReturnedRows(ctx, table, query, affectedKeys);
+    return { rows: written.rows, count: affected };
   } catch (error) {
     throw translateWriteError(error, database.dialect);
   }

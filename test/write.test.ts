@@ -56,6 +56,38 @@ describe('write response decisions', () => {
     assert.equal(response.preferenceApplied, 'resolution=merge-duplicates, return=representation, count=exact');
   });
 
+  it('pages an update over the rows it wrote, over the total it counted (U1)', () => {
+    // `Response.hs:130-131`: `contentRangeH 0 (rsQueryTotal-1)`, where the
+    // total is `shouldCount`'s -- absent without `count=`, so `*/*`
+    // (`UpdateSpec.hs:282-380`); `*/0` when nothing matched (`UpdateSpec.hs:174`).
+    const range = (count: number | null, over: Partial<Record<string, unknown>> = {}) => writeResponse({
+      kind: 'update',
+      table,
+      prefer: prefer(over),
+      outcome: { rows: [], count },
+      dialect: 'postgres',
+    }).contentRange;
+    assert.equal(range(1), '*/*');
+    assert.equal(range(2), '*/*');
+    assert.equal(range(0), '*/*');
+    assert.equal(range(null), '*/*');
+    assert.equal(range(1, { count: 'exact' }), '0-0/1');
+    assert.equal(range(3, { count: 'exact' }), '0-2/3');
+    assert.equal(range(0, { count: 'exact' }), '*/0');
+  });
+
+  it('stars the range of a patch that names no column (U2)', () => {
+    const response = writeResponse({
+      kind: 'update',
+      table,
+      prefer: prefer(),
+      wroteColumns: false,
+      outcome: { rows: [], count: null },
+      dialect: 'postgres',
+    });
+    assert.equal(response.contentRange, '*/*');
+  });
+
   it('names every primary key column in the Location, URL-encoded (W4)', () => {
     const composite = { name: 'pairs', primaryKey: ['a', 'b'], columns: [] } as never;
     const response = writeResponse({
