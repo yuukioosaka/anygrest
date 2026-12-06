@@ -14,6 +14,7 @@ import type { FilterNode, JsonPath, OrderNode, SelectNode } from '../query/ast.j
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
 import { applyFilters, columnTypes, type ApplyFiltersOptions } from './filters.js';
 import { assertIdentifier, columnType, computedExpression, jsonExpression } from './select.js';
+import { computedColumnAlias, computedEmbed, foldComputedJoin, joinJoinAlias, stripComputedColumns, stripUnrequested, type ComputedJoin } from './read.js';
 import { rowSerializer } from './serialize.js';
 import { validatedType } from './rpc-types.js';
 
@@ -1226,8 +1227,8 @@ export async function readCall(
     /** The call results in a single object (a composite or an OUT/INOUT row). */
     singleObject?: boolean;
   },
-  /** The schema cache, for the computed columns of the return type. */
-  schema?: Pick<SchemaCache, 'table'>,
+  /** The schema cache, for the computed columns and relationships of the return type. */
+  schema?: SchemaCache,
 ): Promise<RpcReadResult> {
   const { knex } = database;
   // A single object (an OUT/INOUT row) is the call's own row (`pgrst_call`); every
@@ -1243,6 +1244,20 @@ export async function readCall(
     ? knex.raw(`(${inner})`, call.bindings as import('knex').Knex.RawBinding[])
     : knex.raw(`(${inner}) ${asAlias}`, [...(call.bindings as import('knex').Knex.RawBinding[]), alias]);
   const readOptions = { dialect: database.dialect, knex, ...rpcFilterOptions(table, schema) };
+
+  // A computed relationship the result selects is joined exactly as a table's
+  // own read joins it (`computedEmbed`), over the relationship of the return
+  // type: the call takes the row the function produced, which is the derived
+  // table's row cast to that type.
+  const computedJoins: ComputedJoin[] = [];
+  const rowType = table ? schema?.table(table.name) : undefined;
+  if (rowType && schema && table?.singleObject !== true) {
+    for (const node of options.select) {
+      if (node.kind !== 'relation') continue;
+      const join = computedEmbed(schema, rowType, node, database);
+      if (join) computedJoins.push(join);
+    }
+  }
 
   let count: number | null = null;
   if (options.count) count = await countCallRows(database, source, options.filters, readOptions);
@@ -1274,6 +1289,12 @@ export async function readCall(
   // the same way (`QueryBuilder.hs:240`).
   if (oneRow && options.limit === undefined) qb.limit(2);
 
+  // Each computed embed is one lateral call over this row, read back as the
+  // embed's own JSON under a private alias (`computedColumnAlias`).
+  for (const join of computedJoins) {
+    qb.select(knex.raw('??.?? AS ??', [joinJoinAlias(join), 'anygrest_value', computedColumnAlias(join)]));
+    qb.joinRaw(`LEFT JOIN ${join.from(alias)} AS "${joinJoinAlias(join)}" ON TRUE`);
+  }
   applyFilters(qb, options.filters, readOptions);
   applyOrders(qb, options.orders);
   if (options.limit !== undefined) qb.limit(options.limit);
@@ -1288,6 +1309,14 @@ export async function readCall(
   // is the boolean its function returned, not `"1"` (`QuerySpec.hs:888-896`).
   const serialize = rowSerializer(database.dialect, table, rpcProjectedTypes(projection));
   for (const row of rows) serialize(row);
+  // A computed embed renders its own key, which this level then shapes like any
+  // other embed: one object for a to-one relationship, an array for a to-many
+  // one (`QueryBuilder.hs:85-129`).
+  for (const join of computedJoins) foldComputedJoin(join, rows);
+  if (computedJoins.length > 0) {
+    stripUnrequested(rows, options.select);
+    stripComputedColumns(computedJoins, rows);
+  }
   // A *scalar* call that returned SQL NULL is no row, not a row of nulls
   // (`RpcSpec.hs` "coerces a NULL composite to no row"). A `SETOF` result keeps
   // every row the function produced, even an all-NULL one — it is a real row of

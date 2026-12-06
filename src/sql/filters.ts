@@ -20,7 +20,8 @@ export function tableFilterOptions(
   database: { dialect: Dialect; knex: KnexInstance },
   table: TableMeta,
   schema?: Pick<SchemaCache, 'textParser'>,
-): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn' | 'textParser'> {
+  prefix?: string,
+): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn' | 'textParser' | 'prefix' | 'qualify'> {
   const textParser = schema
     ? (column: string) => {
       // The filter key reaches this map under the name the request wrote, which
@@ -36,6 +37,10 @@ export function tableFilterOptions(
     columns: columnTypes(table.columns),
     columnType: selectColumnType(table),
     ...(textParser ? { textParser } : {}),
+    ...(prefix === undefined ? {} : { prefix }),
+    // A query carrying a lateral join has the joined relation's columns in
+    // scope too, so the level's own columns must be qualified to stay
+    // unambiguous.
     computedColumn: (column: string) => {
       if (table.columns.some((stored) => stored.name === column)) return undefined;
       const computed = findComputedColumn(table, column);
@@ -122,6 +127,11 @@ export interface ApplyFiltersOptions {
   knex: KnexInstance;
   /** Optional table qualifier, e.g. the primary table alias. */
   prefix?: string;
+  /**
+   * The SQL of a qualified column, when the identifier needs more than a dotted
+   * `prefix.column` (a quoted alias): the filter compares this instead.
+   */
+  qualify?: (column: string) => string;
   /**
    * The data representation text parser of a column (`text -> <domain>`), or
    * `null` when its type has none. PostgREST parses a filter value through it
@@ -267,11 +277,57 @@ function jsonOperand(dialect: string | undefined): string {
   return dialect !== undefined && dialect !== 'postgres' ? '?' : '?::jsonb';
 }
 
-function qualify(options: ApplyFiltersOptions, column: string): string {
+/**
+ * A table qualifier as an identifier: a level read under its own name is
+ * spelled plainly (a quoted one hides its type from a call that takes the row),
+ * any other name is quoted.
+ */
+function quoteQualifier(prefix: string): string {
+  return /^[a-z_][a-z0-9_$.]*$/.test(prefix) ? prefix : `"${prefix.replace(/"/g, '""')}"`;
+}
+
+/** The two ways a column may be written when it is qualified. */
+type QualifiedStyle = 'quoted' | 'plain';
+
+/**
+ * A quoted name as the bare identifier it spells, when it spells one: a name
+ * an engine folds to lower case reads the same written either way, while a
+ * name with a capital or a space is only itself when quoted.
+ */
+function plainIdentifier(name: string): string | undefined {
+  if (!/^[a-z_][a-z0-9_$]*$/.test(name)) return undefined;
+  return name;
+}
+
+/** One identifier, quoted by the dialect and kept as one name. */
+function quotedName(options: ApplyFiltersOptions, name: string): string {
+  assertIdentifier(name);
+  if (name.startsWith('"') && name.endsWith('"')) return name;
+  return wrapOne(options, name);
+}
+
+function qualify(options: ApplyFiltersOptions, column: string, style: QualifiedStyle = 'quoted'): string {
   // The name is quoted at every use site, so any PostgreSQL identifier passes;
   // `assertIdentifier` only refuses what could not be one (see `sql/select.ts`).
-  assertIdentifier(column);
-  return options.prefix ? `${options.prefix}.${column}` : column;
+  // A request `column` written by a client is a name, never an identifier: a
+  // quoting it already carries is content, and is quoted as written.
+  const name = column.includes('"') ? `"${column.replace(/"/g, '""')}"` : column;
+  // The two halves are joined here rather than by the caller: a plain name is
+  // written as it is, which is what a level read under its own name is compared
+  // as (`videogames.id`, not a quoted `"videogames"."id"`).
+  if (options.prefix === undefined) {
+    // The name is left as written: the callers quote it, and a column really
+    // called `a.dotted.column` is one name to them.
+    assertIdentifier(name);
+    return name;
+  }
+  const bare = plainIdentifier(name);
+  const quotedPrefix = quoteQualifier(options.prefix);
+  // A plain style is what a level read under its own name is addressed with
+  // (`videogames.id`): PostgreSQL reads the quoted name as a column of its own,
+  // which is what a cast of the expression instead wants.
+  if (style === 'plain' && bare !== undefined) return `${quotedPrefix}.${bare}`;
+  return `${quotedPrefix}.${bare ?? quotedName(options, name)}`;
 }
 
 function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode, options: ApplyFiltersOptions): void {
@@ -293,7 +349,12 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   }
   const operator = written;
 
-  const column = qualify(options, condition.column);
+  // The column is written plainly inside an expression the engine casts or
+  // parses: `cast "table"."col" as text` would name a column, not qualify one.
+  // A qualified column is one name whose parser the query does not know, so the
+  // value is cast to text explicitly (`withTextParse`, `Plan.hs:702-712`).
+  const qualifiedByPrefix = options.prefix !== undefined;
+  const column = qualify(options, condition.column, 'plain');
   const { value } = condition;
   // A computed column is not a stored one: PostgREST compares the function's
   // value (`select * from items where always_true(items)`, `QuerySpec.hs:587-600`),
@@ -319,7 +380,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         // operand below is compared in that form (`Plan.hs:352-357` wraps a
         // composite or array column, whose index is the `JIdx` operand).
         jsonExpression(options.knex, plainName(options, column), condition.jsonPath, options.dialect, converted)
-      : placeholder(options, column);
+      : qualifiedByPrefix ? `${column}::text` : placeholder(options, column);
   const cast = condition.cast ? castExpression(options.knex, expression, condition.cast, undefined, options.dialect) : expression;
   // The value a comparison is made with: a domain column's text parser, applied
   // to the literal exactly as written (`pgFmtUnknownLiteralForField`), or the
@@ -328,7 +389,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   const comparison = options.textParser?.(condition.column) ?? null;
   // A computed column has no stored form, so every comparison goes through the
   // raw expression; the plain builders would name a column that does not exist.
-  const forced = condition.cast !== undefined || condition.jsonPath !== undefined || computed !== undefined;
+  const forced = condition.cast !== undefined || condition.jsonPath !== undefined || computed !== undefined || qualifiedByPrefix;
 
   // `?id::text=eq.1` compares the cast expression, so the plain builders are
   // used only when the filter does not ask for one.
@@ -680,13 +741,19 @@ function quantifierOperator(operator: string): string {
 function placeholder(options: ApplyFiltersOptions, column: string): string {
   // The name is one identifier whatever it holds: a dotted column
   // (`"a.dotted.column"`) keeps its dots, and the only qualifier is the alias
-  // `qualify` already added.
-  return wrap(options, column);
+  // `qualify` already added — which is already quoted, so a dotted name whose
+  // qualifier carries dots is left as written.
+  return QUALIFIED.test(column) ? column : wrap(options, column);
 }
+
+/** A column `qualify` already wrote, quoted or as one quoted qualifier plus one column. */
+const QUALIFIED = /^[a-z_][a-z0-9_$]*\."|^"/;
 
 /** The validated, wrapped identifier (no table qualifier handling needed). */
 function plainName(options: ApplyFiltersOptions, column: string): string {
-  return wrap(options, column);
+  // `qualify` already wrote and quoted the name; wrapping it again would quote
+  // the quotes (`""data""`).
+  return QUALIFIED.test(column) ? column : wrap(options, column);
 }
 
 /**
@@ -704,6 +771,15 @@ function wrap(options: ApplyFiltersOptions, name: string): string {
     return `"${value.replace(/"/g, '""')}"`;
   };
   return client.wrapIdentifier(name, orig);
+}
+
+/**
+ * Quotes one name as a single identifier, even when it holds dots: a column
+ * really called `a.dotted.column` must stay one name. The dialect's wrapper
+ * already keeps the dots inside the one name it is given.
+ */
+function wrapOne(options: ApplyFiltersOptions, name: string): string {
+  return wrap(options, name);
 }
 
 /** PostgreSQL family supports native `ILIKE`. */
