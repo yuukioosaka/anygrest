@@ -235,7 +235,7 @@ describe('RPC call construction (K1)', () => {
       'GET',
     );
     const call = buildCall(callDb('postgres'), match, 'public');
-    assert.equal(call.sql, 'select * from "public"."add"("a" := ?, "b" := ?) as "t"');
+    assert.equal(call.sql, 'select * from "public"."add"(a := ?, b := ?) as "t"');
     assert.deepEqual(call.bindings, ['1', '2']);
   });
 });

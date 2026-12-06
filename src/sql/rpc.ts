@@ -42,6 +42,12 @@ export interface RpcResult {
   /** `true` for a `void` function (204, no body). */
   void: boolean;
   /**
+   * `funcReturnsSingle` (`Catalog/Routine.hs:109-112`): the result is one row,
+   * so `pageCountSelectF` (`Query/SqlFragment.hs:534-538`) reports it as the
+   * total and the page is never `206`.
+   */
+  single: boolean;
+  /**
    * The media type of the value when the routine answers it as itself: the
    * `text`, `xml` or `bytea` of its return type (`SchemaCache.hs:996-1002`).
    */
@@ -74,7 +80,17 @@ export interface RpcOptions extends RpcBody {
   object?: boolean;
   /** `Prefer: params=single-object` — the JSON body is the routine's one argument. */
   singleObject?: boolean;
-  /** The `Range` header's page, which replaces any `limit`/`offset` of the query. */
+  /**
+   * The keys `findProc` matches on (`Plan.hs:217-241`): the `?columns=` list of
+   * an invoke, and the query-string keys of a `GET`/`HEAD`. Omitted, the query
+   * string stands in for both.
+   */
+  argumentKeys?: string[];
+  /**
+   * The `Range` header's page (`vTopLevelRange`), which replaces any
+   * `limit`/`offset` of the query (`Plan.hs:1044-1052` `addRanges` replaces the
+   * root `range_`), as `RangeSpec.hs:70-130` asserts of a routine.
+   */
   limit?: number;
   offset?: number;
 }
@@ -117,6 +133,7 @@ export async function callFunction(
   const args = {
     ...requestArguments(query, body, media, options.text ?? null, upper, schema, name),
     ...(options.singleObject === true ? { singleObject: true } : {}),
+    ...(options.argumentKeys !== undefined ? { argumentKeys: options.argumentKeys } : {}),
   };
   // Every parameter of the query string is handed to `findProc` as an argument
   // key (`paramKeys = S.fromList $ fst <$> qsParams'`, `Plan.hs:238-241`), and
@@ -141,16 +158,26 @@ export async function callFunction(
   // composite row: `reveal_big_jwt` would otherwise lose every column and
   // answer an empty object.
   const declaresRow = match.fn.returnsRecord === true && (match.fn.tableColumns ?? []).length === 0;
+  // `funcReturnsSingle` (`Catalog/Routine.hs:109-112`): the routine answers one
+  // row, so `pageCountSelectF` (`Query/SqlFragment.hs:534-538`) reports its total
+  // as `1` and the page is never `206`. A `RETURNS record` is `Single (Composite
+  // …)` upstream, which `asJsonSingleF` (`Query/SqlFragment.hs:232-236`) sends as
+  // one object, never as an array.
+  const recordReturn = match.fn.returnsRecord === true;
+  const singleRow = match.fn.setReturning !== true;
   const table = declaresRow ? undefined : returnTable(schema, match.fn);
   // `funcReturnsVoid`: a `void` routine answers 204 with no body (`Response.hs`
   // `CallReadPlan`), so its result is never read as rows.
   if ((match.fn.returnType ?? '').toLowerCase() === 'void') {
     const call = buildCall(database, match, schema.schema, 't', true);
     await database.knex.raw(call.sql, call.bindings as never[]);
-    return { rows: [], scalar: false, void: true, total: null };
+    return { rows: [], scalar: false, void: true, single: true, total: null };
   }
   // A scalar is returned as one `pgrst_scalar` column (`QueryBuilder.hs:195-196`),
-  // which the read path can filter, order and paginate but not project from.
+  // which the read path can filter, order and paginate but not project from. A
+  // `SETOF <domain>`/`SETOF <composite>` is read the same way: upstream's
+  // `funcReturnsSetOfScalar` covers any `SetOf (Scalar …)`, and a domain name is
+  // a scalar type to the catalogue.
   const scalarResult = !table;
   const pseudo = scalarResult && match.fn.setReturning ? SCALAR_COLUMN : undefined;
   // The select PostgREST negotiates against is the plan's, which is the default
@@ -177,7 +204,9 @@ export async function callFunction(
       : args.body.filters;
   }
   if (!table && !pseudo && (controls.selectExplicit || controls.filters !== null || controls.orders.length > 0)) {
-    // A single scalar has no columns to select, filter or order by.
+    // A single scalar has no columns to select, filter or order by. A `SETOF`
+    // value keeps a `pgrst_scalar` column upstream (`funcReturnsSetOfScalar`,
+    // `Catalog/Routine.hs:119-122`) and is refused by the branch below.
     throw new AnygrestError(
       400,
       'PGRST102',
@@ -220,9 +249,13 @@ export async function callFunction(
         }
         const media = scalarMediaType(match.fn);
         return {
-          rows: found.slice(0, 1),
-          scalar: true,
+          // A `Single (Composite …)` renders one object (`asJsonSingleF`,
+          // `Query/SqlFragment.hs:232-236`); a `Single (Scalar …)` renders its
+          // value, which `asJsonSingleF` takes from `pgrst_scalar`.
+          ...(found.length > 0 ? { rows: firstRow(found) } : { rows: [] }),
+          scalar: !recordReturn,
           void: false,
+          single: true,
           ...(media !== undefined ? { media } : {}),
           negotiation,
           total: found.length,
@@ -243,11 +276,19 @@ export async function callFunction(
         scalarTable(match.fn),
       );
       const media = scalarMediaType(match.fn);
+      // `funcReturnsSetOfScalar` renders `json_agg(pgrst_scalar)` and coalesces
+      // an empty set to `[]` (`asJsonF`, `Query/SqlFragment.hs:239-247`), so a
+      // `SETOF` of a domain keeps one value per row instead of a bare value.
+      const domainRows = match.fn.setReturning && !isPlainScalarType(match.fn.returnType);
+      const rows: Array<Record<string, unknown>> = result.rows.map((row) =>
+        domainRows ? { t: row[SCALAR_COLUMN] } : scalarRow(row),
+      );
       return {
-        rows: result.rows.map((row) => scalarRow(row)),
+        rows,
         scalar: true,
         setScalar: true,
         void: false,
+        single: false,
         ...(media !== undefined ? { media } : {}),
         negotiation,
         total: result.count ?? null,
@@ -291,6 +332,7 @@ export async function callFunction(
       rows: result.rows,
       scalar: false,
       void: false,
+      single: singleRow,
       negotiation,
       total: options.count ? result.count : null,
     };
@@ -425,9 +467,25 @@ function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: s
   return { name: fn.name, columns: [{ name: SCALAR_COLUMN }], setReturning: fn.setReturning };
 }
 
+/**
+ * `true` for a builtin scalar type, whose `SETOF` result is a list of bare
+ * values (`json_agg(pgrst_scalar)`, `Query/SqlFragment.hs:239-247`). A `SETOF`
+ * of a domain or of a composite is a list of rows whose single column has no
+ * name of its own, and PostgREST sends it as such.
+ */
+function isPlainScalarType(returnType: string | undefined): boolean {
+  const type = (returnType ?? '').trim().toLowerCase().replace(/^setof\s+/, '');
+  return !type.includes('.') && !type.includes(' ') && !type.endsWith(']');
+}
+
 /** `{ pgrst_scalar: 1 }` → `{ t: 1 }`, so each row renders as a bare value. */
 function scalarRow(row: Record<string, unknown>): Record<string, unknown> {
   return { t: row[SCALAR_COLUMN] };
+}
+
+/** `[s]` or `[]`: a `RETURNS NULL` single row drops its empty row. */
+function firstRow(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return rows.length > 0 ? [rows[0]!] : [];
 }
 
 /**

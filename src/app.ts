@@ -1434,6 +1434,22 @@ async function rpcBody(contentType: string | null, text: string | null): Promise
 }
 
 /**
+ * `paramKeys` (`Plan.hs:217-241`): on an invoke (`POST`) the keys are the
+ * `?columns=` list alone — a query-string filter such as `id=gt.1` filters the
+ * result, it does not name an argument — while a `GET`/`HEAD` passes every
+ * query-string key. `undefined` lets `rpcQueryParameters` decide.
+ */
+function routineArgumentKeys(search: URLSearchParams, method: string): string[] | undefined {
+  if (method !== 'POST') return undefined;
+  const columns = search.get('columns');
+  if (columns === null) return [];
+  return columns
+    .split(',')
+    .map((column) => column.trim().toLowerCase())
+    .filter((column) => column !== '');
+}
+
+/**
  * `GET|POST /rpc/:name` — calls a database function (Supabase `supabase.rpc()`).
  */
 async function handleRpc(
@@ -1475,6 +1491,14 @@ async function handleRpc(
   })();
   const text = method === 'POST' ? await state.request.text() : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
+  // `Payload.hs:41-63`: with `Prefer: params=single-object` the body is the
+  // routine's one argument whatever its media type (`Query.hs:68` sends it as
+  // `JsonArgs` and `singleParameter` binds it as written), so it is not parsed.
+  const singleObjectBody = preferHeader.singleObject === true && method === 'POST' && text !== null;
+  // `Plan.hs:217`: `paramKeys` is `iColumns` for `POST /rpc/:name`, i.e. the
+  // `?columns=` list, and the query-string keys for `GET`/`HEAD` (a POST filter
+  // such as `id=gt.1` is never an argument key of an invoke).
+  const argumentKeys = routineArgumentKeys(search, method);
   // `vTopLevelRange` is the `Range`/`limit`/`offset` intersection of a `GET`
   // (`ApiRequest.hs:230-246`); a routine's rows are paged by it exactly like a
   // table's, and the header carries its offset (`Response.hs` `CallReadPlan`).
@@ -1488,20 +1512,27 @@ async function handleRpc(
   if (preferHeader.count) state.vars.countApplied = preferHeader.count;
   // A routine call is `ActRoutine`, which is always a database action
   // (`Plan.hs:191-198` `actionPlan`).
-  const result = await inTransaction(state, (handle) => callFunction(handle, schema, name, search, body, method, {
-    ...(contentType !== null ? { contentType } : {}),
-    ...(text !== null ? { text } : {}),
-    ...(preferHeader ? { count: preferHeader.count } : {}),
-    ...(wantsObject ? { object: true } : {}),
-    ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
-    // The range is passed whole, not as its `pageWindow`: `qsRanges` is empty
-    // for a routine call (`ApiRequest.hs:230-246` keeps the header range only),
-    // so `limit` is the range's own length, and `0` for an open range standing
-    // for zero rows would be wrong -- `undefined` reads every remaining row.
-    ...(window.offset !== 0 ? { offset: window.offset } : {}),
-    ...(range.lower !== null || range.upper !== null ? { limit: rangeLength(range) } : {}),
-  }));
-
+  const result = await inTransaction(state, (handle) => callFunction(
+    handle,
+    schema,
+    name,
+    search,
+    singleObjectBody ? text : body,
+    method,
+    {
+      ...(contentType !== null ? { contentType } : {}),
+      ...(text !== null ? { text } : {}),
+      ...(preferHeader ? { count: preferHeader.count } : {}),
+      ...(wantsObject ? { object: true } : {}),
+      ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
+      // The `Range` header names the page of a routine call (`qsRanges` is
+      // empty for one, `ApiRequest.hs:230-246`), and `pageWindow` has already
+      // intersected it with any `limit`/`offset`.
+      ...(window.offset !== 0 ? { offset: window.offset } : {}),
+      ...(window.limit !== undefined ? { limit: window.limit } : {}),
+      ...(argumentKeys !== null ? { argumentKeys } : {}),
+    },
+  ));
   // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
   // its rows under the relation they are read from, a scalar under the domain
   // type it returns. A composite result answers rows, so it only offers JSON,
@@ -1543,13 +1574,16 @@ async function handleRpc(
     result.media !== undefined &&
     result.setScalar !== true &&
     sameMediaType(mediaType, { other: result.media });
-  // A function result is answered like a read (`Response.hs` `CallReadPlan`):
-  // the total is `rsTableTotal` and the page's status comes from
-  // `rangeStatusHeader vTopLevelRange rsQueryTotal rsTableTotal`
-  // (`Response.hs:183-191`), so a page that starts past the end is a `416`
-  // whose body is the `PGRST103` payload, not the routine's rows.
+  // A function result is answered like a read (`Response.hs` `CallReadPlan`).
+  // The `count=` total only fills the denominator of `Content-Range`, and only
+  // when the request asked to count (`Response.hs:109`; `RpcSpec.hs:125-145`
+  // expects `0-0/1` with a `200`). A page that starts past the end is a `416`
+  // whose body is the `PGRST103` payload, not the routine rows. A page shorter
+  // than the whole set is a `206` (`RangeQuery.hs:96-111`), but a routine that
+  // answers a single row reports its page count as `1` (`pageCountSelectF`,
+  // `Query/SqlFragment.hs:534-538`), so its page is never partial.
   const total = preferHeader?.count ? (result.total ?? null) : null;
-  const { status, contentRange } = wholeRangeStatus(window.offset, result.rows.length, total);
+  const { status, contentRange } = wholeRangeStatus(window.offset, result.rows.length, total, result.single);
   if (status === 416) throw invalidRange(window.offset, total);
   const headers = new Headers({
     'content-type': contentTypeOf(mediaType),
