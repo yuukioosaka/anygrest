@@ -725,6 +725,10 @@ function schemaInfo(
  * exactly what that role could query. The table test is the query's own
  * `pg_has_role(relowner, 'USAGE') OR has_*_privilege(...)` disjunction — a
  * SELECT-rights check alone would hide `authors_only` from the owner.
+ *
+ * `relispartition` is `NULL` on CockroachDB rather than `false`, and a bare
+ * `NOT c.relispartition` is `NULL` for it, which dropped every table and left
+ * the document with nothing but `/` and the routines.
  */
 const ACCESSIBLE_TABLES_SQL = `
   SELECT c.relname AS "name"
@@ -737,7 +741,7 @@ const ACCESSIBLE_TABLES_SQL = `
       OR has_table_privilege(c.oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
       OR has_any_column_privilege(c.oid, 'SELECT, INSERT, UPDATE, REFERENCES')
     )
-    AND NOT c.relispartition
+    AND NOT coalesce(c.relispartition, false)
   ORDER BY c.relname
 `;
 
