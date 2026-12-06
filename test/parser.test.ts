@@ -292,8 +292,16 @@ describe('parseQuery', () => {
     assert.throws(() => parseQuery(new URLSearchParams({ id: 'fts().1' })), /failed to parse filter/);
   });
 
-  it('rejects negative limits', () => {
-    assert.throws(() => parseQuery(new URLSearchParams({ limit: '-1' })), /limit/);
+  it('reads limit and offset as ranges, never as parse errors', () => {
+    // `QueryParams.hs:196-213`: a value `readMaybe` cannot read is not a range
+    // and is ignored, a negative `offset` clamps to the start, and a negative
+    // `limit` is the empty range the request layer refuses (`PGRST103`).
+    assert.equal(parseQuery(new URLSearchParams({ limit: '-1' })).limit, 0);
+    assert.equal(parseQuery(new URLSearchParams({ limit: 'abc' })).limit, undefined);
+    // `readMaybe "1.0"` is 1 too, so `?limit=1.0` is the one-row range.
+    assert.equal(parseQuery(new URLSearchParams({ limit: '1.0' })).limit, 1);
+    assert.equal(parseQuery(new URLSearchParams({ offset: '-4' })).offset, undefined);
+    assert.equal(parseQuery(new URLSearchParams({ limit: '2', offset: '3' })).offset, 3);
   });
 });
 

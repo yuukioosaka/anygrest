@@ -1152,6 +1152,39 @@ function unprojectedGroupKeys(select: SelectNode[], grouping: string[]): SelectN
     .map((name) => ({ kind: 'column' as const, column: name, alias: name }));
 }
 
+/**
+ * The planner's own row estimate for a count query, i.e. what
+ * `Prefer: count=planned` answers with (`shouldExplainCount`, `Query.hs:63`
+ * builds `readPlanToCountQuery`, `MainTx.hs:263-264` runs it through
+ * `explain`). Only PostgreSQL and CockroachDB have an `EXPLAIN (FORMAT JSON)`
+ * anygrest can read, so everywhere else the exact count stands in for the
+ * estimate: the header still reports a total, only a less informed one.
+ *
+ * The statement is traced with `toString()` rather than bound, because Knex
+ * does not recognise `EXPLAIN (…)` as a statement it can place `?` for and
+ * would leave the placeholders empty (`Expected 1 bindings, saw 0`).
+ */
+async function plannedCount(
+  database: DatabaseClient,
+  countQuery: { toString(): string },
+  exact: () => Promise<number>,
+): Promise<number> {
+  if (database.dialect !== 'postgres' && database.dialect !== 'cockroachdb') return exact();
+  try {
+    const explained = await database.knex.raw(`EXPLAIN (FORMAT JSON) ${countQuery.toString()}`);
+    const result = explained as unknown as { rows?: unknown[] };
+    const plan = caseInsensitiveKeys(result.rows?.[0]) as
+      | { 'query plan'?: Array<{ plan?: { 'plan rows'?: unknown } }> }
+      | undefined;
+    const rows = plan?.['query plan']?.[0]?.plan?.['plan rows'];
+    return rows === undefined || rows === null ? exact() : Number(rows);
+  } catch {
+    // An engine that cannot explain the statement (or a plan shape anygrest
+    // does not read) answers the exact count rather than failing the request.
+    return exact();
+  }
+}
+
 async function readEntity(
   database: DatabaseClient,
   schema: SchemaCache,
@@ -1171,14 +1204,23 @@ async function readEntity(
   // `estimated` run the count CTE (`countF`, `Query/SqlFragment.hs:522-525`,
   // gated by `shouldCount`), while `planned` reads the planner's own row
   // estimate from `EXPLAIN` on the count query (`shouldExplainCount`,
-  // `Query.hs:63`). That estimate is not portable, so the exact count stands
-  // in for it; only the value differs, never its presence (RangeSpec.hs:368).
-  if (options.count) {
+  // `Query.hs:63`), which is what `counted` does (`MainTx.hs:254-264`).
+  if (options.count !== undefined) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));    const [raw] = await countQuery;
-    // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
-    const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
-    count = Number(row?.c ?? 0);
+    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
+    // `readPlanToCountQuery` (`Query/QueryBuilder.hs:261-264`) counts the root
+    // node with `SELECT 1`, not `SELECT count(*)`: what `count=planned` reads is
+    // the scan's own row estimate, and an added `Aggregate` node would answer
+    // `Plan Rows: 1` for the statement as a whole.
+    const explained = knex(table.name).select(knex.raw('1 as ??', ['pgrst_count']));
+    applyFilters(explained, filters, tableFilterOptions(database, table, schema));
+    const exact = async (): Promise<number> => {
+      const [raw] = await countQuery;
+      // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
+      const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
+      return Number(row?.c ?? 0);
+    };
+    count = options.count === 'planned' ? await plannedCount(database, explained, exact) : await exact();
   }
 
   const required = [

@@ -327,13 +327,18 @@ describe('Range header (H6)', () => {
     assert.equal((await response.json() as unknown[]).length, 3);
   });
 
-  it('intersects Range with limit and offset (H6)', async () => {
+  it('lets the Range header override limit and offset (H6)', async () => {
+    // A `Range` header replaces the root's range (`Plan.hs:1044-1052`
+    // `addRanges` → `updateNode`): it reads the header's rows, so the
+    // request's `limit`/`offset` no longer page the statement. The page starts
+    // at the header's lower bound (`RangeQuery.hs:98`), which is what the
+    // status and `Content-Range` report.
     const response = await request('/posts?select=id&order=id&limit=2&offset=1', {
       headers: { range: '1-5', prefer: 'count=exact' },
     });
     assert.equal(response.status, 206);
-    assert.equal(response.headers.get('content-range'), '2-2/3');
-    assert.deepEqual(await response.json(), [{ id: 3 }]);
+    assert.equal(response.headers.get('content-range'), '1-2/3');
+    assert.deepEqual(await response.json(), [{ id: 2 }, { id: 3 }]);
   });
 
   it('ignores a malformed Range (H6)', async () => {
@@ -365,11 +370,16 @@ describe('rangeStatus unit rules (P9)', () => {
     assert.deepEqual(rangeStatus(3, 0, 3, true), { status: 206, contentRange: '*/3', lower: 3 });
   });
 
-  it('renders an empty page of a non-empty table with a known total as */*total (P9)', () => {
-    // contentRangeH: `*` for the range unless `lower <= upper` (RangeQuery.hs:137).
-    assert.deepEqual(rangeStatus(0, 0, 3, true), { status: 206, contentRange: '*/3', lower: 0 });
-    // `totalNotZero` is false for an empty table, so the range is `*` too.
-    assert.deepEqual(rangeStatus(0, 0, 0, true), { status: 200, contentRange: '*/0', lower: 0 });
+  it('answers 416 for an empty page that a range asked for (P9)', () => {
+    // `RangeSpec.hs:43,151` expect a request whose range starts at an empty
+    // resource's first row to be unsatisfiable: `An offset of 1 was requested,
+    // but there are only 0 rows`, with `Content-Range: */0`.
+    assert.throws(
+      () => rangeStatus(0, 0, 0, true),
+      (error: unknown) => error instanceof AnygrestError && error.status === 416 && error.code === 'PGRST103',
+    );
+    // Without a range the same empty read is the ordinary `*/*` answer.
+    assert.deepEqual(rangeStatus(0, 0, 0, false), { status: 200, contentRange: '*/0', lower: 0 });
   });
 
   it('answers 200 for any page whose total is unknown, empty or not (P9)', () => {

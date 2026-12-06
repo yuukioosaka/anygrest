@@ -18,6 +18,8 @@ import {
   embeddedParams,
   isControlKey,
   isLogicKey,
+  levelWindow,
+  parameterRange,
   parseEmbeddedFilters,
   parseFilters,
   parseNonNegativeInt,
@@ -493,6 +495,13 @@ function validateFilterRequest(
     // tree) was planned with that embed; planning it as a root filter would
     // read the embed name as a column with a dotted operator.
     if (routedKeys.has(key)) continue;
+    // `projects.limit` / `projects.offset` are the embed's ranges, not filters
+    // of the routed table: `QueryParams.hs:194-196` (`endingIn`/`reserved`)
+    // classifies a parameter by its last segment, so these never reach
+    // `qsFilters` and are planned on the embed by `Plan.hs:1044-1052`
+    // (`addRanges`) — even when the select does not embed that name, where
+    // upstream fails with `PGRST108` (`NotEmbedded`), not `PGRST204`.
+    if ((key.endsWith('.limit') || key.endsWith('.offset')) && key !== 'limit' && key !== 'offset') continue;
     // A logic tree that names an embed (`or=(projects.name.eq.x,...)`, under the
     // embed's table or its alias) carries no key the routing above could match:
     // its terms are the embed's (`applyLogicGroups`), never filters of this table.
@@ -1075,6 +1084,12 @@ export function parseEmbeddings(
     } else if (LOGIC_PARAMS.has(tail) && rest !== tail) {
       // Left to `applyLogicGroups`, which resolves the path to the embed the
       // group belongs to.
+    } else if (CONTROL_PARAMS.has(tail)) {
+      // A control of a nested embed (`projects.tasks.limit=1`): `addRanges`
+      // walks the embed path, so it belongs to `tasks`, and is applied there by
+      // `applyNestedControlFilters`. Reading it as a filter of `projects` here
+      // would fail its value as an operator (`PGRST100`).
+      control.filterList = [...(control.filterList ?? []), [rest, value]];
     } else {
       const name = rest ?? '';
       control.filters[name] ??= value;
@@ -1121,12 +1136,11 @@ export function applyEmbeddings(
         });
       }
       node.orders = parseOrder(control.order);
-      // `comments.limit=1.0` is ignored, like `?limit=1.0` (PostgREST compares it
-      // back to its own rendering of the integer).
-      const limit = parseNonNegativeInt(control.limit, 'limit');
-      const offset = parseNonNegativeInt(control.offset, 'offset');
-      if (limit !== undefined) node.limit = limit;
-      if (offset !== undefined) node.offset = offset;
+      // `comments.limit=1.0` is ignored, like `?limit=1.0` (a value that is not
+      // an integer is not a range, `QueryParams.hs:196-209`).
+      const window = levelWindow(parameterRange(control.limit ?? null, control.offset ?? null));
+      if (window.limit !== undefined) node.limit = window.limit;
+      if (window.offset !== undefined) node.offset = window.offset;
     }
   }
 }
@@ -1167,6 +1181,24 @@ export function applyNestedControlFilters(
         const nestedDot = tail.indexOf('.');
         const nestedStep = nestedDot === -1 ? tail : tail.slice(0, nestedDot);
         if (nestedDot === -1) {
+          // `projects.tasks.limit=1` is the nested embed's own control, not a
+          // column filter of `projects` (`Plan.hs:1044-1052` `addRanges` walks
+          // the same embed path as a filter does).
+          if (CONTROL_PARAMS.has(nestedStep)) {
+            if (nestedStep === 'order') next.orders = parseOrder(value);
+            else {
+              const window = levelWindow(parameterRange(
+                nestedStep === 'limit' ? value : null,
+                nestedStep === 'offset' ? value : null,
+              ));
+              if (nestedStep === 'limit' && window.limit !== undefined) next.limit = window.limit;
+              if (nestedStep === 'offset' && window.offset !== undefined) next.offset = window.offset;
+            }
+            delete control.filters[name];
+            control.filterList = control.filterList?.filter(([key]) => key !== name);
+            node = undefined;
+            break;
+          }
           const columns = embedColumns(schema, next.table);
           const filter = nestedColumnsFilter(nestedStep, value, columns);
           if (filter) {
@@ -1400,9 +1432,9 @@ function parseMutationBase(
   // keeps the relation columns of its select — as PostgREST does.
   if (!embeds) restrictToColumns(select);
 
+  const onConflict = search.get('on_conflict');
   const limit = search.get('limit');
   const offset = search.get('offset');
-  const onConflict = search.get('on_conflict');
   const filters = parseFilters(search, {
     isRelation: schema === undefined ? undefined : relationMatcher(table, schema),
   });

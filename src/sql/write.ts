@@ -347,10 +347,13 @@ export async function insertRows(
     // which is the first row of the statement's result set
     // (`locationF`, `SqlFragment.hs:255-266`): the keys it returned travel
     // even though the body is empty. A `return=minimal` insert sends no
-    // `Location` (`Response.hs`).
+    // `Location` (`Response.hs`). The total is `shouldCount`'s
+    // (`Preferences.hs:245-247`): an insert reports it only for
+    // `count=exact|estimated`, so an insert without `count=` renders `*/*`
+    // (`InsertSpec.hs:126-134`).
     return {
       rows: [],
-      count: countsTotal(prefer) ? total : null,
+      count: countsInsertTotal(prefer) ? total : null,
       created,
       ...(locationRow !== undefined ? { locationRow } : {}),
     };
@@ -360,10 +363,10 @@ export async function insertRows(
   // resource is created`, `UpsertSpec.hs:362-374`), while a `merge-duplicates`
   // row that only updates is read back (`Response.hs:115-123`).
   if (prefer.resolution === 'ignore-duplicates' && total === 0) {
-    return { rows: [], count: countsTotal(prefer) ? 0 : null, created };
+    return { rows: [], count: countsInsertTotal(prefer) ? 0 : null, created };
   }
   if (!upsertWithoutTargetQuery && total === 0) {
-    return { rows: [], count: countsTotal(prefer) ? 0 : null, created };
+    return { rows: [], count: countsInsertTotal(prefer) ? 0 : null, created };
   }
 
   assertSelectedEmbeds(ctx.schema, table, query.select);
@@ -376,7 +379,7 @@ export async function insertRows(
     const shaped = source.map((row) => (query.select && query.select.length > 0
       ? shapeSelected(row, query.select, new Set())
       : pickSelected(row, query.select)));
-    return { rows: shaped, count: countsTotal(prefer) ? total : null, created };
+    return { rows: shaped, count: countsInsertTotal(prefer) ? total : null, created };
   }
   // The representation is identified by the whole conflict target (every
   // `on_conflict=` column, or every primary key column): PostgREST merges on
@@ -390,7 +393,7 @@ export async function insertRows(
   const tuplesByIdentity = targetTuples && targetTuples.length > 0 ? targetTuples : insertedTuples;
   const keyFilters = keyFilter(table, tuplesByIdentity, keyColumns);
   if (!keyFilters) {
-    return { rows: [], count: countsTotal(prefer) ? 0 : null, created };
+    return { rows: [], count: 0, created };
   }
   const identity = new Map<string, number>();
   tuplesByIdentity.forEach((tuple, index) => {
@@ -662,17 +665,20 @@ function decideCreated(prefer: PreferOptions, written: number, absent: number): 
   if (prefer.resolution === null) return written > 0;
   return absent > 0;
 }
-/**
- * Whether the response reports a total row count (`Preferences.hs:245-247`
- * `shouldCount`): `count=exact` and `count=estimated` do, `count=planned`
- * does not, and neither does sending no preference at all.
- */
-function countsTotal(prefer: PreferOptions): boolean {
-  return prefer.count === 'exact' || prefer.count === 'estimated';
-}
 
 function rsResult(count: number | null): number {
   return count === null ? 0 : count;
+}
+
+/**
+ * `shouldCount` (`Preferences.hs:245-247`) for an insert: only `count=exact` and
+ * `count=estimated` report a total (`Response.hs:108-113`), unlike an update or
+ * delete, whose `Content-Range` always names the rows it matched
+ * (`Response.hs:132,168`). `count=planned` is not a `202` total for a write:
+ * `Query.hs:63` only explains a read.
+ */
+function countsInsertTotal(prefer: PreferOptions): boolean {
+  return prefer.count === 'exact' || prefer.count === 'estimated';
 }
 
 /**
@@ -2040,24 +2046,23 @@ async function awaitWithCount(
   taskCount: number,
   selection: RowSelection | null = null,
 ): Promise<MutationResult> {
-  // The total is reported only when the request asked for one
-  // (`Preferences.hs:245-247` `shouldCount`); otherwise the response leaves it
-  // out and `Content-Range` renders the star total (`DeleteSpec.hs:52`).
-  const reportTotal = countsTotal(prefer);
+  // A delete always renders a `Content-Range`: `Response.hs:168` puts
+  // `contentRangeH 1 0 (Just rsQueryTotal)` in the header list unconditionally,
+  // so the total travels whether or not a count was asked for (`DeleteSpec.hs:52`).
   // A bounded deletion affects exactly the rows of its selection.
-  if (selection) return { rows: deleted, count: reportTotal ? selection.rows.length : null };
+  if (selection) return { rows: deleted, count: selection.rows.length };
   // Without a representation no rows are read back, and the driver's
   // affected-row count is the total.
-  if (!wantsRepresentation) return { rows: deleted, count: reportTotal ? taskCount : null };
+  if (!wantsRepresentation) return { rows: deleted, count: taskCount };
   if (deleted.length > 0 || primaryKeys(table).length === 0) {
-    return { rows: deleted, count: reportTotal ? deleted.length : null };
+    return { rows: deleted, count: deleted.length };
   }
   const filters = filterForEntity(query.filters, new Set(table.columns.map((column) => column.name)));
   const qb = ctx.database.knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
   applyFilters(qb, filters, tableFilterOptions(ctx.database, table));
   const [row] = await qb;
   const found = Number((row && (caseInsensitiveKeys(row) as { c?: number | string }).c) ?? 0);
-  return { rows: deleted, count: reportTotal ? found : null };
+  return { rows: deleted, count: found };
 }
 
 async function readReturnedRows(
