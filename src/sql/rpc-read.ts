@@ -820,6 +820,8 @@ export function rpcProjection(
         name: string;
         columns: Array<{ name: string; dataType?: string }>;
         computedColumns?: ComputedColumnMeta[];
+        /** The columns have no names of their own (`RETURNS SETOF record`). */
+        unnamed?: boolean;
       }
     | undefined,
   select: SelectNode[],
@@ -855,6 +857,26 @@ export function rpcProjection(
   // never the column list of the derived table the call is read from.
   const computed = computedColumnsOf(table, schema);
   const items: ProjectionItem[] = [];
+  // A set-returning routine whose columns have no names (`RETURNS SETOF record`
+  // without OUT parameters) sends one value per column, keyed by its number
+  // (`asJsonF` over `to_json(ROW(...))`): `select=*` reads the derived table's
+  // own columns, whose names the catalogue invented.
+  if (table.unnamed === true) {
+    const wanted = select.filter((node) => node.kind === 'column' && node.column !== '*');
+    if (wanted.length === 0) {
+      return table.columns.map((column, index) => ({
+        column: column.name,
+        as: String(index + 1),
+        single: true,
+        scalar: true,
+      }));
+    }
+    for (const node of wanted) {
+      if (node.kind !== 'column' || node.column === '*') continue;
+      items.push({ column: node.column, as: node.alias || node.column, single: true, scalar: true });
+    }
+    return items;
+  }
   for (const node of select) {
     if (node.kind !== 'column' || node.column === '*') continue;
     const stored = storedName(node.column);
@@ -1303,6 +1325,8 @@ export async function readCall(
     setReturning?: boolean;
     /** The call results in a single object (a composite or an OUT/INOUT row). */
     singleObject?: boolean;
+    /** The columns have no names of their own (`RETURNS SETOF record`). */
+    unnamed?: boolean;
   },
   /** The schema cache, for the computed columns and relationships of the return type. */
   schema?: SchemaCache,

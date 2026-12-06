@@ -177,9 +177,13 @@ export async function callFunction(
   // which the read path can filter, order and paginate but not project from. A
   // `SETOF <domain>`/`SETOF <composite>` is read the same way: upstream's
   // `funcReturnsSetOfScalar` covers any `SetOf (Scalar …)`, and a domain name is
-  // a scalar type to the catalogue.
+  // a scalar type to the catalogue. A `SETOF` of the builtin `record`, whose
+  // columns the routine never named, is `SetOf Composite` instead: the call is
+  // read as the derived table it already is, and its columns are sent by number
+  // (`asJsonF` over `to_json(ROW(...))`).
   const scalarResult = !table;
-  const pseudo = scalarResult && match.fn.setReturning ? SCALAR_COLUMN : undefined;
+  const unnamedRows = scalarResult && match.fn.setReturning && (match.fn.returnType ?? '').toLowerCase() === 'record';
+  const pseudo = scalarResult && !unnamedRows && match.fn.setReturning ? SCALAR_COLUMN : undefined;
   // The select PostgREST negotiates against is the plan's, which is the default
   // `*` unless the request names other columns (`hasDefaultSelect`,
   // `Plan.hs:257-259`).
@@ -203,7 +207,7 @@ export async function callFunction(
       ? ({ kind: 'logic', operator: 'and', negated: false, children: [controls.filters, args.body.filters] } as typeof controls.filters)
       : args.body.filters;
   }
-  if (!table && !pseudo && (controls.selectExplicit || controls.filters !== null || controls.orders.length > 0)) {
+  if (!table && !pseudo && !unnamedRows && (controls.selectExplicit || controls.filters !== null || controls.orders.length > 0)) {
     // A single scalar has no columns to select, filter or order by. A `SETOF`
     // value keeps a `pgrst_scalar` column upstream (`funcReturnsSetOfScalar`,
     // `Catalog/Routine.hs:119-122`) and is refused by the branch below.
@@ -221,12 +225,41 @@ export async function callFunction(
     );
   }
 
-  const call = buildCall(database, match, schema.schema, pseudo ? SCALAR_COLUMN : 't', !pseudo && !table);
+  const call = buildCall(database, match, schema.schema, pseudo ? SCALAR_COLUMN : 't', !pseudo && !table && !unnamedRows);
   const single = options.object === true; // `Accept: application/vnd.pgrst.object+json`
 
   try {
     if (!table) {
-      if (!pseudo) {
+      if (unnamedRows) {
+        // `RETURNS SETOF record` without OUT parameters: the routine's columns
+        // only exist once it runs, so the derived table's own columns are read and
+        // rendered by position (`asJsonF` over `to_json(ROW(...))`). An empty set
+        // is `[]` (`asJsonF`'s `coalesce`).
+        const names = await unknownColumns(database, call);
+        const result = await readCall(
+          database,
+          call,
+          {
+            select: controls.select,
+            filters: null,
+            orders: controls.orders,
+            ...(controls.limit !== undefined ? { limit: controls.limit } : {}),
+            ...(controls.offset !== undefined ? { offset: controls.offset } : {}),
+            ...(options.count ? { count: options.count } : {}),
+            single,
+          },
+          { name, columns: names.map((column) => ({ name: column })), setReturning: true, unnamed: true },
+        );
+        return {
+          rows: result.rows,
+          scalar: false,
+          void: false,
+          single: false,
+          negotiation,
+          total: result.count ?? null,
+        };
+      }
+      if (!pseudo && !unnamedRows) {
         const rows = await rawCall(database, call, match.fn.returnType);
         // A composite-returning function yields no row when it returns NULL
         // (RpcSpec.hs): a singular request needs one row to coerce, and a
@@ -279,9 +312,8 @@ export async function callFunction(
       // `funcReturnsSetOfScalar` renders `json_agg(pgrst_scalar)` and coalesces
       // an empty set to `[]` (`asJsonF`, `Query/SqlFragment.hs:239-247`), so a
       // `SETOF` of a domain keeps one value per row instead of a bare value.
-      const domainRows = match.fn.setReturning && !isPlainScalarType(match.fn.returnType);
       const rows: Array<Record<string, unknown>> = result.rows.map((row) =>
-        domainRows ? { t: row[SCALAR_COLUMN] } : scalarRow(row),
+        match.fn.setReturning ? { t: row[SCALAR_COLUMN] } : scalarRow(row),
       );
       return {
         rows,
@@ -294,7 +326,6 @@ export async function callFunction(
         total: result.count ?? null,
       };
     }
-
     // A filter may name a stored or a computed column of the returned row type.
     const filters = filterForEntity(
       controls.filters,
@@ -467,17 +498,6 @@ function scalarTable(fn: FunctionMeta): { name: string; columns: Array<{ name: s
   return { name: fn.name, columns: [{ name: SCALAR_COLUMN }], setReturning: fn.setReturning };
 }
 
-/**
- * `true` for a builtin scalar type, whose `SETOF` result is a list of bare
- * values (`json_agg(pgrst_scalar)`, `Query/SqlFragment.hs:239-247`). A `SETOF`
- * of a domain or of a composite is a list of rows whose single column has no
- * name of its own, and PostgREST sends it as such.
- */
-function isPlainScalarType(returnType: string | undefined): boolean {
-  const type = (returnType ?? '').trim().toLowerCase().replace(/^setof\s+/, '');
-  return !type.includes('.') && !type.includes(' ') && !type.endsWith(']');
-}
-
 /** `{ pgrst_scalar: 1 }` → `{ t: 1 }`, so each row renders as a bare value. */
 function scalarRow(row: Record<string, unknown>): Record<string, unknown> {
   return { t: row[SCALAR_COLUMN] };
@@ -541,6 +561,24 @@ function returnTable(
 /** The PostgreSQL type of every argument, for the OpenAPI document. */
 export function argumentTypes(fn: FunctionMeta): string[] {
   return fn.arguments.map((argument) => typeOf(argument) ?? 'unknown');
+}
+
+/**
+ * The columns a `RETURNS SETOF record` call yields: the routine names none, so
+ * PostgreSQL invents them (`column1`, `column2`, …) and they are only known
+ * after the statement ran. One row is fetched with `LIMIT 1` to read the
+ * driver's field names.
+ */
+async function unknownColumns(
+  database: DbHandle,
+  call: { sql: string; bindings: unknown[] },
+): Promise<string[]> {
+  const result = (await database.knex.raw(`${call.sql} limit 1`, call.bindings as never[])) as unknown;
+  const rows =
+    Array.isArray(result) && Array.isArray(result[0]) ? result[0] : ((result as { rows?: unknown[] })?.rows ?? result);
+  const first = (Array.isArray(rows) ? rows[0] : undefined) as Record<string, unknown> | undefined;
+  if (first === undefined || first === null) return [];
+  return Object.keys(caseInsensitiveKeys(first) as Record<string, unknown>);
 }
 
 /**
