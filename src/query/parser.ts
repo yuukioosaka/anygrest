@@ -137,11 +137,24 @@ function quotedOperandAt(input: string, index: number, end: number): number {
   return -1;
 }
 
+/** The operators `pOpExpr` reads after a term's key (`QueryParams.hs:685-717`). */
+const LOGIC_OPERATOR_NAMES =
+  'in|is|isdistinct|fts|plfts|phfts|wfts|eq|neq|gt|gte|lt|lte|like|ilike|match|imatch|cs|cd|ov|sl|sr|nxr|nxl|adj';
+
 /**
- * Index of the dot that ends a term's key in a logic tree: the key is the
- * leading quoted run (`"a.b".eq.x` cannot be split) and the first dot after it
- * (`data->>name.eq.x` keeps its arrow, as `findTopLevel` did). `-1` when there
- * is none.
+ * The index of the dot that ends a term's key in a logic tree, or `-1`.
+ *
+ * A term is `pField` then `pOpExpr` (`pLogicFilter`, `QueryParams.hs:870`):
+ * the key is a quoted name read whole, else every segment up to the operator
+ * (`pField`, `QueryParams.hs:475-476`). The operator is a `pOpExpr` word,
+ * `not.`-prefixed or not and followed by its `(…)` (`fts(english)`,
+ * `eq(any)`, `like(anyof)`), and it is followed by `.` or ends the term
+ * (`arr.cs.{1,2}`, `id.in.(1,2)`). A JSON path (`data->>name`) or a cast
+ * (`name::text`) is part of the key, so a term like `data->>name.eq.x` keeps
+ * its path: `pSingleVal` reads a dotted operand to the end of the term.
+ *
+ * An embed term (`comments.body.eq.x`) is read the same way, so its key is
+ * `comments.body` and `parseLogicTerm` drops it from this level.
  */
 function keyDot(entry: string): number {
   let start = 0;
@@ -149,18 +162,13 @@ function keyDot(entry: string): number {
     const close = quotedOperandAt(entry, 0, entry.length);
     if (close !== -1) start = close + 1;
   }
-  return entry.indexOf('.', start);
-}
-
-/**
- * Whether the `,` at `index` sits inside the operand of an `in.(…)` list
- * (`name.in.` right before the `(`), i.e. a comma that does not separate two
- * values of the enclosing comma list.
- */
-function insideInList(input: string, index: number): boolean {
-  if (input[index - 1] !== '(') return false;
-  const match = /(?:^|[,(])\s*(?:not\.)?in\.$/.exec(input.slice(0, index - 1));
-  return match !== null;
+  const operator = new RegExp(`((?:not\\.)*)(?:${LOGIC_OPERATOR_NAMES}|fts\\([^)]*\\)|plfts\\([^)]*\\)|phfts\\([^)]*\\)|wfts\\([^)]*\\))(?=\\.|$)`, 'i');
+  for (let i = start; i < entry.length; i += 1) {
+    if (entry[i] !== '.') continue;
+    if (!operator.test(entry.slice(i))) continue;
+    return i;
+  }
+  return -1;
 }
 
 const RESERVED_PARAMS = new Set([
@@ -261,8 +269,22 @@ export function parseQuery(search: URLSearchParams, options: ParseOptions = {}):
 
 /** Splits `a,b,c` at top level, ignoring commas nested in parentheses. */
 export function splitTopLevel(input: string, separator = ','): string[] {
+  return splitValues(input, separator, undefined);
+}
+
+/**
+ * The values of a logic group's body (`pLogicTree`'s `sepBy1`,
+ * `QueryParams.hs:861`).
+ *
+ * `self` is the depth of the body's own parentheses, so a comma ends a value
+ * wherever it sits shallower than that. An `in.(…)` list and a `{…}` array
+ * literal stay inside one value: `pLogicSingleVal` reads an operand to the
+ * next `,` or `)` at the body's depth (`QueryParams.hs:910-922`).
+ */
+function splitValues(input: string, separator: string, self: number | undefined): string[] {
   const parts: string[] = [];
   let depth = 0;
+  let braces = 0;
   let current = '';
 
   for (let i = 0; i < input.length; i += 1) {
@@ -279,19 +301,20 @@ export function splitTopLevel(input: string, separator = ','): string[] {
         continue;
       }
     }
-    // An `in.(…)` list is one operand whatever it holds; any other `(` opens a
-    // group, whose commas are already below the top level.
-    const inListStart = char === '(' && insideInList(input, i);
+    // A `(` opens a group or an `in.(…)` list, a `{` an array literal: their
+    // commas are below the top level, or below the body's own for `self`.
     if (char === '(') depth += 1;
     if (char === ')') depth -= 1;
-    if (char === separator && depth === (inListStart ? 1 : 0)) {
+    if (char === '{') braces += 1;
+    if (char === '}') braces -= 1;
+    if (char === separator && (self === undefined ? depth === 0 : depth < self) && braces === 0) {
       parts.push(current);
       current = '';
       continue;
     }
     current += char;
   }
-  if (current.length > 0 || parts.length === 0) parts.push(current);
+  if (current.trim().length > 0 || parts.length === 0) parts.push(current);
   return parts.map((part) => part.trim()).filter((part) => part.length > 0);
 }
 
@@ -1104,58 +1127,220 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
   return { kind: 'logic', operator: 'and', negated: false, children: conditions };
 }
 
-function parseLogicNode(operator: string, rawValue: string, negated: boolean, options: ParseOptions): FilterNode | null {
-  let rest = rawValue.trim();
-  let innerNegated = negated;
+/**
+ * The operands of a logic group's body and the index of the `)` that closes
+ * it (`pLogicTree`'s `sepBy1`, `QueryParams.hs:861`).
+ */
+function parseLogicBody(text: string, from: number, options: ParseOptions): { children: FilterNode[]; next: number } {
+  const childOptions: ParseOptions = { ...options, colonSeparated: false };
+  const children: FilterNode[] = [];
+  let index = from;
+  for (;;) {
+    const { node, next } = parseLogicOperand(text, index, childOptions);
+    if (node) children.push(node);
+    index = next;
+    // The operand stopped at the `,` that separates it from the next one, or at
+    // the `)` that closes the body; spaces are allowed around both.
+    const after = skipSpaces(text, index);
+    if (after < text.length && text[after] === ',') {
+      index = after + 1;
+      continue;
+    }
+    // A group's body ends right after its closing paren, which the group itself
+    // has already stepped over (`and(…)`); a term stops on it.
+    if (after < text.length && text[after] === ')') index = after + 1;
+    break;
+  }
+  return { children, next: index };
+}
 
+/**
+ * A whole logic group written as a query parameter (`or=(…)`), parsed from its
+ * key and value (`pLogicTree`, `QueryParams.hs:860-871`).
+ */
+function parseLogicNode(operator: string, rawValue: string, negated: boolean, options: ParseOptions): FilterNode | null {
+  let innerNegated = negated;
+  let rest = rawValue.trim();
   // `not.and=(...)` arrives as `not.(...)` and is handled as a negated node.
   if (rest.startsWith('not.')) {
     innerNegated = !innerNegated;
     rest = rest.slice(4).trim();
   }
 
-  // Strip redundant outer parentheses: `((a.eq.1,b.eq.2))`.
-  const outer = stripOuterParens(rest);
-
   if (!rest.startsWith('(') || !rest.endsWith(')')) {
     throw new QueryParseError(`failed to parse logic tree (\`${operator}=${rawValue}\`)`);
   }
 
-  const inner = outer.startsWith('(') ? stripOuterParens(outer) : outer;
-
-  const childOptions: ParseOptions = { ...options, colonSeparated: false };
-  const children = splitTopLevel(inner).map((entry) => parseLogicChild(entry, childOptions));
+  // `parseLogicOperand` reads a body whose own `(`/`)` enclose it, the way a
+  // nested group is written (`and(…)`) and the way `pLogicTree`'s `between`
+  // reads the whole tree.
+  const body = `(${rest.trim().slice(1, -1)})`;
+  const { children } = parseLogicBody(body, 1, options);
   if (children.length === 0) {
-    throw new QueryParseError(`empty ${operator} expression: '${rawValue}'`);
+    throw new QueryParseError(`empty ${operator} expression: '${rest}'`);
   }
-  // Embedded-only terms are compiled against their own resource.
-  const kept = children.filter((child): child is FilterNode => child !== null);
-  if (kept.length === 0) return null;
-
-  return { kind: 'logic', operator: operator as 'and' | 'or', negated: innerNegated, children: kept };
+  return { kind: 'logic', operator: operator as 'and' | 'or', negated: innerNegated, children };
 }
 
-function parseLogicChild(entry: string, options: ParseOptions): FilterNode | null {
-  const dot = keyDot(entry);
+function logicGroupAt(text: string): { operator: 'and' | 'or'; negated: boolean; rest: string } | null {
+  const match = /^(?:not\.)?(and|or)\(/i.exec(text);
+  if (!match) return null;
+  return {
+    operator: match[1]!.toLowerCase() as 'and' | 'or',
+    negated: match[0].startsWith('not.'),
+    rest: text.slice(match[0].length - 1),
+  };
+}
+
+function parseLogicOperand(text: string, from: number, options: ParseOptions): { node: FilterNode | null; next: number } {
+  const start = skipSpaces(text, from);
+  let index = start;
+  let negated = false;
+  // `not.` may be separated from what it negates by spaces (`not. and (…)`).
+  if (text.startsWith('not.', index)) {
+    const after = skipSpaces(text, index + 'not.'.length);
+    const word = logicWordAt(text, after);
+    if (word) {
+      negated = true;
+      index = after;
+    }
+  }
+  // A group: a bare logic word followed by its body (`and(…)`, `and (…)`).
+  // `and(x)` where `and` is a column is a field: `pLogicFilter` reads the field
+  // first and only a bare logic word is a group (`QueryParams.hs:860-864`).
+  const word = logicWordAt(text, index);
+  if (word) {
+    const inner = parseLogicBody(text, skipSpaces(text, word.open + 1), options);
+    return {
+      node: toLogicNode(word.operator, inner.children, word.negated !== negated),
+      next: inner.next,
+    };
+  }
+  const tail = text.slice(start);
+  // A nested group written as a key (`or=(a.eq.1,b.eq.2)`), which is how a
+  // parameter's tree spells a group inside a group.
+  const inlineOpen = tail.indexOf('(');
+  const keyWord = tail.slice(0, inlineOpen).trim();
+  const inline = keyWord === 'and' || keyWord === 'or' || keyWord === 'not.and' || keyWord === 'not.or' ? keyWord : null;
+  if (inline) {
+    const inner = parseLogicBody(text, skipSpaces(text, start + inlineOpen + 1), options);
+    return {
+      node: toLogicNode(inline.endsWith('or') ? 'or' : 'and', inner.children, inline.startsWith('not.')),
+      next: inner.next,
+    };
+  }
+  const dot = keyDot(tail);
   if (dot === -1) {
-    throw new QueryParseError(`failed to parse logic tree element '${entry}'`);
+    throw new QueryParseError(`failed to parse logic tree element '${tail.trim()}'`);
   }
-  const key = entry.slice(0, dot);
-  const value = entry.slice(dot + 1).trim();
+  const key = tail.slice(0, dot);
+  // A term's value runs to the `,` or `)` that ends it at this level
+  // (`pLogicSingleVal`, `QueryParams.hs:910-922`).
+  const valueAt = skipSpaces(text, start + dot + 1);
+  const value = readOperandValue(text, valueAt);
+  return { node: termNode(key, value.value, options), next: value.next };
+}
 
-  if (key === 'and' || key === 'or') return parseLogicNode(key, value, false, options);
-  if (key === 'not') {
-    const child = parseLogicNodeOrLeaf(value, options);
-    return { kind: 'not', child };
+/**
+ * The logic word written at `index`, when it directly opens a group: a bare
+ * `and`/`or` (with an optional `not.`) and then `(` (`QueryParams.hs:860-871`).
+ */
+function logicWordAt(text: string, index: number): { operator: 'and' | 'or'; negated: boolean; open: number } | null {
+  const match = /^(not\.)?(and|or)(?=\(|=\()/i.exec(text.slice(index));
+  if (match) {
+    const equals = text[index + match[0].length] === '=' ? 1 : 0;
+    return {
+      operator: match[2]!.toLowerCase() as 'and' | 'or',
+      negated: match[1] !== undefined,
+      // `match[0]` stops before the `(` (or the `=(`), which `open` points at.
+      open: index + match[0].length + equals,
+    };
   }
+  // `lexeme` lets a space separate a group from its body (`and (…)`); only a
+  // space makes the word a group, since `and(x)` is a field named `and`.
+  const spaced = /^(not\.)?(and|or)[ \t]*(?=\()/i.exec(text.slice(index));
+  if (!spaced) return null;
+  return {
+    operator: spaced[2]!.toLowerCase() as 'and' | 'or',
+    negated: spaced[1] !== undefined,
+    open: index + spaced[0].length,
+  };
+}
 
-  // Defensive: `or=(...)` inside a logic tree arrives as `or=(`, `and=(`, ...
-  const equals = key.indexOf('=');
-  if (equals !== -1 && (key.slice(0, equals) === 'and' || key.slice(0, equals) === 'or')) {
-    return parseLogicNode(key.slice(0, equals), `${key.slice(equals + 1)}.${value}`, false, options);
+/** Skips spaces, which PostgREST allows between a group and inside its body. */
+function skipSpaces(text: string, from: number): number {
+  let index = from;
+  while (index < text.length && /\s/.test(text[index]!)) index += 1;
+  return index;
+}
+
+/** The value of a term, up to the `,` or `)` that ends it at this level. */
+function readOperandValue(text: string, from: number): { value: string; next: number } {
+  let index = from;
+  let quoted = false;
+  for (; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (char === '\\' && quoted) {
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted) continue;
+    // A value may carry its own parentheses (`in.(1,2)`, `fts(x).word`) or an
+    // array literal (`{a,b}`); their commas belong to the value
+    // (`pListElement`/`pPgArray`, `QueryParams.hs:910-922`). An operator's own
+    // parameter is part of the value too, so the scan first runs over it
+    // (`plfts(german).Art`).
+    if (char === '(' && operatorWithParameter(text, from, index)) {
+      index = matchingBracket(text, index);
+      continue;
+    }
+    if (char === '(' || char === '{') {
+      const close = matchingBracket(text, index);
+      return { value: text.slice(from, close + 1).trim(), next: close + 1 };
+    }
+    if (char === ',' || char === ')') break;
   }
+  return { value: text.slice(from, index).trim(), next: index };
+}
 
-  if (options.colonSeparated === false && key.includes('->')) {
+/** Whether `text[at]` opens the parameter of the operator written at `from`. */
+function operatorWithParameter(text: string, from: number, at: number): boolean {
+  const name = text.slice(from, at).replace(/^not\./, '');
+  return /^(?:fts|plfts|phfts|wfts|like|ilike|match|imatch)$/i.test(name);
+}
+
+/** Index of the bracket that closes the one at `from`, or the last index. */
+function matchingBracket(text: string, from: number): number {
+  let depth = 0;
+  let quoted = false;
+  for (let index = from; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (char === '\\' && quoted) {
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      quoted = !quoted;
+      continue;
+    }
+    if (quoted) continue;
+    if (char === '(' || char === '{') depth += 1;
+    else if (char === ')' || char === '}') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return text.length - 1;
+}
+
+/** The node of one term (`pLogicFilter`, `QueryParams.hs:870`). */
+function termNode(key: string, value: string, options: ParseOptions): FilterNode | null {
+  const operator = splitOperator(value);
+  if (options.colonSeparated === false && key.includes('->') && operator === null) {
     return {
       kind: 'condition',
       column: `${JSON_PATH_MARKER}${key}`,
@@ -1165,6 +1350,10 @@ function parseLogicChild(entry: string, options: ParseOptions): FilterNode | nul
     };
   }
   return parseLogicTerm(key, value, options);
+}
+
+function toLogicNode(operator: string, children: FilterNode[], negated: boolean): FilterNode {
+  return { kind: 'logic', operator: operator as 'and' | 'or', negated, children };
 }
 
 /**
@@ -1201,14 +1390,12 @@ function parseConditionWithPath(key: string, value: string): ConditionNode {
   return jsonPath ? { ...condition, jsonPath } : condition;
 }
 
-function parseLogicNodeOrLeaf(value: string, options: ParseOptions): FilterNode {
+function parseLogicNodeOrLeaf(value: string, options: ParseOptions): FilterNode | null {
+  const group = logicGroupAt(value.trim());
+  if (group) return parseLogicNode(group.operator, group.rest, group.negated, options);
   const dot = findTopLevel(value, '.');
   if (dot === -1) throw new QueryParseError(`failed to parse not() expression '${value}'`);
   const key = value.slice(0, dot);
-  if (key === 'and' || key === 'or') {
-    const lazy = lazyLogic(key, value.slice(dot + 1).trim(), options);
-    if (lazy) return lazy;
-  }
   return parseLogicTerm(key, value.slice(dot + 1).trim(), options) ?? parseConditionWithPath(key, value.slice(dot + 1).trim());
 }
 
@@ -1227,10 +1414,6 @@ function operatorOverride(key: string): FilterOperator | undefined {
   if (dot === -1) return undefined;
   const operator = key.slice(dot + 1);
   return FILTER_OPERATORS.has(operator) ? (operator as FilterOperator) : undefined;
-}
-
-function lazyLogic(operator: string, value: string, options: ParseOptions): FilterNode | null {
-  return parseLogicNode(operator, value, false, options);
 }
 
 /** The operators `simpleOperator` names (`QueryParams.hs:215-225`), `not.` aside. */
@@ -2223,6 +2406,9 @@ export function parseEmbeddings(search: URLSearchParams): EmbeddedControl[] {
   for (const [key, value] of search.entries()) {
     const dot = key.indexOf('.');
     if (dot === -1) continue;
+    // A logic tree (`and=(…)`) is a parameter of this level, not a control of
+    // an embed named `and` (`reserved`, QueryParams.hs:200-201).
+    if (LOGIC_PARAMS.has(key)) continue;
     // `<embed>.not.or` names the embed with its first two segments.
     let table = key.slice(0, dot);
     let rest = key.slice(dot + 1);
@@ -2351,21 +2537,32 @@ export function referencesEmbedded(value: string, isRelation: ((name: string) =>
  */
 export function embeddedTermParam(entry: string): { table: string; key: string; value: string } | null {
   const segments = entry.split('.');
-  // `path.column.op.value`: the field is the segment before the operator and
-  // the embed is every segment before it (`pTreePath`: `init p` / `last p`).
-  // An operator written with its group value (`or=(…)`, `not.and=(…)`) is a
-  // nested group, not a field of an embed (`embeddedGroupParam` reads it).
-  const operator = segments.findIndex(
-    (segment, index) => index >= 1 && isFilterOperatorToken(segment) && !/^\(.*\)$/s.test(segment) && segment !== '',
-  );
+  // `path.column.op.value` (`pTreePath`, QueryParams.hs:312-314): the field is
+  // the segment before the operator and the embed is every segment before it.
+  // A field may start with `not` (`name.not.is.null`), which is part of the
+  // operator (`pOpExpr`), not a step of a path. An operator written with its
+  // group value (`or=(…)`, `not.and=(…)`) is a nested group, not a field of an
+  // embed (`embeddedGroupParam` reads it).
+  let operator = -1;
+  for (let index = 1; index < segments.length; index += 1) {
+    const segment = segments[index]!;
+    if (segment === '' || /^\(.*\)$/s.test(segment)) continue;
+    const negated = segments[index - 1] === 'not' && index >= 2;
+    if (isFilterOperatorToken(negated ? `not.${segment}` : segment)) {
+      operator = index;
+      break;
+    }
+  }
   if (operator === -1) return null;
   const values = splitTopLevel(segments.slice(operator + 1).join('.'), '.');
   // `id.eq` names no value: it is not a term.
   if (values.length === 0 || values.join('.') === '') return null;
+  const field = operator - 1 - (segments[operator - 1] === 'not' ? 1 : 0);
+  if (field < 0) return null;
   return {
     // `id.eq.1` is a column of the table the group belongs to, with no path.
-    table: operator === 1 ? '' : segments.slice(0, operator - 1).join('.'),
-    key: segments[operator - 1]!,
+    table: segments.slice(0, field).join('.'),
+    key: segments[field]!,
     // The operator travels with the value: the group is rebuilt from these.
     value: segments.slice(operator).join('.'),
   };
