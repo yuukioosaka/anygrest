@@ -139,12 +139,13 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
       status = body ? 200 : 204;
   }
 
+  const contentRange = input.kind === 'replace' ? null : contentRangeHeader(input);
   return {
     status,
     preferenceApplied: preferenceAppliedHeader(input),
     location: locationHeader(input),
     contentLocation: input.kind === 'replace' ? contentLocationHeader(input) : null,
-    contentRange: contentRangeHeader(input),
+    contentRange,
     sendBody: body,
     sendContentType: body,
   };
@@ -163,10 +164,12 @@ export function writeResponse(input: WriteResponseInput): WriteResponse {
  * - insert-or-replace: none (`Response.hs:148-164` sends no `Content-Range`).
  */
 function contentRangeHeader(input: WriteResponseInput): string | null {
-  // The header is sent on every insert, update and delete, whether or not a
-  // count was asked for (`Response.hs:109,132,168` put `contentRangeH` in the
-  // header list unconditionally). Only its total is gated: `shouldCount` leaves
-  // it out for `count=planned` and for no preference at all, which
+  // The header is sent on every update and delete, whether or not a count was
+  // asked for (`Response.hs:132,168` put `contentRangeH` in the header list
+  // unconditionally); an insert sends it only when the count was requested
+  // (`catMaybes` with `if shouldCount … then Just rsQueryTotal else Nothing`,
+  // `Response.hs:108-113`). Only the total is gated either way: `shouldCount`
+  // leaves it out for `count=planned` and for no preference at all, which
   // `outcome.count` being `null` already says.
   if (input.kind === 'replace') return null;
   const total = input.outcome.count;
@@ -174,13 +177,15 @@ function contentRangeHeader(input: WriteResponseInput): string | null {
   // `1 <= 0`, so the range is a star whatever the body returned, including an
   // insert whose `?columns=` list makes the rows read back. A delete is
   // `contentRangeH 1 0` too (`Response.hs:168`) and for the same reason
-  // (`DeleteSpec.hs:26,35,52`). An update is `0 (total-1)`, which names the
-  // rows it wrote; a patch of no column leaves it the total alone, since the
-  // select reads no row (`QueryBuilder.hs:679-694`).
+  // (`DeleteSpec.hs:20-29,52`). An update is `0 (total-1)`, which names the
+  // rows it wrote; a request that asked for no count leaves both bounds to the
+  // `Nothing` branch (`0 (-1)`, i.e. `*`), whatever the patch did
+  // (`UpdateSpec.hs:176-181`, `0-0/*` for one row).
   if (input.kind === 'insert' || input.kind === 'delete') return `*/${total === null ? '*' : total}`;
-  if (input.wroteColumns === false) return `*/${total === null ? '*' : total}`;
-  const returned = Math.max(input.outcome.rows.length, total ?? 0);
-  return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total === null ? '*' : total}`;
+  if (total === null) return '*/*';
+  if (input.wroteColumns === false) return `*/${total}`;
+  const returned = Math.max(input.outcome.rows.length, total);
+  return `${returned > 0 ? `0-${returned - 1}` : '*'}/${total}`;
 }
 
 /**

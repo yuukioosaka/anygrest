@@ -170,6 +170,9 @@ describe('Prefer: count=planned|estimated produces a real count (P2)', () => {
 
   it('reports the count of a POST, PATCH and DELETE', async () => {
     const inserted = await request('/users', json({ name: 'Counted', email: 'counted@example.com' }, { prefer: 'count=planned' }));
+    // An insert reports its total only for `count=exact|estimated`
+    // (`Response.hs:108-113` builds the header with `shouldCount`), so
+    // `count=planned` leaves both bounds to the star (`InsertSpec.hs:126-134`).
     assert.equal(inserted.status, 201);
     assert.equal(inserted.headers.get('content-range'), '*/*');
 

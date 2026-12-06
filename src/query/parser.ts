@@ -252,8 +252,10 @@ export function parseQuery(search: URLSearchParams, options: ParseOptions = {}):
   const select = parseSelect(search.get('select') ?? '*', options);
   const filters = parseFilters(search, options);
   const orders = parseOrder(search.get('order'));
-  const limit = parseNonNegativeInt(search.get('limit'), 'limit');
-  const offset = parseNonNegativeInt(search.get('offset'), 'offset');
+  // `?limit`/`?offset` are ranges, not integers the reader validates: a value
+  // that is not an integer is ignored, and a negative `limit` is refused by the
+  // caller as `PGRST103` (`QueryParams.hs:182-213`, `ApiRequest.hs:232-245`).
+  const { limit, offset } = levelWindow(parameterRange(search.get('limit'), search.get('offset')));
   const columns = parseOptionalList(search.get('columns'));
 
   return {
@@ -2468,10 +2470,9 @@ export function applyEmbeddings(
         });
       }
       node.orders = parseOrder(control.order);
-      const limit = parseNonNegativeInt(control.limit, 'limit');
-      const offset = parseNonNegativeInt(control.offset, 'offset');
-      if (limit !== undefined) node.limit = limit;
-      if (offset !== undefined) node.offset = offset;
+      const window = levelWindow(parameterRange(control.limit ?? null, control.offset ?? null));
+      if (window.limit !== undefined) node.limit = window.limit;
+      if (window.offset !== undefined) node.offset = window.offset;
     }
   }
 }
@@ -3040,6 +3041,67 @@ function applyPrefer(prefer: PreferOptions, key: PreferField, value: string): vo
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * The `NonnegRange` a `limit`/`offset` parameter builds
+ * (`QueryParams.hs:182-213` `ranges`, `RangeQuery.hs:32-72`).
+ *
+ * None of these values is a parse error: `readMaybe` answers `Nothing` for a
+ * value that is not an integer, and `restrictRange Nothing`/`rangeGeq Nothing`
+ * is `allRange`, so `?limit=1.0` is ignored (the parameter never reaches
+ * `qsRanges`). `limit` is `restrictRange n allRange` = `0 … n-1`, `offset` is
+ * `n … ∞`, and `limit`+`offset` together are `o … o+l-1`
+ * (`QueryParams.hs:196-201`). `lower`/`upper` are `null` for an unbounded
+ * side, and an upper below the lower is the empty range, which
+ * `ApiRequest.hs:232-245` refuses as `PGRST103` (`LowerGTUpper` for a `Range`
+ * header, `NegativeLimit` for a negative `limit`, like
+ * `restrictRange (Just -1)` = `0 … -2`).
+ */
+export interface ParameterRange {
+  lower: number | null;
+  upper: number | null;
+}
+
+function parseRangeBoundary(input: string | null): number | null {
+  if (input === null) return null;
+  const value = Number(input);
+  return Number.isInteger(value) ? value : null;
+}
+
+/** The range a `limit`/`offset` parameter pair names (see {@link ParameterRange}). */
+export function parameterRange(limit: string | null, offset: string | null): ParameterRange {
+  const lower = Math.max(0, parseRangeBoundary(offset) ?? 0);
+  if (limit !== null) {
+    const value = parseRangeBoundary(limit);
+    if (value !== null) {
+      if (value === 0) return { lower, upper: lower - 1 };
+      if (value < 0) return { lower: 0, upper: -2 };
+      return { lower, upper: lower + value - 1 };
+    }
+  }
+  return { lower, upper: null };
+}
+
+/** Whether a parameter range is the empty range (`rangeIsEmpty`), i.e. a negative `limit`. */
+export function rangeIsEmpty(range: ParameterRange): boolean {
+  return range.upper !== null && range.lower !== null && range.lower > range.upper;
+}
+
+/** Whether a parameter range names `limit=0`, the one empty range PostgREST allows (`hasLimitZero`). */
+export function hasLimitZero(range: ParameterRange): boolean {
+  return range.upper === -1;
+}
+
+/** `?limit=n&offset=m` as the row count and start a level reads. */
+export function levelWindow(range: ParameterRange): { limit?: number; offset?: number } {
+  const offset = range.lower === null || range.lower === 0 ? undefined : range.lower;
+  const limit =
+    range.upper === null || range.lower === null ? undefined : Math.max(0, range.upper - range.lower + 1);
+  return {
+    ...(limit !== undefined ? { limit } : {}),
+    ...(offset !== undefined ? { offset } : {}),
+  };
+}
 
 export function parseNonNegativeInt(input: string | null | undefined, name: string): number | undefined {
   if (input === null || input === undefined || input.trim() === '') return undefined;

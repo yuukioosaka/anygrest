@@ -1039,15 +1039,21 @@ export function buildSelectList(
   }
 
   for (const required of requiredColumns) {
-    // The value may already be projected: as the column itself (the plain item
-    // is in `list`), under an alias (`id:x`, a cast keeps its own name), or
-    // under a private alias (a name collision). A second copy would only make
-    // the column name ambiguous in SQL.
-    const already =
-      list.includes(required) ||
-      list.some(
-        (item) => projectedAlias(item) === required || projectedAlias(item) === `__anygrest_${required}`,
-      );
+    // The value may already be projected: as the column itself (a plain item is
+    // written as the bare column, so it has no `as` and `projectedAlias` reads
+    // nothing), under an alias (`id:x`, a cast keeps its own name), or under a
+    // private alias (a name collision). A second copy would only make the
+    // column name ambiguous in SQL — a derived table keeps both copies, and
+    // PostgreSQL then refuses to name either of them by qualifier (`42702`).
+    const already = list.some((item) => {
+      const alias = projectedAlias(item);
+      if (alias === required || alias === `__anygrest_${required}`) return true;
+      if (alias !== null) return false;
+      // A bare projection is the column, quoted the way the engine quotes it.
+      const written = item as { toSQL?: () => { sql: string } };
+      const bare = typeof written.toSQL === 'function' ? written.toSQL().sql.trim() : String(item).trim();
+      return bare === required || bare === oneIdentifier(knex, prefix ? `${prefix}.${required}` : required);
+    });
     if (already) continue;
     list.push(prefix ? `${prefix}.${required}` : required);
   }
