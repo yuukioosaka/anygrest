@@ -978,10 +978,13 @@ export function contentRangeH(lower: number, upper: number, total: number | null
  * (`Response.hs:83-88`). Unlike a table read, the total passed here is the one
  * `count=` reported or, a routine being called as a whole, the number of rows
  * it returned (`Response.hs` `CallReadPlan`), so `rows <= total` always holds
- * once the start is inside the collection.
+ * once the start is inside the collection. `single` marks a routine that
+ * answers one row (`pageCountSelectF` then selects the constant `1`,
+ * `Query/SqlFragment.hs:534-538`), whose page is never partial.
  */
-export function wholeRangeStatus(lower: number, rows: number, total: number | null): ReadStatus {
+export function wholeRangeStatus(lower: number, rows: number, total: number | null, single = false): ReadStatus {
   const contentRange = contentRangeH(lower, lower + rows - 1, total);
   if (total !== null && lower > total) return { status: 416, contentRange, lower };
-  return rows < (total ?? rows) ? { status: 206, contentRange, lower } : { status: 200, contentRange, lower };
+  const pageCount = single ? 1 : (total ?? rows);
+  return rows < pageCount ? { status: 206, contentRange, lower } : { status: 200, contentRange, lower };
 }

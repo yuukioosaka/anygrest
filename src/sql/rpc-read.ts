@@ -177,6 +177,8 @@ export interface BodyArguments {
   raw: string | null;
   /** `true` when the body is a JSON object (or empty, which means `{}`). */
   isJsonObject: boolean;
+  /** A form body, kept whole so a repeated key stays visible. */
+  form?: URLSearchParams;
   /** Form-body parameters that filter the result instead of naming an argument. */
   filters?: FilterNode | null;
   /** `Prefer: params=single-object`: the body is the routine's single argument. */
@@ -205,7 +207,13 @@ export function bodyArguments(body: string | null, media: Media): BodyArguments 
     // PostgREST parses a form body as query parameters (`Payload.hs:60-61`),
     // then hands the filters to the call plan like the query string does.
     const form = lastWins(new URLSearchParams(body));
-    return { named: form, raw: body, isJsonObject: false, filters: formFilters(form) };
+    return {
+      named: form,
+      raw: body,
+      isJsonObject: false,
+      filters: formFilters(form),
+      form: new URLSearchParams(body),
+    };
   }
   if (media === 'json') {
     const text = body.trim();
@@ -253,6 +261,11 @@ export interface RpcArguments {
   method: string;
   /** `Prefer: params=single-object`, read from the request's preferences. */
   singleObject?: boolean;
+  /**
+   * The keys `findProc` matches on, when the caller knows them: the `?columns=`
+   * list of an invoke and the query-string keys of a read (`Plan.hs:217-241`).
+   */
+  argumentKeys?: string[];
 }
 
 /** The argument set of a plain `GET` (no body). */
@@ -271,6 +284,8 @@ export function matchQueryString(search: URLSearchParams, schema: SchemaCache, n
 
 export interface ProcMatch {
   fn: FunctionMeta;
+  /** The parameter the single unnamed-argument fallback supplies. */
+  unnamed?: FunctionMeta['arguments'][number];
   /**
    * The parameters in the routine's declared order, as the catalogue reports
    * them. `fn.arguments` may have been reordered to the request's argument
@@ -278,6 +293,13 @@ export interface ProcMatch {
    * call (CockroachDB) must use the catalogue order instead.
    */
   declared?: FunctionMeta['arguments'];
+  /**
+   * The declared spelling of each parameter, in `proargnames` order. The request
+   * names a parameter lower-case, but a quoted one (`"fullName"`) only matches
+   * the routine under that spelling (`pgFmtIdent (ppName a)`,
+   * `QueryBuilder.hs:229`).
+   */
+  rawDeclared?: FunctionMeta['rawArgumentNames'];
   /** Named argument values, keyed by the lower-case parameter name. */
   named: Map<string, unknown>;
   /** `true` when the values came from a JSON body (unpacked with json_to_record). */
@@ -337,7 +359,13 @@ export function resolveFunction(
   // reports for an ambiguity keeps that order.
   const candidates = schema.functionCandidates(name);
   const isInvokePost = method.toUpperCase() === 'POST';
-  const keys = new Set<string>([...query.keys, ...body.named.keys()]);
+  // `paramKeys` (`Plan.hs:217-241`): the `?columns=` list of an invoke or the
+  // query-string keys of a read, and on top of them the JSON body's keys
+  // (`QueryParams.hs:141-161`). A form body's key is its argument name and is
+  // already among the query-string keys PostgREST parses it into
+  // (`Payload.hs:60-61`).
+  const keys = new Set<string>(args.argumentKeys ?? query.keys);
+  if (body.isJsonObject) for (const key of body.named.keys()) keys.add(key);
 
   const matched: FunctionMeta[] = [];
   const fallback: FunctionMeta[] = [];
@@ -346,7 +374,7 @@ export function resolveFunction(
     // so the named-argument match is tried with an empty key set: only a
     // routine that takes exactly one parameter can answer it
     // (`Plan.hs:276-291`, `Preferences.hs:196-201`).
-    if (singleObject === true && body.isJsonObject) {
+    if (singleObject === true) {
       if (matchesSingleObject(candidate)) matched.push(candidate);
       continue;
     }
@@ -355,22 +383,66 @@ export function resolveFunction(
   }
 
   // `findProc`: no named match falls back to the single unnamed parameter
-  // function; one match wins, several are ambiguous (`Plan.hs:282-291`).
+  // function; one match wins, several are narrowed by the types PostgreSQL
+  // would infer from the values, and what is left is ambiguous
+  // (`Plan.hs:282-291`).
   const named = matched.length > 0;
   const pool = named ? matched : fallback;
   if (pool.length === 0) {
     throw noRpcError(schema, name, [...keys].sort(), { method, media }, candidates);
   }
-  const ordered = declareArguments(pool, args);
+  const narrowed = named && pool.length > 1 ? narrowByCasts(pool, args) : pool;
+  const ordered = declareArguments(narrowed, args);
   if (ordered.length === 1) {
     const fn = ordered[0]!;
-    if (matched.length === 0) return { fn, named: new Map(), jsonBody: false, raw: body.raw ?? '' };
+    // The catalogue's own spelling of every parameter, which a quoted name
+    // (`"fullName"`) keeps (`rawArgumentNames`).
+    const rawDeclared = fn.rawArgumentNames ?? pool[0]!.rawArgumentNames;
+    if (matched.length === 0)
+      return {
+        fn,
+        unnamed: fn.arguments[0],
+        named: new Map(),
+        jsonBody: false,
+        raw: body.raw ?? '',
+        ...(rawDeclared ? { rawDeclared } : {}),
+      };
     const match = assemble(fn, query, body);
     // A positional call needs the declaration order; `declareArguments` has
     // left `pool`'s candidate untouched.
-    return { ...match, declared: pool[0]!.arguments };
+    return { ...match, declared: narrowed[0]!.arguments, ...(rawDeclared ? { rawDeclared } : {}) };
   }
   throw ambiguous(schema.schema, name, ordered);
+}
+
+/**
+ * `overloaded_same_args(arg => integer)`, `(arg => xml)` and `(arg => text,
+ * num => integer)` all take `arg`, so PostgreSQL would pick the one whose type
+ * the `unknown` literal `'value'` converts to without ambiguity. The explicit
+ * cast of `arg::text=value` (`Plan.hs:217`, PostgREST's syntax) is what the
+ * caller says; without one the literal is `text`, which no overload of that
+ * name accepts, so none is chosen (`RpcSpec.hs:327-339`).
+ */
+function narrowByCasts(matches: FunctionMeta[], args: RpcArguments): FunctionMeta[] {
+  const casts = new Map<string, string>();
+  for (const suggestion of args.query.suggested) casts.set(suggestion.name, suggestion.type.toLowerCase());
+  if (args.body.isJsonObject) {
+    for (const [key, value] of args.body.named) {
+      const kind = jsonTypeOf(value);
+      if (kind !== '') casts.set(key, kind);
+    }
+  }
+  for (const [key] of args.query.args) if (!casts.has(key)) casts.set(key, 'text');
+  if (casts.size === 0) return matches;
+  const compatible = matches.filter((fn) =>
+    [...casts].every(([name, kind]) => {
+      const param = fn.arguments.find((argument) => argument.name === name);
+      if (!param) return false;
+      const type = (validatedType(param.type) ?? '').toLowerCase();
+      return type === '' || typeAccepts(type, kind);
+    }),
+  );
+  return compatible.length > 0 ? compatible : matches;
 }
 
 /**
@@ -452,37 +524,10 @@ function declaredOrder(candidates: FunctionMeta[], keys: string[]): FunctionMeta
 }
 
 /**
- * PostgREST hands every overload with the same parameter names to PostgreSQL
- * and lets it choose. Without a statement the choice is emulated: a parameter
- * value written with a cast (`arg::text=eq.x`) or a JSON body value picks the
- * overload whose type the value has.
+ * The PostgreSQL family a JSON value converts to: a string is a `text` literal,
+ * a number an `integer`/`numeric` one, and an object or array a `json` one,
+ * which is what `typeAccepts` is asked about.
  */
-function narrowByValues(matches: ProcMatch[], args: RpcArguments): ProcMatch[] {
-  const hint = new Map<string, string>();
-  for (const [key, value] of args.query.args) {
-    if (!key.endsWith('::')) continue;
-    hint.set(key.slice(0, -2), value);
-  }
-  for (const [key, value] of args.body.named) {
-    hint.set(key, jsonTypeOf(value));
-  }
-  for (const [key, raw] of args.query.args) {
-    if (!hint.has(key)) hint.set(key, 'text');
-  }
-  if (hint.size === 0) return matches;
-  const compatible = matches.filter((match) =>
-    [...hint].every(([name, kind]) => {
-      const param = match.fn.arguments.find((argument) => argument.name === name);
-      if (!param) return false;
-      const type = (validatedType(param.type) ?? '').toLowerCase();
-      if (type === '') return true;
-      return typeAccepts(type, kind);
-    }),
-  );
-  return compatible.length > 0 ? compatible : matches;
-}
-
-/** A JSON value's PostgreSQL family. */
 function jsonTypeOf(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return 'boolean';
@@ -555,13 +600,20 @@ function assemble(fn: FunctionMeta, query: RpcQuery, body: BodyArguments): ProcM
     if (body.named.has(param.name)) named.set(param.name, body.named.get(param.name));
     else if (query.args.has(param.name)) named.set(param.name, query.args.get(param.name));
   }
+  // A form body takes the query-parameter encoding, so a repeated key (a
+  // `VARIADIC` call: `v=hi&v=there`) repeats like the query string does
+  // (`Payload.hs:60-61` parses it as query parameters).
   const variadic = variadicParam(fn);
+  const formValues =
+    variadic && variadic.name !== null && body.form ? body.form.getAll(variadic.name) : undefined;
   // A repeated argument keeps its last value (`Map`), but a variadic one takes
   // every value (PostgREST repeats the parameter for each).
   const variadicValues =
     variadic && variadic.name !== null && query.variadic.has(variadic.name)
       ? [...query.variadic.get(variadic.name)!]
-      : undefined;
+      : formValues !== undefined && formValues.length > 0
+        ? formValues
+        : undefined;
   return { fn, named, jsonBody: body.isJsonObject, ...(variadicValues ? { variadicValues } : {}) };
 }
 
@@ -764,6 +816,8 @@ export function rpcProjection(
         name: string;
         columns: Array<{ name: string; dataType?: string }>;
         computedColumns?: ComputedColumnMeta[];
+        /** The columns have no names of their own (`RETURNS SETOF record`). */
+        unnamed?: boolean;
       }
     | undefined,
   select: SelectNode[],
@@ -799,6 +853,26 @@ export function rpcProjection(
   // never the column list of the derived table the call is read from.
   const computed = computedColumnsOf(table, schema);
   const items: ProjectionItem[] = [];
+  // A set-returning routine whose columns have no names (`RETURNS SETOF record`
+  // without OUT parameters) sends one value per column, keyed by its number
+  // (`asJsonF` over `to_json(ROW(...))`): `select=*` reads the derived table's
+  // own columns, whose names the catalogue invented.
+  if (table.unnamed === true) {
+    const wanted = select.filter((node) => node.kind === 'column' && node.column !== '*');
+    if (wanted.length === 0) {
+      return table.columns.map((column, index) => ({
+        column: column.name,
+        as: String(index + 1),
+        single: true,
+        scalar: true,
+      }));
+    }
+    for (const node of wanted) {
+      if (node.kind !== 'column' || node.column === '*') continue;
+      items.push({ column: node.column, as: node.alias || node.column, single: true, scalar: true });
+    }
+    return items;
+  }
   for (const node of select) {
     if (node.kind !== 'column' || node.column === '*') continue;
     const stored = storedName(node.column);
@@ -1005,7 +1079,18 @@ export function buildCall(
   // passed as written (`pgFmtIdent (ppName a)`, `QueryBuilder.hs:229`) so a
   // quoted parameter (`"fullName"`) reaches the routine with its spelling.
   const written = (param: FunctionMeta['arguments'][number]): string =>
+    // `IN`-only positions come first in `proargnames` (`proargtypes`, then the
+    // OUT/INOUT ones), so a routine with OUT parameters keeps the declared
+    // spelling by position even though `fn.arguments` lists the input ones only.
     fn.rawArgumentNames?.[params.indexOf(param)] ?? param.name!;
+  /**
+   * The name PostgreSQL is given: the declared spelling of a quoted parameter
+   * (`"fullName"`, `"SSN"`), and the lower-case name for every other. The name
+   * is always quoted (`QueryBuilder.hs:229`, `pgFmtIdent (ppName a)`), because
+   * a parameter may be spelled like a reserved word — `varchar`, `enum`,
+   * `integer` — and an unquoted one is a syntax error in a named call
+   * (`varchar := 'x'` is `syntax error at or near ":="`).
+   */
   const supplied = params.filter((param) => param.name !== null && match.named.has(param.name));
   if (supplied.length === 0) {
     return { sql: call(''), bindings: [] };
@@ -1089,20 +1174,24 @@ export function buildCall(
     // literal PostgREST binds is inferred from the signature (`:235-237`).
     // Only array types keep the cast (it has no such effect and an array
     // literal needs it), and a type that does not validate is never emitted.
-    const type = arrayType(param.type);
+    // A json/jsonb argument keeps it too: a JSON body carries a number or an
+    // object, and an `unknown` literal of that text is taken as a string
+    // (`test.variadic_param` answers `["1"]` for a body of `1`).
+    const type = arrayType(param.type) ?? jsonType(param.type);
+    const binding = type === null ? argumentBinding(match.named.get(param.name!)) : arrayValue(match.named.get(param.name!));
     // `VARIADIC` marks the argument, not the expression (`QueryBuilder.hs:229`
     // writes it before the parameter name): `v := variadic $1` is a syntax
-    // error, `variadic v := $1` is not.
+    // error, `variadic v := $1` is not. A variadic parameter has an array type
+    // already, so its literal is cast to that type (`v := $1::text[]`) rather
+    // than to the element type a plain array argument gets.
+    const variadicType = param === variadic ? validatedType(param.type) : null;
+    const elementType = param === variadic ? null : type;
     args.push(
-      `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ?${type === null ? '' : `::${type}`}`,
+      `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ?${
+        elementType === null ? '' : `::${elementType}`
+      }${variadicType === null ? '' : `::${variadicType}`}`,
     );
-    bindings.push(
-      param === variadic
-        ? variadicBinding(match.variadicValues ?? [])
-        : type === null
-          ? argumentBinding(match.named.get(param.name!))
-          : arrayValue(match.named.get(param.name!)),
-    );
+    bindings.push(param === variadic ? variadicBinding(match.variadicValues ?? []) : binding);
   }
   return { sql: call(args.join(', ')), bindings };
 }
@@ -1111,6 +1200,12 @@ export function buildCall(
 function arrayType(type: string | null | undefined): string | null {
   const value = validatedType(type);
   return value !== null && value.endsWith(']') ? value : null;
+}
+
+/** `validatedType` when the type is `json`/`jsonb`, `null` otherwise. */
+function jsonType(type: string | null | undefined): string | null {
+  const value = validatedType(type)?.toLowerCase();
+  return value === 'json' || value === 'jsonb' ? value : null;
 }
 
 /** The engine's name as `PGRST100` messages spell it. */
@@ -1226,6 +1321,8 @@ export async function readCall(
     setReturning?: boolean;
     /** The call results in a single object (a composite or an OUT/INOUT row). */
     singleObject?: boolean;
+    /** The columns have no names of their own (`RETURNS SETOF record`). */
+    unnamed?: boolean;
   },
   /** The schema cache, for the computed columns and relationships of the return type. */
   schema?: SchemaCache,

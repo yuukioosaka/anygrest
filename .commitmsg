@@ -1,0 +1,15 @@
+fix(rpc): single-row return shapes, quoted params and argument keys
+
+A routine answering one row (RETURNS record, OUT/INOUT params, TABLE, or a
+SETOF of them) now renders that row as one object, and a SETOF of a domain
+keeps one value per row. Parameter names a client quotes ("fullName", "SSN")
+reach the routine with their spelling, a variadic argument is bound as the
+array its parameter declares, and a JSON argument keeps its cast so a body
+of 1 arrives as ["1"].
+
+paramKeys follows Plan.hs:217: an invoke matches on ?columns= alone, a read
+on its query-string keys. A single-object body is handed to the routine as
+written, and a single-row routine reports its page count as 1 so its page is
+never a partial 206 (pageCountSelectF, Query/SqlFragment.hs:534-538).
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
