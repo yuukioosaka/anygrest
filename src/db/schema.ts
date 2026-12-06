@@ -164,6 +164,37 @@ export interface RelationReference {
   meta: RelationMeta;
   /** `true` when the parent table holds the foreign key (many-to-one embed). */
   forward: boolean;
+  /**
+   * The relation is a computed one: `meta` describes the function, not a
+   * foreign key (`ComputedRelationship` of `SchemaCache.hs:791`, which
+   * `Plan.hs:679` matches by the function's name).
+   */
+  computed?: ComputedRelationMeta;
+}
+
+/**
+ * A function serving as a computed relationship (`SchemaCache.hs:760-793`
+ * `computedRels`): one argument of a relation's row type and a relation's row
+ * type as result. `SETOF` / `ROWS 1` would give a one-to-many, anything else is
+ * read as a single row (`single_row` in that query).
+ */
+export interface ComputedRelationMeta {
+  /** The schema-qualified function, as the SQL call names it (`test.fn`). */
+  function: string;
+  /** The schema the function lives in (`test`), which the call is qualified with. */
+  functionSchema?: string;
+  /** The relation whose row is the function's argument. */
+  sourceTable: string;
+  /** The schema of `sourceTable`. */
+  sourceSchema?: string;
+  /** The relation of the result rows (the embed's target). */
+  targetTable: string;
+  /** The schema of `targetTable`. */
+  targetSchema?: string;
+  /** The result is read as one row (`ROWS 1` / a non-`SETOF` scalar type). */
+  single: boolean;
+  /** The function's name is shared by another function of its schema, so the overload has to be picked by argument type. */
+  overloaded?: boolean;
 }
 
 /** A stored function exposed at `/rpc/:name` (PostgREST `pg_proc` entry). */
@@ -272,6 +303,52 @@ export class SchemaCache {
   }
 
   /**
+   * Computed relationships per relation (`SchemaCache.hs:137-186`
+   * `getOverrideRelationshipsMap`): indexed by the relation of the function's
+   * argument, and addressed by the function's name (`relMapKey`). Kept as a
+   * list of `[relation, function]` pairs rather than a map: `introspectSchema`
+   * registers them on a cache it then discards, and a map built there would
+   * not be the one the served cache reads.
+   */
+  private readonly computedEntries: Array<[string, ComputedRelationMeta]> = [];
+
+  /** Registers a computed relationship (`computedRels` of `SchemaCache.hs`). */
+  addComputedRelation(relation: ComputedRelationMeta): void {
+    this.computedEntries.push([relation.sourceTable, relation]);
+  }
+
+  /** `true` when `name` is a foreign key of `table`, in either direction. */
+  private hasPlainRelation(table: TableMeta, name: string): boolean {
+    return [...table.forward, ...table.reverse].some(
+      (relation) => relation.junction === undefined && (relation.targetTable === name || relation.sourceTable === name),
+    );
+  }
+
+  /** The computed relationships of a relation, keyed by its name. */
+  computedRelations(tableName: string): ComputedRelationMeta[] {
+    return this.computedEntries.filter(([entryTable]) => entryTable === tableName).map(([, relation]) => relation);
+  }
+
+  /**
+   * The relations whose constraint is named `view`.
+   *
+   * Upstream keys its relationship map by the relation name, so a foreign key
+   * named `clients` is reached by an embed of `clients` even when `clients` is
+   * a table of its own: the embed reads the target the relation selects, not the
+   * table its name spells (`Plan.hs:715-735` `view`).
+   */
+  private constraintInputs(view: string, alias: string): Set<string> {
+    const inputs = new Set<string>();
+    for (const table of this.tables.values()) {
+      if (this.key(table.name) !== this.key(alias)) continue;
+      for (const relation of [...table.forward, ...table.reverse]) {
+        if (relation.name !== undefined && this.key(relation.name) === this.key(view)) inputs.add(this.key(table.name));
+      }
+    }
+    return inputs;
+  }
+
+  /**
    * The key of a relation name in the cache.
    *
    * A request addresses a relation by exactly the name the engine reports
@@ -356,6 +433,13 @@ export class SchemaCache {
   }
 
   /**
+   * The name of a computed relation: the function's, as the request writes it.
+   */
+  private computedRelationName(relation: ComputedRelationMeta): string {
+    return relation.function.slice(relation.function.lastIndexOf('.') + 1);
+  }
+
+  /**
    * PostgREST's `Supported relations` hint of a `PGRST200`: the relation names
    * the embed graph of `tableName` reaches, each qualified with the served
    * schema (`Response.hs` `relNames`, e.g. `test.users_tasks, test.comments`).
@@ -422,6 +506,48 @@ export class SchemaCache {
       });
     }
 
+    // A computed relationship is registered under the function's name, which is
+    // what the embed spells, and it overrides the detected relationships of the
+    // same name (`getOverrideRelationshipsMap`: `HM.union computedRels`).
+    // Resolved before the foreign-key lookup, so it wins over any relation
+    // between the two tables that the name would otherwise select.
+    const computed = this.computedRelations(table.name);
+    if (hints.length === 0 || computed.length > 0) {
+      const functionName = alias.includes('.') ? alias.slice(alias.lastIndexOf('.') + 1) : alias;
+      // `relF` (`Plan.hs:702-712`): a computed relationship answers to the name
+      // of the function *or* of its target relation, so `clients(name,
+      // computed_projects(name))` inside `projects` reaches the function
+      // `computed_projects` through the embed of `clients`, and a function named
+      // after its own target (`designers`, `videogames`) overrides the foreign
+      // key of that name.
+      // The function's own name takes the embed. Its target's name only does
+      // when the level has no foreign key of that name: `clients` inside
+      // `projects` is the key to `clients`, not `computed_clients`, which
+      // returns `clients` rows.
+      const plainTarget = this.hasPlainRelation(table, functionName);
+      const match = computed.filter((relation) => {
+        if (relation.function === alias) return true;
+        const own = relation.function.slice(relation.function.lastIndexOf('.') + 1);
+        if (own === functionName) return true;
+        return !plainTarget && relation.targetTable === functionName;
+      });
+      if (match.length > 0) {
+        const target = match[0]!;
+        return override({
+          meta: {
+            name: this.computedRelationName(target),
+            sourceTable: table.name,
+            sourceColumn: table.primaryKey[0] ?? table.columns[0]?.name ?? '',
+            targetTable: target.targetTable,
+            targetColumn: '',
+            cardinality: target.single ? 'one' : 'many',
+          },
+          forward: false,
+          computed: target,
+        });
+      }
+    }
+
     // `Plan.hs:645-730` `findRel`: an unqualified embed takes every relation
     // where the written name is the far table (`target == qiName
     // relForeignTable`), is the foreign key constraint of a table (not a view)
@@ -470,8 +596,7 @@ export class SchemaCache {
     return override({
       meta,
       forward: isForwardReference(table, meta, embed ?? alias),
-    });
-  }
+    });  }
 
 
   /**
@@ -488,6 +613,12 @@ export class SchemaCache {
   ): RelationReference | undefined {
     const table = this.tables.get(tableName);
     if (!table) return undefined;
+    // A computed relationship is not an edge of a junction table, so it is a
+    // plain relation here too; leaving it out would report such an embed as
+    // missing when its target is also a table (`videogames?select=designers(...)`
+    // with a `designers(videogames)` function declares both).
+    const matched = this.reference(tableName, alias, hints);
+    if (matched?.computed) return matched;
     const matches = (rel: RelationMeta): boolean =>
       rel.junction === undefined &&
       (rel.targetTable === alias ||
@@ -973,6 +1104,28 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     if (table) table.computedColumns = computed;
   }
 
+  // Every engine with stored routines exposes them at `/rpc`; SQLite has none.
+  const wantsFunctions = options.functions ?? dialect !== 'sqlite';
+  const functions = wantsFunctions ? await readFunctions(db, dialect, options) : new Map<string, FunctionMeta[]>();
+
+  const cache = new SchemaCache(
+    db,
+    dialect,
+    tables,
+    functions,
+    servedSchema(dialect, options),
+    raw.representations,
+    typeof dialect === 'string' ? dialect : ((dialect as { dialect: Dialect }).dialect ?? 'postgres'),
+    raw.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
+  );
+  // A computed relationship is a function from one relation's row type to
+  // another's (`SchemaCache.hs:760-793` `computedRels`).
+  for (const computed of raw.computedRelations?.values() ?? []) {
+    for (const relation of computed) {
+      if (cache.table(relation.sourceTable) && cache.table(relation.targetTable)) cache.addComputedRelation(relation);
+    }
+  }
+
   // A foreign key is one relation, however many columns it has: the rows of
   // `foreignKeys` are the column pairs of a constraint (a composite key has
   // one per position), grouped here by constraint name and table pair.
@@ -1037,10 +1190,6 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
 
   addManyToManyRelations(tables);
 
-  // Every engine with stored routines exposes them at `/rpc`; SQLite has none.
-  const wantsFunctions = options.functions ?? dialect !== 'sqlite';
-  const functions = wantsFunctions ? await readFunctions(db, dialect, options) : new Map<string, FunctionMeta[]>();
-
   // A set-returning function reports its type name; when that type is one of
   // the exposed tables the result can be selected like an entity.
   for (const candidates of functions.values()) {
@@ -1051,16 +1200,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   }
 
   const dialectName = typeof dialect === 'string' ? dialect : (dialect as { dialect: Dialect }).dialect;
-  return new SchemaCache(
-    db,
-    dialect,
-    tables,
-    functions,
-    servedSchema(dialect, options),
-    raw.representations,
-    dialectName,
-    raw.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
-  );
+  return cache;
 }
 
 /**
@@ -2077,6 +2217,8 @@ interface RawSchema {
   baseTypes?: Map<string, string>;
   /** Computed columns of each relation, keyed by relation name. */
   computedColumns?: Map<string, ComputedColumnMeta[]>;
+  /** Computed relationships of each relation, keyed by relation name. */
+  computedRelations?: Map<string, ComputedRelationMeta[]>;
   /** MySQL: no aggregates as media handlers, so this stays unset. */
   mediaHandlers?: MediaHandlerMeta[];
 }
@@ -2627,7 +2769,10 @@ async function readPostgresSchema(
   const baseTypeRows = await queryRows<{ name: string; baseType: string }>(db, PG_BASE_TYPES_SQL);
   const baseTypes = new Map(baseTypeRows.map((row) => [String(row.name), String(row.baseType)] as const));
   const computedColumns = await readComputedColumns(db, schema, options.cockroach === true);
-  // CockroachDB does not implement every `pg_aggregate` column this reads; a
+  const computedRelations = options.cockroach
+    ? new Map<string, ComputedRelationMeta[]>()
+    : await readComputedRelations(db, functionSchemas(options));
+    // CockroachDB does not implement every `pg_aggregate` column this reads; a
   // failed read there leaves the builtin handlers alone, not the whole cache.
   let mediaHandlers: MediaHandlerMeta[] = [...INITIAL_MEDIA_HANDLERS];
   try {
@@ -2647,6 +2792,7 @@ async function readPostgresSchema(
     baseTypes,
     computedColumns,
     mediaHandlers,
+    computedRelations,
   );
   // The OpenAPI `format` / `enum` of each column (`pg_type`); a failure here
   // (an engine without `pg_enum`, privileges) only costs the document, never
@@ -2665,6 +2811,70 @@ async function readPostgresSchema(
     // Keep the columns as they are.
   }
   return rawSchema;
+}
+
+/*
+ * Computed relationships (`SchemaCache.hs:760-793` `computedRels`): a function
+ * of the exposed schema taking one relation's row type and returning another's.
+ * `SETOF` or `ROWS 1` makes it a one-to-many, anything else is read as a single
+ * row (`single_row` upstream). `?` is the array of schemas the server searches
+ * (`functionSchemas`), an empty one meaning `current_schema()`.
+ */
+const PG_COMPUTED_RELATIONS_SQL = `
+  SELECT
+    n.nspname || '.' || p.proname AS "function",
+    n.nspname AS "functionSchema",
+    arg_ns.nspname AS "sourceSchema",
+    arg.relname AS "sourceTable",
+    ret_ns.nspname AS "targetSchema",
+    ret.relname AS "targetTable",
+    (NOT p.proretset OR p.prorows = 1) AS "single",
+    /* An overloaded name needs its argument type written out for Postgres to
+       pick the right function (SchemaCache.hs:730, fig renders the cast). */
+    p.oid IN (
+      SELECT q.oid FROM pg_proc q
+      WHERE q.proname = p.proname AND q.pronamespace = p.pronamespace AND q.prokind = 'f'
+      OFFSET 1
+    ) AS "overloaded"
+  FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_type arg_name ON arg_name.oid = p.proargtypes[0]
+  JOIN pg_class arg ON arg.oid = arg_name.typrelid
+  JOIN pg_namespace arg_ns ON arg_ns.oid = arg.relnamespace
+  JOIN pg_type ret_name ON ret_name.oid = p.prorettype
+  JOIN pg_class ret ON ret.oid = ret_name.typrelid
+  JOIN pg_namespace ret_ns ON ret_ns.oid = ret.relnamespace
+  WHERE n.nspname IN (SELECT unnest(COALESCE(NULLIF(?::text[], '{}'), ARRAY[current_schema()])))
+    AND p.pronargs = 1
+    AND p.prokind = 'f'
+    AND arg.relkind IN ('r', 'v', 'm', 'f', 'p')
+    AND ret.relkind IN ('r', 'v', 'm', 'f', 'p')
+  ORDER BY p.proname, p.oid
+`;
+
+async function readComputedRelations(db: Knex, schemas: readonly string[]): Promise<Map<string, ComputedRelationMeta[]>> {
+  const computed = new Map<string, ComputedRelationMeta[]>();
+  // A function is callable from every schema the server searches
+  // (`db-schemas` then `db-extra-search-path`), so its computed relationship is
+  // reached from a request served out of the first of them.
+  const scope = schemas.length > 0 ? schemas : [''];
+  const rows = await queryRows<Record<string, unknown>>(db, PG_COMPUTED_RELATIONS_SQL, [[...scope]]);
+  for (const row of rows) {
+    const relation: ComputedRelationMeta = {
+      function: String(row.function),
+      functionSchema: String(row.functionSchema ?? schemas[0] ?? ''),
+      sourceTable: String(row.sourceTable),
+      sourceSchema: String(row.sourceSchema ?? schemas[0] ?? ''),
+      targetTable: String(row.targetTable),
+      targetSchema: String(row.targetSchema ?? schemas[0] ?? ''),
+      single: row.single === true || row.single === 't' || row.single === 1,
+      overloaded: row.overloaded === true || row.overloaded === 't' || row.overloaded === 1,
+    };
+    const list = computed.get(relation.sourceTable) ?? [];
+    list.push(relation);
+    computed.set(relation.sourceTable, list);
+  }
+  return computed;
 }
 
 /*
@@ -3069,7 +3279,10 @@ function buildRawSchema(
   representations?: Map<string, DataRepresentation>,
   baseTypes: Map<string, string> = new Map(),
   computedColumns: Map<string, ComputedColumnMeta[]> = new Map(),
+  /** MySQL: no aggregates as media handlers, so this stays unset. */
   mediaHandlers: MediaHandlerMeta[] = [],
+  /** Computed relationships of each relation, keyed by relation name. */
+  computedRelations: Map<string, ComputedRelationMeta[]> = new Map(),
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -3097,6 +3310,7 @@ function buildRawSchema(
     relations,
     baseTypes,
     computedColumns,
+    computedRelations,
     ...(representations ? { representations } : {}),
     ...(mediaHandlers.length > 0 ? { mediaHandlers } : {}),
   };

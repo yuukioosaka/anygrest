@@ -1,6 +1,6 @@
 import type { Knex as KnexInstance } from 'knex';
 import { caseInsensitiveKeys, defineSafeProperty, type DbHandle as DatabaseClient } from '../db/knex.js';
-import type { LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
+import type { ComputedRelationMeta, LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type { MediaType } from '../http/response.js';
 import type {
@@ -15,7 +15,7 @@ import type {
 } from '../query/ast.js';
 import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { relationNameResolution } from '../query/request.js';
+import { hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
 "/** A PostgreSQL JSON column type, whose value is read back as the JSON it spells. */"
 const PG_JSON = /^(json|jsonb)$/;
@@ -282,6 +282,7 @@ export async function executeRead(
       options.embeddedFilters ??
       buildEmbeddedFilterMap(
         schema,
+        table,
         query.select,
         query.embeddings,
         options.ambientFilters,
@@ -293,7 +294,6 @@ export async function executeRead(
   };
 
   const select = options.select ?? query.select;
-
   return readEntity(
     database,
     schema,
@@ -314,6 +314,8 @@ export async function executeRead(
 
 function buildEmbeddedFilterMap(
   schema: SchemaCache,
+  /** The routed table: the parent a computed embed's call is made on. */
+  table: TableMeta,
   select: SelectNode[],
   controls: EmbeddedControl[] | undefined,
   ambient: Map<string, FilterNode> | undefined,
@@ -327,8 +329,31 @@ function buildEmbeddedFilterMap(
     // PostgREST refuses a control that names no embedded resource (`PGRST108`),
     // quoting the name the request used (`the_tasks.order` on an alias).
     if (!relation) throw notAnEmbeddedResource(control.requestedName ?? control.table);
+    // An embed that is not a table of the schema is one of the parent's
+    // relations; that lookup is what reports a name it does not have.
     const target = schema.table(relation.table);
-    if (!target) continue;
+    if (!target) {
+      // A computed relationship answers to its function's name, whose result
+      // type this embed reads (`computedEmbed`).
+      const computed = computedEmbed(schema, table, relation);
+      if (!computed) throw notAnEmbeddedResource(control.requestedName ?? control.table);
+      // The embed's filter names the columns its call reads (`designer.name`),
+      // and the request may name it by the table the call returns
+      // (`videogames.name`) instead of the function it embedded.
+      const own = (control.filterList ?? []).map(([key, value]) => {
+        const head = key.slice(0, key.indexOf('.'));
+        if (head === '' || key.indexOf('.') === -1) return [key, value] as [string, string];
+        if (head === relation.alias || head === control.table) return [`${relation.alias}.${key.slice(head.length + 1)}`, value] as [string, string];
+        return [key, value] as [string, string];
+      });
+      const filters = filtersFromParams(
+        control.filters,
+        new Set(computed.child.columns.map((column) => column.name)),
+        own,
+      );
+      if (filters) map.set(relation.alias, andAll([map.get(relation.alias) ?? null, filters]));
+      continue;
+    }
     const columns = new Set(target.columns.map((column) => column.name));
     const key = relation.alias;
     // The map carries the column filters (`?comments.body=eq.x`), a repeated
@@ -352,7 +377,13 @@ function buildEmbeddedFilterMap(
       // Every step up to the filtered column must be an embed of this request;
       // the first the select lacks is the resource PostgREST names.
       for (let index = 0; index < segments.length; index += 1) {
-        if (!findFilteredRelation(schema, relation.table, relation.children, segments.slice(0, index + 1))) {
+        const steps = segments.slice(0, index + 1);
+        if (
+          !findFilteredRelation(schema, table.name, select, steps) &&
+          !computedFilteredRelation(schema, table.name, select, steps) &&
+          !findFilteredRelation(schema, relation.table, relation.children, steps) &&
+          !computedFilteredRelation(schema, relation.table, relation.children, steps)
+        ) {
           throw notAnEmbeddedResource(segments[index]!);
         }
       }
@@ -388,7 +419,8 @@ function buildEmbeddedFilterMap(
     let parent = '';
     let children = select;
     for (const segment of path) {
-      const found = findFilteredRelation(schema, parent, children, [segment]);
+      const found = findFilteredRelation(schema, parent, children, [segment])
+        ?? computedFilteredRelation(schema, parent, children, [segment]);
       if (!found) break;
       missing = undefined;
       parent = found.table;
@@ -933,7 +965,7 @@ function findRelationNode(nodes: SelectNode[], aliasOrTable: string): RelationNo
  * (QuerySpec.hs:630-638).
  */
 export function findFilteredRelation(
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
   parentTable: string,
   nodes: SelectNode[],
   path: readonly string[],
@@ -947,6 +979,34 @@ export function findFilteredRelation(
     if (rest.length === 0) return node;
     const nested = findFilteredRelation(schema, node.table, node.children, rest);
     if (nested) return nested;
+  }
+  return undefined;
+}
+
+/**
+ * The relation a filter path names when the select embeds it as a computed
+ * relationship, which this lookup does not resolve: such an embed is named by
+ * the table its call reads (`designer:computed_designers`), so the path reaches
+ * it under either name while the parent has the call as a relation.
+ */
+function computedFilteredRelation(
+  schema: SchemaLookup,
+  parentTable: string,
+  nodes: SelectNode[],
+  path: readonly string[],
+): RelationNode | undefined {
+  const [head, ...rest] = path;
+  if (head === undefined) return undefined;
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    const computed = schema.table(node.table) === undefined && hasComputedRelation(parentTable, node.table, schema as never);
+    if (!computed) continue;
+    if (node.alias !== head && node.table !== head) continue;
+    if (rest.length === 0) return node;
+    if (schema.table(node.table) === undefined) return undefined;
+    const deeper = findFilteredRelation(schema, node.table, node.children, rest)
+      ?? computedFilteredRelation(schema, node.table, node.children, rest);
+    if (deeper) return deeper;
   }
   return undefined;
 }
@@ -1099,6 +1159,8 @@ async function readEntity(
   select: SelectNode[],
   options: EntityOptions,
   constraints: Constraints,
+  /** The name the level's table answers to (an embed's alias, else its name). */
+  fromAlias: string = table.name,
 ): Promise<ReadResult> {
   const { knex } = database;
   const columns = new Set(table.columns.map((column) => column.name));
@@ -1113,8 +1175,7 @@ async function readEntity(
   // in for it; only the value differs, never its presence (RangeSpec.hs:368).
   if (options.count) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
-    const [raw] = await countQuery;
+    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));    const [raw] = await countQuery;
     // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
     const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
     count = Number(row?.c ?? 0);
@@ -1130,6 +1191,23 @@ async function readEntity(
     ...(options.extraColumns ?? []).filter((column) => columns.has(column) && !isProjected(table, select, column)),
   ];
   const hidden = new Set(required);
+  // A computed relationship is joined with the parent's query (see
+  // `computedEmbed`): its `LATERAL` call contributes a `SELECT *` beside this
+  // level's own columns, folded back once the level is read.
+  const computedJoins = select
+    .map((node) => (node.kind === 'relation' ? computedEmbed(schema, table, node, database, constraints.embeddedFilters.get(node.alias) ?? null) : undefined))
+    .filter((join): join is ComputedJoin => join !== undefined);
+  // A computed embed puts the level's own row into scope beside the joined
+  // value, so the level is read under its own table name. That is what lets the
+  // call name it (`computed_designers(videogames)`) while a filter, an order or
+  // a projection still addresses its columns the way the rest of the query does
+  // (`id`, `videogames.id`). A stand-in name would be read as a different table
+  // altogether, and a filter over it would reach the engine as `42703`.
+  const joinedComputed = computedJoins.length > 0;
+  const computedLevelAlias = joinedComputed ? table.name : undefined;
+  // A joined call's own columns are in scope of the whole query, so a shared
+  // name (`id`, or a filter's `name`) must be qualified with the level's alias.
+  const joinQualifier = joinQualifierOf(computedLevelAlias !== undefined, computedLevelAlias ?? fromAlias);
   // A select carrying an aggregate is a grouped read: every projected column
   // without an aggregate is a group key (`Query/SqlFragment.hs` `pgFmtGroup`),
   // and an aggregate over an empty relation is one row of NULLs.
@@ -1168,7 +1246,29 @@ async function readEntity(
   // are qualified while a spread is joined, because the related table may share
   // their names (`tasks` has a `name` too, and `projects?select=name,...tasks(count())`
   // would otherwise be `42702`).
-  const qb = knex(table.name).select(buildSelectList(table, select, knex, hoisted.length > 0 ? table.name : undefined, hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
+  // A computed embed puts the level's own row into scope twice (once as the
+  // query's `from`, once as the row the call is made on), so the level is given
+  // a private name whenever it carries one. That is what lets the call read it
+  // while Knex still names the `from` (a raw `from` swallows its following
+  // `select`, so the table name is set on the builder itself).
+  const qb: FilterQueryBuilder = computedLevelAlias !== undefined
+    ? knex.select(knex.raw('??.*', [computedLevelAlias])).from({ [computedLevelAlias]: table.name })
+    : knex(table.name);
+  qb.select(buildSelectList(table, select, knex, joinQualifier ?? (hoisted.length > 0 ? table.name : undefined), hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
+  for (const join of computedJoins) {
+    qb.select(knex.raw('??.?? AS ??', [joinJoinAlias(join), 'anygrest_value', computedColumnAlias(join)]));
+    // The filters the join renders are the ones the request wrote, which the
+    // level's shaped map may hold under a different key.
+    const ownFilters = embedFiltersOf(constraints, schema, table.name, select, computedJoins, join.relation.alias);
+    if (ownFilters) join.filters = ownFilters;
+    // The filters narrow the call itself (`filtered`), where they can name the
+    // function's own columns; the join only has to keep the row.
+    const joinFrom = join.from(computedLevelAlias ?? fromAlias, join.filters);
+    // The join is written whole, with no placeholder of its own: knex numbers a
+    // raw join's bindings against its own list, so a `?` inside the lateral would
+    // be renumbered against the statement's.
+    qb.joinRaw(`LEFT JOIN ${joinFrom} AS ${quoteIdentifier(joinJoinAlias(join))} ON TRUE`);
+  }
   const grouping = aggregatesSelected
     ? [
         ...new Set([
@@ -1235,7 +1335,10 @@ async function readEntity(
   if (spreadNames.size > 0) constraints.parentFilters = options.parentFilters ?? filters;
   const tableFilters =
     spreadNames.size === 0 ? filters : [...spreadNames].reduce((current, name) => withoutOwnName(current, name), filters);
-  applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema));
+  applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema, joinQualifier));
+  // A computed embed's filters are rendered inside its own call (`computedEmbed`
+  // reads `embedFiltersOf`), which is where they can name the function's
+  // columns: the join's alias is not in scope of this level's `WHERE`.
   // A hoisted spread runs no query of its own, so an order naming it has no
   // embed left to apply to: its column *is* the group key this read groups by,
   // and `order=spread(column)` therefore orders this read by that column
@@ -1257,8 +1360,10 @@ async function readEntity(
     if (related === undefined) {
       ownOrders.push(order);
       // This level's own columns share names with the joined related tables, so
-      // they are qualified while a spread is joined too.
-      if (hoisted.length > 0) spreadQualifiers.set(order.column, table.name);
+      // they are qualified while a spread is joined too — and so are they while a
+      // computed call is joined beside them (`joinQualifier`).
+      if (joinQualifier !== undefined) spreadQualifiers.set(order.column, joinQualifier);
+      else if (hoisted.length > 0) spreadQualifiers.set(order.column, table.name);
       continue;
     }
     spreadQualifiers.set(order.column, related);
@@ -1273,7 +1378,11 @@ async function readEntity(
   // aggregates is left unordered (`Query.hs` `readPlan` drops `orderByPK` when
   // `isJust . head $ select` is an aggregate).
   if ((options.orders ?? []).length === 0 && table.primaryKey.length > 0 && !aggregatesSelected) {
-    for (const name of table.primaryKey) qb.orderBy(knex.raw('??', [name]), 'asc');
+    // A joined call's own columns are in scope of the whole query, so a shared
+    // name (`id`) must be qualified with the level table's (`joinQualifier`).
+    for (const name of table.primaryKey) {
+      qb.orderBy(knex.raw('??', [joinQualifier !== undefined ? `${joinQualifier}.${name}` : name]), 'asc');
+    }
   }
   const limit = resolveLimit(options.limit, constraints.maxRows);
   if (limit !== undefined) qb.limit(limit);
@@ -1334,6 +1443,14 @@ async function readEntity(
   );
   const ED = embedded as Array<Set<Record<string, unknown>> | null>;
 
+  // A computed embed's `!inner` keeps only the parents whose call matched, as
+  // its `LEFT JOIN LATERAL ... ON <filters>` would (`QueryBuilder.hs`
+  // `getJoinSelects`).
+  const computedInner = computedJoins.filter((join) => join.relation.joinType === 'inner');
+  const keptByCall = (row: Record<string, unknown>): boolean =>
+    computedInner.every(
+      (join) => computedJoinRows(join, row[computedColumnAlias(join)]).length > 0,
+    );
   // `!inner` keeps only the rows that have a match, like PostgREST's inner join.
   // An aggregate embed is itself a join with the parent, so it drops the rows
   // it could not count (`matchesInner` reads the aggregate's missing value).
@@ -1343,7 +1460,9 @@ async function readEntity(
   // embed it performs, which reports the parents it kept.
   const filtered = relations.some(
     (relation) =>
-      (relation.joinType === 'inner' || hasAggregate(relation.children)) &&
+      (relation.joinType === 'inner' ||
+        hasAggregate(relation.children) ||
+        computedInner.some((join) => join.relation === relation)) &&
       !isEmptyEmbed(relation) &&
       relation.spread !== true,
   );
@@ -1366,8 +1485,27 @@ async function readEntity(
     // a `!inner` spread lifts its names instead and was narrowed by its own
     // embed (`...processes!inner(name)` answers no key to inspect).
     const observable = relations.filter((relation) => relation.spread !== true && !decided.has(relation));
-    result = rows.filter((row) => kept.has(row) || matchesInner(row, observable));
+    // A computed embed renders its own key, which `matchesInner` reads after
+    // folding: it is decided by its call's rows instead (`keptByCall`), like
+    // the inner joins SQL already resolved.
+    const filterable = observable.filter((relation) => !retainedComputed(computedJoins, relation));
+    result = rows.filter((row) => {
+      if (kept.has(row)) return true;
+      if (observable.length === 0) return false;
+      // A computed embed, whose call decides it, is not observable until folding.
+      return matchesInner(row, filterable) && keptByCall(row);
+    });
   }
+
+    // A computed relationship renders its own key (`QueryBuilder.hs:85-129`
+    // `getJoinSelects`: `row_to_json` for a to-one embed,
+    // `COALESCE(alias.alias, '[]')` for a to-many one).
+  for (const join of computedJoins) foldComputedJoin(join, result);
+  // A level carrying a computed join is read as `SELECT *` under its own name
+  // (`computedLevelAlias`), so the row arrives with every column and only the
+  // ones the request names belong to the response. The embeds above have
+  // already consumed the keys they needed.
+  if (joinedComputed) stripUnrequested(result, select);
 
   // An embed whose branch selects nothing at all renders no value, and a key
   // with only empty embeds under it renders as the aggregate of nothing: `[]`
@@ -1404,9 +1542,11 @@ async function readEntity(
   // Strip internal keys only after embeds consumed them. Embeds may add
   // properties to rows, but the returned objects are the same references.
   shapeTopLevel(result, select, hidden);
+  // The lateral call's own columns are read under private aliases beside the
+  // level's (`computedColumnAlias`) and never belong to the response.
+  stripComputedColumns(computedJoins, result);
   // A column kept under a private alias (it would have shadowed, or been
-  // shadowed by, another name) goes back to its request position.
-  // A spread `(*)` lifts the parent's own columns beside the relation's, which
+  // shadowed by, another name) goes back to its request position.  // A spread `(*)` lifts the parent's own columns beside the relation's, which
   // the select never names: `shapeSelectOrder` would keep only the items it
   // lists, so the lifted names are carried over at the spread's own position
   // (`AggregateFunctionsSpec.hs`, "supports aggregates from a spread
@@ -1941,8 +2081,10 @@ function hasAggregate(select: SelectNode[]): boolean {
  * alias of the embed it joined (see `embedRelation`).
  */
 function matchesInner(row: Record<string, unknown>, relations: RelationNode[]): boolean {
+  // A level whose only inner joins are computed ones is kept by its calls
+  // (`keptByCall`), which the payload does not carry before folding.
   if (relations.length === 0) {
-    return false;
+    return true;
   }
   const verdict = relations.every((relation) => {
     if (isEmptyEmbed(relation)) return true;
@@ -2071,7 +2213,9 @@ async function embedRelation(
   // An embed name that is a relation (a hint such as `fk_users_tasks`) embeds
   // the table that relation points to; a name that is neither a table nor a
   // relation of the parent is `PGRST200` before any SQL is built.
-  const viaRelation = childTable === undefined && hasRelation(parentTable, relation.table);
+  const viaRelation =
+    childTable === undefined &&
+    (hasRelation(parentTable, relation.table) || hasComputedRelation(parentTable.name, relation.table, schema));
   const targetTable = childTable ?? (viaRelation ? schema.table(relation.table) : undefined);
   if (!viaRelation && !targetTable) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   // A many-to-many embed is the pair itself, junction table or not: its rows
@@ -2096,6 +2240,11 @@ async function embedRelation(
   if (!relationMeta) {
     throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
+  // A computed relation is joined onto the parent's own query, not read as a
+  // query of its own (`readEntity` and `readRows` fold its columns back). It is
+  // resolved before the embed is redirected to its target table, which for an
+  // embed of the same name would re-resolve the very same function.
+  if (relationMeta.computed) return null;
   // The reverse side of a many-to-many pair is the junction table's rows seen
   // one-to-many; the pair keeps its source table in the metadata, so the
   // direction comes from this table's own relation list instead. A plain
@@ -2121,6 +2270,13 @@ async function embedRelation(
     );
   }
   if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
+
+  // A computed relation is joined onto the parent's own query, not read as a
+  // query of its own (`readEntity` and `readRows` fold its columns back). A
+  // computed embed nested inside another embed is likewise read by the parent
+  // level's own query, which resolves it as a sibling of its parent embed, so
+  // it contributes no child rows here (`Plan.hs` `getJoinSelect`).
+  if (relationMeta.computed) return null;
 
   // Forward relation (many-to-one): parent.fk -> child.pk
   // Reverse relation (one-to-many): parent.pk <- child.fk
@@ -2477,14 +2633,13 @@ async function embedRelation(
   // A composite junction key stitches the parent on every column of the pair;
   // a plain relation groups by its single key. The parent's own side of the pair
   // is fetched only for the join, so it stays hidden unless it was requested.
-  const stitchKeys = compositeChildColumns;
-  // A spread reads one parent at a time, so its rows are keyed by the parent's
+  const stitchKeys = compositeChildColumns;  // A spread reads one parent at a time, so its rows are keyed by the parent's
   // own side of the join; every other embed groups by its child's foreign key.
   const grouped = isSpread
     ? groupByRows(children, parentKey, childKey)
     : compositeKeys
-      ? groupByRows(children, stitchKeys!)
-      : groupByRows(children, parentKey, childKey);
+        ? groupByRows(children, stitchKeys!)
+        : groupByRows(children, parentKey, childKey);
   // A `(*)` embed is an expanded select of the child table (`Plan.hs`
   // `expandStars`), so the child's own values become their JSON form under the
   // same serializer a top-level read uses: `id` is an int8 and stays the JSON
@@ -2743,6 +2898,472 @@ async function embedRelation(
   if (nestedSurvivors.size === 0) return null;
   return new Set([...grouped.values()].flat().filter(keepsChildren));
 }
+
+/**
+ * Refuses a computed relationship on a dialect that cannot express it. The
+ * lateral call `schema.fn(parent)` that embeds it (`QueryBuilder.hs:315`) has no
+ * equivalent elsewhere, so the embed is reported rather than silently dropped.
+ */
+function unsupportedComputedRelation(dialect: string): AnygrestError {
+  return new AnygrestError(
+    400,
+    'PGRST200',
+    `Computed relationships are not supported by the ${dialect} dialect`,
+    'A computed relationship calls its function with the parent row through a LATERAL join, which only PostgreSQL provides.',
+  );
+}
+
+/**
+ * A computed embed to join onto a level's own query (see `computedEmbed`): the
+ * lateral call, the columns the level has to select for it, and the rows the
+ * call returned once the level's query ran.
+ */
+export interface ComputedJoin {
+  /** The embed node of this level that reads the call. */
+  relation: RelationNode;
+  /** The function's result type: the embed reads its columns. */
+  child: TableMeta;
+  /** `true` for a single row (`ROWS 1` / a non-`SETOF` result). */
+  single: boolean;
+  /** The lateral call, reading the level's row as its argument. */
+  call: (fromAlias: string) => string;
+  /** The bindings the join's rendering produced, in the order they appear. */
+  havingBindings: () => unknown[];
+  /** The embed's filters, as the shaped constraint map or the select holds them. */
+  filters?: FilterNode | null;
+  /** The join expression: the call as a subquery named by the result type. */
+  from: (fromAlias: string, active?: FilterNode | null) => string;
+}
+
+/**
+ * A computed relationship an entity read embeds.
+ *
+ * PostgREST joins it with the parent's own query: `LEFT JOIN LATERAL (<fn
+ * call>)` (`QueryBuilder.hs:315` `fromQi relFunction <> "(" <> pgFmtIdent
+ * relTableAlias <> "::" <> fromQi relTable <> ")"`, rendered by `getJoin` of
+ * `QueryBuilder.hs`), so a read of this level selects the call's `SELECT *`
+ * beside its own columns and folds them back afterwards.
+ */
+export function computedEmbed(
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  relation: RelationNode,
+  database?: DatabaseClient,
+  computedFilters?: FilterNode | null,
+): ComputedJoin | undefined {
+  // An embed whose name is a table of its own is that table's rows, unless the
+  // cache resolved it to a function before (`reference()` puts the computed
+  // relationships first). A name of neither kind is reported as a missing
+  // relation further down (`Plan.hs` `findRel`), so only a resolved function
+  // is read here.
+  const computed = computedRelationOf(schema, parentTable, relation);
+  if (!computed) return undefined;
+  const child = schema.table(computed.targetTable);
+  if (!child) throw AnygrestError.notFound(computed.targetTable);
+  // The parent row is handed to the call as a row of its own type: by the name
+  // the level is read under (`QueryBuilder.hs:315`,
+  // `fromQi relFunction <> "(" <> pgFmtIdent relTableAlias <> "::" <> fromQi relTable <> ")"`).
+  // Naming the type is what tells a name shared by several functions which
+  // overload to take (`#2963`).
+  const rowType = `${quoteIdentifier(computed.sourceSchema ?? schema.schema)}.${quoteIdentifier(parentTable.name)}`;
+  // The row the call takes. A level read from a table names its own row; a
+  // routine's result is the derived table's row, cast to the return type
+  // (`anygrest_rpc::test.items`, the cast `QueryBuilder.hs:312-315` writes for
+  // the same reason) — its columns carry no type of their own.
+  const derivedRow = parentTable.name.includes('::');
+  const call = (fromAlias: string): string => {
+    const fn = `${quoteIdentifier(computed.functionSchema ?? schema.schema)}.${quoteIdentifier(computedFunctionName(computed.function))}`;
+    if (derivedRow) {
+      const cast = `cast(${quoteIdentifier(fromAlias)} as ${rowType})`;
+      return computed.overloaded ? `${fn}(${cast})` : `${fn}(${cast})`;
+    }
+    const row = `ROW(${parentTable.columns
+      .map((column) => `${quoteIdentifier(fromAlias)}.${quoteIdentifier(column.name)}`)
+      .join(', ')})::${quoteIdentifier(computed.sourceSchema ?? schema.schema)}.${quoteIdentifier(parentTable.name)}`;
+    // A function whose name is unambiguous takes the level's row as it stands:
+    // the row is written plain, quoted only when it has to be.
+    // A name shared with another function of the schema is ambiguous unless the
+    // row's type is written out (`#2963`, `QueryBuilder.hs:312-315`).
+    const shared = [...schema.functions.values()].some(
+      (list) => list.filter((routine) => relationName(routine.name) === computedName(computed)).length > 1,
+    );
+    if (computed.overloaded || shared) return `${fn}(${row})`;
+    return `${fn}(${quoteQualifier(fromAlias)})`;
+  };
+  const single = relation.cardinality !== undefined ? relation.cardinality === 'one' : computed.single;
+  // A filter on the embed keeps the parents whose block of rows holds one it
+  // matches, and narrows the block to those rows. It is written against the
+  // call (`<embed>.<column>`), which `Plan.hs` matches to the relation the
+  // function reads, so it is rendered here over the call's own scan
+  // (`QueryBuilder.hs` `getJoin`).
+  const havingBindings: unknown[] = [];
+  // The filters are read on every render rather than captured: a computed
+  // embed is built once while the select is shaped and again when the read
+  // resolves its filters, so a captured list would be the earlier one.
+  const filters = relation.filters ?? computedFilters ?? null;
+  return {
+    relation,
+    child,
+    single,
+    call,
+    filters,
+    havingBindings: () => havingBindings,
+    // What the join hands back is the embed's own JSON: a row object for a
+    // to-one relationship, an array of rows for a to-many one. A to-many
+    // result is tagged with its source row's `ctid` too, so a level with
+    // several parent rows can tell the blocks apart
+    // (`QueryBuilder.hs:85-129` `getJoinSelects`).
+    // `active` is the filter list the level resolved, which the shaped
+    // constraint map may know and this construction did not.
+    from: (fromAlias, active = filters) => {
+      // The filter narrows the call itself: a `WHERE` on a function scan can
+      // name its own alias, while the join's `ON` below cannot name the
+      // relation it joins.
+      const filtered = (alias: string): string => {
+      const own = active;
+        const condition =
+          own && database ? filterSqlFor(alias, own, schema, database, child) : { sql: '', bindings: [] };
+        if (condition.sql === '') return `${call(fromAlias)} AS ${quoteIdentifier(alias)}`;
+        // The condition's values are inlined: the whole lateral is written as one
+        // raw join, which cannot carry this statement's placeholders
+        // (`inlineBindings`).
+        return `(SELECT * FROM ${call(fromAlias)} AS ${quoteIdentifier(alias)} WHERE ${fillPlaceholders(condition.sql, condition.bindings)}) AS ${quoteIdentifier(alias)}`;
+      };
+      // A to-one result is one row: its `to_jsonb` is the embed's value.
+      if (single) return `LATERAL (SELECT to_jsonb(anygrest_cr) AS anygrest_value FROM ${filtered('anygrest_cr')} LIMIT 1)`;
+      // A to-many result is aggregated per parent. The call is already
+      // correlated (`LATERAL`), so its scan is aggregated as it stands, and an
+      // empty result is `[]` rather than a row of `NULL`s.
+      return `LATERAL (SELECT ${COMPUTED_AGGREGATE} AS anygrest_value FROM ${filtered('anygrest_cr')})`;
+    },
+  };
+}
+
+/**
+ * The name a level's own columns must be qualified with: a query carrying a
+ * computed embed has the joined relation in scope beside the level, so leaving
+ * them bare would be ambiguous (`select "name" … join … AS "designers"`).
+ */
+function joinQualifierOf(joined: boolean, levelAlias: string): string | undefined {
+  return joined ? levelAlias : undefined;
+}
+
+/**
+ * A rendered `WHERE` with its `$n` placeholders replaced by the values they
+ * stand for. A lateral join is written whole (see `joinRaw`), so its condition
+ * cannot carry the statement's own bindings: the values are written as
+ * literals instead, which the engine reads exactly as a bound parameter.
+ */
+function fillPlaceholders(sql: string, bindings: readonly unknown[]): string {
+  let next = 0;
+  return sql.replace(/\?(?![?])/g, () => literalOf(bindings[next++], `$${next}`));
+}
+
+function inlineBindings(sql: string, bindings: readonly unknown[]): string {
+  return sql.replace(/\$(\d+)/g, (match, index: string) => literalOf(bindings[Number(index) - 1], match));
+}
+
+/** A value as a PostgreSQL literal, falling back to the placeholder itself. */
+function literalOf(value: unknown, placeholder: string): string {
+  if (value === null || value === undefined) return 'NULL';
+  if (typeof value === 'number' || typeof value === 'bigint') return String(value);
+  if (typeof value === 'boolean') return value ? 'TRUE' : 'FALSE';
+  if (typeof value === 'string') return `'${value.replace(/'/g, "''")}'`;
+  return placeholder;
+}
+
+/** One identifier, quoted: a computed relation's call names the schema too. */
+function quoteIdentifier(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`;
+}
+
+/**
+ * A reference to an identifier that need not be spelled: PostgreSQL keeps a
+ * quoted name's case and hides its type from a call that takes the row, so a
+ * plain name is written as it is.
+ */
+function quoteQualifier(name: string): string {
+  return /^[a-z_][a-z0-9_$]*$/.test(name) ? name : quoteIdentifier(name);
+}
+
+/** The function name without its schema (`test.fn` is called as `fn` in `test`). */
+function computedFunctionName(fn: string): string {
+  return fn.slice(fn.lastIndexOf('.') + 1);
+}
+
+/** The dialects that can express a computed relationship (`LATERAL`, `ROW`). */
+const COMPUTED_RELATION_DIALECTS: ReadonlySet<string> = new Set(['postgres', 'cockroachdb', 'redshift']);
+
+/**
+ * The private name the join hands a computed embed's JSON under. A shared
+ * name is what a `SELECT *` of the level and its join would render once, so
+ * the value is read here and put back under its own name when folding.
+ */
+/**
+ * The name a computed join's lateral is joined under. It is not the result
+ * table's name: a call may return the row type of the level it is embedded in
+ * (a self-reference), and a `FROM` cannot name one table twice.
+ */
+export function joinJoinAlias(join: ComputedJoin): string {
+  return `anygrest_join_${join.relation.alias}`;
+}
+
+/** The private alias a computed embed's JSON reaches the level under. */
+export function computedColumnAlias(join: ComputedJoin): string {
+  return `anygrest_cr_${join.relation.alias}`;
+}
+
+/** The to-many join's aggregate: the call's rows as one array per parent. */
+const COMPUTED_AGGREGATE = `COALESCE(jsonb_agg(to_jsonb(anygrest_cr)), '[]'::jsonb)`;
+
+/** Drops the private aliases a computed join projected (`computedColumnAlias`). */
+export function stripComputedColumns(joins: readonly ComputedJoin[], rows: Record<string, unknown>[]): void {
+  if (joins.length === 0) return;
+  for (const row of rows) {
+    for (const join of joins) deleteOwn(row, computedColumnAlias(join));
+  }
+}
+
+/**
+ * The function an embed names, when it names one.
+ *
+ * A request may spell the function's name or the name of the relation it
+ * returns, and the cache resolves both before any foreign key of the same
+ * name (`reference()`), which is what makes `designers` a computed
+ * relationship here although `designers` is also a table.
+ */
+export function computedRelationOf(
+  schema: SchemaCache,
+  parentTable: TableMeta,
+  relation: RelationNode,
+): ComputedRelationMeta | undefined {
+  // A function reads the row type of its argument, which is the level's own
+  // table: an embed written inside a plain embed is still called on that row
+  // (`Plan.hs` `getJoinSelect`), so a name the level's own schema does not
+  // resolve is looked up on the parent table the call takes.
+  // A function is reached by its own name or by the name of the relation it
+  // returns (`relF`, `Plan.hs:702-712`), and only when it takes this level's
+  // row: `computed_projects` reads a `clients` row, so it is not embedded in
+  // `projects` even though it returns `projects` rows.
+  const name = relationName(relation.table);
+  const own = schema
+    .computedRelations(parentTable.name)
+    .filter((entry) => computedName(entry) === name || entry.targetTable === name);
+  const chosen =
+    own.find((entry) => computedName(entry) === name) ??
+    own.find((entry) => entry.targetTable === name && !hasPlainRelation(schema, parentTable, name));
+  if (!chosen) {
+    // A name the level's own relation list knows is reported by the plain
+    // lookup below; a name it does not know is not a computed embed either.
+    return undefined;
+  }
+  if (!COMPUTED_RELATION_DIALECTS.has(schema.dialect)) throw unsupportedComputedRelation(schema.dialect);
+  return chosen;
+}
+
+function relationName(name: string): string {
+  return name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+}
+
+function computedName(relation: ComputedRelationMeta): string {
+  return relationName(relation.function);
+}
+
+/** `true` when `name` is a foreign key of `parent`, in either direction. */
+function hasPlainRelation(schema: SchemaCache, parent: TableMeta, name: string): boolean {
+  return [...parent.forward, ...parent.reverse].some(
+    (relation) => relation.junction === undefined && (relation.targetTable === name || relation.sourceTable === name),
+  );
+}
+
+/**
+ * Removes a level's own columns the request does not name. A level carrying a
+ * computed join is read as `SELECT *` under its own name (the call needs the
+ * row), so the row arrives with every column; the response keeps only what the
+ * select lists — a spread `*` keeps them all — while an embed's keys stay
+ * until the embeds have consumed them.
+ */
+export function stripUnrequested(rows: Record<string, unknown>[], select: SelectNode[]): void {
+  stripUnrequestedLevel(rows, select);
+}
+
+/**
+ * One level of `stripUnrequested`. A `*` in the select subsumes everything the
+ * level reads, so such a row is kept whole and never walked: the columns it
+ * carries are the ones the request asked for, wherever it appears in the tree.
+ */
+function stripUnrequestedLevel(rows: Record<string, unknown>[], select: SelectNode[]): void {
+  const keep = new Set<string>();
+  let all = false;
+  for (const node of select) {
+    // A `*` names every column of the level (`select=*,rel(*)`), exactly as an
+    // empty select does.
+    if (node.kind === 'column') {
+      if (node.column === '*') all = true;
+      else keep.add(shapeName(node));
+    } else if (node.kind === 'relation') keep.add(node.alias);
+    if (node.kind === 'relation' && node.spread === true && hasSpreadStar(node)) all = true;
+  }
+  if (all) return;
+  for (const row of rows) {
+    for (const name of Object.keys(row)) if (!keep.has(name)) deleteOwn(row, name);
+    // An embed is stripped by its own items (`Plan.hs` `getJoinSelect`), so a
+    // level read as `SELECT *` for a computed join keeps exactly what the
+    // request named inside it.
+    for (const node of select) {
+      if (node.kind !== 'relation') continue;
+      const held = row[node.alias];
+      if (Array.isArray(held)) stripUnrequestedLevel(held as Record<string, unknown>[], node.children);
+      else if (held !== null && typeof held === 'object') stripUnrequestedLevel([held as Record<string, unknown>], node.children);
+    }
+  }
+}
+
+/**
+ * Folds a computed embed into the parent rows: one JSON object for a to-one
+ * relationship, an array for a to-many one, and no key for an empty embed
+ * (`QueryBuilder.hs:85-129` `getJoinSelects`, `Plan.hs:735-748`).
+ *
+ * The join is correlated (`LATERAL`), so the level's query carries one joined
+ * value per parent row, in the level's own order, and a to-many join
+ * aggregates the call's rows once per parent.
+ */
+/** `true` for an embed read through a computed call, which renders its own key. */
+function retainedComputed(joins: readonly ComputedJoin[], relation: RelationNode): boolean {
+  return joins.some((candidate) => candidate.relation === relation);
+}
+
+export function foldComputedJoin(join: ComputedJoin, parents: Record<string, unknown>[]): void {
+  const relation = join.relation;
+  // The level's query carries one joined value per parent row, in the level's
+  // own order; its rows are the ones the query returned, so a row's block is
+  // the one at its own position.
+  const key = computedColumnAlias(join);
+  // An empty embed renders no key, and its `!inner` join is what kept its
+  // parents: the `LEFT JOIN` already decided that (`Plan.hs:735-748`).
+  if (isEmptyEmbed(relation)) {
+    for (const parent of parents) deleteOwn(parent, relation.alias);
+    return;
+  }
+  parents.forEach((parent) => {
+    const rows = computedJoinRows(join, parent[key]);
+    if (rows.length === 0) {
+      // A to-many embed of a parent the function answered nothing for renders
+      // `[]` (`COALESCE(<alias>.<alias>, '[]')`); a to-one one renders no key.
+      if (join.single) deleteOwn(parent, relation.alias);
+      else setOwn(parent, relation.alias, []);
+      return;
+    }
+    const shaped = rows.map((row) => shapeSelectOrder(row, relation.children));
+    setOwn(parent, relation.alias, join.single ? (shaped[0] ?? null) : shaped);
+  });
+}
+
+/**
+ * Reads a computed embed that was written inside a plain embed.
+ *
+ * `Plan.hs` `getJoinSelect` resolves every embed of a level into one `SELECT`
+ * over the level's `FROM`, so a computed relationship written inside a plain
+ * embed is called on the level's own row. The level's query already returned
+ * its own rows, though, so the blocks are read back here: the level's query is
+ * matched by its primary key against the parents this read returned, and the
+ * call is made on that row. A level read from a routine's result has no key to
+ * match on, which is why such an embed is not resolved (a routine's rows carry
+ * no identity of their own).
+ */
+/**
+ * The rows one parent's block of a computed join contributed. A to-one join
+ * hands back a row object (the result's columns under their own names); a
+ * to-many one hands back the array of the rows the call returned.
+ */
+function computedJoinRows(
+  join: ComputedJoin,
+  value: unknown,
+): Record<string, unknown>[] {
+  const found: Record<string, unknown>[] = [];
+  const push = (row: Record<string, unknown>): void => {
+    // A `LEFT JOIN` of a parent the function answered nothing for is all NULL.
+    if (Object.values(row).every((column) => column === null || column === undefined)) return;
+    found.push(row);
+  };
+  if (Array.isArray(value)) {
+    for (const row of value as Array<Record<string, unknown>>) push(row);
+    return found;
+  }
+  if (value !== null && value !== undefined && typeof value === 'object') push(value as Record<string, unknown>);
+  return found;
+}
+
+/**
+ * A computed embed's filters as the request wrote them: upstream matches the
+ * filter's path against the embed's own key (`target == qiName relFunction`,
+ * `Plan.hs:702-712`), while the shaped constraint map only files a filter it
+ * could resolve as a relation of the parent table, which a function is not.
+ */
+export function embedFiltersOf(
+  constraints: Constraints,
+  schema: SchemaCache,
+  parentTable: string,
+  select: SelectNode[],
+  relations: readonly { relation: RelationNode }[],
+  alias: string,
+): FilterNode | null {
+  return constraints.embeddedFilters.get(alias) ?? embeddedFilterFor(constraints, schema, parentTable, select, relations, alias);
+}
+
+export function embeddedFilterFor(
+  constraints: Constraints,
+  schema: SchemaLookup,
+  parentTable: string,
+  select: SelectNode[],
+  relations: readonly { relation: RelationNode }[],
+  alias: string,
+): FilterNode | null {
+  const head = findFilteredRelation(schema, parentTable, select, [alias]);
+  const node = head ?? relations.find((join) => join.relation.alias === alias)?.relation ?? null;
+  return node?.filters ?? null;
+}
+
+/**
+ * A computed embed's filters as the `WHERE` of a query reading the function's
+ * result type: the keys are the embed's own (`<alias>.<column>`), which is how
+ * upstream writes them (`Plan.hs:702-712`), and they are read against the call
+ * under the alias the join gives it.
+ */
+/** Marks the alias a computed join's filter is written against (`filterSqlFor`). */
+const SCOPED = '__anygrest_scope__';
+
+/** One identifier, quoted the way the engine quotes it (`filters.ts` does the same). */
+function wrapComputedColumn(database: DatabaseClient, column: string): string {
+  if (database.dialect === 'mysql') return `\`${column.replace(/`/g, '``')}\``;
+  if (database.dialect === 'mssql') return `[${column.replace(/]/g, ']]')}]`;
+  return `"${column.replace(/"/g, '""')}"`;
+}
+
+function filterSqlFor(
+  alias: string,
+  filters: FilterNode,
+  schema: SchemaCache,
+  database: DatabaseClient,
+  table: TableMeta,
+): { sql: string; bindings: unknown[] } {
+  // The filter is written the way the request put it: `<alias>.<column>`, which
+  // is the key the embed's own filters carry (`Plan.hs:702-712`).
+  const probe = database.knex({}).from(database.knex.raw('(select * from ?? as ??) AS ??', [table.name, alias, alias]));
+  const bare = tableFilterOptions(database, table, schema);
+  // The call is scanned under `alias`, so the filter names it as PostgreSQL
+  // spells it: a private name is one quoted identifier beside the column.
+  const opts = { ...bare, prefix: `${SCOPED}${quoteQualifier(alias)}` };
+  applyFilters(probe, filters, opts);
+  const { sql, bindings } = probe.toSQL().toNative();
+  const text = sql.replace(/^select[\s\S]*? where /i, '');
+  // The statement reads the call under the marker + the alias; the join's own
+  // `FROM` names it already, so only the marker goes.
+  const unmarked = text.split(SCOPED).join('');
+  return { sql: `(${unmarked.replace(/\$(\d+)/g, '?')})`, bindings: [...bindings] };
+}
+
+
 
 async function innerSurvivors(
   database: DatabaseClient,
@@ -3190,9 +3811,17 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
   return keys;
 }
 
-/** `isProjectedColumn`, with the names of `table`'s computed columns resolved. */
+/**
+ * `isProjectedColumn`, with the names of `table`'s computed columns resolved.
+ * A select carrying a star reads its stored columns where they are, which a
+ * level served under a private name (`computedLevelAlias`) already projects:
+ * every stored column is then projected, so none is added a second time.
+ */
 function isProjected(table: TableMeta, select: SelectNode[], name: string): boolean {
-  return isProjectedColumn(select, name, (column) => isComputedColumn(table, column));
+  const starred = select.some(
+    (node) => node.kind === 'column' && node.column === '*' && (node.alias === undefined || node.alias === '*'),
+  );
+  return isProjectedColumn(select, name, (column) => isComputedColumn(table, column), starred);
 }
 
 /** Drops the accumulated `order by` of a builder (`clear` keeps its shape). */

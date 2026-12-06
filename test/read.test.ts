@@ -203,6 +203,8 @@ describe('computed columns', () => {
     const db = knex({ client: 'postgres', useNullAsDefault: true });
     assert.equal(computedExpression(db, undefined, posts, posts.computedColumns![2]!), '"anti_id"(posts)');
     assert.equal(computedExpression(db, 'posts_1', posts, posts.computedColumns![2]!), '"anti_id"("posts_1"."posts")');
+    // A data representation of the column's type wraps the call.
+    assert.equal(computedExpression(db, undefined, posts, posts.computedColumns![2]!, 'test.json'), 'test.json("anti_id"(posts))');
     void db.destroy();
   });
 
