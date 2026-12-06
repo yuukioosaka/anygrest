@@ -220,7 +220,7 @@ export function parseReadQuery(  table: string,
   applyNestedControlFilters(query.select, embeddings, schema);
   // After the selects are parsed, so a term is matched against real columns
   // (a logic term naming an embed column is that embed's, not this table's).
-  applyLogicGroups(query.select, embeddings, schema, search);
+  applyLogicGroups(query.select, embeddings, schema, search, table);
   const prefer = parsePrefer(preferHeaderValue(headers), preferOptions);
   const withCount = prefer.count ? { ...query, count: prefer.count } : query;
   const { filters: ambient, logic: ambientLogic, paths: ambientPaths } = parseAmbientFiltersWithLogic(
@@ -244,7 +244,8 @@ export function parseReadQuery(  table: string,
   // The embeds are resolved first, like `addRels`, so a partition child named in
   // the select is `PGRST200` and not `PGRST204` for its filter columns.
   refuseMissingEmbeds(ast, query.select, schema);
-  validateFilterRequest(ast, search, schema);
+    validateFilterRequest(ast, search, schema);
+  
   return ast;
 }
 
@@ -261,7 +262,7 @@ export function parseReadQuery(  table: string,
 function refuseMissingEmbeds(
   query: QueryAST,
   select: readonly SelectNode[],
-  schema?: Pick<SchemaCache, 'table'> & { schema?: string },
+  schema?: SchemaLookup & { schema?: string },
 ): void {
   const table = schema?.table(query.table);
   if (!table || !schema) return;
@@ -281,10 +282,10 @@ function refuseMissingEmbeds(
  * to (`Plan.hs` `findRel`): a table the schema cache does not know, such as a
  * partition child.
  */
-function missingEmbed(
+export function missingEmbed(
   table: string,
   select: readonly SelectNode[],
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
 ): string | undefined {
   const parent = schema.table(table);
   if (!parent) return undefined;
@@ -371,7 +372,7 @@ function applyNestedOrderControls(
   select: SelectNode[],
   embeddings: EmbeddedControl[],
   search: URLSearchParams,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
   table?: string,
 ): void {
   for (const { path, order } of orderControls(search)) {
@@ -454,7 +455,7 @@ const ROOT_RESERVED_PARAMS = new Set(['select', 'columns', 'on_conflict']);
 function validateFilterRequest(
   query: QueryAST,
   search: URLSearchParams,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
 ): void {
   if (!schema) return;
   const dialect = (schema as { dialect?: string }).dialect ?? 'postgres';
@@ -578,7 +579,7 @@ function routedToEmbed(key: string, value: string, embed: string): boolean {
 function relationForFilterKey(
   key: string,
   table: string,
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
   isRelation: (name: string) => boolean,
 ): string | undefined {
   const dot = key.indexOf('.');
@@ -597,7 +598,7 @@ function relationForFilterKey(
  */
 function selectOptions(
   table: string,
-  schema?: Pick<SchemaCache, 'table' | 'key'>,
+  schema?: SchemaLookup & Pick<SchemaCache, 'key'>,
 ): { options: ParseOptions; applyControls: (nodes: SelectNode[], controls: EmbeddedControl[], startPath?: string[]) => void } {
   let path = [table];
   const options: ParseOptions = schema
@@ -664,7 +665,7 @@ function selectOptions(
 function controlKeys(
   search: URLSearchParams,
   table: string,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
 ): string[] {
   const keys: string[] = [];
   const aliases = selectAliases(search);
@@ -707,7 +708,7 @@ function selectAliases(search: URLSearchParams): Set<string> {
 export function parseAmbientFilters(
   search: URLSearchParams,
   table: string,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
 ): Map<string, FilterNode> {
   return parseAmbientFiltersWithLogic(search, table, schema).filters;
 }
@@ -721,7 +722,7 @@ export function parseAmbientFilters(
 export function parseAmbientFiltersWithLogic(
   search: URLSearchParams,
   table: string,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
 ): {
   filters: Map<string, FilterNode>;
   logic: Map<string, FilterNode[]>;
@@ -820,7 +821,7 @@ const JSON_PATH = /-{1,2}>/;
 const MAX_RELATION_NAME_SEGMENTS = 3;
 
 /** Splits a dotted key into segments, unless it is a JSON path. */
-function splitSegments(key: string, schema: Pick<SchemaCache, 'table'>): string[] {
+function splitSegments(key: string, schema: SchemaLookup): string[] {
   const first = key.indexOf('.');
   if (first !== -1 && JSON_PATH.test(key.slice(0, first))) return [key];
   return key.split('.');
@@ -833,7 +834,7 @@ function splitSegments(key: string, schema: Pick<SchemaCache, 'table'>): string[
  */
 function namespaceParam(
   segments: string[],
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
 ): { table: string; rest: string } {
   const first = segments[0] ?? '';
   if (segments.length > 1 && !schema.table(first) && schema.table(segments[1] ?? '') !== undefined) {
@@ -843,13 +844,19 @@ function namespaceParam(
 }
 
 /**
+ * The part of the schema cache a request is resolved against: its tables, and
+ * the computed relationships that are not tables of it.
+ */
+export type SchemaLookup = Pick<SchemaCache, 'table'> & Partial<Pick<SchemaCache, 'computedRelations'>>;
+
+/**
  * Relation names an embed may borrow from its foreign key instead of naming a
  * table (PostgREST legacy target names, `Plan.hs:702-712`): the constraint, the
  * fk column and the junction table that define the only relation between the
  * parent and some table.
  */
 export function relationNameResolution(
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
   parent: TableMeta | undefined,
   item: string,
   /** `true` for a select item, whose name may also be a key column of the parent. */
@@ -860,7 +867,13 @@ export function relationNameResolution(
   const bang = item.indexOf('!');
   if (bang !== -1) return undefined;
   const name = item;
-  if (schema.table(name) !== undefined) return undefined;
+  // A computed relationship is addressed by its function's name; the embed
+  // reads the function's result type but keeps the name (`SchemaCache.hs:175`).
+  // `computed_videogames` names a function and a plain column of `designers`
+  // alike, so for a select item the function wins over the column.
+  const resolvesComputed = hasComputedRelation(parent.name, name, schema);
+  if (schema.table(name) !== undefined) return resolvesComputed ? { table: name } : undefined;
+  if (resolvesComputed) return { table: name };
   const candidates: Array<{ table: string; hint: string }> = [];
   // A foreign key named directly (`?select=projects_client_id_fkey(*)`) selects
   // the relation it defines, even when the tables share several keys. The
@@ -926,7 +939,7 @@ function farTableOf(parent: TableMeta, relation: RelationMeta): string {
  * directly (a table, or a relation name that is not a table), else `undefined`.
  */
 function embedReachableTable(
-  schema: Pick<SchemaCache, 'table'>,
+  schema: SchemaLookup,
   root: TableMeta,
   name: string,
 ): string | undefined {
@@ -937,7 +950,7 @@ function embedReachableTable(
 }
 
 /** Tables an embed tree rooted at `table` can reach, through any number of hops. */
-function reachableTables(root: TableMeta, schema: Pick<SchemaCache, 'table'>): Set<string> {
+function reachableTables(root: TableMeta, schema: SchemaLookup): Set<string> {
   const seen = new Set<string>([root.name]);
   const queue = [root];
   while (queue.length > 0) {
@@ -985,15 +998,21 @@ export interface EmbeddedControl {
 /**
  * The embed a control applies to: a table, or a name that resolves to exactly
  * one relation of `table` (a constraint / fk column / junction for the routed
- * table, the table name below it).
+ * Return the name unchanged too when it is a computed relationship of `parent`:
+ * its target is a table, but the embed is addressed by the function's name
+ * (`videogames?select=designer:computed_designers(...)` keeps the alias).
  */
 function embedTarget(
   segments: string[],
-  schema: Pick<SchemaCache, 'table'> | undefined,
+  schema: SchemaLookup | undefined,
   table: string | undefined,
 ): string {
   if (!schema || table === undefined) return segments[0] ?? '';
   const { table: name } = namespaceParam(segments, schema);
+  // A computed relationship is addressed by its function's name, not the
+  // table it returns (`SchemaCache.hs:175` keys the relation by the function).
+  const computedParent = schema.table(table);
+  if (computedParent && hasComputedRelation(computedParent.name, name, schema)) return name;
   if (schema.table(name) !== undefined) return name;
   return relationNameResolution(schema, schema.table(table), name)?.table ?? name;
 }
@@ -1003,18 +1022,19 @@ function embedTarget(
  * a table, or a relation name that is not a table (`tasks!users_tasks` names
  * `tasks`). Controls keep the name the request used, so they stay addressable.
  */
-function controlEmbed(segments: string[], schema: Pick<SchemaCache, 'table'> | undefined, table: string | undefined): string {
+function controlEmbed(segments: string[], schema: SchemaLookup | undefined, table: string | undefined): string {
   const name = segments[0] ?? '';
   if (!schema || table === undefined) return name;
   const parent = schema.table(table);
   if (!parent) return name;
+  if (hasComputedRelation(parent.name, name, schema)) return name;
   const resolution = relationNameResolution(schema, parent, name);
   return resolution?.table ?? name;
 }
 
 export function parseEmbeddings(
   search: URLSearchParams,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
   table?: string,
 ): EmbeddedControl[] {
   const controls = new Map<string, EmbeddedControl>();
@@ -1120,7 +1140,7 @@ export function applyEmbeddings(
 export function applyNestedControlFilters(
   nodes: SelectNode[],
   controls: EmbeddedControl[],
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
 ): void {
   for (const control of controls) {
     const entries = control.filterList ?? Object.entries(control.filters);
@@ -1199,8 +1219,7 @@ function nestedColumnsFilter(
  */
 export function relationDepthMatcher(
   table: string,
-  schema: Pick<SchemaCache, 'table'>,
-  getPath: () => string[] = () => [table],
+  schema: SchemaLookup,  getPath: () => string[] = () => [table],
   setPath: (path: string[]) => void = () => {},
   /** The relation a name that is not a table resolves to (see `parseSelect`). */
   resolve?: (name: string, depth: number) => { table: string; hints?: string[] } | undefined,
@@ -1258,7 +1277,7 @@ const RESERVED_RELATION_HINTS = new Set(['inner', 'left', 'one', 'many']);
 /** True for the target table name of a relation the routed entity can embed. */
 export function relationMatcher(
   table: string,
-  schema: Pick<SchemaCache, "table">,
+  schema: SchemaLookup,
 ): (name: string) => boolean {
   return (name) => {
     const meta = schema.table(table);
@@ -1271,9 +1290,63 @@ export function relationMatcher(
  * True when `name` is the other side of a relation of `parent`: its table, or a
  * legacy target name of a single foreign key between them.
  */
-function resolvesToTable(parent: TableMeta, name: string, schema: Pick<SchemaCache, 'table'>): boolean {
+function resolvesToTable(parent: TableMeta, name: string, schema: SchemaLookup): boolean {
+  if (hasComputedRelation(parent.name, name, schema)) return true;
   const related = [...parent.forward, ...parent.reverse].some((rel) => farTableOf(parent, rel) === name);
   return related || relationNameResolution(schema, parent, name) !== undefined;
+}
+
+/**
+ * Whether `name` is a computed relationship of `table` (`ComputedRelationship`
+ * of `SchemaCache.hs`, keyed by the function's name).
+ */
+export function hasComputedRelation(
+  table: string,
+  name: string,
+  schema: SchemaLookup,
+): boolean {
+  if (typeof schema.computedRelations !== 'function') return false;
+  const functionName = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+  return schema.computedRelations(table).some((relation) => {
+    const own = relation.function.slice(relation.function.lastIndexOf('.') + 1);
+    if (own === functionName) return true;
+    // The relation answers to its target's name too (`relF`, `Plan.hs:702-712`),
+    // unless the level already has a relation of that name: a foreign key to
+    // `clients` is embedded by `clients`, while `computed_clients` is reached by
+    // its own name.
+    if (relation.targetTable !== functionName) return false;
+    return !hasPlainRelationWith(schema, table, functionName);
+  });
+}
+
+/**
+ * `true` when `name` is a foreign-key relationship of `table`, in either
+ * direction: such a key is what an embed of that name reads
+ * (`Plan.hs:715-735`), and it takes precedence over a function that returns
+ * that table.
+ */
+function hasPlainRelationWith(schema: SchemaLookup, table: string, name: string): boolean {
+  const meta = schema.table(table);
+  if (!meta) return false;
+  return [...meta.forward, ...meta.reverse].some(
+    (relation) => relation.junction === undefined && farTableOf(meta, relation) === name,
+  );
+}
+
+/**
+ * The table a computed relationship's call reads, when `name` is one of
+ * `table`'s relationships: the fields of such an embed are that table's, so a
+ * filter or an order may name either.
+ */
+function computedEmbedTarget(table: string, name: string, schema: SchemaLookup): string | undefined {
+  if (typeof schema.computedRelations !== 'function') return undefined;
+  const functionName = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+  const relation = schema.computedRelations(table).find(
+    (candidate) =>
+      candidate.function === name ||
+      candidate.function.slice(candidate.function.lastIndexOf('.') + 1) === functionName,
+  );
+  return relation?.targetTable;
 }
 
 // ---------------------------------------------------------------------------
@@ -1321,7 +1394,7 @@ function parseMutationBase(
   const select = parseSelect(search.get('select') ?? '*', options);
   applyControls(select, embeddings);
   applyNestedControlFilters(select, embeddings, schema);
-  applyLogicGroups(select, embeddings, schema);
+  applyLogicGroups(select, embeddings, schema, undefined, table);
   // `RETURNING` cannot join an embed, but the write reads the row back by
   // primary key when the select names one (`write.ts`), so every write kind
   // keeps the relation columns of its select — as PostgREST does.
@@ -1448,7 +1521,7 @@ function alignInsertColumns(rows: Record<string, unknown>[]): Record<string, unk
 function payloadColumnNames(
   table: string,
   columns: string | null,
-  schema: Pick<SchemaCache, 'table'> | undefined,
+  schema: SchemaLookup | undefined,
   body: unknown,
 ): string[] | null {
   if (columns === null) return null;
@@ -1519,8 +1592,10 @@ function insertColumns(rows: Record<string, unknown>[]): string[] {
 export function applyLogicGroups(
   nodes: SelectNode[],
   controls: EmbeddedControl[],
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
   search?: URLSearchParams,
+  /** The routed table, whose embeds the trees are attached to. */
+  table?: string,
 ): void {
   // A term naming another embed arrives as `filterKey.operator` — `term` is
   // `key`, not a column — from the ambient pass (`posts.or=(comments.id.eq.2)`
@@ -1566,13 +1641,13 @@ export function applyLogicGroups(
     // (`QueryParams.hs:893-899` `pLogicPath`: `EmbedPath = init`, operator =
     // `last`), which `Plan.hs:1081` `updateNode` applies the tree to only when
     // the whole path has been walked — the innermost embed, never its parents.
-    const owner = ownerPath === '' ? undefined : resolveEmbedPath(nodes, ownerPath.split('.'), paths);
+    const owner = ownerPath === '' ? undefined : resolveEmbedPath(nodes, ownerPath.split('.'), paths, schema, table ?? '');
     // No step of the path is an embed of this request: `PGRST108`
     // (`Plan.hs:1086` `Left $ ApiRequestErr $ NotEmbedded`).
     if (owner === NOT_EMBEDDED) throw notAnEmbeddedResource(ownerPath, nodes);
     const terms = embeddedParams(value).map((term) => {
       if (term.table === '') return owner === undefined ? term : { ...term, table: ownerPath };
-      if (resolveEmbedPath(nodes, term.table.split('.'), paths) === NOT_EMBEDDED && owner !== undefined) {
+      if (resolveEmbedPath(nodes, term.table.split('.'), paths, schema, table ?? '') === NOT_EMBEDDED && owner !== undefined) {
         // A term naming a nested embed of the group's own embed
         // (`children.and=(gChildren.id.eq.1)`) is reached from it.
         return { ...term, table: `${ownerPath}.${term.table}` };
@@ -1596,7 +1671,7 @@ export function applyLogicGroups(
     // A term with no path (`or=(id.eq.1)`) is the routed table's own column;
     // that tree stays the request's (`parseFilters`), not an embed's.
     if (table === '') continue;
-    const entry = resolveEmbedPath(nodes, table.split('.'), paths);
+    const entry = resolveEmbedPath(nodes, table.split('.'), paths, schema, table ?? '');
     if (entry === NOT_EMBEDDED) throw notAnEmbeddedResource(table, nodes);
     const relation = entry?.node ?? findRelation(nodes, table);
     // A control names the embed by the step the request wrote (`gChildren`,
@@ -1669,7 +1744,7 @@ function localFilter(
   group: LogicGroup,
   columns: Set<string> | undefined,
   table: string,
-  schema?: Pick<SchemaCache, 'table'>,
+  schema?: SchemaLookup,
 ): FilterNode | null {
   // `isRelation` makes the parser drop a term naming a nested embed
   // (`or=(comments.id.eq.2,id.eq.1)`) from this embed's tree. A term naming this
@@ -1695,7 +1770,7 @@ function stripEmbedName(value: string, name: string): string {
 }
 
 /** Columns an embed can be filtered on, from the schema (`undefined` without one). */
-function embedColumns(schema: Pick<SchemaCache, 'table'> | undefined, table: string): Set<string> | undefined {
+function embedColumns(schema: SchemaLookup | undefined, table: string): Set<string> | undefined {
   const meta = schema?.table(table);
   return meta ? new Set(meta.columns.map((column) => column.name)) : undefined;
 }
@@ -1724,6 +1799,22 @@ function relationPaths(nodes: SelectNode[], prefix: string[] = []): RelationPath
 const NOT_EMBEDDED = Symbol('not-embedded');
 
 /**
+ * Whether `step` names the computed relation `node` embeds: the request names it
+ * by the function it embedded (`videogames:computed_videogames`), and the
+ * fields its filters carry are the ones its call reads, so the path may name
+ * the table the call returns instead (`videogames.name`).
+ */
+function isComputedEmbed(
+  schema: SchemaLookup | undefined,
+  parentTable: string,
+  step: string,
+  node: RelationNode,
+): boolean {
+  if (schema === undefined) return false;
+  return computedEmbedTarget(parentTable, node.table, schema) === step;
+}
+
+/**
  * The embed a dotted path names (`children.gChildren`), each step matched the
  * way PostgREST's `updateNode` finds it: by the alias the select gave it, or by
  * its table when the select did not alias it (`Plan.hs:1094-1097`
@@ -1735,8 +1826,13 @@ function resolveEmbedPath(
   nodes: SelectNode[],
   steps: string[],
   paths: RelationPath[],
+  schema?: SchemaLookup,
+  parentTable?: string,
 ): RelationPath | typeof NOT_EMBEDDED | undefined {
   let parent = '';
+  // The table the embeds reached so far belong to: the routed table's for the
+  // first step, the table an embed reads below it.
+  let owner = parentTable ?? '';
   for (let depth = 1; depth <= steps.length; depth += 1) {
     const step = steps[depth - 1]!;
     const next = paths.find(
@@ -1747,10 +1843,16 @@ function resolveEmbedPath(
           // A step that is a table name reaches an embed the select did not
           // alias; on an aliased embed that is the legacy name
           // (`Plan.hs:1099-1103` `updateLegacyAttrs`, see `legacyTargetNames`).
-          entry.node.table === step),
+          entry.node.table === step ||
+          // A computed relationship is named by the function the request
+          // embeds (`videogames:computed_videogames`) while its fields belong to
+          // the table the call reads, so a path names it by either
+          // (`Plan.hs:702-712` matches the target against the relation name).
+          isComputedEmbed(schema, owner, step, entry.node)),
     );
     if (!next) return NOT_EMBEDDED;
     parent = next.path.join('.');
+    owner = next.node.table;
   }
   return steps.length === 0 ? undefined : paths.find((entry) => entry.path.join('.') === parent);
 }

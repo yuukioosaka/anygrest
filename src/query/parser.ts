@@ -2419,6 +2419,11 @@ function splitFilterKey(
   // before any of the unquoted alternatives, `QueryParams.hs:385-398`).
   const segments = splitOutsideQuotes(key, '.').map((segment) => segment.trim());
   const column = unquoteIdentifier(segments.pop() ?? key);
+  // The request's own embeds are not this cache's relations: a computed
+  // relationship is named by the function the select embedded
+  // (`designer:computed_designers`), which no table of the parent carries, so a
+  // segment that names a column of a table is the column and not a path. Only
+  // a key that is dotted throughout the schema is read as a path into an embed.
   const path: string[] = [];
   let current = table;
   for (const segment of segments) {
@@ -2429,6 +2434,10 @@ function splitFilterKey(
     path.push(segment);
     current = segment;
   }
+  // A first segment that is the parent's own column is the parent's: an embed
+  // of the request is never named by one of the parent's columns, and reading
+  // it as a path would make `id=eq.3` a `PGRST204` for a relationship.
+  if (columnsOf(table, schema, exact)?.has(keyOf(segments[0] ?? ''))) return { path: [], column: key };
   return { path, column };
 }
 

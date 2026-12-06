@@ -366,6 +366,8 @@ export function computedExpression(
   prefix: string | undefined,
   table: { name: string },
   computed: { functionName: string },
+  /** The column's data representation (`text -> json`), applied to the value. */
+  formatter?: string | null,
 ): string {
   const quote = (name: string): string => wrapIdentifier(knex, name);
   // The row is the relation's own variable, which PostgREST leaves unquoted
@@ -374,13 +376,20 @@ export function computedExpression(
   // a `row` that is not a bare identifier is a cast (`anygrest_rpc::items`) and
   // is SQL as written.
   const row = prefix ? `${quote(prefix)}.${quote(table.name)}` : table.name;
-  return `${quote(computed.functionName)}(${row})`;
+  const call = `${quote(computed.functionName)}(${row})`;
+  // A computed column has no stored form, so its text representation is applied
+  // to the function's value (`pgFmtTableCoerce` over the computed item).
+  return formatter ? `${formatter}(${call})` : call;
 }
 
 /**
  * Quotes one identifier through the dialect's own wrapper, without Knex's
- * dot-splitting (`??` reads `a.b` as two parts). The same call sql/filters.ts`r
+ * dot-splitting (`??` reads `a.b` as two parts). The same call sql/filters.ts
  * `wrap` makes: Knex's `wrapIdentifier` runs its own callback.
+ *
+ * A dialect quotes identifiers its own way (backticks on MySQL), so the wrapper
+ * is always asked; only the dot-splitting is undone, by quoting each part of a
+ * `table.column` name on its own.
  */
 function wrapIdentifier(knex: KnexInstance, name: string): string {
   const client = knex.client as unknown as {
@@ -393,6 +402,27 @@ function wrapIdentifier(knex: KnexInstance, name: string): string {
     return `"${value.replace(/"/g, '""')}"`;
   };
   return client.wrapIdentifier(name, orig);
+}
+
+/**
+ * Quotes one name that is a single identifier even when it holds dots: a column
+ * really called `a.dotted.column` must stay one name, while `wrapIdentifier`
+ * reads its dots as qualifiers.
+ */
+function oneIdentifier(knex: KnexInstance, name: string): string {
+  // A name already quoted by a caller is content, and is quoted as written.
+  const bare = name.length >= 2 && name.startsWith('"') && name.endsWith('"') ? name.slice(1, -1) : name;
+  if (!bare.includes('.')) return wrapIdentifier(knex, bare);
+  const client = knex.client as unknown as {
+    wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
+    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+  };
+  const compiler = client.queryCompiler?.({} as never);
+  const quote = (part: string): string => (compiler && typeof compiler.wrapString === 'function'
+    ? compiler.wrapString(part)
+    : `"${part.replace(/"/g, '""')}"`);
+  // One part, so the dots stay inside one name.
+  return client.wrapIdentifier(bare.replace(/"/g, '""'), quote);
 }
 
 /** A column name as a request writes it: lower-case, without a table qualifier. */
@@ -756,7 +786,7 @@ function projected(
   // wrapping the whole dotted string would quote it as one name.
   const quoted = prefix
     ? `${wrapIdentifier(knex, prefix)}.${wrapIdentifier(knex, column.name)}`
-    : wrapIdentifier(knex, source);
+    : oneIdentifier(knex, source);
   if (formatterFunction) return knex.raw(`${formatterFunction}(${quoted}) as ??`, [name]);
   // A composite is only a JSON object once `to_jsonb` wrapped it.
   const composite = compositeJsonProjection(knex, quoted, column, name);
@@ -914,7 +944,10 @@ export function buildSelectList(
         // (`QueryBuilder.hs:302-316`). Its output name is its alias, which the
         // parser fills with the column name when no alias is written.
         const name = node.alias || wanted;
-        const expression = computedExpression(knex, prefix, table, computed);
+        // A computed column has no stored form, so its text representation is
+        // applied to the function's value like any projected column's.
+        const formatterFunction = formatter?.(computed as unknown as ColumnMeta) ?? null;
+        const expression = computedExpression(knex, prefix, table, computed, formatterFunction);
         const target = list.some((item) => projectedAlias(item) === name) ? uniqueAlias(name, list) : name;
         list.push(knex.raw(`?? as ??`, [knex.raw(expression), target]));
         continue;
@@ -937,7 +970,7 @@ export function buildSelectList(
         // `name`) and always aliases it: the expression has no usable name. A
         // name already taken is qualified (`name_1`) instead of being dropped,
         // so `select=note,data->>note` keeps both values.
-        const expression = jsonExpression(knex, source, node.jsonPath, dialect, jsonColumnToJson(column));
+        const expression = jsonExpression(knex, prefix ? wrapIdentifier(knex, source) : source, node.jsonPath, dialect, jsonColumnToJson(column));
         const name = duplicateTarget ? uniqueAlias(target, list) : target;
         // A cast of a path applies to the value the path reads, before the
         // output name is given to it (`pgFmtApplyCast (pgFmtTableCoerce ...)`).
@@ -967,8 +1000,8 @@ export function buildSelectList(
         const expression = castExpression(
           knex,
           formatterFunction
-            ? `${formatterFunction}(${knex.client.wrapIdentifier(source, {}) as string})`
-            : (knex.client.wrapIdentifier(source, {}) as string),
+            ? `${formatterFunction}(${oneIdentifier(knex, source)})`
+            : oneIdentifier(knex, source),
           node.cast,
           target,
           dialect,
@@ -1101,10 +1134,19 @@ export function isProjectedColumn(
   select: SelectNode[],
   name: string,
   isComputed: (column: string) => boolean,
+  /**
+   * `true` when a star renders this level's stored columns where they are read
+   * under a private name (`anygrest_from_<table>.*`): the star's item already
+   * fetches the column, so a second plain item would name it twice.
+   */
+  starHidesNames = false,
 ): boolean {
   return select.some(
     (node) =>
       node.kind === 'column' &&
+      (!starHidesNames ||
+        node.column === '*' ||
+        !(node.alias === undefined && node.jsonPath === undefined && node.cast === undefined && isComputed(name))) &&
       // A star is written with `alias: '*'` by the parser, which is not an
       // alias: the column keeps the name it was selected under.
       ((node.column === '*' && (node.alias === undefined || node.alias === '*')) ||
