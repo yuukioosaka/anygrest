@@ -245,14 +245,14 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | 1 | `PlanSpec` | 88 | 84 | 0 | **84** | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
 | 2 | `RpcSpec` | 306 | 83 | 0 | **83** | 埋め込み・RAISE 詳細・引数解決 |
 | 3 | `SpreadQueriesSpec` | 86 | 44 | 4 | **40** | M2M spread・入れ子 spread の形状 |
-| 4 | `QuerySpec` | 430 | 18 | 0 | **18** | 埋め込み・キャスト・NULL の端ケース |
-| 5 | `EmbedDisambiguationSpec` | 86 | 24 | 0 | **24** | view 経由のヒント・複合キー |
+| 4 | `QuerySpec` | 430 | 6 | 0 | **6** | 埋め込み・キャスト・NULL の端ケース |
+| 5 | `EmbedDisambiguationSpec` | 86 | 18 | 0 | **18** | view 経由のヒント・複合キー |
 | 6 | `UpsertSpec` | 90 | 42 | 31 | **11** | `on_conflict` の解決 |
 | 7 | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
 | 8 | `InsertSpec` | 148 | 47 | 0 | **47** | 自己参照 FK・権限 |
 | 9 | `UpdateSpec` | 116 | 32 | 0 | **32** | キャスト・権限 |
 | 10 | `OptionsSpec` | 30 | 2 | 0 | **2** | `OPTIONS` の権限反映 |
-| 11 | `EmbedInnerJoinSpec` | 40 | 12 | 0 | **12** | `!inner` と空埋め込み |
+| 11 | `EmbedInnerJoinSpec` | 40 | 10 | 0 | **10** | `!inner` と空埋め込み |
 | 12 | `AndOrParamsSpec` | 82 | 17 | 15 | **2** | `and=()` / `or=()` の端ケース |
 | | **合計** | | | | **363** | |
 

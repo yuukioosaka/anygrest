@@ -96,8 +96,8 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
 | **1** | `RpcSpec` | 306 | 81 | 10 | **71** | 埋め込み・RAISE 詳細・引数解決 |
 | **2** | `SpreadQueriesSpec` | 86 | 44 | 4 | **40** | M2M spread・入れ子 spread の形状 |
-| **3** | `QuerySpec` | 430 | 18 | 18 | **0** | 埋め込み・キャスト・NULL の端ケース |
-| **4** | `EmbedDisambiguationSpec` | 86 | 28 | 6 | **22** | view 経由のヒント・複合キー |
+| **3** | `QuerySpec` | 430 | 6 | 6 | **0** | 埋め込み・キャスト・NULL の端ケース |
+| **4** | `EmbedDisambiguationSpec` | 86 | 18 | 6 | **12** | view 経由のヒント・複合キー |
 | 5 | `UpsertSpec` | 90 | 42 | 31 | **11** | `on_conflict` の解決 |
 | 6 | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
 | 7 | `InsertSpec` | 148 | 46 | 43 | **3** | 自己参照 FK・権限 |
@@ -279,14 +279,14 @@ anygrest の問題ではない。
 
 ```
 RpcSpec              83
-QuerySpec            18
+QuerySpec             6
 InsertSpec           47
 UpsertSpec           31
 SpreadQueries        44
-EmbedDisambiguation  24
+EmbedDisambiguation  18
 UpdateSpec           32
 RelatedQueries       28
-EmbedInnerJoin       12
+EmbedInnerJoin       10
 AndOrParams          17
 AggregateFunctions   14
 ComputedRelsSpec     14
