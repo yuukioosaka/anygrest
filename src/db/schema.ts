@@ -2062,8 +2062,18 @@ export function addViewM2OAndO2ORels(
     if (listed) listed.push(dependency);
     else dependencies.set(key, [dependency]);
   }
-  const viewDeps = (baseTable: string, constraint: string, type: ViewKeyDep): ViewKeyDependency[] =>
-    dependencies.get(`${baseTable.toLowerCase()}\u0000${constraint}\u0000${type}`) ?? [];
+  // A key is looked up by the table it stands on or the base table that table
+  // is a view of: a relation may already name the view (`articleStars`), while
+  // the key was read for the base table the view selects from
+  // (`private.article_stars`).
+  const viewDeps = (tableName: string, constraint: string, type: ViewKeyDep): ViewKeyDependency[] => {
+    const lower = tableName.toLowerCase();
+    const direct = dependencies.get(`${lower}\u0000${constraint}\u0000${type}`);
+    if (direct !== undefined) return direct;
+    const base = viewBaseOf.get(lower);
+    if (base === undefined) return [];
+    return dependencies.get(`${base}\u0000${constraint}\u0000${type}`) ?? [];
+  };
   // The view that stands for a base table the server does not serve (`books` is
   // a view over `private.books`, and `private` is not served): the first exposed
   // view that repeats the table's columns. A key of the base table moves onto
@@ -2075,7 +2085,15 @@ export function addViewM2OAndO2ORels(
     if (!viewOfBase.has(lower)) viewOfBase.set(lower, dependency.viewTable);
   }
   const relationView = (tableName: string): string => viewOfBase.get(tableName.toLowerCase()) ?? tableName;
-  // A key wh
+  // The base table a view selects from, the other way round, so a key read for
+  // the base table is found when the relation already names the view., the other way round, so a key read for
+  // the base table is found when the relation already names the view.
+  const viewBaseOf = new Map<string, string>();
+  for (const dependency of keyDeps) {
+    const lower = dependency.viewTable.toLowerCase();
+    if (!viewBaseOf.has(lower)) viewBaseOf.set(lower, dependency.baseTable.toLowerCase());
+  }
+  // A key whose table this server does not expose (private.books, read only by
   // the views over it) still pairs with those views: `PG_VIEW_BASE_FK_SQL` reads
   // it for exactly this, and the relation built from it is the base table's own
   // key, kept out of every table's lists by the caller.
@@ -2166,7 +2184,6 @@ export function addViewM2OAndO2ORels(
     // A target view stands in for `relForeignTable`; it must select the columns
     // the key references (`(cons, FKDepRef)`).
     const targetViews = viewDeps(relation.targetTable, cons, 'f_ref');
-
     const sourcePairs = sourceViews.flatMap((dependency) =>
       (expandKeyDepCols(dependency) ?? []).map((viewColumns) => ({ dependency, viewColumns })),
     );
