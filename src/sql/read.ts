@@ -4167,6 +4167,10 @@ export function embedNullCondition(
   let childName: string;
   let inner: string;
   let where: string;
+  // Each nesting level reads its rows under an alias of its own, so a
+  // whole-embed test inside another one (`child_entities.grandchild_entities`)
+  // does not shadow the outer sub-query's rows.
+  const childAlias = childAliasOf(outer.alias);
   if (meta.junction !== undefined) {
     const junction = meta.junction;
     // The parent stands on one side of the junction, the related row on the
@@ -4177,16 +4181,16 @@ export function embedNullCondition(
     const far = forward ? junction.targetColumns : junction.sourceColumns;
     childName = forward ? meta.targetTable : meta.sourceTable;
     // `near` pairs a junction column with this table's; `far` pairs one with the
-    // related table's, which is the alias `c` side.
-    inner = `${from(junction.table, 'j')} INNER JOIN ${from(childName, 'c')} ON ${pairsOf(far, 'j', 'c')}`;
+    // related table's, which is the child alias side.
+    inner = `${from(junction.table, 'j')} INNER JOIN ${from(childName, childAlias)} ON ${pairsOf(far, 'j', childAlias)}`;
     where = pairsFrom(near, outer.alias, 'j');
   } else {
     childName = reference.forward ? meta.targetTable : meta.sourceTable;
     const pairs = meta.columns && meta.columns.length > 1 ? meta.columns : [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
     // A parent that does not hold the key reads the other pair's column.
     const join = reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column }));
-    inner = from(childName, 'c');
-    where = pairsOf(join, outer.alias, 'c');
+    inner = from(childName, childAlias);
+    where = pairsOf(join, outer.alias, childAlias);
   }
   const child = schema.table(childName);
   if (!child) return undefined;
@@ -4197,9 +4201,9 @@ export function embedNullCondition(
   if (filters) {
     // The filters a request wrote on this embed decide which of its rows count,
     // exactly as they do when the embed is read. They name the related table's
-    // columns, which the sub-query aliases `c`.
+    // columns, which the sub-query aliases for its own level.
     applyFilters(query as unknown as FilterQueryBuilder, filters, {
-      ...tableFilterOptions(database, child, schema, 'c'),
+      ...tableFilterOptions(database, child, schema, childAlias),
       embedNull: (nested) => {
         const deeper = findRelationNode(relation.children, nested.alias);
         if (deeper === undefined) return undefined;
@@ -4211,7 +4215,7 @@ export function embedNullCondition(
           child,
           deeper,
           null,
-          { alias: 'c', select: relation.children, constraints: outer.constraints },
+          { alias: childAlias, select: relation.children, constraints: outer.constraints },
         );
         if (condition === undefined) return undefined;
         return { sql: nested.negated ? condition.sql : `NOT ${condition.sql}`, bindings: condition.bindings };
@@ -4220,6 +4224,15 @@ export function embedNullCondition(
   }
   const compiled = (query as unknown as { toSQL: () => { sql: string; bindings: readonly unknown[] } }).toSQL();
   return { sql: `EXISTS (${compiled.sql})`, bindings: compiled.bindings };
+}
+
+/**
+ * The alias a whole-embed sub-query reads its rows under. The root level's own
+ * name stands for itself, so the first embed is `c`; each nesting steps to the
+ * next letter, so a test inside a test never shadows the outer rows.
+ */
+function childAliasOf(outerAlias: string): string {
+  return outerAlias === 'c' ? 'g' : 'c';
 }
 
 /**
