@@ -276,7 +276,26 @@ export interface NotNode {
   child: FilterNode;
 }
 
-export type FilterNode = ConditionNode | LogicNode | NotNode;
+/**
+ * `?<embed>=is.null` / `not.is.null` on an embedded resource
+ * (`projects?select=name,clients()&clients=not.is.null`).
+ *
+ * PostgREST keeps such a filter as a condition on the embed's name until
+ * `addNullEmbedFilters` (`Plan.hs:1026-1041`) finds the embed its level holds
+ * and rewrites it as `CoercibleFilterNullEmbed`, which renders
+ * `<join alias> IS [NOT] DISTINCT FROM NULL` (`SqlFragment.hs:423`). The same
+ * node is left in place when the name is no embed of the level, so the engine
+ * refuses it as an unknown column (`42703`), as upstream does.
+ */
+export interface EmbedNullNode {
+  kind: 'embed-null';
+  /** The name the request wrote (the embed's alias, or its table when unaliased). */
+  alias: string;
+  /** True for `is.null`, false for `not.is.null`. */
+  negated: boolean;
+}
+
+export type FilterNode = ConditionNode | LogicNode | NotNode | EmbedNullNode;
 
 // ---------------------------------------------------------------------------
 // control

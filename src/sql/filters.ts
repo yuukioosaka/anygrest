@@ -58,10 +58,11 @@ export function filterForEntity(filters: FilterNode | null, columns: Set<string>
 }
 
 function prune(node: FilterNode, columns: Set<string>): FilterNode | null {
-  if (node.kind === 'condition') {
+  if (node.kind === 'condition' || node.kind === 'embed-null') {
     // A filter on a column the entity does not have is not an embed filter:
     // PostgREST lets the engine refuse it (`42703`), so a typo is not silently
-    // dropped.
+    // dropped. An embed's null test is kept for the same reason: only the
+    // level whose select holds that embed may rewrite it.
     return node;
   }
   if (node.kind === 'not') {
@@ -96,6 +97,7 @@ export function filtersFromParams(
 export function filterColumns(filters: FilterNode | null): string[] {
   if (!filters) return [];
   if (filters.kind === 'condition') return [filters.column];
+  if (filters.kind === 'embed-null') return [filters.alias];
   if (filters.kind === 'not') return filterColumns(filters.child);
   return filters.children.flatMap((child) => filterColumns(child));
 }
@@ -208,6 +210,21 @@ function applyNode(
 
   if (node.kind === 'condition') {
     qb[method]((sub: KnexInstance.QueryBuilder) => applyCondition(sub, node, options));
+    return;
+  }
+
+  if (node.kind === 'embed-null') {
+    // A whole-embed null test is only rewritten by the read whose select holds
+    // that embed (`resolveEmbedNullFilters`); left here, its name is a column
+    // the level does not have, which the engine refuses (`42703`).
+    const unresolved: ConditionNode = {
+      kind: 'condition',
+      column: node.alias,
+      operator: node.negated ? 'is' : 'not.is',
+      value: null,
+      raw: node.negated ? 'null' : 'not.null',
+    };
+    qb[method]((sub: KnexInstance.QueryBuilder) => applyCondition(sub, unresolved, options));
     return;
   }
 

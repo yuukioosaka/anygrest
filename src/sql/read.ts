@@ -932,6 +932,7 @@ function withoutOwnName(filters: FilterNode | null, name: string): FilterNode | 
     const child = withoutOwnName(filters.child, name);
     return child === null ? null : { ...filters, child };
   }
+  if (filters.kind === 'embed-null') return filters;
   const children = filters.children
     .map((child) => withoutOwnName(child, name))
     .filter((child): child is FilterNode => child !== null);
@@ -3776,13 +3777,28 @@ function shapeRow(
 function ownConditions(filters: FilterNode, name: string): Array<{ condition: ConditionNode; negated: boolean }> {
   if (filters.kind === 'condition') return filters.column === name ? [{ condition: filters, negated: false }] : [];
   if (filters.kind === 'not') return ownConditions(filters.child, name).map((own) => ({ ...own, negated: !own.negated }));
+  if (filters.kind === 'embed-null') return [];
   return filters.children.flatMap((child) => ownConditions(child, name));
 }
 
-/** Every condition of a filter tree, negation and logic included. */
+/**
+ * Every condition of a filter tree, negation and logic included. A whole-embed
+ * null test is a condition on the embed's own name as far as the engine is
+ * concerned: without a read to resolve it against, the name is a column the
+ * level does not have (`42703`).
+ */
 function filterConditions(filters: FilterNode | null): ConditionNode[] {
   if (!filters) return [];
   if (filters.kind === 'condition') return [filters];
+  if (filters.kind === 'embed-null') {
+    return [{
+      kind: 'condition',
+      column: filters.alias,
+      operator: filters.negated ? 'is' : 'not.is',
+      value: null,
+      raw: filters.negated ? 'null' : 'not.null',
+    }];
+  }
   if (filters.kind === 'not') return filterConditions(filters.child);
   return filters.children.flatMap((child) => filterConditions(child));
 }
@@ -3806,6 +3822,7 @@ function requiredFilterKeys(
       for (const child of node.children) visit(child);
       return;
     }
+    if (node.kind === 'embed-null') return;
     visit(node.child);
   };
   visit(filters);

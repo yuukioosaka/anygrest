@@ -1869,6 +1869,14 @@ class OrderParseFailure extends Error {
 const ORDER_IDENTIFIER_CHAR = /[A-Za-z0-9_ $]/;
 
 /**
+ * `letter <|> digit <|> oneOf "_ $"` of `pIdentifier`, which `pFieldName`
+ * reads (`QueryParams.hs:385-394`). Unlike `pJsonKeyIdentifier` it has no
+ * reserved character, so a related order's name (`clients(name)`) may spell a
+ * column that starts with a digit (`?order=t1(2)`, QueryParams.hs:764-766).
+ */
+const ORDER_FIELD_NAME_CHAR = /[A-Za-z0-9_ $]/;
+
+/**
  * A hand-written Megaparsec over `pOrder`. Each combinator mirrors its Haskell
  * counterpart, including `try`: a failure only commits the input position when
  * it consumed something (`pDelimiter`, `pEnd` and the literal keywords), so a
@@ -1948,7 +1956,8 @@ class OrderOrderParser {
   /** `pOrderTerm`: `fld <- pField; dir <- optionMaybe pOrdDir; nls <- optionMaybe pNulls <* pEnd <|> pEnd $> Nothing`. */
   private orderFieldTerm(): OrderNode {
     const start = this.pos;
-    const column = this.field();
+    const field = this.field();
+    const column = field.column;
     const direction = this.ordDir();
     // `ordDir`'s middle alternative is `try pNulls`: a nulls keyword there is
     // this option's `Nothing` (an unwritten `asc`), but it *is* the term's
@@ -1959,7 +1968,7 @@ class OrderOrderParser {
         : this.nullsWhenEnd();
     return {
       column,
-      ...(this.lastJsonPath ? { jsonPath: this.lastJsonPath } : {}),
+      ...(field.jsonPath ? { jsonPath: field.jsonPath } : {}),
       ascending: direction !== 'desc',
       ...(nulls ? { nulls } : {}),
       sourceStart: start,
@@ -1968,21 +1977,29 @@ class OrderOrderParser {
 
   /**
    * `pOrderRelationTerm`: `nam <- pFieldName; fld <- between (char '(') (char ')') pField`.
-   * Returns `null` when the name is not followed by `(`: nothing was consumed
-   * after the name, so `try` backtracks.
+   *
+   * `between` has no `try` of its own: once the `(` opens, a bad field, a
+   * missing `)` or a `.` written on the field (`clients(name,id)`, or a
+   * direction inside the braces: `clients(name).asc` is the form) is the error
+   * `pOrder` reports, with `pEnd` naming what follows the field. Returns `null`
+   * only when no `(` follows the name, so `try` backtracks to `pOrderTerm`.
    */
   private orderRelationTerm(): OrderNode | null {
     const name = this.fieldName();
     // `between (char '(') (char ')') pField` has no `try` of its own: once the
     // parenthesis opens, a bad field inside is the error `pOrder` reports.
     if (!this.openParenthesis()) return null;
-    const column = this.field();
+    const field = this.field();
     this.space();
     this.expect(')');
     const direction = this.ordDir();
+    // `pJsonPath`'s operands end at a `.` or a `,`: the related term's field
+    // reads a path of its own (`clients(json_col->key)`), and a `.` written
+    // after the field is the term's own error, not the path's.
     const nulls = this.nullsWhenEnd();
     return {
-      column,
+      column: field.column,
+      ...(field.jsonPath ? { jsonPath: field.jsonPath } : {}),
       ascending: direction !== 'desc',
       foreignTable: name,
       ...(nulls ? { nulls } : {}),
@@ -2138,12 +2155,12 @@ class OrderOrderParser {
   }
 
   /** `lexeme p = ws *> p <* ws` with `pField = lexeme $ (,) <$> pFieldName <*> option [] pJsonPath`. */
-  private field(): string {
+  private field(): { column: string; jsonPath?: JsonPath } {
     this.space();
-    const name = this.fieldName();
-    this.jsonPath();
+    const column = this.fieldName();
+    const jsonPath = this.jsonPath();
     this.space();
-    return name;
+    return jsonPath ? { column, jsonPath } : { column };
   }
 
   /** `pFieldName = pQuotedValue <|> sepByDash pIdentifier <?> "field name (* or [a..z0..9_$])"`. */
@@ -2151,7 +2168,11 @@ class OrderOrderParser {
     const start = this.pos;
     const quoted = this.quotedValue();
     if (quoted !== null) return quoted;
-    const name = this.sepByDash();
+    // `sepByDash pIdentifier` is the *order* field name (QueryParams.hs:391-394):
+    // it reads `pIdentifier` (`many1 (letter <|> digit <|> oneOf "_ $")`), which
+    // a name starting with a digit passes (`P.parse pFieldName "" "123"` is
+    // `Right "123"`).
+    const name = this.sepByDash(ORDER_FIELD_NAME_CHAR);
     if (name !== null) return name;
     this.pos = start;
     this.fail([
@@ -2161,22 +2182,22 @@ class OrderOrderParser {
   }
 
   /** `pIdentifier = T.strip . toS <$> many1 (letter <|> digit <|> oneOf "_ $")`. */
-  private identifier(): string | null {
+  private identifier(charset: RegExp = ORDER_IDENTIFIER_CHAR): string | null {
     const start = this.pos;
-    while (this.pos < this.input.length && ORDER_IDENTIFIER_CHAR.test(this.input[this.pos]!)) this.pos += 1;
+    while (this.pos < this.input.length && charset.test(this.input[this.pos]!)) this.pos += 1;
     return this.pos > start ? this.input.slice(start, this.pos).trim() : null;
   }
 
   /** `sepByDash pIdentifier`: identifiers joined by a `-` that does not start `->`. */
-  private sepByDash(): string | null {
-    const first = this.identifier();
+  private sepByDash(charset: RegExp = ORDER_IDENTIFIER_CHAR): string | null {
+    const first = this.identifier(charset);
     if (first === null) return null;
     const parts = [first];
     for (;;) {
       const saved = this.pos;
       if (this.input[this.pos] === '-' && this.input[this.pos + 1] !== '>') {
         this.pos += 1;
-        const part = this.identifier();
+        const part = this.identifier(charset);
         if (part !== null) {
           parts.push(part);
           continue;
@@ -2198,29 +2219,29 @@ class OrderOrderParser {
       char === '"' || char === '\\' ? char : `\\${char}`,
     );
   }
-
-  /** The JSON path of the last `field()`, which an `order` term carries. */
-  private lastJsonPath: JsonPath | undefined;
-
-  /** `pJsonPath = many pJsonOperation`; its operand names never include `.,()`. */
-  private jsonPath(): void {
-    this.jsonPathAtCursor();
+  /**
+   * `pJsonPath = many pJsonOperation`; its operand names never include
+   * `.,()`, so a path written on a *related* order's field ends at the `)`.
+   */
+  private jsonPath(): JsonPath | undefined {
+    return this.jsonPathAtCursor();
     // The grammar and `select`'s are one (`splitJsonPath`), so a rejected path
     // fails here exactly as it does there.
   }
 
   /** `pJsonPath` read by `splitJsonPath`, whose errors carry their own position. */
   private jsonPathAtCursor(): JsonPath | undefined {
-    this.lastJsonPath = undefined;
     if (!this.input.startsWith('->', this.pos)) return undefined;
     // The path ends where `pEnd` of its last operation does, at the `.` of the
-    // direction, so only what precedes it is read.
+    // direction or the `,` of the next term, so only what precedes it is read.
+    // A `(` or a `)` also ends it: a related order's field is read inside
+    // `between (char '(') (char ')')` (`pOrderRelationTerm`), where the path
+    // precedes the closing brace.
     const rest = this.input.slice(this.pos);
-    const end = rest.search(/\.|,/);
+    const end = rest.search(/[.,()]/);
     const span = end === -1 ? rest : rest.slice(0, end);
     const { jsonPath } = jsonPathAt(span, 'order', 0);
     this.pos += span.length;
-    this.lastJsonPath = jsonPath;
     return jsonPath;
   }
 
@@ -2769,6 +2790,7 @@ function visitFilters(node: FilterNode, visit: (condition: ConditionNode) => voi
     visitFilters(node.child, visit);
     return;
   }
+  if (node.kind === 'embed-null') return;
   for (const child of node.children) visitFilters(child, visit);
 }
 
