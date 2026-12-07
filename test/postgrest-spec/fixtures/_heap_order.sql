@@ -65,6 +65,7 @@ CREATE TEMP TABLE heap_order_items ON COMMIT DROP AS SELECT * FROM items;
 CREATE TEMP TABLE heap_order_items2 ON COMMIT DROP AS SELECT * FROM items2;
 CREATE TEMP TABLE heap_order_items3 ON COMMIT DROP AS SELECT * FROM items3;
 CREATE TEMP TABLE heap_order_simple_pk ON COMMIT DROP AS SELECT * FROM simple_pk;
+CREATE TEMP TABLE heap_order_article_stars ON COMMIT DROP AS SELECT * FROM private.article_stars;
 
 TRUNCATE
   entities, clients, users, projects, tasks, users_projects, users_tasks, comments,
@@ -88,5 +89,6 @@ INSERT INTO items SELECT * FROM heap_order_items ORDER BY id;
 INSERT INTO items2 SELECT * FROM heap_order_items2 ORDER BY id;
 INSERT INTO items3 SELECT * FROM heap_order_items3 ORDER BY id;
 INSERT INTO simple_pk SELECT * FROM heap_order_simple_pk ORDER BY k;
+INSERT INTO private.article_stars SELECT * FROM heap_order_article_stars ORDER BY article_id, user_id;
 
 COMMIT;

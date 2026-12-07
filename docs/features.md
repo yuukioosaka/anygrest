@@ -243,20 +243,23 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な未実装領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
 | 1 | `PlanSpec` | 88 | 84 | 0 | **84** | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| 2 | `RpcSpec` | 306 | 81 | 10 | **71** | 埋め込み・RAISE 詳細・引数解決 |
-| 3 | `SpreadQueriesSpec` | 86 | 44 | 4 | **40** | M2M spread・入れ子 spread の形状 |
-| 4 | `QuerySpec` | 430 | 40 | 20 | **20** | 埋め込み・キャスト・NULL の端ケース |
-| 5 | `EmbedDisambiguationSpec` | 86 | 28 | 6 | **22** | view 経由のヒント・複合キー |
-| 6 | `UpsertSpec` | 90 | 42 | 31 | **11** | `on_conflict` の解決 |
+| 2 | `RpcSpec` | 306 | 101 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
+| 3 | `SpreadQueriesSpec` | 86 | 46 | 84 | **0** | M2M spread・入れ子 spread の形状 |
+| 4 | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
+| 5 | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
+| 6 | `UpsertSpec` | 90 | 31 | 35 | **0** | `on_conflict` の解決 |
 | 7 | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
-| 8 | `InsertSpec` | 148 | 46 | 43 | **3** | 自己参照 FK・権限 |
-| 9 | `UpdateSpec` | 116 | 33 | 29 | **4** | キャスト・権限 |
-| 10 | `OptionsSpec` | 30 | 2 | 0 | **2** | `OPTIONS` の権限反映 |
-| 11 | `EmbedInnerJoinSpec` | 40 | 18 | 16 | **2** | `!inner` と空埋め込み |
-| 12 | `AndOrParamsSpec` | 82 | 17 | 15 | **2** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **268** | |
+| 8 | `InsertSpec` | 148 | 47 | 63 | **0** | 自己参照 FK・権限 |
+| 9 | `UpdateSpec` | 116 | 32 | 40 | **0** | キャスト・権限 |
+| 10 | `OptionsSpec` | 30 | 2 | 2 | **0** | `OPTIONS` の権限反映 |
+| 11 | `EmbedInnerJoinSpec` | 40 | 10 | 0 | **10** | `!inner` と空埋め込み |
+| 12 | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
+| | **合計** | | | | **180** | |
 
-`PlanSpec` を除くと **184** 件です。
+`PlanSpec` を除くと **96** 件です。
+
+`SpreadQueriesSpec` / `QuerySpec` / `UpsertSpec` / `InsertSpec` / `UpdateSpec` / `AndOrParamsSpec` は
+上流より落ちないため、ギャップは 0 として数えています。
 
 ### 9.4 上流と同数以下しか落ちない spec
 

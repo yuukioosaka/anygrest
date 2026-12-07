@@ -96,7 +96,20 @@ const anygrest: Anygrest = await createAnygrest(
     // the transaction's `search_path` (`db-schemas` + `db-extra-search-path`),
     // which is why statements must not quote the schema into the relation name
     // (`"test"."authors"` would bypass the role swap PostgREST relies on).
-    context: { schema: process.env.ANYGREST_SCHEMA ?? 'test', extraSearchPath: ['public'] },
+    // `db-schemas` + `db-extra-search-path`. Upstream's `baseCfg` sets
+    // `configDbExtraSearchPath = []` and supplies `public` through the login
+    // role's `PGOPTIONS`, so an extra path is opt-in here: `QuerySpec` asserts
+    // that a `public` extension operator is unreachable without one
+    // ("cannot use ltree(in public schema) extension operators if no extra
+    // search path added"). Set `ANYGREST_EXTRA_SEARCH_PATH=public` for the
+    // spec server when public types have to resolve.
+    context: {
+      schema: process.env.ANYGREST_SCHEMA ?? 'test',
+      extraSearchPath: (process.env.ANYGREST_EXTRA_SEARCH_PATH ?? '')
+        .split(',')
+        .map((name) => name.trim())
+        .filter((name) => name !== ''),
+    },
     // `db-pre-request`; the suite sets it per spec (`test.load_safeupdate`).
     preRequest: process.env.ANYGREST_PRE_REQUEST,
     // `url-use-legacy-target-names` (`Plan.hs:1094-1108`): `specLegacyTargetNames`

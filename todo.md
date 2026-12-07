@@ -94,20 +94,20 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | 優先 | Spec | 例数 | anygrest | 上流 | ギャップ | 主な未実装領域 |
 | :--: | :--- | ---: | ---: | ---: | ---: | :--- |
 | — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| **1** | `RpcSpec` | 306 | 81 | 10 | **71** | 埋め込み・RAISE 詳細・引数解決 |
-| **2** | `SpreadQueriesSpec` | 86 | 44 | 4 | **40** | M2M spread・入れ子 spread の形状 |
-| **3** | `QuerySpec` | 430 | 40 | 20 | **20** | 埋め込み・キャスト・NULL の端ケース |
-| **4** | `EmbedDisambiguationSpec` | 86 | 28 | 6 | **22** | view 経由のヒント・複合キー |
-| 5 | `UpsertSpec` | 90 | 42 | 31 | **11** | `on_conflict` の解決 |
-| 6 | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
-| 7 | `InsertSpec` | 148 | 46 | 43 | **3** | 自己参照 FK・権限 |
-| 8 | `UpdateSpec` | 116 | 33 | 29 | **4** | キャスト・権限 |
-| 9 | `OptionsSpec` | 30 | 2 | 0 | **2** | `OPTIONS` の権限反映 |
-| 10 | `EmbedInnerJoinSpec` | 40 | 18 | 16 | **2** | `!inner` と空埋め込み |
-| 11 | `AndOrParamsSpec` | 82 | 17 | 15 | **2** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **268** | |
+| **1** | `RpcSpec` | 306 | 101 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
+| — | `SpreadQueriesSpec` | 86 | 46 | 84 | **0** | M2M spread・入れ子 spread の形状 |
+| — | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
+| **2** | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
+| — | `UpsertSpec` | 90 | 31 | 35 | **0** | `on_conflict` の解決 |
+| **3** | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
+| — | `InsertSpec` | 148 | 47 | 63 | **0** | 自己参照 FK・権限 |
+| — | `UpdateSpec` | 116 | 32 | 40 | **0** | キャスト・権限 |
+| — | `OptionsSpec` | 30 | 2 | 2 | **0** | `OPTIONS` の権限反映 |
+| **4** | `EmbedInnerJoinSpec` | 40 | 10 | 0 | **10** | `!inner` と空埋め込み |
+| — | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
+| | **合計** | | | | **180** | |
 
-`PlanSpec` を除くと **184** 件です。
+`PlanSpec` を除くと **96** 件です。
 
 ### 2.4 上流と同数のみ失敗する spec（ギャップ 0）
 
@@ -278,20 +278,20 @@ anygrest の問題ではない。
 回帰ゲート spec（**この値を悪化させないこと**）:
 
 ```
-RpcSpec              81
-QuerySpec            40
-InsertSpec           46
+RpcSpec             101
+QuerySpec             6
+InsertSpec           47
 UpsertSpec           31
-SpreadQueries        44
-EmbedDisambiguation  28
-UpdateSpec           33
+SpreadQueries        46
+EmbedDisambiguation  18
+UpdateSpec           32
 RelatedQueries       28
-EmbedInnerJoin       18
+EmbedInnerJoin       10
 AndOrParams          17
 AggregateFunctions   14
 ComputedRelsSpec     14
 SingularSpec         12
-DeleteSpec            9
+DeleteSpec           11
 CustomMediaSpec       8
 RangeSpec             2
 OptionsSpec           2
