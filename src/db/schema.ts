@@ -2086,7 +2086,6 @@ export function addViewM2OAndO2ORels(
   }
   const relationView = (tableName: string): string => viewOfBase.get(tableName.toLowerCase()) ?? tableName;
   // The base table a view selects from, the other way round, so a key read for
-  // the base table is found when the relation already names the view., the other way round, so a key read for
   // the base table is found when the relation already names the view.
   const viewBaseOf = new Map<string, string>();
   for (const dependency of keyDeps) {
@@ -2108,6 +2107,8 @@ export function addViewM2OAndO2ORels(
     if (!first) return undefined;
     return {
       name,
+      // Sorts the key with the relations read by `PG_FK_SQL`, not after them
+      // (`byConstraintOrder` compares `sortOrder ?? 0`).
       sortOrder: 0,
       sourceTable: String(first.sourceTable),
       sourceColumn: String(first.sourceColumn),
