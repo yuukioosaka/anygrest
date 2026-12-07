@@ -2808,7 +2808,13 @@ function visitFilters(node: FilterNode, visit: (condition: ConditionNode) => voi
     visitFilters(node.child, visit);
     return;
   }
-  if (node.kind === 'embed-null') return;
+  // A whole-embed test carries the filters its template parsed
+  // (`addNullEmbedFilters` keeps them, `Plan.hs:1026-1041`); they name columns
+  // of the embedded resource, not of this table.
+  if (node.kind === 'embed-null') {
+    for (const child of node.children ?? []) visitFilters(child, visit);
+    return;
+  }
   for (const child of node.children) visitFilters(child, visit);
 }
 

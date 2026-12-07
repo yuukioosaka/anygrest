@@ -305,8 +305,10 @@ export interface EmbedNullNode {
   kind: 'embed-null';
   /** The name the request wrote (the embed's alias, or its table when unaliased). */
   alias: string;
-  /** True for `is.null`, false for `not.is.null`. */
+  /** True for `not.is.null` (a related row must exist), false for `is.null`. */
   negated: boolean;
+  /** Filters over the embedded resource's own columns. */
+  children?: FilterNode[];
 }
 
 export type FilterNode = ConditionNode | LogicNode | NotNode | EmbedNullNode;

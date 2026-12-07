@@ -16,7 +16,7 @@ import type {
 } from '../query/ast.js';
 import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
+import { applyNullEmbedFilters, hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
 "/** A PostgreSQL JSON column type, whose value is read back as the JSON it spells. */"
 const PG_JSON = /^(json|jsonb)$/;
@@ -458,6 +458,18 @@ function buildEmbeddedFilterMap(
     const columns = new Set(target?.columns.map((column) => column.name));
     const resolved = filterForEntity(resolve(groups), columns);
     if (resolved) map.set(relation.alias, andAll([map.get(relation.alias) ?? null, resolved]));
+  }
+
+  // An embed's `is.null` / `not.is.null` filter on one of *its own* embeds
+  // (`child_entities.grandchild_entities=not.is.null`) becomes a whole-embed
+  // test at that level, exactly as this table's own does
+  // (`Plan.hs:1026-1041`). It is resolved here because this is where each
+  // embed's select is in hand.
+  for (const relation of relationNodes(select)) {
+    const filters = map.get(relation.alias);
+    if (!filters) continue;
+    const rewritten = applyNullEmbedFilters(relation.children, filters);
+    if (rewritten) map.set(relation.alias, rewritten);
   }
 
   return map;
@@ -1206,6 +1218,13 @@ async function readEntity(
   const { knex } = database;
   const columns = new Set(table.columns.map((column) => column.name));
   const filters = filterForEntity(resolve(options.filters), columns);
+  // A whole-embed null test reads the embed's own rows (`addNullEmbedFilters`);
+  // `filterForEntity` keeps the node (its name is no column), so every query
+  // this level builds for those filters resolves it the same way.
+  const filterOptions = {
+    ...tableFilterOptions(database, table, schema),
+    embedNull: (node: { alias: string; negated: boolean }) => embedNullSql(database, schema, table, select, constraints, node),
+  };
 
   let count: number | null = null;
   // Every `count=` reports a total, but by a different route: `exact` and
@@ -1215,13 +1234,13 @@ async function readEntity(
   // `Query.hs:63`), which is what `counted` does (`MainTx.hs:254-264`).
   if (options.count !== undefined) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
+    applyFilters(countQuery, filters, filterOptions);
     // `readPlanToCountQuery` (`Query/QueryBuilder.hs:261-264`) counts the root
     // node with `SELECT 1`, not `SELECT count(*)`: what `count=planned` reads is
     // the scan's own row estimate, and an added `Aggregate` node would answer
     // `Plan Rows: 1` for the statement as a whole.
     const explained = knex(table.name).select(knex.raw('1 as ??', ['pgrst_count']));
-    applyFilters(explained, filters, tableFilterOptions(database, table, schema));
+    applyFilters(explained, filters, filterOptions);
     const exact = async (): Promise<number> => {
       const [raw] = await countQuery;
       // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
@@ -1385,7 +1404,11 @@ async function readEntity(
   if (spreadNames.size > 0) constraints.parentFilters = options.parentFilters ?? filters;
   const tableFilters =
     spreadNames.size === 0 ? filters : [...spreadNames].reduce((current, name) => withoutOwnName(current, name), filters);
-  applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema, joinQualifier));
+  applyFilters(qb, tableFilters, {
+    ...tableFilterOptions(database, table, schema, joinQualifier),
+    // A whole-embed null test reads the embed's own rows (`addNullEmbedFilters`).
+    embedNull: (node) => embedNullSql(database, schema, table, select, constraints, node),
+  });
   // A computed embed's filters are rendered inside its own call (`computedEmbed`
   // reads `embedFiltersOf`), which is where they can name the function's
   // columns: the join's alias is not in scope of this level's `WHERE`.
@@ -2622,7 +2645,12 @@ async function embedRelation(
   // Every join filters the related rows in its own query, as PostgREST's
   // `LEFT JOIN … ON` does (`QueryBuilder.hs:85-129`): the engine compares the
   // column in its own type, never a re-parsed copy of the row.
-  applyFilters(childQuery, childFilters, tableFilterOptions(database, childTable, schema));
+  applyFilters(childQuery, childFilters, {
+    ...tableFilterOptions(database, childTable, schema),
+    // A child's own whole-embed test (`child_entities.grandchild_entities=…`)
+    // reads the grandchild's rows (`Plan.hs:1026-1041`).
+    embedNull: (node) => embedNullSql(database, schema, childTable, childSelect, constraints, node),
+  });
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
   // Knex bindings collapses a single row into a bare value.
@@ -4046,6 +4074,150 @@ function relatedOrderJoin(
 /** A related order's source, as a correlated scalar subquery of the level. */
 export function relatedOrderSubquery(source: { from: string }, column: string): string {
   return `SELECT ${column} FROM ${source.from}`;
+}
+
+/**
+ * The SQL of a whole-embed null test at this level, or `undefined` when the
+ * level does not embed that name.
+ */
+function embedNullSql(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  table: TableMeta,
+  select: SelectNode[],
+  constraints: Constraints,
+  node: { alias: string; negated: boolean },
+): { sql: string; bindings: readonly unknown[] } | undefined {
+  const relation = findRelationNode(select, node.alias);
+  if (relation === undefined) {
+    return undefined;
+  }
+  const condition = embedNullCondition(
+    database,
+    schema,
+    table,
+    relation,
+    constraints.embeddedFilters.get(relation.alias) ?? null,
+    { alias: table.name, select, constraints },
+  );
+  if (condition === undefined) return undefined;
+  return { sql: node.negated ? condition.sql : `NOT ${condition.sql}`, bindings: condition.bindings };
+}
+
+/**
+ * The SQL a whole-embed null test compares (`Plan.hs:1026-1041`
+ * `addNullEmbedFilters`).
+ *
+ * Upstream keeps the embed as a `LEFT JOIN LATERAL (…) AS <alias>` and tests
+ * `<alias> IS [NOT] DISTINCT FROM NULL`, so the test is over the *joined row*,
+ * not any column: a related row whose columns are all null still counts as
+ * present (`RelatedQueriesSpec.hs`, "embeds verifying that the entire target
+ * table row is not null"). This read has no such join, so the same question is
+ * asked as a correlated `EXISTS` over the embed's own rows, filtered exactly as
+ * the embed is (`?tasks.id=eq.1&tasks=not.is.null`).
+ */
+export function embedNullCondition(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  table: TableMeta,
+  relation: RelationNode,
+  filters: FilterNode | null,
+  /**
+   * The name the level's own table answers to in scope of the test: its own
+   * name at a root level, the sub-query's alias when the level is itself
+   * embedded, and the embeds that level carries.
+   */
+  outer: { alias: string; select: SelectNode[]; constraints: Constraints } = {
+    alias: table.name,
+    select: [],
+    constraints: { embeddedFilters: new Map() } as unknown as Constraints,
+  },
+): { sql: string; bindings: readonly unknown[] } | undefined {
+  const reference = schema.reference(table.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+  if (reference === undefined) return undefined;
+  // A computed relation is a `setof` call on the parent's row: the embed is
+  // present exactly when the call returns a row.
+  if (reference.computed !== undefined) {
+    const join = computedEmbed(schema, table, relation);
+    if (!join) return undefined;
+    const query = database.knex.select(database.knex.raw('1')).from(database.knex.raw(join.call(table.name)));
+    if (filters) {
+      applyFilters(query as unknown as FilterQueryBuilder, filters, tableFilterOptions(database, join.child, schema));
+    }
+    const compiled = (query as unknown as { toSQL: () => { sql: string; bindings: readonly unknown[] } }).toSQL();
+    return { sql: `EXISTS (${compiled.sql})`, bindings: compiled.bindings };
+  }
+  const meta = reference.meta;
+  const quote = quoteIdentifier;
+  const from = (name: string, alias?: string): string =>
+    alias === undefined
+      ? `${quote(schema.schema)}.${quote(name)}`
+      : `${quote(schema.schema)}.${quote(name)} AS ${quote(alias)}`;
+  const pairsOf = (pairs: Array<{ column: string; foreignColumn: string }>, source: string, target: string): string =>
+    pairs
+      // `column` is the pair's side on the *junction* and `foreignColumn` the
+      // related table's, so which one names which alias depends on the order
+      // the caller passes the two in.
+      .map((pair) => `${quote(target)}.${quote(pair.foreignColumn)} = ${quote(source)}.${quote(pair.column)}`)
+      .join(' AND ');
+  /** The same pairs with the source and target sides swapped. */
+  const pairsFrom = (pairs: Array<{ column: string; foreignColumn: string }>, source: string, target: string): string =>
+    pairs.map((pair) => `${quote(target)}.${quote(pair.column)} = ${quote(source)}.${quote(pair.foreignColumn)}`).join(' AND ');
+
+  let childName: string;
+  let inner: string;
+  let where: string;
+  if (meta.junction !== undefined) {
+    const junction = meta.junction;
+    // The parent stands on one side of the junction, the related row on the
+    // other; a plain reference picks its own direction, a junction listed both
+    // ways takes this table's.
+    const forward = reference.forward || !table.forward.includes(meta);
+    const near = forward ? junction.sourceColumns : junction.targetColumns;
+    const far = forward ? junction.targetColumns : junction.sourceColumns;
+    childName = forward ? meta.targetTable : meta.sourceTable;
+    // `near` pairs a junction column with this table's; `far` pairs one with the
+    // related table's, which is the alias `c` side.
+    inner = `${from(junction.table, 'j')} INNER JOIN ${from(childName, 'c')} ON ${pairsOf(far, 'j', 'c')}`;
+    where = pairsFrom(near, outer.alias, 'j');
+  } else {
+    childName = reference.forward ? meta.targetTable : meta.sourceTable;
+    const pairs = meta.columns && meta.columns.length > 1 ? meta.columns : [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
+    // A parent that does not hold the key reads the other pair's column.
+    const join = reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column }));
+    inner = from(childName, 'c');
+    where = pairsOf(join, outer.alias, 'c');
+  }
+  const child = schema.table(childName);
+  if (!child) return undefined;
+  const query = database.knex.select(database.knex.raw('1')).from(database.knex.raw(inner)).whereRaw(where);
+  // A whole-embed test among these filters is a test of the *embedded* level's
+  // own embeds, not a column of this one: it resolves against that level's
+  // select, and its own filters come from the same map.
+  if (filters) {
+    // The filters a request wrote on this embed decide which of its rows count,
+    // exactly as they do when the embed is read. They name the related table's
+    // columns, which the sub-query aliases `c`.
+    applyFilters(query as unknown as FilterQueryBuilder, filters, {
+      ...tableFilterOptions(database, child, schema, 'c'),
+      embedNull: (nested) => {
+        const deeper = findRelationNode(relation.children, nested.alias);
+        if (deeper === undefined) return undefined;
+        const condition = embedNullCondition(
+          database,
+          schema,
+          child,
+          deeper,
+          outer.constraints.embeddedFilters.get(deeper.alias) ?? null,
+          { alias: 'c', select: relation.children, constraints: outer.constraints },
+        );
+        if (condition === undefined) return undefined;
+        return { sql: nested.negated ? condition.sql : `NOT ${condition.sql}`, bindings: condition.bindings };
+      },
+    });
+  }
+  const compiled = (query as unknown as { toSQL: () => { sql: string; bindings: readonly unknown[] } }).toSQL();
+  return { sql: `EXISTS (${compiled.sql})`, bindings: compiled.bindings };
 }
 
 /**

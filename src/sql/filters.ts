@@ -58,12 +58,17 @@ export function filterForEntity(filters: FilterNode | null, columns: Set<string>
 }
 
 function prune(node: FilterNode, columns: Set<string>): FilterNode | null {
-  if (node.kind === 'condition' || node.kind === 'embed-null') {
+  if (node.kind === 'condition') {
     // A filter on a column the entity does not have is not an embed filter:
     // PostgREST lets the engine refuse it (`42703`), so a typo is not silently
     // dropped. An embed's null test is kept for the same reason: only the
     // level whose select holds that embed may rewrite it.
     return node;
+  }
+  if (node.kind === 'embed-null') {
+    // Its own filters belong to the embedded resource, which filters itself;
+    // the test only asks the level whether one of its rows exists.
+    return node.children === undefined ? node : { kind: 'embed-null', alias: node.alias, negated: node.negated };
   }
   if (node.kind === 'not') {
     const child = prune(node.child, columns);
@@ -166,6 +171,13 @@ export interface ApplyFiltersOptions {
    */
   computedColumn?: (column: string) => (ComputedColumnMeta & { table: string }) | undefined;
   /**
+   * The SQL of a whole-embed null test (`?child_entities=not.is.null`), as the
+   * read that owns the embed resolves it (`Plan.hs:1026-1041`
+   * `addNullEmbedFilters`). Undefined leaves the name a column filter, which
+   * `PGRST204`/`42703` refuses.
+   */
+  embedNull?: (node: { alias: string; negated: boolean }) => { sql: string; bindings: readonly unknown[] } | undefined;
+  /**
    * The relation being filtered, which a computed column's function is called
    * on: the row argument is `table.name` (`QueryBuilder.hs:302-316`). Without
    * it the name the computed column carries is used.
@@ -215,12 +227,19 @@ function applyNode(
 
   if (node.kind === 'embed-null') {
     // A whole-embed null test is only rewritten by the read whose select holds
-    // that embed (`resolveEmbedNullFilters`); left here, its name is a column
-    // the level does not have, which the engine refuses (`42703`).
+    // that embed (`resolveEmbedNullFilters`); without that resolver its name is
+    // a column the level does not have, which the engine refuses (`42703`).
+    const resolved = options.embedNull?.(node);
+    if (resolved !== undefined) {
+      qb[method]((sub: KnexInstance.QueryBuilder) => {
+        sub.whereRaw(resolved.sql, resolved.bindings as never[]);
+      });
+      return;
+    }
     const unresolved: ConditionNode = {
       kind: 'condition',
       column: node.alias,
-      operator: node.negated ? 'is' : 'not.is',
+      operator: node.negated ? 'not.is' : 'is',
       value: null,
       raw: node.negated ? 'null' : 'not.null',
     };
