@@ -1247,7 +1247,10 @@ async function readEntity(
       const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
       return Number(row?.c ?? 0);
     };
-    count = options.count === 'planned' ? await plannedCount(database, explained, exact) : await exact();
+    // `planned` and `estimated` both read the planner's own estimate; only
+    // `exact` counts the rows (`Query.hs:63` `shouldExplainCount` covers the two
+    // estimate modes, `MainTx.hs:254-264` `counted`).
+    count = options.count === 'exact' ? await exact() : await plannedCount(database, explained, exact);
   }
 
   const required = [
