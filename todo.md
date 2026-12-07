@@ -94,20 +94,20 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | 優先 | Spec | 例数 | anygrest | 上流 | ギャップ | 主な未実装領域 |
 | :--: | :--- | ---: | ---: | ---: | ---: | :--- |
 | — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| **1** | `RpcSpec` | 306 | 101 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
-| — | `SpreadQueriesSpec` | 86 | 46 | 84 | **0** | M2M spread・入れ子 spread の形状 |
+| **1** | `RpcSpec` | 306 | 83 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
+| — | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
 | — | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
 | **2** | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
 | — | `UpsertSpec` | 90 | 31 | 35 | **0** | `on_conflict` の解決 |
-| **3** | `RelatedQueriesSpec` | 34 | 28 | 20 | **8** | 関連クエリ |
-| — | `InsertSpec` | 148 | 47 | 63 | **0** | 自己参照 FK・権限 |
+| **3** | `RelatedQueriesSpec` | 34 | 0 | 20 | **0** | 関連クエリ |
+| — | `InsertSpec` | 148 | 46 | 63 | **0** | 自己参照 FK・権限 |
 | — | `UpdateSpec` | 116 | 32 | 40 | **0** | キャスト・権限 |
 | — | `OptionsSpec` | 30 | 2 | 2 | **0** | `OPTIONS` の権限反映 |
 | **4** | `EmbedInnerJoinSpec` | 40 | 10 | 0 | **10** | `!inner` と空埋め込み |
 | — | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **180** | |
+| | **合計** | | | | **172** | |
 
-`PlanSpec` を除くと **96** 件です。
+`PlanSpec` を除くと **88** 件です。
 
 ### 2.4 上流と同数のみ失敗する spec（ギャップ 0）
 
@@ -171,7 +171,7 @@ anygrest の問題ではない。
 | 3 | **Query の埋め込み端ケース** | 20 | 大 | 中 | 全 | `QuerySpec` |
 | 4 | **view 経由の埋め込みヒント** | 22 | 小 | 中 | 全 | `EmbedDisambiguationSpec` |
 | 5 | **`on_conflict` の解決** | 11 | 中 | 小 | 全 | `UpsertSpec` |
-| 6 | **関連クエリ** | 8 | 中 | 大 | 全 | `RelatedQueriesSpec` |
+| 6 | **関連クエリ** | 0 | 中 | 大 | 全 | `RelatedQueriesSpec` |
 | 7 | **INSERT / UPDATE の権限・FK** | 8 | 中 | 中 | 全 | `InsertSpec` + `UpdateSpec` |
 | 8 | **`OPTIONS` の権限反映** | 2 | 小 | 小 | 全 | `OptionsSpec` |
 | 9 | **`!inner` と空埋め込み** | 2 | 中 | 小 | 全 | `EmbedInnerJoinSpec` |
@@ -278,20 +278,20 @@ anygrest の問題ではない。
 回帰ゲート spec（**この値を悪化させないこと**）:
 
 ```
-RpcSpec             101
+RpcSpec              83
 QuerySpec             6
-InsertSpec           47
+InsertSpec           46
 UpsertSpec           31
-SpreadQueries        46
+SpreadQueries        40
 EmbedDisambiguation  18
 UpdateSpec           32
-RelatedQueries       28
+RelatedQueries        0
 EmbedInnerJoin       10
 AndOrParams          17
 AggregateFunctions   14
 ComputedRelsSpec     14
 SingularSpec         12
-DeleteSpec           11
+DeleteSpec            9
 CustomMediaSpec       8
 RangeSpec             2
 OptionsSpec           2
