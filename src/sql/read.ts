@@ -11,11 +11,12 @@ import type {
   OrderNode,
   QueryAST,
   RelationNode,
+  RelatedSource,
   SelectNode,
 } from '../query/ast.js';
 import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
-import { hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
+import { applyNullEmbedFilters, hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
 "/** A PostgreSQL JSON column type, whose value is read back as the JSON it spells. */"
 const PG_JSON = /^(json|jsonb)$/;
@@ -457,6 +458,18 @@ function buildEmbeddedFilterMap(
     const columns = new Set(target?.columns.map((column) => column.name));
     const resolved = filterForEntity(resolve(groups), columns);
     if (resolved) map.set(relation.alias, andAll([map.get(relation.alias) ?? null, resolved]));
+  }
+
+  // An embed's `is.null` / `not.is.null` filter on one of *its own* embeds
+  // (`child_entities.grandchild_entities=not.is.null`) becomes a whole-embed
+  // test at that level, exactly as this table's own does
+  // (`Plan.hs:1026-1041`). It is resolved here because this is where each
+  // embed's select is in hand.
+  for (const relation of relationNodes(select)) {
+    const filters = map.get(relation.alias);
+    if (!filters) continue;
+    const rewritten = applyNullEmbedFilters(relation.children, filters);
+    if (rewritten) map.set(relation.alias, rewritten);
   }
 
   return map;
@@ -932,6 +945,7 @@ function withoutOwnName(filters: FilterNode | null, name: string): FilterNode | 
     const child = withoutOwnName(filters.child, name);
     return child === null ? null : { ...filters, child };
   }
+  if (filters.kind === 'embed-null') return filters;
   const children = filters.children
     .map((child) => withoutOwnName(child, name))
     .filter((child): child is FilterNode => child !== null);
@@ -1204,6 +1218,13 @@ async function readEntity(
   const { knex } = database;
   const columns = new Set(table.columns.map((column) => column.name));
   const filters = filterForEntity(resolve(options.filters), columns);
+  // A whole-embed null test reads the embed's own rows (`addNullEmbedFilters`);
+  // `filterForEntity` keeps the node (its name is no column), so every query
+  // this level builds for those filters resolves it the same way.
+  const filterOptions = {
+    ...tableFilterOptions(database, table, schema),
+    embedNull: (node: { alias: string; negated: boolean }) => embedNullSql(database, schema, table, select, constraints, node),
+  };
 
   let count: number | null = null;
   // Every `count=` reports a total, but by a different route: `exact` and
@@ -1213,20 +1234,23 @@ async function readEntity(
   // `Query.hs:63`), which is what `counted` does (`MainTx.hs:254-264`).
   if (options.count !== undefined) {
     const countQuery = knex(table.name).count<Array<{ c: number | string }>>({ c: '*' });
-    applyFilters(countQuery, filters, tableFilterOptions(database, table, schema));
+    applyFilters(countQuery, filters, filterOptions);
     // `readPlanToCountQuery` (`Query/QueryBuilder.hs:261-264`) counts the root
     // node with `SELECT 1`, not `SELECT count(*)`: what `count=planned` reads is
     // the scan's own row estimate, and an added `Aggregate` node would answer
     // `Plan Rows: 1` for the statement as a whole.
     const explained = knex(table.name).select(knex.raw('1 as ??', ['pgrst_count']));
-    applyFilters(explained, filters, tableFilterOptions(database, table, schema));
+    applyFilters(explained, filters, filterOptions);
     const exact = async (): Promise<number> => {
       const [raw] = await countQuery;
       // Oracle uppercases the alias (`C`), so the row is read case-insensitively.
       const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
       return Number(row?.c ?? 0);
     };
-    count = options.count === 'planned' ? await plannedCount(database, explained, exact) : await exact();
+    // `planned` and `estimated` both read the planner's own estimate; only
+    // `exact` counts the rows (`Query.hs:63` `shouldExplainCount` covers the two
+    // estimate modes, `MainTx.hs:254-264` `counted`).
+    count = options.count === 'exact' ? await exact() : await plannedCount(database, explained, exact);
   }
 
   const required = [
@@ -1383,7 +1407,11 @@ async function readEntity(
   if (spreadNames.size > 0) constraints.parentFilters = options.parentFilters ?? filters;
   const tableFilters =
     spreadNames.size === 0 ? filters : [...spreadNames].reduce((current, name) => withoutOwnName(current, name), filters);
-  applyFilters(qb, tableFilters, tableFilterOptions(database, table, schema, joinQualifier));
+  applyFilters(qb, tableFilters, {
+    ...tableFilterOptions(database, table, schema, joinQualifier),
+    // A whole-embed null test reads the embed's own rows (`addNullEmbedFilters`).
+    embedNull: (node) => embedNullSql(database, schema, table, select, constraints, node),
+  });
   // A computed embed's filters are rendered inside its own call (`computedEmbed`
   // reads `embedFiltersOf`), which is where they can name the function's
   // columns: the join's alias is not in scope of this level's `WHERE`.
@@ -1398,6 +1426,26 @@ async function readEntity(
   // A term that reads through a joined spread is qualified by that table; every
   // other term addresses this read's own columns.
   const spreadQualifiers = new Map<string, string>();
+  // An order term written against an embed (`order=clients(name)`) sorts this
+  // level by the related row's column: PostgREST rewrites the term to the
+  // embed's join alias (`Plan.hs:936-954` `addRelatedOrders`) and renders
+  // `pgFmtOrderTerm` over that alias (`SqlFragment.hs:398-399`). Only a to-one
+  // relation can be read as one value per row, so anything else is refused.
+  const relatedOrders = relationOrders(schema, table, select, options.orders ?? []);
+  // An embed's own `orders` are applied when the embed is read (`embedRelation`),
+  // not at this level: only this level's own terms reach `applyOrders` below.
+  // The embed cannot resolve them itself — it no longer has this level's select
+  // in hand — so the correlated read each names is built here and carried on
+  // the node (`RelationNode.related`).
+  for (const embed of relationNodes(select)) {
+    const childTable = schema.table(embed.table);
+    if (!childTable || embed.orders.length === 0) continue;
+    const nested = new Map<string, { from: string; child: TableMeta }>();
+    for (const { relation: inner } of relationOrders(schema, childTable, embed.children, embed.orders)) {
+      if (!nested.has(inner.alias)) nested.set(inner.alias, relatedOrderJoin(schema, childTable, inner));
+    }
+    if (nested.size > 0) embed.related = nested as unknown as ReadonlyMap<string, RelatedSource>;
+  }
   for (const order of options.orders ?? []) {
     // A term written `spread(column)` carries the spread as its foreign table;
     // the spread is joined into this read, so the term belongs to this level
@@ -1417,7 +1465,28 @@ async function readEntity(
     spreadQualifiers.set(order.column, related);
     ownOrders.push({ ...order, foreignTable: undefined });
   }
-  applyOrders(database, table, qb, ownOrders, spreadQualifiers.size > 0 ? { qualified: spreadQualifiers } : undefined);
+  // A related order reads its column through a correlated read of the embed,
+  // the way `getJoins` (`QueryBuilder.hs:105-129`) reads every embed of a
+  // level: the child rows this parent row relates to. It is written as a
+  // scalar subquery in the `order by` itself, also what `pgFmtOrderTerm`
+  // renders a related term as, rather than as a joined lateral: a joined
+  // lateral would put the child's column names in the outer scope a second
+  // time, making every name the outer `select` projects ambiguous.
+  const relatedSources = new Map<string, { from: string; child: TableMeta }>();
+  for (const { relation } of relatedOrders) {
+    if (relatedSources.has(relation.alias)) continue;
+    relatedSources.set(relation.alias, relatedOrderJoin(schema, table, relation));
+  }
+  applyOrders(
+    database,
+    table,
+    qb,
+    ownOrders,
+    {
+      ...(spreadQualifiers.size > 0 ? { qualified: spreadQualifiers } : {}),
+      ...(relatedSources.size > 0 ? { related: relatedSources } : {}),
+    },
+  );
   // Without an `order`, PostgREST reads the rows in primary key order: the
   // window an embed uses to stitch parents is ordered by it, and so is the
   // whole result (`Query.hs` `readPlan` orders by the primary key when the
@@ -1781,6 +1850,30 @@ async function embedJunction(
   const rows = (await query) as Record<string, unknown>[];
   foldKeys(rows);
 
+  // A related term (`tasks.order=projects(id).desc`) sorts the joined rows, as
+  // PostgREST's single `ORDER BY` over the join does, so the junction rows take
+  // the child read's own order instead of the junction key's. The child read
+  // is asked for that order once, and each junction row is placed by the rank
+  // of the related row it reaches.
+  const relatedTerms = (relation.orders ?? []).filter((term) => term.foreignTable !== undefined);
+  if (relatedTerms.length > 0) {
+    // The junction's own column pointing at the related row (`users_tasks.task_id`).
+    const rankKey = far[0]?.column ?? relatedColumn;
+    const keys = [...new Set(rows.map((row) => row[rankKey]).filter((value) => value !== null && value !== undefined))];
+    if (keys.length > 0) {
+      const ordered = knex(childTable.name).select({ [relatedColumn]: relatedColumn }).whereIn(relatedColumn, keys);
+      await applyOrders(database, childTable, ordered, relation.orders ?? [], {
+        related: (relation.related ?? new Map()) as unknown as ReadonlyMap<string, { from: string; child: TableMeta }>,
+      });
+      const rank = new Map<unknown, number>();
+      for (const [index, row] of ((await ordered) as Record<string, unknown>[]).entries()) {
+        if (!rank.has(row[relatedColumn])) rank.set(row[relatedColumn], index);
+      }
+      const place = (row: Record<string, unknown>): number => rank.get(row[rankKey]) ?? Number.MAX_SAFE_INTEGER;
+      rows.sort((left, right) => place(left) - place(right));
+    }
+  }
+
   // The related table is embedded into each junction row, joined on the
   // related table's own key and shaped by the request's own select; the
   // junction's foreign key to it is what the embed matches on. The embed's
@@ -1810,9 +1903,10 @@ async function embedJunction(
     table: childTable.name,
     children: orderChildren,
     joinType: relation.joinType,
-    orders: [],
+    orders: relation.orders,
     cardinality: 'one',
     ...(childFilters ? { filters: childFilters } : {}),
+    ...(relation.related ? { related: relation.related } : {}),
   };
   const nestedConstraints: Constraints = childFilters
     ? {
@@ -1864,7 +1958,12 @@ async function embedJunction(
   // `order` the junction rows are already ordered by the related table's key,
   // which is the order PostgREST's join produces.
   for (const [key, related] of grouped) {
-    const sorted = relation.orders && relation.orders.length > 0 ? orderBy(related, relation.orders, orderAlias) : related;
+    // A related term (`tasks.order=projects(id).desc`) was already applied to
+    // the junction rows, which are the joined rows PostgREST orders; what is
+    // left to order here is the plain terms, and only when no related one
+    // shares the list. Ties keep the junction's own order.
+    const plain = relation.orders ? relation.orders.filter((term) => term.foreignTable === undefined) : [];
+    const sorted = plain.length > 0 && relatedTerms.length === 0 ? orderBy(related, plain, orderAlias) : related;
     grouped.set(key, range(sorted, relation.offset, relation.limit, constraints.maxRows));
   }
   for (const related of grouped.values()) {
@@ -2400,7 +2499,8 @@ async function embedRelation(
     // aggregates (`Query/SqlFragment.hs` `pgFmtGroup`).
     const aggregateItems = relation.children.filter(
       (node) => node.kind === 'relation' || (node.kind === 'column' && !node.column.includes('*')),
-    );    await embedCounts(
+    );
+    await embedCounts(
       database,
       schema,
       childTable,
@@ -2481,8 +2581,17 @@ async function embedRelation(
   // level's output (hidden again by `hidden`), and it is the only column added.
   const childRequired = childHidden.includes(childKey) ? childHidden : [...childHidden, childKey];
   // A per-parent window orders by the embed's own order; an unordered embed is
-  // paged in the child's key order so the result is deterministic.
-  const childOrders = relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
+  // paged in the child's key order so the result is deterministic. An order that
+  // does not end on the child's key leaves ties to the key, as `orderByPK`
+  // (`Query.hs:123`) does for a whole read: `tasks.order=projects(id).desc`
+  // lists each project's tasks in id order.
+  const childOrders = relation.orders.length > 0 ? [...relation.orders] : [{ column: childKey, ascending: true }];
+  if (
+    relation.orders.length > 0 &&
+    !relation.orders.some((order) => order.foreignTable === undefined && order.column === childKey)
+  ) {
+    childOrders.push({ column: childKey, ascending: true });
+  }
   // An empty embed renders no key; only its `!inner` join can still drop a parent.
   if (emptyEmbed) {
     // An embed with no own column renders no key: it contributes no select item
@@ -2523,13 +2632,28 @@ async function embedRelation(
   // names it lifts — sees the same columns.
   if (relation.spread === true) relation = { ...relation, children: spreadStar(relation, childTable) };
   const childSelect = relation.children;
+  // An order written against an embed of *this* embed (`tasks(projects(id))`)
+  // sorts the child rows by the related row's column, the same correlated read
+  // a top-level related order uses (`relationOrders`, `relatedOrderJoin`).
+  const childRelated = new Map<string, { from: string; child: TableMeta }>();
+  for (const [alias, source] of relation.related ?? []) {
+    childRelated.set(alias, source as { from: string; child: TableMeta });
+  }
+  for (const { relation: nested } of relationOrders(schema, childTable, childSelect, childOrders)) {
+    if (!childRelated.has(nested.alias)) childRelated.set(nested.alias, relatedOrderJoin(schema, childTable, nested));
+  }
   const childQuery = knex(childTable.name).select(
     buildSelectList(childTable, childSelect, knex, undefined, childRequired, false, columnFormatter(schema), database.dialect),
   );
   // Every join filters the related rows in its own query, as PostgREST's
   // `LEFT JOIN … ON` does (`QueryBuilder.hs:85-129`): the engine compares the
   // column in its own type, never a re-parsed copy of the row.
-  applyFilters(childQuery, childFilters, tableFilterOptions(database, childTable, schema));
+  applyFilters(childQuery, childFilters, {
+    ...tableFilterOptions(database, childTable, schema),
+    // A child's own whole-embed test (`child_entities.grandchild_entities=…`)
+    // reads the grandchild's rows (`Plan.hs:1026-1041`).
+    embedNull: (node) => embedNullSql(database, schema, childTable, childSelect, constraints, node),
+  });
   // SQL Server rejects an `IN` list nested in a grouped WHERE, so the join is an
   // OR list (what PostgREST emits). Values are pushed one by one: `flatMap` over
   // Knex bindings collapses a single row into a bare value.
@@ -2580,6 +2704,7 @@ async function embedRelation(
       rank,
       wins ? { limit: fetchLimit, offset } : null,
       childOrders,
+      childRelated,
     )) as Record<string, unknown>[];
   }
   foldKeys(children);
@@ -3776,13 +3901,28 @@ function shapeRow(
 function ownConditions(filters: FilterNode, name: string): Array<{ condition: ConditionNode; negated: boolean }> {
   if (filters.kind === 'condition') return filters.column === name ? [{ condition: filters, negated: false }] : [];
   if (filters.kind === 'not') return ownConditions(filters.child, name).map((own) => ({ ...own, negated: !own.negated }));
+  if (filters.kind === 'embed-null') return [];
   return filters.children.flatMap((child) => ownConditions(child, name));
 }
 
-/** Every condition of a filter tree, negation and logic included. */
+/**
+ * Every condition of a filter tree, negation and logic included. A whole-embed
+ * null test is a condition on the embed's own name as far as the engine is
+ * concerned: without a read to resolve it against, the name is a column the
+ * level does not have (`42703`).
+ */
 function filterConditions(filters: FilterNode | null): ConditionNode[] {
   if (!filters) return [];
   if (filters.kind === 'condition') return [filters];
+  if (filters.kind === 'embed-null') {
+    return [{
+      kind: 'condition',
+      column: filters.alias,
+      operator: filters.negated ? 'is' : 'not.is',
+      value: null,
+      raw: filters.negated ? 'null' : 'not.null',
+    }];
+  }
   if (filters.kind === 'not') return filterConditions(filters.child);
   return filters.children.flatMap((child) => filterConditions(child));
 }
@@ -3806,6 +3946,7 @@ function requiredFilterKeys(
       for (const child of node.children) visit(child);
       return;
     }
+    if (node.kind === 'embed-null') return;
     visit(node.child);
   };
   visit(filters);
@@ -3879,6 +4020,282 @@ function clearOrders(qb: FilterQueryBuilder): void {
 }
 
 /**
+ * The correlated read a related order compares (`QueryBuilder.hs:105-129`
+ * `getJoin`): the related row of each parent, as a lateral subquery.
+ *
+ * Only a to-one embed reaches here (`relationOrders` refuses the rest), so the
+ * subquery is the related table's row for every parent whose key matches this
+ * one (`relJoinConds`, `Plan.hs:617-623`). The related row's own filters are
+ * not implied: `addRelatedOrders` runs before `addFilters` and `getJoin`
+ * renders the embed's filters only here, so the request's filters on the embed
+ * are applied the same way, and `!inner` additionally drops a parent that
+ * matched nothing (the `IS NOT NULL` join condition of
+ * `QueryBuilder.hs:115`).
+ */
+function relatedOrderJoin(
+  schema: SchemaCache,
+  table: TableMeta,
+  relation: RelationNode,
+): { from: string; child: TableMeta } {
+  const reference = schema.reference(table.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+  if (!reference) {
+    throw missingRelation(table, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
+  }
+  const meta = reference.meta;
+  // A computed relation is a function call on the parent's row, not a key: the
+  // subquery is the call's own scan (`computedEmbed`), read the same way. The
+  // call's result is aliased by the child's table name, so a related column is
+  // spelled `<child>.<column>` like any other.
+  if (reference.computed !== undefined) {
+    const join = computedEmbed(schema, table, relation);
+    if (!join) throw notAnEmbeddedResource(relation.alias);
+    return { from: `${join.call(table.name)} AS ${quoteIdentifier(join.child.name)}`, child: join.child };
+  }
+  // The far table is the parent's key's target when the parent holds the key
+  // (many-to-one) and its owner when the key points here (one-to-one read
+  // backwards, `trash` reading `trash_details`).
+  const child = schema.table(reference.forward ? meta.targetTable : meta.sourceTable);
+  if (!child) {
+    throw missingRelation(table, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
+  }
+  // The parent's key is the first column of the foreign key: a composite key's
+  // pairs are `meta.columns`, joined in order.
+  const pairs = meta.columns && meta.columns.length > 1 ? meta.columns : [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
+  const from = `${quoteIdentifier(schema.schema)}.${quoteIdentifier(child.name)}`;
+  // The related table is qualified by its own name, the parent's column by the
+  // level's table, which the outer query names too (`readEntity` reads
+  // `FROM <table>`). The key points the other way round when the parent does
+  // not hold it, so each side reads the other pair's column.
+  const condition = (reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column })))
+    .map((pair) => `${quoteIdentifier(child.name)}.${quoteIdentifier(pair.foreignColumn)} = ${quoteIdentifier(table.name)}.${quoteIdentifier(pair.column)}`)
+    .join(' AND ');
+  // A to-one relation has at most one related row per parent, so `LIMIT 1` is
+  // the row itself; a to-many one is refused by `relationOrders` before this.
+  return { from: `${from} WHERE ${condition} LIMIT 1`, child };
+}
+
+/** A related order's source, as a correlated scalar subquery of the level. */
+export function relatedOrderSubquery(source: { from: string }, column: string): string {
+  return `SELECT ${column} FROM ${source.from}`;
+}
+
+/**
+ * The SQL of a whole-embed null test at this level, or `undefined` when the
+ * level does not embed that name.
+ */
+function embedNullSql(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  table: TableMeta,
+  select: SelectNode[],
+  constraints: Constraints,
+  node: { alias: string; negated: boolean },
+): { sql: string; bindings: readonly unknown[] } | undefined {
+  const relation = findRelationNode(select, node.alias);
+  if (relation === undefined) {
+    return undefined;
+  }
+  const condition = embedNullCondition(
+    database,
+    schema,
+    table,
+    relation,
+    constraints.embeddedFilters.get(relation.alias) ?? null,
+    { alias: table.name, select, constraints },
+  );
+  if (condition === undefined) return undefined;
+  return { sql: node.negated ? condition.sql : `NOT ${condition.sql}`, bindings: condition.bindings };
+}
+
+/**
+ * The SQL a whole-embed null test compares (`Plan.hs:1026-1041`
+ * `addNullEmbedFilters`).
+ *
+ * Upstream keeps the embed as a `LEFT JOIN LATERAL (…) AS <alias>` and tests
+ * `<alias> IS [NOT] DISTINCT FROM NULL`, so the test is over the *joined row*,
+ * not any column: a related row whose columns are all null still counts as
+ * present (`RelatedQueriesSpec.hs`, "embeds verifying that the entire target
+ * table row is not null"). This read has no such join, so the same question is
+ * asked as a correlated `EXISTS` over the embed's own rows, filtered exactly as
+ * the embed is (`?tasks.id=eq.1&tasks=not.is.null`).
+ */
+export function embedNullCondition(
+  database: DatabaseClient,
+  schema: SchemaCache,
+  table: TableMeta,
+  relation: RelationNode,
+  filters: FilterNode | null,
+  /**
+   * The name the level's own table answers to in scope of the test: its own
+   * name at a root level, the sub-query's alias when the level is itself
+   * embedded, and the embeds that level carries.
+   */
+  outer: { alias: string; select: SelectNode[]; constraints: Constraints } = {
+    alias: table.name,
+    select: [],
+    constraints: { embeddedFilters: new Map() } as unknown as Constraints,
+  },
+): { sql: string; bindings: readonly unknown[] } | undefined {
+  const reference = schema.reference(table.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+  if (reference === undefined) return undefined;
+  // A computed relation is a `setof` call on the parent's row: the embed is
+  // present exactly when the call returns a row.
+  if (reference.computed !== undefined) {
+    const join = computedEmbed(schema, table, relation);
+    if (!join) return undefined;
+    const query = database.knex.select(database.knex.raw('1')).from(database.knex.raw(join.call(table.name)));
+    if (filters) {
+      applyFilters(query as unknown as FilterQueryBuilder, filters, tableFilterOptions(database, join.child, schema));
+    }
+    const compiled = (query as unknown as { toSQL: () => { sql: string; bindings: readonly unknown[] } }).toSQL();
+    return { sql: `EXISTS (${compiled.sql})`, bindings: compiled.bindings };
+  }
+  const meta = reference.meta;
+  const quote = quoteIdentifier;
+  const from = (name: string, alias?: string): string =>
+    alias === undefined
+      ? `${quote(schema.schema)}.${quote(name)}`
+      : `${quote(schema.schema)}.${quote(name)} AS ${quote(alias)}`;
+  const pairsOf = (pairs: Array<{ column: string; foreignColumn: string }>, source: string, target: string): string =>
+    pairs
+      // `column` is the pair's side on the *junction* and `foreignColumn` the
+      // related table's, so which one names which alias depends on the order
+      // the caller passes the two in.
+      .map((pair) => `${quote(target)}.${quote(pair.foreignColumn)} = ${quote(source)}.${quote(pair.column)}`)
+      .join(' AND ');
+  /** The same pairs with the source and target sides swapped. */
+  const pairsFrom = (pairs: Array<{ column: string; foreignColumn: string }>, source: string, target: string): string =>
+    pairs.map((pair) => `${quote(target)}.${quote(pair.column)} = ${quote(source)}.${quote(pair.foreignColumn)}`).join(' AND ');
+
+  let childName: string;
+  let inner: string;
+  let where: string;
+  // Each nesting level reads its rows under an alias of its own, so a
+  // whole-embed test inside another one (`child_entities.grandchild_entities`)
+  // does not shadow the outer sub-query's rows.
+  const childAlias = childAliasOf(outer.alias);
+  if (meta.junction !== undefined) {
+    const junction = meta.junction;
+    // The parent stands on one side of the junction, the related row on the
+    // other; a plain reference picks its own direction, a junction listed both
+    // ways takes this table's.
+    const forward = reference.forward || !table.forward.includes(meta);
+    const near = forward ? junction.sourceColumns : junction.targetColumns;
+    const far = forward ? junction.targetColumns : junction.sourceColumns;
+    childName = forward ? meta.targetTable : meta.sourceTable;
+    // `near` pairs a junction column with this table's; `far` pairs one with the
+    // related table's, which is the child alias side.
+    inner = `${from(junction.table, 'j')} INNER JOIN ${from(childName, childAlias)} ON ${pairsOf(far, 'j', childAlias)}`;
+    where = pairsFrom(near, outer.alias, 'j');
+  } else {
+    childName = reference.forward ? meta.targetTable : meta.sourceTable;
+    const pairs = meta.columns && meta.columns.length > 1 ? meta.columns : [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
+    // A parent that does not hold the key reads the other pair's column.
+    const join = reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column }));
+    inner = from(childName, childAlias);
+    where = pairsOf(join, outer.alias, childAlias);
+  }
+  const child = schema.table(childName);
+  if (!child) return undefined;
+  const query = database.knex.select(database.knex.raw('1')).from(database.knex.raw(inner)).whereRaw(where);
+  // A whole-embed test among these filters is a test of the *embedded* level's
+  // own embeds, not a column of this one: it resolves against that level's
+  // select, and its own filters come from the same map.
+  if (filters) {
+    // The filters a request wrote on this embed decide which of its rows count,
+    // exactly as they do when the embed is read. They name the related table's
+    // columns, which the sub-query aliases for its own level.
+    applyFilters(query as unknown as FilterQueryBuilder, filters, {
+      ...tableFilterOptions(database, child, schema, childAlias),
+      embedNull: (nested) => {
+        const deeper = findRelationNode(relation.children, nested.alias);
+        if (deeper === undefined) return undefined;
+        // The nested embed's own column filters, when the request wrote any,
+        // travel in the same list; the test itself only needs its existence.
+        const condition = embedNullCondition(
+          database,
+          schema,
+          child,
+          deeper,
+          null,
+          { alias: childAlias, select: relation.children, constraints: outer.constraints },
+        );
+        if (condition === undefined) return undefined;
+        return { sql: nested.negated ? condition.sql : `NOT ${condition.sql}`, bindings: condition.bindings };
+      },
+    });
+  }
+  const compiled = (query as unknown as { toSQL: () => { sql: string; bindings: readonly unknown[] } }).toSQL();
+  return { sql: `EXISTS (${compiled.sql})`, bindings: compiled.bindings };
+}
+
+/**
+ * The alias a whole-embed sub-query reads its rows under. The root level's own
+ * name stands for itself, so the first embed is `c`; each nesting steps to the
+ * next letter, so a test inside a test never shadows the outer rows.
+ */
+function childAliasOf(outerAlias: string): string {
+  return outerAlias === 'c' ? 'g' : 'c';
+}
+
+/**
+ * The embed an order term written `order=clients(name)` sorts by, as the value
+ * each parent row compares (`Plan.hs:936-954` `addRelatedOrders`).
+ *
+ * The name is the one the request wrote: an embed's alias when it has one,
+ * else its table (`fromMaybe relName relAlias`). A name that is no direct
+ * embed of this level is `PGRST108` (`NotEmbedded`); one that is an embed but
+ * whose relation is not many-to-one or one-to-one is `PGRST118`
+ * (`RelatedOrderNotToOne`, with the level's own table name and the written
+ * name in its details). Both run before any SQL is built.
+ */
+function relationOrders(
+  schema: SchemaCache,
+  table: TableMeta,
+  select: SelectNode[],
+  orders: OrderNode[],
+): Array<{ order: OrderNode; relation: RelationNode }> {
+  const resolved: Array<{ order: OrderNode; relation: RelationNode }> = [];
+  for (const order of orders) {
+    if (order.foreignTable === undefined) continue;
+    const name = order.foreignTable;
+    const relation = select.find(
+      (node): node is RelationNode =>
+        node.kind === 'relation' && (node.alias === name || (node.alias === node.table && node.table === name)),
+    );
+    if (!relation) throw notAnEmbeddedResource(name);
+    const reference = schema.reference(table.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+    if (reference === undefined) throw relatedOrderNotToOne(table.name, name);
+    // `relIsToOne` (`Plan.hs:660-663`): a relation a key of this table points
+    // along is many-to-one however its cardinality was recorded (`projects`
+    // reads `clients` through `client_id`), a junction or a key pointing here
+    // is one-to-many, and a computed relation is to-one exactly when its
+    // function returns a single row. A self reference's side comes from the
+    // written name (`SchemaCache.reference`).
+    const toOne =
+      (reference !== undefined &&
+        (reference.meta.single === true ||
+          (reference.computed === undefined &&
+            reference.meta.junction === undefined &&
+            (reference.forward || reference.meta.cardinality === 'one'))));
+    if (!toOne) throw relatedOrderNotToOne(table.name, name);
+    resolved.push({ order, relation });
+  }
+  return resolved;
+}
+
+/** `PGRST118`: a related order names a relation that is not many-to-one / one-to-one. */
+function relatedOrderNotToOne(origin: string, target: string): AnygrestError {
+  return new AnygrestError(
+    400,
+    'PGRST118',
+    `A related order on '${target}' is not possible`,
+    `'${origin}' and '${target}' do not form a many-to-one or one-to-one relationship`,
+    null,
+  );
+}
+
+/**
  * Applies the request's order. `qualifier` names the window an embed reads from,
  * and `qualified` names the joined table an individual column is read through
  * (a spread this read joined), so the `order by` is not ambiguous.
@@ -3888,14 +4305,48 @@ function applyOrders(
   table: TableMeta,
   qb: FilterQueryBuilder,
   orders: OrderNode[],
-  options: { qualifier?: string; qualified?: ReadonlyMap<string, string> } = {},
+  options: {
+    qualifier?: string;
+    qualified?: ReadonlyMap<string, string>;
+    /** The correlated read each embed a related order names, by the written name. */
+    related?: ReadonlyMap<string, { from: string; child: TableMeta }>;
+  } = {},
 ): void {
   const { qualifier } = options;
   // One term per column: SQL Server refuses a column repeated in `order by`, and
   // a column that merely names the window's partition key adds nothing.
   const seen = new Set<string>();
   for (const order of orders) {
-    if (order.foreignTable) continue;
+    if (order.foreignTable) {
+      // `pgFmtOrderTerm` (`SqlFragment.hs:398-399`) reads a related term through
+      // the embed's own read: `<embed>.<column>`, with the same direction and
+      // nulls order as any other term. The embed is a correlated scalar
+      // subquery of this level's table (`relatedOrderJoin`).
+      const source = options.related?.get(order.foreignTable);
+      if (source === undefined) continue;
+      const dedupe = `related:${order.foreignTable}:${order.column}:${order.jsonPath ? JSON.stringify(order.jsonPath) : ''}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      const direction = order.ascending ? 'asc' : 'desc';
+      const nulls = order.nulls ? ` nulls ${order.nulls}` : '';
+      const scrub = (value: string): string => `"${value.replace(/"/g, '""')}"`;
+      const column = findColumn(source.child, order.column, false);
+      // The subquery reads the child table, which is what a JSON path's column
+      // must be qualified by: the outer query has a column of the same name in
+      // scope (`trash.jsonb_col`), so a bare name would be ambiguous or, worse,
+      // the wrong one. The two parts are quoted separately: `wrapIdentifier`
+      // would fold a dotted name into one quoted identifier.
+      const target = (database.knex.client.wrapIdentifier as (value: string, orig?: (value: string) => string) => string)(
+        column.name,
+        scrub,
+      );
+      const qualified = `${quoteIdentifier(source.child.name)}.${target}`;
+      const expression = order.jsonPath
+        ? jsonExpression(database.knex, qualified, order.jsonPath, database.dialect, jsonColumnToJson(column))
+        : qualified;
+      qb.orderByRaw(`(${relatedOrderSubquery(source, expression)}) ${direction}${nulls}`);
+      continue;
+    }
     const dedupe = order.jsonPath ? `${order.column}${JSON.stringify(order.jsonPath)}` : order.column;
     if (seen.has(dedupe)) continue;
     seen.add(dedupe);
@@ -3943,18 +4394,28 @@ function applyOrders(
     // it is PostgreSQL's default for the direction: `NULLS LAST` for `ASC` and
     // `NULLS FIRST` for `DESC`. Knex writes the bare direction, which is that
     // default, so only an explicit modifier becomes SQL.
-    const direction = order.ascending ? 'asc' : 'desc';
-    if (order.nulls) {
-      // The column is the only `??` (the direction / nulls order are fixed
-      // keywords, never request input); it must come first, because Knex renders
-      // a leading identifier binding as a bare keyword.
-      qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [qualifier ? `${qualifier}.${column}` : column]);
-    } else {
-      // `ASC` is written even when the request did not ask for it
-      // (`pgFmtOrderTerm`): a bare `NULLS FIRST` is a syntax error, and
-      // `a.nullsfirst` has no direction of its own.
-      qb.orderByRaw(`?? ${direction}`, [qualifier ? `${qualifier}.${column}` : column]);
-    }
+    applyOrderTerms(qb, [order], qualifier ? `${qualifier}.${column}` : column);
+  }
+}
+
+/**
+ * Writes `order by` terms for one column each (`pgFmtOrderTerm`,
+ * `SqlFragment.hs:387-403`). The `ASC`/`DESC` keyword is always written: a bare
+ * `NULLS FIRST` is a syntax error, and `a.nullsfirst` has no direction of its
+ * own. The name is the only `??` (the direction and the nulls order are fixed
+ * keywords, never request input) and comes first, or Knex renders the binding
+ * as a keyword. Without `nullsfirst` / `nullslast` the direction keeps
+ * PostgreSQL's own default, so nothing else is written.
+ */
+export function applyOrderTerms(
+  qb: import('knex').Knex.QueryBuilder,
+  terms: readonly { ascending: boolean; nulls?: string | null }[],
+  name: string,
+): void {
+  for (const term of terms) {
+    const direction = term.ascending ? 'asc' : 'desc';
+    if (term.nulls) qb.orderByRaw(`?? ${direction} nulls ${term.nulls}`, [name]);
+    else qb.orderByRaw(`?? ${direction}`, [name]);
   }
 }
 
@@ -4013,9 +4474,11 @@ async function fetchChildren(
   rank: RawSql,
   window: EmbedWindow | null,
   orders: OrderNode[],
+  /** The correlated read of each embed `orders` names, by the written name. */
+  related: ReadonlyMap<string, { from: string; child: TableMeta }> = new Map(),
 ): Promise<unknown[]> {
   if (!window) {
-    applyOrders(database, childTable, childQuery, orders);
+    applyOrders(database, childTable, childQuery, orders, related.size > 0 ? { related } : {});
     return childQuery as unknown as Promise<unknown[]>;
   }
   // The outer `order by` names the columns through the sub-query's alias: the
@@ -4031,10 +4494,10 @@ async function fetchChildren(
     '<=',
     window.limit === undefined ? MAX_ROW : window.limit + window.offset,
   );
-  applyOrders(database, childTable, bounded, orders, { qualifier: WINDOW_SOURCE });
+  applyOrders(database, childTable, bounded, orders, { qualifier: WINDOW_SOURCE, ...(related.size > 0 ? { related } : {}) });
   if (window.offset === 0) return bounded as unknown as Promise<unknown[]>;
   const paged = from(bounded, WINDOW_PAGE).where(WINDOW_RANK, '>', window.offset);
-  applyOrders(database, childTable, paged, orders, { qualifier: WINDOW_PAGE });
+  applyOrders(database, childTable, paged, orders, { qualifier: WINDOW_PAGE, ...(related.size > 0 ? { related } : {}) });
   return paged as unknown as Promise<unknown[]>;
 }
 

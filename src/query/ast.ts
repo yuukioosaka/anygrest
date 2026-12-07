@@ -1,4 +1,13 @@
 /**
+ * The correlated scalar read a related order compares (`relatedOrderJoin`):
+ * the `FROM` clause of the sub-query and the table it reads.
+ */
+export interface RelatedSource {
+  from: string;
+  child: unknown;
+}
+
+/**
  * AST produced by the PostgREST query parser.
  * This is the contract between URL parsing and SQL compilation; it does not
  * depend on any database library.
@@ -88,6 +97,11 @@ export interface RelationNode {
    * which is what a repeat can target. Not produced by `parseSelect`.
    */
   filters?: FilterNode;
+  /**
+   * The correlated read of each embed this embed's own `orders` name, resolved
+   * when the read is planned. Not produced by `parseSelect`.
+   */
+  related?: ReadonlyMap<string, RelatedSource>;
 }
 
 export type SelectNode = ColumnNode | RelationNode;
@@ -276,7 +290,28 @@ export interface NotNode {
   child: FilterNode;
 }
 
-export type FilterNode = ConditionNode | LogicNode | NotNode;
+/**
+ * `?<embed>=is.null` / `not.is.null` on an embedded resource
+ * (`projects?select=name,clients()&clients=not.is.null`).
+ *
+ * PostgREST keeps such a filter as a condition on the embed's name until
+ * `addNullEmbedFilters` (`Plan.hs:1026-1041`) finds the embed its level holds
+ * and rewrites it as `CoercibleFilterNullEmbed`, which renders
+ * `<join alias> IS [NOT] DISTINCT FROM NULL` (`SqlFragment.hs:423`). The same
+ * node is left in place when the name is no embed of the level, so the engine
+ * refuses it as an unknown column (`42703`), as upstream does.
+ */
+export interface EmbedNullNode {
+  kind: 'embed-null';
+  /** The name the request wrote (the embed's alias, or its table when unaliased). */
+  alias: string;
+  /** True for `not.is.null` (a related row must exist), false for `is.null`. */
+  negated: boolean;
+  /** Filters over the embedded resource's own columns. */
+  children?: FilterNode[];
+}
+
+export type FilterNode = ConditionNode | LogicNode | NotNode | EmbedNullNode;
 
 // ---------------------------------------------------------------------------
 // control

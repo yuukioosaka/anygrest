@@ -61,8 +61,14 @@ function prune(node: FilterNode, columns: Set<string>): FilterNode | null {
   if (node.kind === 'condition') {
     // A filter on a column the entity does not have is not an embed filter:
     // PostgREST lets the engine refuse it (`42703`), so a typo is not silently
-    // dropped.
+    // dropped. An embed's null test is kept for the same reason: only the
+    // level whose select holds that embed may rewrite it.
     return node;
+  }
+  if (node.kind === 'embed-null') {
+    // Its own filters belong to the embedded resource, which filters itself;
+    // the test only asks the level whether one of its rows exists.
+    return node.children === undefined ? node : { kind: 'embed-null', alias: node.alias, negated: node.negated };
   }
   if (node.kind === 'not') {
     const child = prune(node.child, columns);
@@ -96,6 +102,7 @@ export function filtersFromParams(
 export function filterColumns(filters: FilterNode | null): string[] {
   if (!filters) return [];
   if (filters.kind === 'condition') return [filters.column];
+  if (filters.kind === 'embed-null') return [filters.alias];
   if (filters.kind === 'not') return filterColumns(filters.child);
   return filters.children.flatMap((child) => filterColumns(child));
 }
@@ -164,6 +171,13 @@ export interface ApplyFiltersOptions {
    */
   computedColumn?: (column: string) => (ComputedColumnMeta & { table: string }) | undefined;
   /**
+   * The SQL of a whole-embed null test (`?child_entities=not.is.null`), as the
+   * read that owns the embed resolves it (`Plan.hs:1026-1041`
+   * `addNullEmbedFilters`). Undefined leaves the name a column filter, which
+   * `PGRST204`/`42703` refuses.
+   */
+  embedNull?: (node: { alias: string; negated: boolean }) => { sql: string; bindings: readonly unknown[] } | undefined;
+  /**
    * The relation being filtered, which a computed column's function is called
    * on: the row argument is `table.name` (`QueryBuilder.hs:302-316`). Without
    * it the name the computed column carries is used.
@@ -211,6 +225,28 @@ function applyNode(
     return;
   }
 
+  if (node.kind === 'embed-null') {
+    // A whole-embed null test is only rewritten by the read whose select holds
+    // that embed (`resolveEmbedNullFilters`); without that resolver its name is
+    // a column the level does not have, which the engine refuses (`42703`).
+    const resolved = options.embedNull?.(node);
+    if (resolved !== undefined) {
+      qb[method]((sub: KnexInstance.QueryBuilder) => {
+        sub.whereRaw(resolved.sql, resolved.bindings as never[]);
+      });
+      return;
+    }
+    const unresolved: ConditionNode = {
+      kind: 'condition',
+      column: node.alias,
+      operator: node.negated ? 'not.is' : 'is',
+      value: null,
+      raw: node.negated ? 'null' : 'not.null',
+    };
+    qb[method]((sub: KnexInstance.QueryBuilder) => applyCondition(sub, unresolved, options));
+    return;
+  }
+
   if (node.kind === 'not') {
     qb[method]((sub: KnexInstance.QueryBuilder) => {
       // `NOT (...)` keeps the inner connectives as written, so `NULL` compares
@@ -247,7 +283,11 @@ function renderFilter(node: FilterNode, options: ApplyFiltersOptions): { sql: st
     applyNode(builder, node, options, 'and', 0),
   );
   const { sql, bindings } = sub.toSQL();
-  const marker = sql.toLowerCase().lastIndexOf(' where ');
+  // The tree is compiled under a stand-in table (`filter_expression`), so the
+  // expression is everything after *its* `where`. A nested sub-query of the
+  // tree (`EXISTS (select … where …)`) has `where`s of its own, so the first
+  // one is the outer clause.
+  const marker = sql.toLowerCase().indexOf(' where ');
   // Compiled with the dialect's own placeholders, so the caller re-binds them.
   return { sql: sql.slice(marker + ' where '.length).trim(), bindings: [...bindings] };
 }

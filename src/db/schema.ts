@@ -58,6 +58,12 @@ export interface RelationMeta {
   /** `one` when the fk column is unique, `many` otherwise. */
   cardinality: 'one' | 'many';
   /**
+   * Set on the synthetic relation of a computed (`setof`) function
+   * (`Relationship` `ComputedRel`): the function returns a single row, so the
+   * relation is to-one whatever `cardinality` says (it is always `many` there).
+   */
+  single?: boolean;
+  /**
    * Every column pair of a composite foreign key, in key order. A composite
    * constraint is one relation with several pairs, not one relation per
    * column (`Relationship` of `SchemaCache.hs` carries `[(Column,
@@ -580,6 +586,7 @@ export class SchemaCache {
             targetTable: target.targetTable,
             targetColumn: '',
             cardinality: target.single ? 'one' : 'many',
+            single: target.single,
           },
           forward: false,
           computed: target,

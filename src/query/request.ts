@@ -222,7 +222,21 @@ export function parseReadQuery(  table: string,
   applyNestedControlFilters(query.select, embeddings, schema);
   // After the selects are parsed, so a term is matched against real columns
   // (a logic term naming an embed column is that embed's, not this table's).
-  applyLogicGroups(query.select, embeddings, schema, search, table);
+  // A term naming a whole embed (`or=(clientinfo.not.is.null,…)`) stays in the
+  // tree of this level, so the rewrite below sees it and makes it an
+  // `EXISTS` test (`Plan.hs:1026-1041`).
+  const wholeEmbedded = applyLogicGroups(query.select, embeddings, schema, search, table, query.filters);
+  if (wholeEmbedded !== undefined && wholeEmbedded !== null) {
+    const existing: FilterNode | null = query.filters ?? null;
+    query.filters = existing === null
+      ? wholeEmbedded
+      : { kind: 'logic', operator: 'and', negated: false, children: [existing, wholeEmbedded] };
+  }
+  // `?select=…,clients()&clients=not.is.null` tests the whole embed, not a
+  // column of this table (`Plan.hs:1026-1041`): the filter is rewritten before
+  // anything validates it as a column.
+  const nullEmbedded = applyNullEmbedFilters(query.select, query.filters);
+  if (nullEmbedded !== query.filters) query.filters = nullEmbedded;
   const prefer = parsePrefer(preferHeaderValue(headers), preferOptions);
   const withCount = prefer.count ? { ...query, count: prefer.count } : query;
   const { filters: ambient, logic: ambientLogic, paths: ambientPaths } = parseAmbientFiltersWithLogic(
@@ -378,14 +392,19 @@ function applyNestedOrderControls(
   table?: string,
 ): void {
   for (const { path, order } of orderControls(search)) {
-    const [first, ...rest] = path;
-    if (first === undefined || rest.length === 0) continue;
+    const [first] = path;
+    if (first === undefined) continue;
     const root = findFilteredRelation(schema ?? { table: () => undefined }, table ?? '', select, [first]);
-    if (!root || rest.length === 0) continue;
-    const nested = findFilteredRelation(schema ?? { table: () => undefined }, root.table, root.children, rest);
+    if (!root) continue;
+    // `tasks.order` is the `tasks` embed's own order; `tasks.users.order` reaches
+    // into the `tasks` embed and sets the order of the `users` embed inside it.
+    const rest = path.slice(1);
+    const nested = rest.length === 0
+      ? root
+      : findFilteredRelation(schema ?? { table: () => undefined }, root.table, root.children, rest);
     if (!nested) continue;
-    // `order` is the last step, so the misfiled filter's name is `<rest>.order`.
-    const misfiled = [...rest, 'order'].join('.');
+    // `order` is the last step, so the misfiled filter's name is `<path>.order`.
+    const misfiled = [...path, 'order'].join('.');
     const outer = embeddings.find((control) => control.table === root.alias);
     if (outer) {
       delete outer.filters[misfiled];
@@ -449,6 +468,53 @@ const EMBEDDABLE_CONTROLS = new Set(['order', 'limit', 'offset', 'and', 'or']);
 
 /** Parameters reserved as a whole (`QueryParams.hs` `reserved`). */
 const ROOT_RESERVED_PARAMS = new Set(['select', 'columns', 'on_conflict']);
+
+const isEmbedNull = (node: FilterNode): boolean => node.kind === 'embed-null';
+
+/**
+ * Rewrites a level's `is.null` / `not.is.null` filters that name one of its
+ * direct embeds into a whole-embed null test (`Plan.hs:1026-1041`
+ * `addNullEmbedFilters`).
+ *
+ * Only the level's own filters are scanned; a child's are its own level's. A
+ * filter inside a logic group is rewritten too, because the group is still the
+ * same level's; one under a `not` is not (`addNullEmbedFilters` recurses into
+ * `CoercibleExpr` only). A filter with a JSON path or a cast is never an embed
+ * test (`cfJsonPath = []`), and neither is a name that is no embed of this
+ * level, which stays a column filter for the engine to refuse.
+ */
+export function applyNullEmbedFilters(nodes: SelectNode[], filters: FilterNode | null | undefined): FilterNode | null {
+  if (!filters) return null;
+  const embeds = new Set<string>();
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    embeds.add(node.alias);
+    if (node.alias === node.table) embeds.add(node.table);
+  }
+  if (embeds.size === 0) return filters;
+  const rewrite = (node: FilterNode): FilterNode => {
+    if (node.kind === 'logic') {
+      // An `or` whose operands are the embeds as a whole leaves the level: the
+      // tree tests one embed per operand (`Plan.hs:1026-1041`), which the
+      // whole-embed nodes below express directly.
+      if (node.operator === 'or' && node.children.length > 1 && node.children.every(isEmbedNull)) {
+        return { ...node, children: node.children };
+      }
+      return { ...node, children: node.children.map(rewrite) };
+    }
+    if (node.kind === 'not') return { ...node, child: rewrite(node.child) };
+    if (node.kind !== 'condition') return node;
+    if (node.jsonPath !== undefined || node.cast !== undefined) return node;
+    if (node.operator !== 'is' && node.operator !== 'not.is') return node;
+    if (node.value !== null) return node;
+    const name = node.column;
+    if (name.includes('->') || name.includes('.')) return node;
+    if (name !== name.trim() || name.includes('::')) return node;
+    if (!embeds.has(name)) return node;
+    return { kind: 'embed-null', alias: name, negated: node.operator === 'not.is' };
+  };
+  return rewrite(filters);
+}
 
 /**
  * Checks the filters of a query against the schema cache: the routed table's
@@ -517,12 +583,21 @@ function validateFilterRequest(
     if (!isRootFilterKey(key, isRelation, query.table, planned, aliasNames)) continue;
     const root = filtersFromParams({ [key]: value }, new Set<string>());
     const target = relationForFilterKey(key, query.table, schema, isRelation);
-    entityFilters.push({ table: target ?? query.table, filters: root });
+    // `?select=…,clients()&clients=not.is.null` tests the whole embed, which
+    // `parseReadQuery` already rewrote on the tree; the same rewrite applies to
+    // the per-key filters planned here (`Plan.hs:1026-1041`).
+    const nulled = target === undefined ? applyNullEmbedFilters(query.select ?? [], root) : root;
+    entityFilters.push({ table: target ?? query.table, filters: nulled });
   }
   for (const control of query.embeddings ?? []) {
     // A group of a nested embed (`children.gChildren.or=`) was planned with that
     // embed; here it would read the embed name as a prefixed column.
-    const filters = parseEmbeddedFilters(control);
+    const parsed = parseEmbeddedFilters(control);
+    // An embed's filters test *its* direct embeds the same way
+    // (`child_entities.grandchild_entities=not.is.null`), and its own select is
+    // where those names are known (`Plan.hs:1026-1041`).
+    const node = findRelation(query.select, control.requestedName ?? control.table);
+    const filters = node === undefined ? parsed : applyNullEmbedFilters(node.children, parsed);
     if (filters) entityFilters.push({ table: control.table, filters });
     // `comments.order=name.desc` names a column of `comments` that must exist
     // even though its parameter is planned as an order list (QueryParams.hs:169,
@@ -532,10 +607,17 @@ function validateFilterRequest(
     const ordered = aliasNames.has(control.requestedName ?? control.table)
       ? null
       : embedOrderFilters(control);
-    if (ordered) entityFilters.push({ table: control.requestedName ?? control.table, filters: ordered });
+    if (ordered) {
+      const nulled = node === undefined ? ordered : applyNullEmbedFilters(node.children, ordered);
+      if (nulled) entityFilters.push({ table: control.requestedName ?? control.table, filters: nulled });
+    }
   }
   for (const [table, filters] of query.ambientFilters ?? []) {
-    entityFilters.push({ table, filters });
+    // An ambient filter is one routed to `table` by a control path
+    // (`child_entities.grandchild_entities=…`); it tests `table`'s own embeds.
+    const node = findRelation(query.select, table);
+    const nulled = node === undefined ? filters : applyNullEmbedFilters(node.children, filters);
+    if (nulled) entityFilters.push({ table, filters: nulled });
   }
   for (const entry of entityFilters) {
     // The cache's `table()` reports the computed columns too, which a filter or
@@ -565,14 +647,17 @@ function logicHead(head: string): string {
  * The columns an embedded `order` control names, planned as conditions so an
  * unknown one is refused rather than read as a filter or dropped. Only the
  * columns are kept; a direction or nulls part is not a key of its own.
+ *
+ * A related term (`clients(name)`, `trash_details(jsonb_col->key)`) is not a
+ * column of this embed at all: it sorts by another embed's column, which
+ * `relationOrders` resolves (and refuses when it is not a to-one relation).
  */
 function embedOrderFilters(control: { order?: string }): FilterNode | null {
   const params = new URLSearchParams();
-  for (const term of (control.order ?? '').split(',')) {
-    const trimmed = term.trim();
-    if (trimmed === '') continue;
-    // `comments.order=name.desc`: the column is the first field of the term.
-    params.append(trimmed.split('.')[0] ?? '', 'eq.');
+  for (const order of parseOrder(control.order ?? '')) {
+    // A term naming an embed has its own column validated there.
+    if (order.foreignTable !== undefined) continue;
+    params.append(order.column, 'eq.');
   }
   if ([...params.keys()].length === 0) return null;
   return parseFilters(params);
@@ -1668,7 +1753,9 @@ export function applyLogicGroups(
   search?: URLSearchParams,
   /** The routed table, whose embeds the trees are attached to. */
   table?: string,
-): void {
+  /** The request's own filters: a term may name a whole embed (`Plan.hs:1026-1041`). */
+  filters?: FilterNode | null,
+): FilterNode | null | undefined {
   // A term naming another embed arrives as `filterKey.operator` — `term` is
   // `key`, not a column — from the ambient pass (`posts.or=(comments.id.eq.2)`
   // -> `comments => id.eq.2`). Only a key that is not a column of the control's
@@ -1692,6 +1779,7 @@ export function applyLogicGroups(
   // the embed, combined with its other groups as one AND-ed tree. A term over
   // the routed table's own columns stays in its tree.
   const grouped = new Map<string, LogicGroup[]>();
+  const wholeFilters: FilterNode[] = [];
   const paths = relationPaths(nodes);
   for (const [key, value] of search?.entries() ?? []) {
     // A group is named by the last step of its path (`children.and`,
@@ -1737,6 +1825,11 @@ export function applyLogicGroups(
         }
         return term;
       });
+    // A term naming an embed as a whole (`or=(clientinfo.not.is.null,…)`) has no
+    // path of its own: `clientinfo` is the *field* of a test with no column, so
+    // the tree asks whether that embed has a row at this level
+    // (`Plan.hs:1026-1041`).
+    if (terms.length === 0) wholeFilters.push(...wholeEmbedTerms({ key: groupKey, value }, nodes));
     for (const table of new Set(terms.map((term) => term.table))) {
       const inner = terms
         .filter((term) => term.table === table)
@@ -1753,7 +1846,14 @@ export function applyLogicGroups(
   for (const [table, groups] of grouped) {
     // A term with no path (`or=(id.eq.1)`) is the routed table's own column;
     // that tree stays the request's (`parseFilters`), not an embed's.
-    if (table === '') continue;
+    if (table === '') {
+      // A term naming an embed as a whole (`or=(clientinfo.not.is.null,…)`)
+      // carries no path of its own: `clientinfo` is the field of a test with no
+      // column, which the level that embeds it answers
+      // (`Plan.hs:1026-1041`).
+      for (const group of groups) wholeFilters.push(...wholeEmbedTerms(group, nodes));
+      continue;
+    }
     const entry = resolveEmbedPath(nodes, table.split('.'), paths, schema, table ?? '');
     if (entry === NOT_EMBEDDED) throw notAnEmbeddedResource(table, nodes);
     const relation = entry?.node ?? findRelation(nodes, table);
@@ -1804,6 +1904,16 @@ export function applyLogicGroups(
       target.logic.push({ key: 'or', value: `(${term.slice(embed.length + 1)})` });
     }
   }
+  // A whole-embed term stays in the tree of the level that belongs to; a tree
+  // this function did not build (`or=` with a mix of own columns) is not
+  // reachable here, so it is AND-ed with what the request already has.
+  if (wholeFilters.length > 0 && filters !== undefined) {
+    const tree: FilterNode = wholeFilters.length === 1
+      ? wholeFilters[0]!
+      : { kind: 'logic', operator: 'or', negated: false, children: wholeFilters };
+    return tree;
+  }
+  return undefined;
 }
 
 /** Operators that make `key=term.op.value` a re-targeted embed term. */
@@ -1895,6 +2005,38 @@ function isComputedEmbed(
 ): boolean {
   if (schema === undefined) return false;
   return computedEmbedTarget(parentTable, node.table, schema) === step;
+}
+
+/**
+ * The whole-embed terms of a group written with no path
+ * (`or=(clientinfo.not.is.null,contact.not.is.null)`). Each term's *field* is
+ * the embed and its operator is `is.null` / `not.is.null` with no column, so
+ * the group is a test of the embeds themselves (`Plan.hs:1026-1041`): one
+ * `true` operand per embed, which the level that embeds them answers.
+ */
+function wholeEmbedTerms(group: LogicGroup, nodes: SelectNode[]): FilterNode[] {
+  if (group.key.startsWith('not.')) return [];
+  const embeds = new Set<string>();
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    embeds.add(node.alias);
+    embeds.add(node.table);
+  }
+  const terms = embeddedParams(group.value).filter((term) => term.table === '');
+  // A group that also names a column of this level (`or=(id.eq.1,…)`) is not
+  // one: its own tree answers it.
+  if (terms.length === 0 || !terms.every((term) => embeds.has(term.key) && term.value === 'is.null')) {
+    return [];
+  }
+  return terms.map(
+    (term) => ({
+      kind: 'embed-null',
+      alias: term.key,
+      // `embeddedParams` reads the field without its `not.` marker, so the
+      // negation is read from the group's own text.
+      negated: term.negated || new RegExp(`(^|[,(])\\s*(?:not\\.)?${term.key}\\.not\\.is\\.null`).test(group.value),
+    }) as FilterNode,
+  );
 }
 
 /**
