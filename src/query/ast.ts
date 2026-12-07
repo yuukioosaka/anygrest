@@ -1,4 +1,13 @@
 /**
+ * The correlated scalar read a related order compares (`relatedOrderJoin`):
+ * the `FROM` clause of the sub-query and the table it reads.
+ */
+export interface RelatedSource {
+  from: string;
+  child: unknown;
+}
+
+/**
  * AST produced by the PostgREST query parser.
  * This is the contract between URL parsing and SQL compilation; it does not
  * depend on any database library.
@@ -88,6 +97,11 @@ export interface RelationNode {
    * which is what a repeat can target. Not produced by `parseSelect`.
    */
   filters?: FilterNode;
+  /**
+   * The correlated read of each embed this embed's own `orders` name, resolved
+   * when the read is planned. Not produced by `parseSelect`.
+   */
+  related?: ReadonlyMap<string, RelatedSource>;
 }
 
 export type SelectNode = ColumnNode | RelationNode;

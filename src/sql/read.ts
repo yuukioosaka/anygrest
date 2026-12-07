@@ -11,6 +11,7 @@ import type {
   OrderNode,
   QueryAST,
   RelationNode,
+  RelatedSource,
   SelectNode,
 } from '../query/ast.js';
 import { jsonPathLastKey } from '../query/ast.js';
@@ -1405,6 +1406,20 @@ async function readEntity(
   // `pgFmtOrderTerm` over that alias (`SqlFragment.hs:398-399`). Only a to-one
   // relation can be read as one value per row, so anything else is refused.
   const relatedOrders = relationOrders(schema, table, select, options.orders ?? []);
+  // An embed's own `orders` are applied when the embed is read (`embedRelation`),
+  // not at this level: only this level's own terms reach `applyOrders` below.
+  // The embed cannot resolve them itself — it no longer has this level's select
+  // in hand — so the correlated read each names is built here and carried on
+  // the node (`RelationNode.related`).
+  for (const embed of relationNodes(select)) {
+    const childTable = schema.table(embed.table);
+    if (!childTable || embed.orders.length === 0) continue;
+    const nested = new Map<string, { from: string; child: TableMeta }>();
+    for (const { relation: inner } of relationOrders(schema, childTable, embed.children, embed.orders)) {
+      if (!nested.has(inner.alias)) nested.set(inner.alias, relatedOrderJoin(schema, childTable, inner));
+    }
+    if (nested.size > 0) embed.related = nested as unknown as ReadonlyMap<string, RelatedSource>;
+  }
   for (const order of options.orders ?? []) {
     // A term written `spread(column)` carries the spread as its foreign table;
     // the spread is joined into this read, so the term belongs to this level
@@ -1809,6 +1824,30 @@ async function embedJunction(
   const rows = (await query) as Record<string, unknown>[];
   foldKeys(rows);
 
+  // A related term (`tasks.order=projects(id).desc`) sorts the joined rows, as
+  // PostgREST's single `ORDER BY` over the join does, so the junction rows take
+  // the child read's own order instead of the junction key's. The child read
+  // is asked for that order once, and each junction row is placed by the rank
+  // of the related row it reaches.
+  const relatedTerms = (relation.orders ?? []).filter((term) => term.foreignTable !== undefined);
+  if (relatedTerms.length > 0) {
+    // The junction's own column pointing at the related row (`users_tasks.task_id`).
+    const rankKey = far[0]?.column ?? relatedColumn;
+    const keys = [...new Set(rows.map((row) => row[rankKey]).filter((value) => value !== null && value !== undefined))];
+    if (keys.length > 0) {
+      const ordered = knex(childTable.name).select({ [relatedColumn]: relatedColumn }).whereIn(relatedColumn, keys);
+      await applyOrders(database, childTable, ordered, relation.orders ?? [], {
+        related: (relation.related ?? new Map()) as unknown as ReadonlyMap<string, { from: string; child: TableMeta }>,
+      });
+      const rank = new Map<unknown, number>();
+      for (const [index, row] of ((await ordered) as Record<string, unknown>[]).entries()) {
+        if (!rank.has(row[relatedColumn])) rank.set(row[relatedColumn], index);
+      }
+      const place = (row: Record<string, unknown>): number => rank.get(row[rankKey]) ?? Number.MAX_SAFE_INTEGER;
+      rows.sort((left, right) => place(left) - place(right));
+    }
+  }
+
   // The related table is embedded into each junction row, joined on the
   // related table's own key and shaped by the request's own select; the
   // junction's foreign key to it is what the embed matches on. The embed's
@@ -1838,9 +1877,10 @@ async function embedJunction(
     table: childTable.name,
     children: orderChildren,
     joinType: relation.joinType,
-    orders: [],
+    orders: relation.orders,
     cardinality: 'one',
     ...(childFilters ? { filters: childFilters } : {}),
+    ...(relation.related ? { related: relation.related } : {}),
   };
   const nestedConstraints: Constraints = childFilters
     ? {
@@ -1892,7 +1932,12 @@ async function embedJunction(
   // `order` the junction rows are already ordered by the related table's key,
   // which is the order PostgREST's join produces.
   for (const [key, related] of grouped) {
-    const sorted = relation.orders && relation.orders.length > 0 ? orderBy(related, relation.orders, orderAlias) : related;
+    // A related term (`tasks.order=projects(id).desc`) was already applied to
+    // the junction rows, which are the joined rows PostgREST orders; what is
+    // left to order here is the plain terms, and only when no related one
+    // shares the list. Ties keep the junction's own order.
+    const plain = relation.orders ? relation.orders.filter((term) => term.foreignTable === undefined) : [];
+    const sorted = plain.length > 0 && relatedTerms.length === 0 ? orderBy(related, plain, orderAlias) : related;
     grouped.set(key, range(sorted, relation.offset, relation.limit, constraints.maxRows));
   }
   for (const related of grouped.values()) {
@@ -2428,7 +2473,8 @@ async function embedRelation(
     // aggregates (`Query/SqlFragment.hs` `pgFmtGroup`).
     const aggregateItems = relation.children.filter(
       (node) => node.kind === 'relation' || (node.kind === 'column' && !node.column.includes('*')),
-    );    await embedCounts(
+    );
+    await embedCounts(
       database,
       schema,
       childTable,
@@ -2509,8 +2555,17 @@ async function embedRelation(
   // level's output (hidden again by `hidden`), and it is the only column added.
   const childRequired = childHidden.includes(childKey) ? childHidden : [...childHidden, childKey];
   // A per-parent window orders by the embed's own order; an unordered embed is
-  // paged in the child's key order so the result is deterministic.
-  const childOrders = relation.orders.length > 0 ? relation.orders : [{ column: childKey, ascending: true }];
+  // paged in the child's key order so the result is deterministic. An order that
+  // does not end on the child's key leaves ties to the key, as `orderByPK`
+  // (`Query.hs:123`) does for a whole read: `tasks.order=projects(id).desc`
+  // lists each project's tasks in id order.
+  const childOrders = relation.orders.length > 0 ? [...relation.orders] : [{ column: childKey, ascending: true }];
+  if (
+    relation.orders.length > 0 &&
+    !relation.orders.some((order) => order.foreignTable === undefined && order.column === childKey)
+  ) {
+    childOrders.push({ column: childKey, ascending: true });
+  }
   // An empty embed renders no key; only its `!inner` join can still drop a parent.
   if (emptyEmbed) {
     // An embed with no own column renders no key: it contributes no select item
@@ -2555,6 +2610,9 @@ async function embedRelation(
   // sorts the child rows by the related row's column, the same correlated read
   // a top-level related order uses (`relationOrders`, `relatedOrderJoin`).
   const childRelated = new Map<string, { from: string; child: TableMeta }>();
+  for (const [alias, source] of relation.related ?? []) {
+    childRelated.set(alias, source as { from: string; child: TableMeta });
+  }
   for (const { relation: nested } of relationOrders(schema, childTable, childSelect, childOrders)) {
     if (!childRelated.has(nested.alias)) childRelated.set(nested.alias, relatedOrderJoin(schema, childTable, nested));
   }
@@ -3953,6 +4011,15 @@ function relatedOrderJoin(
     throw missingRelation(table, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
   const meta = reference.meta;
+  // A computed relation is a function call on the parent's row, not a key: the
+  // subquery is the call's own scan (`computedEmbed`), read the same way. The
+  // call's result is aliased by the child's table name, so a related column is
+  // spelled `<child>.<column>` like any other.
+  if (reference.computed !== undefined) {
+    const join = computedEmbed(schema, table, relation);
+    if (!join) throw notAnEmbeddedResource(relation.alias);
+    return { from: `${join.call(table.name)} AS ${quoteIdentifier(join.child.name)}`, child: join.child };
+  }
   // The far table is the parent's key's target when the parent holds the key
   // (many-to-one) and its owner when the key points here (one-to-one read
   // backwards, `trash` reading `trash_details`).
