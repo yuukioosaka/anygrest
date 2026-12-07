@@ -1985,7 +1985,10 @@ class OrderOrderParser {
    * only when no `(` follows the name, so `try` backtracks to `pOrderTerm`.
    */
   private orderRelationTerm(): OrderNode | null {
-    const name = this.fieldName();
+    const name = this.tryFieldName();
+    // `pField` inside the parentheses opens with `pFieldName`, which needs a
+    // name; a bare `()` is `clients` read as a plain column instead.
+    if (name === null) return null;
     // `between (char '(') (char ')') pField` has no `try` of its own: once the
     // parenthesis opens, a bad field inside is the error `pOrder` reports.
     if (!this.openParenthesis()) return null;
@@ -1996,7 +1999,11 @@ class OrderOrderParser {
     // `pJsonPath`'s operands end at a `.` or a `,`: the related term's field
     // reads a path of its own (`clients(json_col->key)`), and a `.` written
     // after the field is the term's own error, not the path's.
-    const nulls = this.nullsWhenEnd();
+    // `pOrdDir`'s alternatives are `asc`, `desc` and `pNulls`: a nulls keyword
+    // read there is the term's nulls order with the direction unwritten, as it
+    // is in `pOrderTerm` (`clients(name).nullsfirst`).
+    const nulls =
+      direction === 'nullsfirst' ? 'first' : direction === 'nullslast' ? 'last' : this.nullsWhenEnd();
     return {
       column: field.column,
       ...(field.jsonPath ? { jsonPath: field.jsonPath } : {}),
@@ -2165,6 +2172,20 @@ class OrderOrderParser {
 
   /** `pFieldName = pQuotedValue <|> sepByDash pIdentifier <?> "field name (* or [a..z0..9_$])"`. */
   private fieldName(): string {
+    const name = this.tryFieldName();
+    if (name !== null) return name;
+    this.fail([
+      { kind: 'unexpected', text: this.charAt(this.pos) },
+      { kind: 'expecting', text: 'field name (* or [a..z0..9_$])' },
+    ]);
+  }
+
+  /**
+   * `fieldName` read as `try`: the same name, or `null` after rewinding. The
+   * order parser's `try` needs this, because `fieldName` itself always fails
+   * on a name it cannot read.
+   */
+  private tryFieldName(): string | null {
     const start = this.pos;
     const quoted = this.quotedValue();
     if (quoted !== null) return quoted;
@@ -2175,10 +2196,7 @@ class OrderOrderParser {
     const name = this.sepByDash(ORDER_FIELD_NAME_CHAR);
     if (name !== null) return name;
     this.pos = start;
-    this.fail([
-      { kind: 'unexpected', text: this.charAt(this.pos) },
-      { kind: 'expecting', text: 'field name (* or [a..z0..9_$])' },
-    ]);
+    return null;
   }
 
   /** `pIdentifier = T.strip . toS <$> many1 (letter <|> digit <|> oneOf "_ $")`. */

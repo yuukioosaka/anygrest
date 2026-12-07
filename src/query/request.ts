@@ -378,14 +378,19 @@ function applyNestedOrderControls(
   table?: string,
 ): void {
   for (const { path, order } of orderControls(search)) {
-    const [first, ...rest] = path;
-    if (first === undefined || rest.length === 0) continue;
+    const [first] = path;
+    if (first === undefined) continue;
     const root = findFilteredRelation(schema ?? { table: () => undefined }, table ?? '', select, [first]);
-    if (!root || rest.length === 0) continue;
-    const nested = findFilteredRelation(schema ?? { table: () => undefined }, root.table, root.children, rest);
+    if (!root) continue;
+    // `tasks.order` is the `tasks` embed's own order; `tasks.users.order` reaches
+    // into the `tasks` embed and sets the order of the `users` embed inside it.
+    const rest = path.slice(1);
+    const nested = rest.length === 0
+      ? root
+      : findFilteredRelation(schema ?? { table: () => undefined }, root.table, root.children, rest);
     if (!nested) continue;
-    // `order` is the last step, so the misfiled filter's name is `<rest>.order`.
-    const misfiled = [...rest, 'order'].join('.');
+    // `order` is the last step, so the misfiled filter's name is `<path>.order`.
+    const misfiled = [...path, 'order'].join('.');
     const outer = embeddings.find((control) => control.table === root.alias);
     if (outer) {
       delete outer.filters[misfiled];
@@ -565,14 +570,17 @@ function logicHead(head: string): string {
  * The columns an embedded `order` control names, planned as conditions so an
  * unknown one is refused rather than read as a filter or dropped. Only the
  * columns are kept; a direction or nulls part is not a key of its own.
+ *
+ * A related term (`clients(name)`, `trash_details(jsonb_col->key)`) is not a
+ * column of this embed at all: it sorts by another embed's column, which
+ * `relationOrders` resolves (and refuses when it is not a to-one relation).
  */
 function embedOrderFilters(control: { order?: string }): FilterNode | null {
   const params = new URLSearchParams();
-  for (const term of (control.order ?? '').split(',')) {
-    const trimmed = term.trim();
-    if (trimmed === '') continue;
-    // `comments.order=name.desc`: the column is the first field of the term.
-    params.append(trimmed.split('.')[0] ?? '', 'eq.');
+  for (const order of parseOrder(control.order ?? '')) {
+    // A term naming an embed has its own column validated there.
+    if (order.foreignTable !== undefined) continue;
+    params.append(order.column, 'eq.');
   }
   if ([...params.keys()].length === 0) return null;
   return parseFilters(params);

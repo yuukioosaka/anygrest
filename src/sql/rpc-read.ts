@@ -14,7 +14,7 @@ import type { FilterNode, JsonPath, OrderNode, SelectNode } from '../query/ast.j
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
 import { applyFilters, columnTypes, type ApplyFiltersOptions } from './filters.js';
 import { assertIdentifier, columnType, computedExpression, jsonExpression } from './select.js';
-import { computedColumnAlias, computedEmbed, foldComputedJoin, joinJoinAlias, stripComputedColumns, stripUnrequested, type ComputedJoin } from './read.js';
+import { applyOrderTerms, computedColumnAlias, computedEmbed, foldComputedJoin, joinJoinAlias, stripComputedColumns, stripUnrequested, type ComputedJoin } from './read.js';
 import { rowSerializer } from './serialize.js';
 import { validatedType } from './rpc-types.js';
 
@@ -1525,22 +1525,22 @@ export function rpcProjectedTypes(projection: ProjectionItem[]): Map<string, str
  */
 export const RPC_SHAPE = 'json';
 
-function applyOrders(qb: import('knex').Knex.QueryBuilder, orders: OrderNode[]): void {
+function applyOrders(
+  qb: import('knex').Knex.QueryBuilder,
+  orders: OrderNode[],
+  /** The alias of the embed or the row type an order column is read through. */
+  qualifier?: string,
+): void {
   const seen = new Set<string>();
-  for (const order of orders) {
-    if (order.foreignTable) continue;
-    const key = `${order.column}:${order.ascending}`;
+  for (const term of orders) {
+    // A related term sorts the level by the embed's own column; there it is the
+    // embed the RPC call renders, which this level cannot read from `order by`.
+    if (term.foreignTable) continue;
+    const key = `${term.column}:${term.ascending}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const column = assertIdentifier(order.column);
-    const direction = order.ascending ? 'asc' : 'desc';
-    // An explicit `nullsfirst` / `nullslast` becomes `NULLS …`; without one the
-    // direction keeps PostgreSQL's own default (`pgFmtOrderTerm`,
-    // SqlFragment.hs:387-403).
-    // The column is the only `??` (direction and `nulls first|last` are fixed
-    // keywords) and it comes first, or Knex renders the binding as a keyword.
-    if (order.nulls) qb.orderByRaw(`?? ${direction} nulls ${order.nulls}`, [column]);
-    else qb.orderBy(column, direction);
+    const column = assertIdentifier(term.column);
+    applyOrderTerms(qb, [term], qualifier ? `${qualifier}.${column}` : column);
   }
 }
 
