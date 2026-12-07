@@ -25,6 +25,23 @@ if (-not (Test-Path $fixtures)) {
 
 $container = if ($env:SPEC_PG_CONTAINER) { $env:SPEC_PG_CONTAINER } else { 'anygrest-spec-postgres' }
 
+# Upstream's harness runs PostgreSQL with `LC_COLLATE=C`; the spec asserts it
+# (`QuerySpec` "should respond with CSV to 'text/csv' request": `xyyx` sorts
+# after `xYYx` only under the C collation). A database created from
+# `template1` inherits the image's `en_US.utf8`, which silently flips every
+# ordering-sensitive expectation, so recreate it as `C` when it is not.
+$collation = (wsl -e docker exec $container psql -U postgres -d postgres -At -c "select datcollate from pg_database where datname = 'app'").Trim()
+if ($LASTEXITCODE -eq 0 -and $collation -ne 'C') {
+  'select pg_terminate_backend(pid) from pg_stat_activity where datname = ''app'' and pid <> pg_backend_pid();' |
+    wsl -e docker exec -i $container psql -v ON_ERROR_STOP=1 -U postgres -d postgres -At | Out-Null
+  "DROP DATABASE IF EXISTS app;`nCREATE DATABASE app TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C';" |
+    wsl -e docker exec -i $container psql -v ON_ERROR_STOP=1 -U postgres -d postgres -At | Out-Null
+  if ($LASTEXITCODE -ne 0) {
+    throw "Could not recreate database 'app' with the C collation in '$container'."
+  }
+  Write-Host "Recreated database 'app' with LC_COLLATE=C (the spec's collation)."
+}
+
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Get-ChildItem (Join-Path $here 'fixtures\_*.sql') | ForEach-Object { Copy-Item $_.FullName (Join-Path $fixtures $_.Name) -Force }
 
