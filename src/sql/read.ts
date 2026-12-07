@@ -4203,12 +4203,14 @@ export function embedNullCondition(
       embedNull: (nested) => {
         const deeper = findRelationNode(relation.children, nested.alias);
         if (deeper === undefined) return undefined;
+        // The nested embed's own column filters, when the request wrote any,
+        // travel in the same list; the test itself only needs its existence.
         const condition = embedNullCondition(
           database,
           schema,
           child,
           deeper,
-          outer.constraints.embeddedFilters.get(deeper.alias) ?? null,
+          null,
           { alias: 'c', select: relation.children, constraints: outer.constraints },
         );
         if (condition === undefined) return undefined;

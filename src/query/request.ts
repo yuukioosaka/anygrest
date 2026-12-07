@@ -1825,6 +1825,11 @@ export function applyLogicGroups(
         }
         return term;
       });
+    // A term naming an embed as a whole (`or=(clientinfo.not.is.null,…)`) has no
+    // path of its own: `clientinfo` is the *field* of a test with no column, so
+    // the tree asks whether that embed has a row at this level
+    // (`Plan.hs:1026-1041`).
+    if (terms.length === 0) wholeFilters.push(...wholeEmbedTerms({ key: groupKey, value }, nodes));
     for (const table of new Set(terms.map((term) => term.table))) {
       const inner = terms
         .filter((term) => term.table === table)
@@ -1841,7 +1846,14 @@ export function applyLogicGroups(
   for (const [table, groups] of grouped) {
     // A term with no path (`or=(id.eq.1)`) is the routed table's own column;
     // that tree stays the request's (`parseFilters`), not an embed's.
-    if (table === '') continue;
+    if (table === '') {
+      // A term naming an embed as a whole (`or=(clientinfo.not.is.null,…)`)
+      // carries no path of its own: `clientinfo` is the field of a test with no
+      // column, which the level that embeds it answers
+      // (`Plan.hs:1026-1041`).
+      for (const group of groups) wholeFilters.push(...wholeEmbedTerms(group, nodes));
+      continue;
+    }
     const entry = resolveEmbedPath(nodes, table.split('.'), paths, schema, table ?? '');
     if (entry === NOT_EMBEDDED) throw notAnEmbeddedResource(table, nodes);
     const relation = entry?.node ?? findRelation(nodes, table);
@@ -1869,14 +1881,6 @@ export function applyLogicGroups(
       if (!columns && foreignTerms(group.value).some((name) => name !== control.table)) continue;
       const filter = localFilter(group, columns, relation.table, schema);
       if (!filter) continue;
-      // A term naming the embed as a whole (`clientinfo.not.is.null` inside
-      // `or=(…)`) is not a filter of this embed: it tests whether one of its
-      // rows exists, at the level the tree belongs to (`Plan.hs:1026-1041`).
-      const whole = embedNullTerms(group, relation.table, columns);
-      if (whole) {
-        wholeFilters.push(whole);
-        continue;
-      }
       relation.filters = relation.filters
         ? { kind: 'logic', operator: 'and', negated: false, children: [relation.filters, filter] }
         : filter;
@@ -2004,31 +2008,35 @@ function isComputedEmbed(
 }
 
 /**
- * One whole-embed term of a top-level logic tree
- * (`or=(clientinfo.not.is.null,contact.not.is.null)`). PostgREST reads each
- * tree as one `CoercibleExpr` per operand, so a whole-embed operand stays in
- * the tree at the level the tree belongs to, beside the other operands that
- * moved to their embeds (`QueryParams.hs:860-871`, `Plan.hs:1026-1041`).
- * Returns `null` for a group whose terms do not match, or one under a `not`,
- * which `addNullEmbedFilters` does not descend into.
+ * The whole-embed terms of a group written with no path
+ * (`or=(clientinfo.not.is.null,contact.not.is.null)`). Each term's *field* is
+ * the embed and its operator is `is.null` / `not.is.null` with no column, so
+ * the group is a test of the embeds themselves (`Plan.hs:1026-1041`): one
+ * `true` operand per embed, which the level that embeds them answers.
  */
-function embedNullTerms(
-  group: LogicGroup,
-  embed: string,
-  columns: ReadonlySet<string> | undefined,
-): FilterNode | null {
-  if (group.key.startsWith('not.') || columns === undefined) return null;
-  const terms = embeddedParams(group.value);
-  if (terms.length === 0) return null;
-  if (
-    !terms.every(
-      (term) => term.table === '' && columns.has(term.key) && term.value === 'is.null',
-    )
-  ) {
-    return null;
+function wholeEmbedTerms(group: LogicGroup, nodes: SelectNode[]): FilterNode[] {
+  if (group.key.startsWith('not.')) return [];
+  const embeds = new Set<string>();
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    embeds.add(node.alias);
+    embeds.add(node.table);
   }
-  const node = { kind: 'embed-null', alias: embed, negated: group.key === 'or' } as FilterNode;
-  return group.key === 'or' ? node : { kind: 'logic', operator: 'and', negated: false, children: [node] };
+  const terms = embeddedParams(group.value).filter((term) => term.table === '');
+  // A group that also names a column of this level (`or=(id.eq.1,…)`) is not
+  // one: its own tree answers it.
+  if (terms.length === 0 || !terms.every((term) => embeds.has(term.key) && term.value === 'is.null')) {
+    return [];
+  }
+  return terms.map(
+    (term) => ({
+      kind: 'embed-null',
+      alias: term.key,
+      // `embeddedParams` reads the field without its `not.` marker, so the
+      // negation is read from the group's own text.
+      negated: term.negated || new RegExp(`(^|[,(])\\s*(?:not\\.)?${term.key}\\.not\\.is\\.null`).test(group.value),
+    }) as FilterNode,
+  );
 }
 
 /**

@@ -283,7 +283,11 @@ function renderFilter(node: FilterNode, options: ApplyFiltersOptions): { sql: st
     applyNode(builder, node, options, 'and', 0),
   );
   const { sql, bindings } = sub.toSQL();
-  const marker = sql.toLowerCase().lastIndexOf(' where ');
+  // The tree is compiled under a stand-in table (`filter_expression`), so the
+  // expression is everything after *its* `where`. A nested sub-query of the
+  // tree (`EXISTS (select … where …)`) has `where`s of its own, so the first
+  // one is the outer clause.
+  const marker = sql.toLowerCase().indexOf(' where ');
   // Compiled with the dialect's own placeholders, so the caller re-binds them.
   return { sql: sql.slice(marker + ' where '.length).trim(), bindings: [...bindings] };
 }
