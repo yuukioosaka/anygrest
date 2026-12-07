@@ -912,13 +912,20 @@ function matchesUnhinted(schema: SchemaCache, table: TableMeta, rel: RelationMet
  * The many-to-many view of an unqualified embed: a pair is a relation of the
  * table it starts from (`Plan.hs:700-708` `target == qiName relForeignTable`),
  * so it is selected by the name of the far table.
+ *
+ * A junction can reach one far table by more than one pair (a view stands in
+ * for a table, so `users_projects` pairs `projects` *and* `projects_view` with
+ * `users`). Upstream lists every pair and the far table still names one of
+ * them unambiguously, so only a table reached by two distinct pairs is left
+ * for `PGRST201` to report.
  */
 function matchesM2M(table: TableMeta, rel: RelationMeta, alias: string): boolean {
-  // A junction with more than two keys replaces its keys with more than one
-  // pair (`addM2MRels`), so no single far table selects it unambiguously.
-  if ((rel.junction?.pairCount ?? 1) !== 1) return false;
+  const reaching = table.forward.filter(
+    (row) => row.junction !== undefined && isForwardRelation(table, row) && row.targetTable === alias,
+  );
   if (!isForwardRelation(table, rel)) return false;
-  return rel.targetTable === alias;
+  if (rel.targetTable !== alias) return false;
+  return reaching.length === 1;
 }
 
 /**
@@ -1257,7 +1264,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     source.forward.push(relation);
     target.reverse.push(relation);
   }
-  addManyToManyRelations(tables, foreignKeyRelations);
+  addManyToManyRelations(tables, [...foreignKeyRelations, ...viewRelations.filter((relation) => relation.junction === undefined)]);
 
   // A set-returning function reports its type name; when that type is one of
   // the exposed tables the result can be selected like an entity.
@@ -2138,6 +2145,12 @@ export function addViewM2OAndO2ORels(
   // base table itself is never exposed (this read is what lets a view stand in
   // for a table of a schema the server does not serve), so it is not a route.
   const baseRels: RelationMeta[] = [];
+  // The same key with its base table still in place: the key is a pair of the
+  // served view that selects the base table (`FKDep`) *and* of the view that
+  // stands for the table the key points at (`FKDepRef`), and upstream derives
+  // both from the one `Relationship` on `relTable` (`addViewM2OAndO2ORels`
+  // emits the `relTable` arm from `tableViewRels` too).
+  const baseKeyRels: RelationMeta[] = [];
   for (const rows of groupedBaseKeys.values()) {
     const relation = relationFromForeignKey(String(rows[0]!.name ?? ''), rows);
     if (!relation) continue;
@@ -2145,6 +2158,7 @@ export function addViewM2OAndO2ORels(
     // its place, under the key's own column names.
     const firstView = viewOfBase.get(relation.sourceTable.toLowerCase());
     if (firstView === undefined) continue;
+    baseKeyRels.push({ ...relation, columns: relationPairs(relation).map((pair) => ({ ...pair })) });
     relation.sourceTable = firstView;
     baseRels.push(relation);
   }
@@ -2157,7 +2171,7 @@ export function addViewM2OAndO2ORels(
   for (const table of tables.values()) {
     rels.push(...table.forward);
   }
-  rels.push(...baseRels);
+  rels.push(...baseRels, ...baseKeyRels);
   for (const relation of baseRels) {
     if (!farSide.has(relation.targetTable.toLowerCase())) {
       farSide.set(relation.targetTable.toLowerCase(), pseudoTable(relation.targetTable));
@@ -2181,10 +2195,10 @@ export function addViewM2OAndO2ORels(
     // the relation built below.
     // A source view stands in for `relTable`; it must select the key's own
     // columns (`(cons, FKDep)`).
-    const sourceViews = viewDeps(relation.sourceTable, cons, 'f');
+    const sourceViews = viewDeps(relationView(relation.sourceTable), cons, 'f');
     // A target view stands in for `relForeignTable`; it must select the columns
     // the key references (`(cons, FKDepRef)`).
-    const targetViews = viewDeps(relation.targetTable, cons, 'f_ref');
+    const targetViews = viewDeps(relationView(relation.targetTable), cons, 'f_ref');
     const sourcePairs = sourceViews.flatMap((dependency) =>
       (expandKeyDepCols(dependency) ?? []).map((viewColumns) => ({ dependency, viewColumns })),
     );
@@ -2467,9 +2481,12 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
     );
   for (const { source, target, relation } of added) {
     const inverse = inversePair(relation);
-    // The forward list names the pair once, whichever direction derived it.
-    if (!source.forward.some((row) => pairIdentity(row) === pairIdentity(relation))) source.forward.push(relation);
-    if (!target.forward.some((row) => pairIdentity(row) === pairIdentity(inverse))) target.forward.push(inverse);
+    // The forward list names the pair once, whichever direction derived it. A
+    // junction table read through a view gives two pairs with the same columns
+    // but different ends (`projects <-> users` and `projects_view <-> users`),
+    // so `listed` compares the ends as well as the columns.
+    if (!listed(source.forward, relation)) source.forward.push(relation);
+    if (!listed(target.forward, inverse)) target.forward.push(inverse);
     if (!listed(source.reverse, relation)) source.reverse.push(relation);
     if (!listed(target.reverse, inverse)) target.reverse.push(inverse);
   }
@@ -2973,8 +2990,8 @@ const PG_VIEW_BASE_FK_SQL = `
           view_definition::text,
         '<>'              , '()'
         ), ','               , ''
-        ), E'\\\\{'           , ''
-        ), E'\\\\}'           , ''
+        ), '\\{'             , ''
+        ), '\\}'             , ''
         ), ' :targetList '   , ',"targetList":'
         ), ' :resno '        , ',"resno":'
         ), ' :resorigtbl '   , ',"resorigtbl":'
@@ -3159,8 +3176,8 @@ const PG_VIEW_KEY_DEPS_SQL = (searchSchemas: readonly string[]): string => {
           view_definition::text,
         '<>'              , '()'
         ), ','               , ''
-        ), E'\\\\{'           , ''
-        ), E'\\\\}'           , ''
+        ), '\\{'             , ''
+        ), '\\}'             , ''
         ), ' :targetList '   , ',"targetList":'
         ), ' :resno '        , ',"resno":'
         ), ' :resorigtbl '   , ',"resorigtbl":'
