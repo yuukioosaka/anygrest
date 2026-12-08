@@ -1624,7 +1624,9 @@ async function readEntity(
     // A computed embed renders its own key, which `matchesInner` reads after
     // folding: it is decided by its call's rows instead (`keptByCall`), like
     // the inner joins SQL already resolved.
-    const filterable = observable.filter((relation) => !retainedComputed(computedJoins, relation));
+    const filterable = observable.filter(
+      (relation) => !retainedComputed(computedJoins, relation) && !narrowsParent(relation),
+    );
     result = rows.filter((row) => {
       if (kept.has(row)) return true;
       if (observable.length === 0) return false;
@@ -2232,6 +2234,78 @@ function shapeTopLevel(
   }
 }
 
+/**
+ * True when this embed holds a `!inner` below it that selects a column.
+ * PostgREST renders every embed as a correlated `LEFT JOIN LATERAL ... ON
+ * <conditions>` one level at a time (`QueryBuilder.hs:105-129` `getJoin`), so an
+ * inner join that matches nothing yields no row for the level holding it, and
+ * that level drops out of its own parent in turn.
+ */
+function narrowsParent(relation: RelationNode): boolean {
+  return nestedInnerEmbeds(relation).length > 0;
+}
+
+/**
+ * The `!inner` embeds below `relation` that render a key, which are the ones
+ * whose match can be read off the payload. An empty one renders nothing to
+ * inspect and reports the rows it kept instead (`nestedSurvivors`).
+ *
+ * A nested `!inner` is written `projects.clients!inner` as well as
+ * `clients!inner`, and the parser puts the hint in the table name, so the node
+ * may sit one level deeper than it looks; both spellings are the same join.
+ */
+function nestedInnerEmbeds(relation: RelationNode): RelationNode[] {
+  const inner: RelationNode[] = [];
+  const walk = (nodes: SelectNode[]): void => {
+    for (const node of nodes) {
+      if (node.kind !== 'relation') continue;
+      if (node.joinType === 'inner' && !isEmptyEmbed(node)) inner.push(node);
+      walk(node.children);
+    }
+  };
+  walk(relation.children);
+  return inner;
+}
+
+/**
+ * True when every `!inner` embed below `relation` matched for `row`, so the
+ * level it holds is not narrowed away.
+ */
+function nestedMatched(row: Record<string, unknown>, relation: RelationNode): boolean {
+  return nestedInnerEmbeds(relation).every((nested) => {
+    const value = row[nested.alias];
+    return Array.isArray(value) ? value.length > 0 : value !== null && value !== undefined;
+  });
+}
+
+/**
+ * Moves `key` in `row` to the position the request wrote it at, keeping the
+ * order of every other key. Embeds are sketched onto a shaped row before they
+ * are read, so a key set early sits where it was added rather than where the
+ * select names it (`getJoin` emits joins in `relSelect` order).
+ */
+function reorderKey(row: Record<string, unknown>, key: string, select: SelectNode[]): void {
+  if (!Object.hasOwn(row, key)) return;
+  // The request's names, in the order it wrote them, limited to the keys the
+  // row already holds (a spread's lifted names are not read yet).
+  const desired = select
+    .map((node) => (node.kind === 'relation' ? node.alias : shapeName(node)))
+    .filter((name) => name === key || Object.hasOwn(row, name));
+  const target = desired.indexOf(key);
+  if (target <= 0) return;
+  // A key whose predecessors already sit directly before it needs no move.
+  const before = desired.slice(0, target);
+  const rest = Object.keys(row).filter((name) => name !== key);
+  const anchor = before.length > 0 ? rest.indexOf(before[before.length - 1]!) + 1 : 0;
+  const settled = rest.slice(anchor, anchor + before.length).join() === before.join();
+  if (settled) return;
+  const value = row[key];
+  const next: Array<[string, unknown]> = rest.map((name) => [name, row[name]]);
+  next.splice(anchor, 0, [key, value]);
+  for (const name of Object.keys(row)) deleteOwn(row, name);
+  for (const [name, held] of next) setOwn(row, name, held);
+}
+
 /** True when the select tree asks for `count` (so the embed drops empty parents). */
 function hasAggregate(select: SelectNode[]): boolean {
   return splitAggregates(select).counts.length > 0;
@@ -2771,6 +2845,24 @@ async function embedRelation(
     );
 
     shapeSerialize(copy);
+    // The embeds were only sketched onto the row here; they are stitched once
+    // read, so put each key where the request wrote it (`getJoin` emits the
+    // joins in `relSelect` order, which is the request's).
+    for (const nestedRelation of relation.children) {
+      if (nestedRelation.kind !== 'relation') continue;
+      // A spread renders no key at all: it answers the names it lifts, so the
+      // placeholder key is dropped. The names themselves are placeholders only
+      // on the row a spread reads: the level that lifts them fills them per
+      // related row. A plain embed resolves the spread onto each of the rows it
+      // renders, so its own key stays and no name is sketched here.
+      if (nestedRelation.spread === true) {
+        if (!(nestedRelation.alias in copy)) continue;
+        deleteOwn(copy, nestedRelation.alias);
+        if (isSpread) for (const name of spreadColumnNames(nestedRelation)) if (!(name in copy)) setOwn(copy, name, []);
+        continue;
+      }
+      reorderKey(copy, nestedRelation.alias, relation.children);
+    }
     shaped.set(child, copy);
   }
   const nestedSurvivors = new Map<string, Set<Record<string, unknown>>>();
@@ -3079,16 +3171,38 @@ async function embedRelation(
       continue;
     }
     const matches = grouped.get(key) ?? [];
+    // A nested `!inner` that matched nothing leaves this level out of its own
+    // parent's embed, the level staying without it (`QueryBuilder.hs:105-129`
+    // `getJoin`): a to-one parent answers `null` where the level would have
+    // been, a to-many one lists only the children that matched.
+    const kept = matches.filter(
+      (match) => keptByNested(match, shaped, relation),
+    );
     if (isSingle) {
-      setOwn(parent, relation.alias, matches[0] ? (shaped.get(matches[0]) ?? null) : null);
+      setOwn(parent, relation.alias, kept[0] ? (shaped.get(kept[0]) ?? null) : null);
     } else {
-      setOwn(parent, relation.alias, matches.map((match) => shaped.get(match) ?? {}));
+      setOwn(parent, relation.alias, kept.map((match) => shaped.get(match) ?? {}));
     }
   }
   // Only a nested empty `!inner` embed makes the row's own survival decided
   // here; every other embed is read from the payload after stitching.
   if (nestedSurvivors.size === 0) return null;
-  return new Set([...grouped.values()].flat().filter(keepsChildren));
+  return new Set(
+    [...grouped.values()]
+      .flat()
+      // A child the `!inner` below it emptied is not a survivor of its own level.
+      .filter((child) => keptByNested(child, shaped, relation))
+      .filter(keepsChildren),
+  );
+}
+
+/** True when `child` was not emptied by a `!inner` below it. */
+function keptByNested(
+  child: Record<string, unknown>,
+  shaped: Map<Record<string, unknown>, Record<string, unknown>>,
+  relation: RelationNode,
+): boolean {
+  return !narrowsParent(relation) || nestedMatched(shaped.get(child) ?? {}, relation);
 }
 
 /**
@@ -3874,8 +3988,9 @@ function foldKeys(rows: Record<string, unknown>[]): void {
 }
 
 /**
- * Keeps the requested columns (stripping internal join/filter keys) and always
- * exposes nested relation keys.
+ * Keeps the requested columns (stripping internal join/filter keys). A nested
+ * embed renders its key only when it has something to render, except a spread,
+ * whose names replace the branch it holds.
  */
 function shapeRow(
   row: Record<string, unknown>,
@@ -3895,7 +4010,10 @@ function shapeRow(
   const nested = relation.children.filter((node): node is RelationNode => node.kind === 'relation');
   // A nested spread lifts names derived from the child's own columns, which are
   // in `hidden` because the select never names them; they are kept here and
-  // replaced by the values the spread recorded.
+  // replaced by the values the spread recorded. A plain embed that selects
+  // nothing renders no key at all (`isEmptyEmbed`), so only a spread keeps the
+  // key of a branch that renders nothing.
+  const keepsEmptyKey = new Set(nested.filter((node) => node.spread === true).map((node) => node.alias));
 
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
@@ -3906,9 +4024,8 @@ function shapeRow(
   }
   // A spread's plain embeds are resolved after the row is shaped, so their key
   // is not there yet and the spread answers it per related row.
-  for (const child of nested) {
-    if (relation.spread === true && child.spread !== true) continue;
-    if (!(child.alias in copy)) setOwn(copy, child.alias, []);
+  for (const alias of keepsEmptyKey) {
+    if (!(alias in copy)) setOwn(copy, alias, []);
   }
   return copy;
 }

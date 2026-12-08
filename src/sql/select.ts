@@ -1110,6 +1110,12 @@ export function shapeSelectOrder(
           defineSafeProperty(ordered, name, row[name]);
         }
       }
+      // An embed's key sits where the request wrote it, before the columns that
+      // follow it (`Plan.hs` `selectColumn`/`readPlan` keep the request order,
+      // `QueryBuilder.hs` emits the joins in that same order).
+      if (node.kind === 'relation' && node.spread !== true && node.alias in row && !Object.hasOwn(ordered, node.alias)) {
+        defineSafeProperty(ordered, node.alias, row[node.alias]);
+      }
       continue;
     }
     const name = node.alias || (node.aggregate ? node.aggregate : node.jsonPath ? jsonPathLastKey(node.jsonPath) : node.column);
