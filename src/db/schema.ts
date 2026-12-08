@@ -637,7 +637,8 @@ export class SchemaCache {
         [...matched].reverse().map((rel) => [pairIdentity(rel), rel]),
       ).values(),
     ];
-    if (distinct.length > 1) throw ambiguousRelationError(this, table, alias, distinct.sort(byConstraintOrder));    const meta = distinct[0]!;
+    if (distinct.length > 1) throw ambiguousRelationError(this, table, alias, distinct.sort(byConstraintOrder));
+    const meta = distinct[0]!;
     // The one-to-many view of a self reference is the inverse row, not the
     // relation itself. The name that decides it is the one the request wrote
     // (`parent(*)` on `family_tree` is `embed`, `alias` is the table it names).
@@ -922,19 +923,16 @@ function matchesUnhinted(schema: SchemaCache, table: TableMeta, rel: RelationMet
  * table it starts from (`Plan.hs:700-708` `target == qiName relForeignTable`),
  * so it is selected by the name of the far table.
  *
- * A junction can reach one far table by more than one pair (a view stands in
- * for a table, so `users_projects` pairs `projects` *and* `projects_view` with
- * `users`). Upstream lists every pair and the far table still names one of
- * them unambiguously, so only a table reached by two distinct pairs is left
- * for `PGRST201` to report.
+ * Every pair that reaches the written name matches (`findRel` filters the
+ * relation list by nothing else), so a junction reaching one far table through
+ * several pairs is listed once per pair and `PGRST201` says they compete. A
+ * view standing in for a table (`users_projects` pairs `projects` *and*
+ * `projects_view` with `users`) is folded into one relationship by
+ * `pairIdentity` before that verdict.
  */
 function matchesM2M(table: TableMeta, rel: RelationMeta, alias: string): boolean {
-  const reaching = table.forward.filter(
-    (row) => row.junction !== undefined && isForwardRelation(table, row) && row.targetTable === alias,
-  );
   if (!isForwardRelation(table, rel)) return false;
-  if (rel.targetTable !== alias) return false;
-  return reaching.length === 1;
+  return rel.targetTable === alias;
 }
 
 /**
@@ -998,16 +996,12 @@ function ambiguousRelationError(
   alias: string,
   matched: readonly RelationMeta[],
 ): AnygrestError {
-  // `allM2OandO2ORels` lists each foreign key twice, the one-to-many view (the
-  // inverse `addInverseRels` derives) before the many-to-one one, so the
-  // candidates are reported in that order (`Error.hs` prints them as they are).
-  const ordered = matched
-    .map((rel, index) => ({ rel, index }))
-    .sort((left, right) => {
-      const rank = (rel: RelationMeta): number => (rel.sourceTable === table.name ? 1 : 0);
-      return rank(left.rel) - rank(right.rel) || left.index - right.index;
-    })
-    .map(({ rel }) => rel);
+  // `findRel` reports the candidates in the order it filtered them, which is the
+  // order of `allRels`: sorted by the derived `Ord` of the relationship, so a
+  // constraint name decides first and the table list's own order -- the order
+  // the cache built it in -- breaks the remaining ties (`Error.hs` prints the
+  // list as it is given).
+  const ordered = [...matched].sort(byConstraintOrder);
   const relHints = ordered.map((rel) => `'${alias}!${rel.junction !== undefined ? rel.junction.table : rel.name}'`);
   return new AnygrestError(
     300,
@@ -1254,10 +1248,14 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   const viewRelations = addViewM2OAndO2ORels(viewKeyDeps, tables, raw.viewBaseForeignKeys ?? []);
   // Snapshot the foreign keys before the view relations join them: `addM2MRels`
   // reads its `rels` argument as the many-to-one/one-to-one set of the schema.
+  // Restored to the global order of `allM2OandO2ORels` (`table_name,
+  // conrelid, conname`): the lists were filled table by table, and that order is
+  // what `addM2MRels` walks to derive the pairs it adds.
   const foreignKeyRelations = [...tables.values()]
     .filter((table) => !table.kind || table.kind === 'table')
     .flatMap((table) => table.forward)
-    .filter((relation) => relation.junction === undefined);
+    .filter((relation) => relation.junction === undefined)
+    .sort((left, right) => (left.sortOrder ?? 0) - (right.sortOrder ?? 0));
   // A view standing in for a table this server does not expose keeps that table
   // as its other end: the relation is real (an embed through the view reads it)
   // but the table is not a resource, so it never reaches a route of its own.
@@ -1274,7 +1272,9 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     source.forward.push(relation);
     target.reverse.push(relation);
   }
+  if (process.env.DBGSORT) console.log("FKORDER", JSON.stringify(foreignKeyRelations.filter((r) => r.sourceTable === 'whatev_jobs').map((r) => r.name)));
   addManyToManyRelations(tables, [...foreignKeyRelations, ...viewRelations.filter((relation) => relation.junction === undefined)]);
+  if (process.env.DBGSORT) console.log("M2MORDER", JSON.stringify(tables.get('whatev_sites')?.forward.filter((r) => r.junction).map((r) => [r.junction?.sourceName, r.junction?.targetName])));
 
   // A set-returning function reports its type name; when that type is one of
   // the exposed tables the result can be selected like an entity.
@@ -1931,14 +1931,30 @@ interface ForeignKeyRow {
 }
 
 /**
- * PostgREST's `RelationshipsMap` is built from a query ordered by
- * `traint.conrelid, traint.conname` (`SchemaCache.hs:706-741`
- * `allM2OandO2ORels`), so the candidates of an ambiguous embed are listed in
- * that order (the fixtures' `sites → big_projects` lists `main_project` before
- * `jobs` because `sites` comes first). The order is carried on each relation.
+ * The order of an ambiguous embed's candidates.
+ *
+ * `getOverrideRelationshipsMap` ends every bucket with `sort`
+ * (`SchemaCache.hs:165`) and `findRel` prints the bucket as it is
+ * (`Plan.hs:645-730`), so `details` follow the order the cache built.
+ * `allM2OandO2ORels` returns the keys in `conrelid, conname` order --
+ * `sortOrder` here -- and `addInverseRels` appends each key's inverse with
+ * the same constraint name. A junction's derived pairs keep the first key's
+ * position (`addM2MRels`), so they sit at their junction's place in that list.
  */
 function byConstraintOrder(left: RelationMeta, right: RelationMeta): number {
-  return (left.sortOrder ?? 0) - (right.sortOrder ?? 0) || left.name.localeCompare(right.name) || left.sourceTable.localeCompare(right.sourceTable);
+  const pairText = (columns: Array<{ column: string; foreignColumn: string }>): string =>
+    columns.map((pair) => `${pair.column}\u0000${pair.foreignColumn}`).join("\u0001");
+  const key = (rel: RelationMeta): string => {
+    const order = String(rel.sortOrder ?? 0).padStart(12, "0");
+    if (rel.junction !== undefined) {
+      const junction = rel.junction;
+      return [order, junction.table, junction.sourceName, pairText(junction.sourcePairs), junction.targetName, pairText(junction.targetPairs)].join("\u0002");
+    }
+    return [order, rel.sourceTable, rel.targetTable, rel.name, pairText(rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }])].join("\u0002");
+  };
+  const leftKey = key(left);
+  const rightKey = key(right);
+  return leftKey < rightKey ? -1 : leftKey > rightKey ? 1 : 0;
 }
 
 /**
@@ -2345,9 +2361,13 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
   }
 
   /**
-   * How many pairs `addM2MRels` derives over a junction: one per unordered
-   * couple of distinct keys, so two keys give one pair and four give six.
+   * How many pairs `addM2MRels` derives over a junction: one per ordered
+   * couple of distinct constraints, so two keys give one pair and four give
+   * six. `cons` is the constraint with its columns (`cons1 /= cons2` compares
+   * those, not the names), which is also the identity `listed` folds by.
    */
+  const keyIdentity = (relation: RelationMeta): string =>
+    `${relation.name}${relationPairs(relation).map((pair) => pair.column).join(",")}`;
   const pairsOver = (name: string): number => {
     const keys = (byTable.get(name) ?? []).length;
     return (keys * (keys - 1)) / 2;
@@ -2384,7 +2404,7 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
     };
     for (const second of byTable.get(junction.name) ?? []) {
       // `cons1 /= cons2`: two distinct constraints, never one paired with itself.
-      if (second.name === first.name) continue;
+      if (keyIdentity(second) === keyIdentity(first)) continue;
       if (!inPrimaryKey(second)) continue;
       // `Relationship jt1 t … (M2M $ Junction jt1 cons1 cons2 cols fcols)`: the
       // pair runs from the first key's table (`relTable`, which the compressed
@@ -2481,32 +2501,32 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
   // `addM2MRels` derives a two-key junction's pair from both directions, so the
   // same pair arrives twice; a forward list holds one row per pair, while the
   // reverse list keeps the pair and its mirror apart.
+  // `addM2MRels` folds by `cons1 /= cons2`, where `cons = (constraint,
+  // columns)`: a junction with two keys to each end (site_id_1, site_id_2,
+  // project_id_1, project_id_2) derives four pairs, the same-table ones
+  // included. A pair is one junction and one key of each side, so its ends
+  // with the two constraint names name it without reading the key direction
+  // again (a junction's keys derive it twice, once per direction).
   const listed = (rows: RelationMeta[], candidate: RelationMeta): boolean =>
     rows.some(
       (row) =>
         row.junction?.table === candidate.junction?.table &&
         row.sourceTable === candidate.sourceTable &&
         row.targetTable === candidate.targetTable &&
-        pairIdentity(row) === pairIdentity(candidate),
+        // One junction, one key of each side: the pair read from either end.
+        ((row.junction?.sourceName === candidate.junction?.sourceName &&
+          row.junction?.targetName === candidate.junction?.targetName) ||
+          (row.junction?.sourceName === candidate.junction?.targetName &&
+            row.junction?.targetName === candidate.junction?.sourceName)),
     );
   for (const { source, target, relation } of added) {
     const inverse = inversePair(relation);
-    // The forward list names the pair once, whichever direction derived it. A
-    // junction table read through a view gives two pairs with the same columns
-    // but different ends (`projects <-> users` and `projects_view <-> users`),
-    // so `listed` compares the ends as well as the columns.
-    if (!listed(source.forward, relation)) source.forward.push(relation);
-    if (!listed(target.forward, inverse)) target.forward.push(inverse);
-    if (!listed(source.reverse, relation)) source.reverse.push(relation);
-    if (!listed(target.reverse, inverse)) target.reverse.push(inverse);
-  }
-
-  // The reverse side of a pair names the table it starts from, so each table
-  // also lists the same pair read from the other end.
-  for (const { source, target, relation } of added) {
-    const inverse = inversePair(relation);
-    if (!listed(source.reverse, inverse)) source.reverse.push(inverse);
-    if (!listed(target.reverse, relation)) target.reverse.push(relation);
+    if (!listed(source.forward, relation)) source.forward.unshift(relation);
+    if (!listed(target.forward, inverse)) target.forward.unshift(inverse);
+    if (!listed(source.reverse, relation)) source.reverse.unshift(relation);
+    if (!listed(target.reverse, inverse)) target.reverse.unshift(inverse);
+    if (!listed(source.reverse, inverse)) source.reverse.unshift(inverse);
+    if (!listed(target.reverse, relation)) target.reverse.unshift(relation);
   }
 }
 
@@ -2523,6 +2543,10 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
 function pairIdentity(rel: RelationMeta): string {
   if (rel.junction === undefined) return `${rel.sourceTable}|${rel.targetTable}|${rel.name}`;
   const { table, sourceName, targetName } = rel.junction;
+  // `addM2MRels` derives a pair from both key directions, and `cons1 /= cons2`
+  // keeps the same junction's keys apart by their columns (`site_id_1` pairs
+  // with `project_id_1` and with `project_id_2`), so the key names are part of
+  // the identity: four keys on a junction are six pairs, not one.
   return `${table}|${[sourceName, targetName].sort().join("|")}`;
 }
 
@@ -2950,7 +2974,7 @@ const PG_FK_SQL = `
   JOIN pg_attribute sa ON sa.attrelid = con.conrelid AND sa.attnum = k.scol
   JOIN pg_attribute da ON da.attrelid = con.confrelid AND da.attnum = con.confkey[k.ord]
   WHERE con.contype = 'f' AND con.conparentid = 0 AND n.nspname = ${PG_SCOPE}
-  ORDER BY con.conname, k.ord
+  ORDER BY n.nspname, src.relname, con.conrelid, con.conname, k.ord
 `;
 
 /*
