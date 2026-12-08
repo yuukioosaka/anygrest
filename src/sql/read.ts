@@ -2851,12 +2851,14 @@ async function embedRelation(
     for (const nestedRelation of relation.children) {
       if (nestedRelation.kind !== 'relation') continue;
       // A spread renders no key at all: it answers the names it lifts, so the
-      // placeholder key is dropped and the names take its place.
+      // placeholder key is dropped. The names themselves are placeholders only
+      // on the row a spread reads: the level that lifts them fills them per
+      // related row. A plain embed resolves the spread onto each of the rows it
+      // renders, so its own key stays and no name is sketched here.
       if (nestedRelation.spread === true) {
         if (!(nestedRelation.alias in copy)) continue;
-        const liftedNames = spreadColumnNames(nestedRelation);
         deleteOwn(copy, nestedRelation.alias);
-        for (const name of liftedNames) if (!(name in copy)) setOwn(copy, name, []);
+        if (isSpread) for (const name of spreadColumnNames(nestedRelation)) if (!(name in copy)) setOwn(copy, name, []);
         continue;
       }
       reorderKey(copy, nestedRelation.alias, relation.children);
