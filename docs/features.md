@@ -243,7 +243,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な未実装領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
 | 1 | `PlanSpec` | 88 | 84 | 0 | **84** | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| 2 | `RpcSpec` | 306 | 83 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
+| 2 | `RpcSpec` | 306 | 66 | 40 | **26** | RAISE 詳細・引数解決（埋め込みは実装済み） |
 | 3 | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
 | 4 | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
 | 5 | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |

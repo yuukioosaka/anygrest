@@ -94,7 +94,7 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | 優先 | Spec | 例数 | anygrest | 上流 | ギャップ | 主な未実装領域 |
 | :--: | :--- | ---: | ---: | ---: | ---: | :--- |
 | — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| **1** | `RpcSpec` | 306 | 83 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
+| **1** | `RpcSpec` | 306 | 66 | 40 | **26** | RAISE 詳細・引数解決（埋め込みは実装済み） |
 | — | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
 | — | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
 | **2** | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
@@ -166,7 +166,7 @@ anygrest の問題ではない。
 
 | # | 領域 | ギャップ | 影響 | 規模 | エンジン | 備考 |
 | :-- | :--- | ---: | :--- | :--: | :--- | :--- |
-| 1 | **RPC の埋め込み・RAISE 詳細** | 71 | 大 | 中 | 全 | `RpcSpec`。単一最大のギャップ |
+| 1 | **RPC の RAISE 詳細・引数解決** | 26 | 大 | 中 | 全 | `RpcSpec` |
 | 2 | **M2M / 入れ子 spread** | 40 | 小 | 中 | 全 | `SpreadQueriesSpec`。1 段ごとに 1 文増で対応可 |
 | 3 | **Query の埋め込み端ケース** | 20 | 大 | 中 | 全 | `QuerySpec` |
 | 4 | **view 経由の埋め込みヒント** | 22 | 小 | 中 | 全 | `EmbedDisambiguationSpec` |
@@ -177,16 +177,15 @@ anygrest の問題ではない。
 | 9 | **`!inner` と空埋め込み** | 2 | 中 | 小 | 全 | `EmbedInnerJoinSpec` |
 | 10 | **`and=()` / `or=()` の端ケース** | 2 | 大 | 小 | 全 | `AndOrParamsSpec` |
 
-### `RpcSpec` の内訳（41 ケース / 81 examples）
+### `RpcSpec` の内訳（35 ケース / 66 examples）
 
-> `RpcSpec` は各ケースが pipeline off/on の 2 回走るため、41 ケースの失敗が
-> 81 examples になる（1 ケースは片方のモードでのみ失敗）。上流も 10 失敗するため
-> **ギャップは 71**。
+> `RpcSpec` は各ケースが pipeline off/on の 2 回走るため、35 ケースの失敗が
+> 66 examples になる。上流（ポート 3001 で実測）も 40 失敗するため **ギャップは 26**。
 
 | 項目 | ケース | 状態 |
 | :--- | ---: | :--- |
 | GUC headers on function calls | 11 | ⚠️ 部分実装（ヘッダ重複・不正 JSON・trigger 上書き・単一無名引数） |
-| foreign entities embedding（埋め込み） | 7 | ❌ 未実装 |
+| foreign entities embedding（埋め込み） | 7 | ✅ 実装済み（14 examples / 0 failures） |
 | get message and details from raise sqlstate | 6 | ❌ 未実装 |
 | その他単発 | 17 | ❌ 未実装 |
 
@@ -278,7 +277,7 @@ anygrest の問題ではない。
 回帰ゲート spec（**この値を悪化させないこと**）:
 
 ```
-RpcSpec              83
+RpcSpec              66
 QuerySpec             6
 InsertSpec           46
 UpsertSpec           31
