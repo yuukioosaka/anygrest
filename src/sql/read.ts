@@ -2850,14 +2850,13 @@ async function embedRelation(
     // joins in `relSelect` order, which is the request's).
     for (const nestedRelation of relation.children) {
       if (nestedRelation.kind !== 'relation') continue;
-      // A spread owns no key here: it lifts its names in place and settles them
-      // once it has read the rows (`liftedAliases` below).
+      // A spread renders no key at all: it answers the names it lifts, so the
+      // placeholder key is dropped and the names take its place.
       if (nestedRelation.spread === true) {
-        const liftedNames = new Set(spreadColumnNames(nestedRelation));
-        if (copy[nestedRelation.alias] === undefined || (Array.isArray(copy[nestedRelation.alias]) && (copy[nestedRelation.alias] as unknown[]).length === 0)) {
-          deleteOwn(copy, nestedRelation.alias);
-          for (const name of liftedNames) if (!(name in copy)) setOwn(copy, name, [] as unknown[]);
-        }
+        if (!(nestedRelation.alias in copy)) continue;
+        const liftedNames = spreadColumnNames(nestedRelation);
+        deleteOwn(copy, nestedRelation.alias);
+        for (const name of liftedNames) if (!(name in copy)) setOwn(copy, name, []);
         continue;
       }
       reorderKey(copy, nestedRelation.alias, relation.children);
