@@ -2,7 +2,9 @@ import type { DbHandle } from '../db/knex.js';
 import { caseInsensitiveKeys } from '../db/knex.js';
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
+import type { FilterNode, OrderNode, SelectNode } from '../query/ast.js';
 import { filterForEntity } from './filters.js';
+import { computedEmbed, executeRead } from './read.js';
 import { serializeValue } from './serialize.js';
 import { filterParseError, splitOperator } from '../query/parser.js';
 import {
@@ -343,6 +345,13 @@ export async function callFunction(
       controls.filters,
       new Set([...table.columns.map((column) => column.name), ...(table.computedColumns ?? []).map((computed) => computed.name)]),
     );
+    // A composite result read as the rows of the table it names is that
+    // table's relation: PostgREST only swaps the read's `from` and
+    // `fromAlias` for the call (`Plan.hs` `readPlan`, `<>) r {from = newFrom,
+    // fromAlias = newAlias}`), so every embed, filter, order and paging the
+    // request writes is resolved by the table read (`readCallEmbeds`).
+    const embedded = await readCallEmbeds(database, schema, call, table, controls, page, options, singleRow);
+    if (embedded !== undefined) return embedded;
     const result = await readCall(
       database,
       call,
@@ -579,7 +588,12 @@ function returnTable(
   // `returnType` is `format_type(...)`: unqualified inside `search_path`, but
   // `schema.table` when the schema is not on it.
   const name = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
-  const table = schema.table(name);
+  // A domain over a relation's row type is that relation: `getproject_domain`
+  // returns `test.projects_domain`, and the call is read as the rows of
+  // `projects` (`returnTable` reduces the return type before it looks the
+  // relation up). The catalogue keys it by `format_type`'s own spelling.
+  const base = schema.returnedRelations.get(fn.returnType ?? name);
+  const table = schema.table(name) ?? (base === undefined ? undefined : schema.table(base));
   if (table) {
     return {
       name: table.name ?? name,
@@ -593,6 +607,76 @@ function returnTable(
   // reads `pgrst_call.*`), which `pg_proc` reports as `tableColumns`.
   const out = outParamTable(fn);
   return out ? outParamWithComputed(out, schema) : undefined;
+}
+
+/**
+ * A call whose result has a table's row type is read as that table's rows:
+ * PostgREST reduces the return type to the relation it names and only swaps
+ * the read's `from` and `fromAlias` for the call itself
+ * (`Plan.hs:600-608`: `<> r {from = newFrom, fromAlias = newAlias}`), so an
+ * embed, a filter, an order and a paging term of the request are all resolved
+ * by the ordinary table read, over the rows the call produced.
+ *
+ * `undefined` when the request embeds nothing that only that relation can
+ * resolve: the call is then read by `readCall` exactly as it always was.
+ */
+async function readCallEmbeds(
+  database: DbHandle,
+  schema: SchemaCache,
+  call: { sql: string; bindings: readonly unknown[] },
+  table: { name: string; setReturning?: boolean; singleObject?: boolean },
+  controls: {
+    select: SelectNode[];
+    filters: FilterNode | null;
+    orders: OrderNode[];
+  },
+  page: { limit?: number; offset?: number },
+  options: RpcOptions,
+  /** `funcReturnsSingle`: the call answers one composite, sent as one object. */
+  singleRow: boolean,
+): Promise<RpcResult | undefined> {
+  // A `SETOF` and a single composite are read the same way: the call's rows are
+  // the relation's rows either way.
+  if (table.singleObject === true) return undefined;
+  const rowType = schema.table(table.name);
+  if (!rowType) return undefined;
+  const select = controls.select;
+  // A computed relationship is joined by `readCall` over the derived table it
+  // already reads (`computedEmbed`), so it needs no relation of the schema.
+  const embedded = select.filter(
+    (node) => node.kind === 'relation' && computedEmbed(schema, rowType, node, database) === undefined,
+  );
+  if (embedded.length === 0) return undefined;
+  const columns = new Set([
+    ...rowType.columns.map((column) => column.name),
+    ...(rowType.computedColumns ?? []).map((computed) => computed.name),
+  ]);
+  const filters = filterForEntity(controls.filters, columns);
+  const result = await executeRead(
+    database,
+    schema,
+    rowType.name,
+    { table: rowType.name, select, filters: null, orders: [] },
+    {
+      select,
+      filters,
+      orders: controls.orders,
+      source: { sql: call.sql, bindings: call.bindings },
+      ...(page.limit !== undefined ? { limit: page.limit } : {}),
+      ...(page.offset !== undefined ? { offset: page.offset } : {}),
+      ...(options.count ? { count: options.count } : {}),
+    },
+  );
+  return {
+    rows: result.rows,
+    scalar: false,
+    void: false,
+    // A call that answers one composite (`singleRow`) sends that row as one
+    // object, whatever the embed made of it (`asJsonSingleF`).
+    single: singleRow,
+    negotiation: { relation: rowType.name, defaultSelect: false },
+    total: result.count ?? result.rows.length,
+  };
 }
 
 /** The PostgreSQL type of every argument, for the OpenAPI document. */

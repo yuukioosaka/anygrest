@@ -328,6 +328,8 @@ export class SchemaCache {
      * catalogue can add a custom one.
      */
     readonly mediaHandlers: readonly MediaHandlerMeta[] = INITIAL_MEDIA_HANDLERS,
+    /** Domain type name -> the relation its base row type names (`returnTable`). */
+    readonly returnedRelations: ReadonlyMap<string, string> = new Map(),
   ) {
     this.schema = schema;
     // The map is keyed with `key()`; `name` is the spelling the request sees.
@@ -1170,6 +1172,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     raw.representations,
     typeof dialect === 'string' ? dialect : ((dialect as { dialect: Dialect }).dialect ?? 'postgres'),
     raw.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
+    raw.returnedRelations ?? new Map(),
   );
   // A computed relationship is a function from one relation's row type to
   // another's (`SchemaCache.hs:760-793` `computedRels`).
@@ -2638,6 +2641,8 @@ interface RawSchema {
    * registered as relations of that table.
    */
   viewBaseForeignKeys?: ForeignKeyRow[];
+  /** Domain type name -> the relation its base row type names; see `PG_RETURNED_RELATIONS_SQL`. */
+  returnedRelations?: Map<string, string>;
 }
 
 /**
@@ -3600,6 +3605,9 @@ async function readPostgresSchema(
   // server does not expose: they are read only so a view can stand in for its
   // base table, never registered as relations of the hidden table.
   const viewBaseForeignKeys = options.cockroach ? [] : await readViewBaseForeignKeys(db, schema, viewKeyDeps);
+  // A routine returning a domain over a relation's row type is read as that
+  // relation (`readCallEmbeds`), so the domain has to name it.
+  const returnedRelations = options.cockroach ? new Map<string, string>() : await readReturnedRelations(db, functionSchemas(options));
   const computedRelations = options.cockroach
     ? new Map<string, ComputedRelationMeta[]>()
     : await readComputedRelations(db, functionSchemas(options));
@@ -3626,6 +3634,7 @@ async function readPostgresSchema(
     computedRelations,
     viewKeyDeps,
     viewBaseForeignKeys,
+    returnedRelations,
   );
   // The OpenAPI `format` / `enum` of each column (`pg_type`); a failure here
   // (an engine without `pg_enum`, privileges) only costs the document, never
@@ -3684,6 +3693,37 @@ const PG_COMPUTED_RELATIONS_SQL = `
     AND ret.relkind IN ('r', 'v', 'm', 'f', 'p')
   ORDER BY p.proname, p.oid
 `;
+
+/**
+ * The relation a routine's return type names, when that type is a domain over
+ * a relation's row type: `getproject_domain` returns `test.projects_domain`, so
+ * the call is read as the rows of `projects` (`returnTable`). The base type is
+ * read directly: a domain of a relation's row type has no `pg_class` entry of
+ * its own, only its base does.
+ */
+const PG_RETURNED_RELATIONS_SQL = `
+  SELECT format_type(t.oid, NULL) AS "domain", c.relname AS "relation"
+  FROM pg_type t
+  JOIN pg_proc p ON p.prorettype = t.oid
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_type b ON b.oid = t.typbasetype
+  JOIN pg_class c ON c.oid = b.typrelid
+  JOIN pg_namespace bn ON bn.oid = c.relnamespace
+  WHERE n.nspname IN (SELECT unnest(?::text[]))
+    AND bn.nspname = ANY(?::text[])
+    AND p.prokind = 'f'
+    AND t.typtype = 'd'
+`;
+
+async function readReturnedRelations(db: Knex, schemas: readonly string[]): Promise<Map<string, string>> {
+  const scope = schemas.length > 0 ? schemas : [''];
+  try {
+    const rows = await queryRows<Record<string, unknown>>(db, PG_RETURNED_RELATIONS_SQL, [[...scope], [...scope]]);
+    return new Map(rows.map((row) => [String(row.domain), String(row.relation)] as const));
+  } catch {
+    return new Map();
+  }
+}
 
 async function readComputedRelations(db: Knex, schemas: readonly string[]): Promise<Map<string, ComputedRelationMeta[]>> {
   const computed = new Map<string, ComputedRelationMeta[]>();
@@ -4119,6 +4159,7 @@ function buildRawSchema(
   /** How a view's columns select the key columns of its base tables. */
   viewKeyDeps: ViewKeyDependency[] = [],
   viewBaseForeignKeys: ForeignKeyRow[] = [],
+  returnedRelations: Map<string, string> = new Map(),
 ): RawSchema {
   const columns = new Map<string, ColumnMeta[]>();
   const primaryKeys = new Map<string, string[]>();
@@ -4149,6 +4190,7 @@ function buildRawSchema(
     computedRelations,
     ...(viewKeyDeps.length > 0 ? { viewKeyDeps } : {}),
     ...(viewBaseForeignKeys.length > 0 ? { viewBaseForeignKeys } : {}),
+    ...(returnedRelations.size > 0 ? { returnedRelations } : {}),
     ...(representations ? { representations } : {}),
     ...(mediaHandlers.length > 0 ? { mediaHandlers } : {}),
   };

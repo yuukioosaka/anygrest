@@ -94,7 +94,7 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | 優先 | Spec | 例数 | anygrest | 上流 | ギャップ | 主な未実装領域 |
 | :--: | :--- | ---: | ---: | ---: | ---: | :--- |
 | — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| **1** | `RpcSpec` | 306 | 83 | 39 | **62** | 埋め込み・RAISE 詳細・引数解決 |
+| **1** | `RpcSpec` | 306 | 66 | 40 | **14**(※) | RAISE 詳細・引数解決（埋め込みは実装済み） |
 | — | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
 | — | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
 | **2** | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
@@ -105,10 +105,15 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | — | `OptionsSpec` | 30 | 2 | 2 | **0** | `OPTIONS` の権限反映 |
 | **4** | `EmbedInnerJoinSpec` | 40 | 10 | 0 | **10** | `!inner` と空埋め込み |
 | — | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **172** | |
+| | **合計** | | | | **160** | |
 
-`PlanSpec` を除くと **88** 件です。
+`PlanSpec` を除くと **76** 件です。
 
+(※) `RpcSpec` は **例数の引き算では測れません**。anygrest 66 / 33 ケース、上流 40 / 20
+ケースを同じ DB で測ると、両者のケース集合はほとんど重なっておらず、上流だけが
+落とすケースが 7 件・anygrest だけが落とすケースが 20 件あります（和集合 40）。
+`get message and details from raise sqlstate` の 6 ケースも中身は別の失敗なので、
+**実質の差分は 14 ケース**（`raise sqlstate` 6・GUC ヘッダ 3・その他 5）と数えています。
 ### 2.4 上流と同数のみ失敗する spec（ギャップ 0）
 
 | Spec | 例数 | 失敗 |
@@ -166,7 +171,7 @@ anygrest の問題ではない。
 
 | # | 領域 | ギャップ | 影響 | 規模 | エンジン | 備考 |
 | :-- | :--- | ---: | :--- | :--: | :--- | :--- |
-| 1 | **RPC の埋め込み・RAISE 詳細** | 71 | 大 | 中 | 全 | `RpcSpec`。単一最大のギャップ |
+| 1 | **RPC の RAISE 詳細・引数解決** | 14 | 大 | 中 | 全 | `RpcSpec`（差は `raise sqlstate` 6 / GUC ヘッダ 3 / その他 5 ケース） |
 | 2 | **M2M / 入れ子 spread** | 40 | 小 | 中 | 全 | `SpreadQueriesSpec`。1 段ごとに 1 文増で対応可 |
 | 3 | **Query の埋め込み端ケース** | 20 | 大 | 中 | 全 | `QuerySpec` |
 | 4 | **view 経由の埋め込みヒント** | 22 | 小 | 中 | 全 | `EmbedDisambiguationSpec` |
@@ -177,36 +182,37 @@ anygrest の問題ではない。
 | 9 | **`!inner` と空埋め込み** | 2 | 中 | 小 | 全 | `EmbedInnerJoinSpec` |
 | 10 | **`and=()` / `or=()` の端ケース** | 2 | 大 | 小 | 全 | `AndOrParamsSpec` |
 
-### `RpcSpec` の内訳（41 ケース / 81 examples）
+### `RpcSpec` の内訳（33 ケース / 66 examples）
 
-> `RpcSpec` は各ケースが pipeline off/on の 2 回走るため、41 ケースの失敗が
-> 81 examples になる（1 ケースは片方のモードでのみ失敗）。上流も 10 失敗するため
-> **ギャップは 71**。
+> `RpcSpec` は各ケースが pipeline off/on の 2 回走るため、33 ケースの失敗が
+> 66 examples になる（この spec では全ケースが両モードで落ちる）。
+> フィクスチャを読み直し、上流コンテナを同じ DB に対して再起動したうえで
+> 測った値: anygrest 66 / 33 ケース、上流 40 / 20 ケース。
+> 両者は重なっていないため **例数の差 26 はギャップではありません**（※ 2.3 節）。
 
 | 項目 | ケース | 状態 |
 | :--- | ---: | :--- |
-| GUC headers on function calls | 11 | ⚠️ 部分実装（ヘッダ重複・不正 JSON・trigger 上書き・単一無名引数） |
-| foreign entities embedding（埋め込み） | 7 | ❌ 未実装 |
+| GUC headers on function calls | 9 | ⚠️ 部分実装（`single unnamed param` 6・ヘッダ重複 1・不正 JSON 1・trigger 上書き 1・GUC status 2） |
+| foreign entities embedding（埋め込み） | 7 | ✅ 実装済み（14 examples / 0 failures） |
 | get message and details from raise sqlstate | 6 | ❌ 未実装 |
-| その他単発 | 17 | ❌ 未実装 |
+| その他単発 | 18 | ❌ 未実装 |
 
-その他単発の内訳:
+その他単発の内訳（18 ケース）:
 
-| 項目 | 状態 |
-| :--- | :--- |
-| `bit` / `char` 引数の正規化（2 ケース） | ❌ 未実装 |
-| `test table valued function with filter`（2 ケース） | ⚠️ 部分実装 |
-| `shaping the response returned by a proc`（2 ケース） | ❌ 未実装 |
-| `overloaded_default`（既定値付き引数、2 ケース） | ⚠️ 部分実装 |
-| `HTTP request env vars, app settings available` | ❌ `app-settings` 未対応 |
-| `a proc that returns a set, includes exact count` | ❌ 未実装 |
-| `ambiguous overloaded functions`（300） | ❌ 未実装 |
-| `defaults to status 500 if RAISE code is PT not followed by a number` | ❌ 未実装 |
-| `only for GET rpc, should fail on mutating procs` | ❌ 未実装 |
-| `only for POST rpc, ignores json keys not included in ?columns` | ❌ 未実装 |
-| `procs with TABLE return`（単一行 TABLE のオブジェクト化） | ❌ 未実装 |
-| `test function temp_file_limit` | ❌ 未実装 |
-| `works when having uppercase identifiers` | ❌ 未実装 |
+| 項目 | ケース | 状態 |
+| :--- | ---: | :--- |
+| `test table valued function with filter` | 3 | ⚠️ 部分実装（logical filter / null embed） |
+| `shaping the response returned by a proc` | 2 | ❌ 未実装 |
+| `a proc with bit and char parameters` | 1 | ❌ 未実装 |
+| `HTTP request env vars`（`app-settings`） | 2 | ❌ `app-settings` 未対応 |
+| `a proc that returns a set`（`includes exact count`） | 1 | ❌ 未実装 |
+| `ambiguous overloaded functions …`（300） | 1 | ❌ 未実装 |
+| `defaults to status 500 if RAISE code is PT not followed by a number` | 1 | ❌ 未実装 |
+| `only for GET rpc, should fail on mutating procs` | 1 | ❌ 未実装 |
+| `only for POST rpc, ignores json keys not included in ?columns` | 1 | ❌ 未実装 |
+| `procs with TABLE return`（単一行 TABLE のオブジェクト化） | 1 | ❌ 未実装 |
+| `test function temp_file_limit` | 1 | ❌ 未実装 |
+| `works when having uppercase identifiers` | 1 | ❌ 未実装 |
 
 ### 対象外（PostgreSQL 固有 / エンジン制約）
 
@@ -278,7 +284,7 @@ anygrest の問題ではない。
 回帰ゲート spec（**この値を悪化させないこと**）:
 
 ```
-RpcSpec              83
+RpcSpec              66
 QuerySpec             6
 InsertSpec           46
 UpsertSpec           31
