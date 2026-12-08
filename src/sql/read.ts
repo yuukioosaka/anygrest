@@ -100,6 +100,12 @@ export interface ReadOptions {
   /** Overrides the select tree to fetch. */
   select?: SelectNode[];
   /**
+   * The statement a call's rows come from, read under this table's name
+   * (PostgREST's `pgrst_source`: `Plan.hs` `readPlan` sets `from` and
+   * `fromAlias`). Every embed of the level then joins the call itself.
+   */
+  source?: { sql: string; bindings: readonly unknown[] };
+  /**
    * Columns added to the select list so a filter can target them, without
    * appearing in the response (the upsert read-back filters by its conflict
    * target, which the request may not select).
@@ -162,6 +168,12 @@ interface EntityOptions {
   extraColumns?: string[];
   /** The request's own filter tree, as written, before it was resolved here. */
   parentFilters?: FilterNode | null;
+  /**
+   * The statement a call's rows come from, read under this table's name
+   * (PostgREST's `pgrst_source`: `Plan.hs` `readPlan` sets `from` and
+   * `fromAlias`). Every embed of the level then joins the call itself.
+   */
+  source?: { sql: string; bindings: readonly unknown[] };
 }
 
 /**
@@ -308,6 +320,7 @@ export async function executeRead(
       count: options.count ?? query.count,
       ...(options.parentFilters ? { parentFilters: options.parentFilters } : {}),
       ...(options.extraColumns ? { extraColumns: options.extraColumns } : {}),
+      ...(options.source ? { source: options.source } : {}),
     },
     constraints,
   );
@@ -1323,9 +1336,15 @@ async function readEntity(
   // a private name whenever it carries one. That is what lets the call read it
   // while Knex still names the `from` (a raw `from` swallows its following
   // `select`, so the table name is set on the builder itself).
-  const qb: FilterQueryBuilder = computedLevelAlias !== undefined
+  // A call reads its own rows under the name of the table its result has the
+  // type of, so the embeds join the call instead of a table (`Plan.hs`
+  // `readPlan`: `from = newFrom, fromAlias = newAlias`).
+  const base: FilterQueryBuilder | undefined = options.source === undefined
+    ? undefined
+    : knex.from(knex.raw(`(${options.source.sql}) as ??`, [...(options.source.bindings as import('knex').Knex.RawBinding[]), table.name]));
+  const qb: FilterQueryBuilder = base ?? (computedLevelAlias !== undefined
     ? knex.select(knex.raw('??.*', [computedLevelAlias])).from({ [computedLevelAlias]: table.name })
-    : knex(table.name);
+    : knex(table.name));
   qb.select(buildSelectList(table, select, knex, joinQualifier ?? (hoisted.length > 0 ? table.name : undefined), hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
   for (const join of computedJoins) {
     qb.select(knex.raw('??.?? AS ??', [joinJoinAlias(join), 'anygrest_value', computedColumnAlias(join)]));
