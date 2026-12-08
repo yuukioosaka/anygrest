@@ -209,7 +209,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 
 **2,328 examples / 1,695 通過 / 633 失敗（適合率 72.8%）**。
 上流 PostgREST 自身も同じ環境で 633 件中相当数が失敗するため、
-真のギャップ（anygrest − 上流）は **288** 件です。
+真のギャップ（anygrest − 上流）は **276** 件です。
 
 ### 9.1 失敗 0 の spec
 
@@ -243,7 +243,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な未実装領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
 | 1 | `PlanSpec` | 88 | 84 | 0 | **84** | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| 2 | `RpcSpec` | 306 | 66 | 40 | **26** | RAISE 詳細・引数解決（埋め込みは実装済み） |
+| 2 | `RpcSpec` | 306 | 66 | 40 | **14**(※) | RAISE 詳細・引数解決（埋め込みは実装済み） |
 | 3 | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
 | 4 | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
 | 5 | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
@@ -256,7 +256,13 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | 12 | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
 | | **合計** | | | | **172** | |
 
-`PlanSpec` を除くと **88** 件です。
+`PlanSpec` を除くと **76** 件です。
+
+(※) `RpcSpec` は **例数の引き算では測れません**。anygrest 66 / 33 ケース、上流 40 / 20
+ケースを同じ DB で測ると、両者のケース集合はほとんど重なっておらず、上流だけが
+落とすケースが 7 件・anygrest だけが落とすケースが 20 件あります（和集合 40）。
+`get message and details from raise sqlstate` の 6 ケースは同じテストの別の失敗なので、
+**実質の差分は 14 ケース**（`raise sqlstate` 6・GUC ヘッダ 3・その他 5）と数えています。
 
 `SpreadQueriesSpec` / `QuerySpec` / `UpsertSpec` / `InsertSpec` / `UpdateSpec` / `AndOrParamsSpec` は
 上流より落ちないため、ギャップは 0 として数えています。
@@ -298,9 +304,9 @@ anygrest 固有のギャップはありません（差が 0 以下）。
 anygrest の問題ではありません。`DeleteSpec` / `JsonOperatorSpec` は上流より
 少なく失敗しています。
 
-**検算**: anygrest の失敗 633 は「ギャップ 288」+「この表の anygrest 失敗 151」
-+「上流より多く失敗している spec（`RpcSpec` 71 など）のうち上流も落とす分 194」で、
-633 と一致します。
+**検算**: anygrest の失敗 633 は「ギャップ 276」+「この表の anygrest 失敗 151」
++「上流より多く失敗している spec（`RpcSpec` 66 など）のうち上流も落とす分 206」で、
+633 と一致します（276 + 151 + 206 = 633）。
 
 ### 9.5 測定不能
 
