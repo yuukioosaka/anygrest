@@ -350,7 +350,7 @@ export async function callFunction(
     // `fromAlias` for the call (`Plan.hs` `readPlan`, `<>) r {from = newFrom,
     // fromAlias = newAlias}`), so every embed, filter, order and paging the
     // request writes is resolved by the table read (`readCallEmbeds`).
-    const embedded = await readCallEmbeds(database, schema, call, table, controls, page, options);
+    const embedded = await readCallEmbeds(database, schema, call, table, controls, page, options, singleRow);
     if (embedded !== undefined) return embedded;
     const result = await readCall(
       database,
@@ -588,7 +588,12 @@ function returnTable(
   // `returnType` is `format_type(...)`: unqualified inside `search_path`, but
   // `schema.table` when the schema is not on it.
   const name = raw.includes('.') ? raw.slice(raw.lastIndexOf('.') + 1) : raw;
-  const table = schema.table(name);
+  // A domain over a relation's row type is that relation: `getproject_domain`
+  // returns `test.projects_domain`, and the call is read as the rows of
+  // `projects` (`returnTable` reduces the return type before it looks the
+  // relation up). The catalogue keys it by `format_type`'s own spelling.
+  const base = schema.returnedRelations.get(fn.returnType ?? name);
+  const table = schema.table(name) ?? (base === undefined ? undefined : schema.table(base));
   if (table) {
     return {
       name: table.name ?? name,
@@ -627,8 +632,12 @@ async function readCallEmbeds(
   },
   page: { limit?: number; offset?: number },
   options: RpcOptions,
+  /** `funcReturnsSingle`: the call answers one composite, sent as one object. */
+  singleRow: boolean,
 ): Promise<RpcResult | undefined> {
-  if (table.singleObject === true || table.setReturning !== true) return undefined;
+  // A `SETOF` and a single composite are read the same way: the call's rows are
+  // the relation's rows either way.
+  if (table.singleObject === true) return undefined;
   const rowType = schema.table(table.name);
   if (!rowType) return undefined;
   const select = controls.select;
@@ -662,7 +671,9 @@ async function readCallEmbeds(
     rows: result.rows,
     scalar: false,
     void: false,
-    single: false,
+    // A call that answers one composite (`singleRow`) sends that row as one
+    // object, whatever the embed made of it (`asJsonSingleF`).
+    single: singleRow,
     negotiation: { relation: rowType.name, defaultSelect: false },
     total: result.count ?? result.rows.length,
   };
