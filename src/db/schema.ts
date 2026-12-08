@@ -1935,22 +1935,24 @@ interface ForeignKeyRow {
  *
  * `getOverrideRelationshipsMap` ends every bucket with `sort`
  * (`SchemaCache.hs:165`) and `findRel` prints the bucket as it is
- * (`Plan.hs:645-730`), so `details` follow the order the cache built.
- * `allM2OandO2ORels` returns the keys in `conrelid, conname` order --
- * `sortOrder` here -- and `addInverseRels` appends each key's inverse with
- * the same constraint name. A junction's derived pairs keep the first key's
- * position (`addM2MRels`), so they sit at their junction's place in that list.
+ * (`Plan.hs:645-730`), so `details` follow the derived `Ord` of
+ * `Relationship`: it compares `relTable` (schema, name), then
+ * `relForeignTable`, then the cardinality. An inverse `addInverseRels`
+ * derived keeps its constraint name and points the other way, so the foreign
+ * table decides first (`agents?select=*,departments(*)` prints the one-to-many
+ * `departments_head_id_fkey` before `agents_department_id_fkey`).
  */
 function byConstraintOrder(left: RelationMeta, right: RelationMeta): number {
   const pairText = (columns: Array<{ column: string; foreignColumn: string }>): string =>
     columns.map((pair) => `${pair.column}\u0000${pair.foreignColumn}`).join("\u0001");
+  const kind = (rel: RelationMeta): string => (rel.junction !== undefined ? "3" : String(rel.cardinality === 'one' ? 2 : rel.sourceTable === rel.targetTable ? 1 : 0));
   const key = (rel: RelationMeta): string => {
-    const order = String(rel.sortOrder ?? 0).padStart(12, "0");
+    const head = [rel.targetTable, rel.sourceTable, kind(rel)].join("\u0002");
     if (rel.junction !== undefined) {
       const junction = rel.junction;
-      return [order, junction.table, junction.sourceName, pairText(junction.sourcePairs), junction.targetName, pairText(junction.targetPairs)].join("\u0002");
+      return [head, junction.table, junction.sourceName, pairText(junction.sourcePairs), junction.targetName, pairText(junction.targetPairs)].join("\u0002");
     }
-    return [order, rel.sourceTable, rel.targetTable, rel.name, pairText(rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }])].join("\u0002");
+    return [head, rel.name, pairText(rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }])].join("\u0002");
   };
   const leftKey = key(left);
   const rightKey = key(right);
