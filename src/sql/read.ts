@@ -719,10 +719,16 @@ function levenshtein(left: string, right: string): number {
   return previous[right.length]!;
 }
 
-/** True when `name` is a table related to `parent` in either direction. */
+/**
+ * True when `name` names a relation of `parent` in either direction: the far
+ * table (`Plan.hs:700-712` `findRel`), or a foreign key constraint of the
+ * parent, which an embed may spell instead of the table
+ * (`/tasks?select=projects_view!project(client(*))`).
+ */
 function hasRelation(parent: TableMeta, name: string): boolean {
   return [...parent.forward, ...parent.reverse].some((rel) =>
-    rel.sourceTable === parent.name ? rel.targetTable === name : rel.sourceTable === name,
+    (rel.sourceTable === parent.name ? rel.targetTable === name : rel.sourceTable === name) ||
+    (rel.foreignTableIsView !== true && rel.name === name),
   );
 }
 

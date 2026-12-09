@@ -898,24 +898,26 @@ function matchesUnhinted(schema: SchemaCache, table: TableMeta, rel: RelationMet
     if (rel.sourceTable === table.name && alias === rel.name) return true;
     return isInverseRelation(table, rel) && alias === rel.targetTable;
   }
-  // A relation is listed twice on the table it belongs to (once as a forward
-  // and once as a reverse row), so only the row that runs from the request's
-  // table to the written name counts.
-  if (isForwardRelation(table, rel)) {
-    if (rel.targetTable === alias) return true;
-  } else if (isReverseRelation(table, rel) && rel.sourceTable === alias) {
-    return true;
-  } else {
-    return false;
-  }
-  // `Plan.hs:700-712`: the constraint and the key column are only looked up on
-  // a foreign table that is not a view.
-  if (alias === rel.name && !isView(schema.table(rel.sourceTable)) && !rel.foreignTableIsView) return true;
-  // `Plan.hs:652-663` `matchFKSingleCol`: a single-column key is also named by
-  // its column, under the same rule.
+  // `Plan.hs:700-712`, the unhinted case of `findRel`:
+  //
+  //   target == qiName relForeignTable
+  //     || matchConstraint target relCardinality   && not relFTableIsView
+  //     || matchFKSingleCol target relCardinality  && not relFTableIsView
+  //
+  // `target` is the written name and `relForeignTable` the far table of the
+  // relation as listed on `table`: a row that runs from here names the table it
+  // reaches, one that only points here names the table it starts from
+  // (`/users?select=posts(*)`). Upstream filters the map of the embedding table
+  // and never looks at which side the row is stored on, so the two key tests
+  // are tried on every row that survives the far-table test -- a view over a
+  // table resolves its own keys exactly as its base table does
+  // (`/projects_view?select=client(*)`, `client` being the constraint name).
+  const farName = rel.sourceTable === table.name ? rel.targetTable : rel.sourceTable;
+  if (farName === alias) return true;
+  if (rel.foreignTableIsView === true) return false;
+  if (rel.name === alias) return true;
   const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
-  if (keyColumns.length !== 1) return false;
-  return alias === keyColumns[0]!.column && !isView(schema.table(rel.sourceTable)) && !rel.foreignTableIsView;
+  return keyColumns.length === 1 && keyColumns[0]!.column === alias;
 }
 
 /**
@@ -3310,7 +3312,15 @@ function viewKeyDepRow(row: {
   };
 }
 
-/** The elements of a single-level composite array literal (`{"(a,b)","(c,d)"}`). */
+/**
+ * The elements of a composite array literal (`{"(a,b)","(c,d)"}`).
+ *
+ * A separator only breaks an element at the outermost level: the literal is an
+ * array, each element of it a composite row, and each field of that row either
+ * bare or a text array of its own (`{"(t1_id,\"{t1_id1,t1_id2}\")"}`), so
+ * braces, parentheses and double quotes all move the depth. A backslash escapes
+ * the character after it and is kept, for the field parser below.
+ */
 function splitCompositeArray(text: string): string[] {
   const trimmed = text.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return [];
@@ -3319,13 +3329,27 @@ function splitCompositeArray(text: string): string[] {
   const entries: string[] = [];
   let current = '';
   let depth = 0;
+  let quoted = false;
   for (let index = 0; index < body.length; index += 1) {
     const char = body[index]!;
-    if (char === '(') depth += 1;
-    if (char === ')') depth -= 1;
-    // An element is a parenthesised composite, so the separator only breaks at
-    // depth 0 (`(a,{"b"})` never splits on its inner comma). Inside an element
-    // every quote and backslash is literal, kept for the field parser below.
+    if (quoted) {
+      current += char;
+      if (char === '\\' && index + 1 < body.length) {
+        current += body[index + 1]!;
+        index += 1;
+      } else if (char === '"') {
+        quoted = false;
+      }
+      continue;
+    }
+    if (char === '"') {
+      quoted = true;
+      current += char;
+      continue;
+    }
+    if (char === '(' || char === '{' || char === '[') depth += 1;
+    if (char === ')' || char === '}' || char === ']') depth -= 1;
+    // A separator breaks an element only at the outermost level.
     if (depth === 0 && char === ',') {
       entries.push(current);
       current = '';
@@ -3353,9 +3377,21 @@ export function decodeColumnDependencies(value: unknown): Array<{ column: string
   });
 }
 
-/** The elements of a single-level text array (`{id}`, `{"A","b"}`). */
+/**
+ * The elements of a single-level text array (`{id}`, `{"A","b"}`).
+ *
+ * A field of the composite row is written bare when it has nothing to escape
+ * and double-quoted otherwise, and an array literal always falls in the second
+ * group (`{"(t1_id,\"{t1_id1,t1_id2}\")"}`), so the quotes come off before
+ * the braces are read -- otherwise the whole literal is one element.
+ */
 function parseTextArray(text: string): string[] {
-  const trimmed = text.trim();
+  // The field parser keeps the escapes of the composite literal, so a quoted
+  // field arrives as \"{a,b}\"; stripping both leaves the bare array.
+  let trimmed = text.trim().split('\\"').join('"');
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    trimmed = trimmed.slice(1, -1);
+  }
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return trimmed === '' ? [] : [trimmed];
   const body = trimmed.slice(1, -1);
   if (body.trim() === '') return [];
@@ -3376,9 +3412,15 @@ function parseTextArray(text: string): string[] {
     }
     // Padding outside quotes (`{a, b}`) is not part of a name.
     if (!quoted && char === ' ' && current === '') continue;
+    // A comma outside quotes separates the elements (`{a,b}`).
+    if (!quoted && char === ',') {
+      if (current !== '') elements.push(current);
+      current = '';
+      continue;
+    }
     current += char;
   }
-  elements.push(current);
+  if (current !== '') elements.push(current);
   return elements;
 }
 
