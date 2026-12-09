@@ -1436,7 +1436,14 @@ export function relationMatcher(
  */
 function resolvesToTable(parent: TableMeta, name: string, schema: SchemaLookup): boolean {
   if (hasComputedRelation(parent.name, name, schema)) return true;
-  const related = [...parent.forward, ...parent.reverse].some((rel) => farTableOf(parent, rel) === name);
+  // A relation answers to the name of its far table, to its foreign key
+  // constraint or to one of its key columns (`Plan.hs:700-712` `findRel`), and
+  // a view over the parent resolves its own keys as its base table does:
+  // `client` inside `projects_view` is the constraint name, not a table
+  // (`/tasks?select=projects_view!project(client(*))`).
+  const related = [...parent.forward, ...parent.reverse].some((rel) =>
+    farTableOf(parent, rel) === name || (rel.foreignTableIsView !== true && rel.name === name),
+  );
   return related || relationNameResolution(schema, parent, name) !== undefined;
 }
 
