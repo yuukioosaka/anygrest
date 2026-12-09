@@ -118,6 +118,41 @@ describe('composite foreign keys', () => {
     ]);
   });
 
+  it('keeps the key columns a star selects from a composite embed', async () => {
+    // The join reads both pairs, so the second one is a column the embed
+    // fetches only to stitch; a `*` selects it, and dropping it would answer a
+    // row missing a column of the child table.
+    const { status, body } = await request('/dealers?select=name,sales(*)&order=name.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [
+      {
+        name: 'Franklin deals',
+        sales: [
+          {
+            id: 2,
+            model_name: 'Murcielago',
+            model_year: 2001,
+            dealer_name: 'Franklin deals',
+            dealer_city: 'Franklin',
+            quantity: 1,
+          },
+        ],
+      },
+      {
+        name: 'Springfield Cars',
+        sales: [
+          {
+            id: 1,
+            model_name: 'DeLorean',
+            model_year: 1982,
+            dealer_name: 'Springfield Cars',
+            dealer_city: 'Springfield',
+            quantity: 3,
+          },
+        ],
+      },
+    ]);
+  });
   it('embeds the composite relation in the reverse direction', async () => {
     const { status, body } = await request('/dealers?select=name,sales(id,quantity)&order=name.asc');
     assert.equal(status, 200);

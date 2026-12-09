@@ -2669,12 +2669,16 @@ async function embedRelation(
             (column) => row[column] !== null && row[column] !== undefined,
           ),
         );
+  // A star keeps every column of its own level, so a join key it already
+  // reads is never rendered as a hidden column: `fst_shift(*)` answers the
+  // composite key the embed joins on like any other column of the row.
+  const compositeHiddenKeys = starSelect ? [] : (compositeChildColumns ?? []);
   const childHidden = [
     ...childHiddenKeys,
     ...requiredJoinKeys(schema, childTable, relation.children),
     ...requiredFilterKeys(childTable, childFilters, keys, relation.children),
     ...requiredOrderKeys(childTable, relation.orders, keys, relation.children),
-    ...(compositeChildColumns ?? []),
+    ...compositeHiddenKeys,
   ];
   // The window's partition key is the child's foreign key: it must be in this
   // level's output (hidden again by `hidden`), and it is the only column added.
