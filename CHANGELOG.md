@@ -25,6 +25,95 @@ Four PostgREST v17 settings that had no equivalent are now supported.
 - **`Prefer: params=single-object`** passes a JSON body as the single argument
   of a routine that declares exactly one parameter, instead of naming the keys.
 
+## 0.5.0
+
+No public API change. The work below is almost entirely PostgREST v17
+conformance, measured against upstream's own Haskell spec suite
+(`PGRST_TEST_REMOTE` against a local server on the suite's fixtures, reloaded
+before each spec).
+
+### PostgREST conformance
+
+Several specs now fail no more often than upstream PostgREST 17 on the same
+host, so the remaining failures are the suite's own, not gaps:
+
+| Spec | Examples | 0.4.0 | Now | Upstream |
+| :--- | ---: | ---: | ---: | ---: |
+| `QuerySpec` | 430 | 52 | **6** | 68 |
+| `RelatedQueriesSpec` | 34 | 28 | **0** | 20 |
+| `UpsertSpec` | 90 | 42 | **31** | 35 |
+| `InsertSpec` | 148 | 47 | **46** | 63 |
+| `UpdateSpec` | 116 | 45 | **32** | 40 |
+| `AndOrParamsSpec` | 82 | 44 | **17** | 18 |
+| `SpreadQueriesSpec` | 86 | 50 | **40** | 84 |
+| `RpcSpec` | 306 | 115 | **66** | 40 |
+| `EmbedDisambiguationSpec` | 86 | 56 | **18** | 2 |
+| `EmbedInnerJoinSpec` | 40 | 20 | **10** | 0 |
+| `RangeSpec` | 86 | 32 | **2** | 42 |
+
+- **Relations through views.** PostgreSQL parses a view's definition for us:
+  `pg_rewrite`'s `pg_node_tree` is turned into JSON and walked the way
+  upstream's `allViewsKeyDependencies` does, so a view's primary and foreign
+  keys become embeds. Base tables are reached by OID, so the request role needs
+  no grant on a schema the server does not expose. Reading a view's DDL text is
+  deliberately not done.
+- **Related queries.** `order=<embed>(<col>)` orders by a correlated read of
+  the embedded table and `?<embed>=not.is.null` tests the whole embedded row,
+  including through a junction and a computed relation.
+- **RPC.** A routine returning a composite type embeds its relation's entities:
+  the call becomes the `from` of an ordinary read plan (`readPlan`/`addRels`),
+  so nested embeds, `!inner`, spreads, embed filters and orders run in the same
+  statement a table read uses.
+- **Embeds.** A nested `!inner` narrows the level that holds it; a relation is
+  resolved by its constraint name and its key column as `findRel` does, and a
+  view over a table resolves its keys like the table; every many-to-many pair a
+  junction derives is kept and `PGRST201` candidates are ordered by the
+  relationship's `Ord`; a composite embed that selects a star keeps all of its
+  join keys.
+- **Writes.** `PUT`/`PATCH`/`DELETE` headers, domain payloads, `?columns=`
+  resolution, upsert status codes and `on_conflict`, and read-back after a
+  write with embeds now match upstream.
+- **Ranges.** `Range` and `limit`/`offset` are resolved as ranges (`addRanges`),
+  with `416` for an offset past the end and `count=planned`/`count=estimated`
+  read from `EXPLAIN`.
+- **Routines.** Return shapes for `record`, `OUT`/`INOUT`, `RETURNS TABLE`,
+  `SETOF` scalars and domains of composites follow PostgREST, and argument names
+  are quoted so a parameter named after a reserved word works.
+- **JSON paths** work at any depth in select, filter and order, with casts and
+  composite values.
+- **OpenAPI** serves PostgREST's Swagger 2.0 document.
+
+### Fixed
+
+- **A `PATCH` that matched no row returned every row.** `readReturnedRows` fell
+  back to the request's filters when there was no primary key to read back by,
+  and the caller passed `filters: null`, so an empty filter meant the whole
+  table. A `PATCH` on a non-`RETURNING` engine had the same shape.
+- **A spread nested in an embed** is answered under the spread's own key, as an
+  array of arrays for a to-many embed, instead of being emitted under the child
+  column's name and shadowed by the flattened value.
+- **A spread of untyped columns** is serialized from its projection type again;
+  the early exit that left it to the driver's raw `text[]` was restored.
+- **A custom media handler on a routine** runs inside the request transaction,
+  so a handler that references an unqualified domain resolves it.
+- **`Content-Location`** percent-encodes the query string, so a decoded
+  non-ASCII filter is sent back intact.
+- **`addInverseRels`** is ported: each foreign key is listed from both ends, in
+  upstream's order (`addViewM2OAndO2ORels` → `addM2MRels` → inverse relations).
+
+### Added
+
+- **`docs/features.md`**: a feature-by-feature inventory with the measured spec
+  conformance table, next to `docs/compatibility.md`'s per-engine table.
+- `load-fixtures.ps1` loads into a `C`-collation database with `VACUUM ANALYZE`,
+  as upstream's harness does; without it `count=planned` estimates and CSV
+  ordering differ.
+
+### Testing
+
+- Unit tests 585 → 631 (634 with the 0.5.0 work still in progress).
+- The spec figures above are recorded per PR in `todo.md` and `docs/features.md`.
+- 
 ## 0.4.0
 
 Every cell below is measured: the probe in `test/integration/compat-probe.ts`

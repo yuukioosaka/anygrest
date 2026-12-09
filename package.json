@@ -1,6 +1,6 @@
 {
   "name": "anygrest",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "PostgREST-compatible REST API auto-generated from any SQL database (PostgreSQL, CockroachDB, Redshift, MySQL/MariaDB, MSSQL, Oracle, SQLite)",
   "type": "module",
   "license": "MIT",
