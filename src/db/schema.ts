@@ -904,11 +904,9 @@ function hintedRelationMatches(
   if (rel.junction !== undefined) {
     // `/sites?select=*,jobs!big_projects(*)`: an unqualified table hint may
     // also name the pair the same way an unqualified embed does.
-    if (rel.junction.table !== hint) return false;
-    // A pair with two keys leaves through the junction's other table; the key it
-    // is reached through names the table that key points at (`tasks` lies behind
-    // `touched_files.user_id`).
-    return rel.junction.targetColumns.some((pair) => pair.foreignColumn === alias);
+    // `Plan.hs:667-669` `matchJunction` is the junction test and nothing else;
+    // that the row reaches the written table is already settled above.
+    return rel.junction.table === hint;
   }
   // `Plan.hs:709-720`: the written name is the foreign table, and the hint is
   // the constraint, a single-column key of either side, or -- for many-to-many
