@@ -710,7 +710,7 @@ export class SchemaCache {
       // the table it resolved to (`relationTable`, which is the parent itself
       // for `parent(*)`).
       (rel.sourceTable === rel.targetTable
-        ? matchesSelf(rel, tableName, alias)
+        ? matchesSelf(rel, tableName, relationTable)
         : rel.targetTable === relationTable);
     const hint = hints.length > 0 ? hints[hints.length - 1] : undefined;
     const hintTable = hint !== undefined ? this.table(hint) : undefined;

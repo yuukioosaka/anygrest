@@ -774,6 +774,18 @@ function notAnEmbeddedResource(name: string): AnygrestError {
 }
 
 /**
+ * The name the request wrote for an embed, which is what `findRel` receives as
+ * `target` (`Plan.hs:595`, bound to `relName`). It is the text between `:`
+ * and `(` (`parent:parent_id(id)` writes `parent_id`), not the alias the embed
+ * renders under (`Plan.hs:741`) nor the table it resolved to. Falls back to
+ * `table` for a node built without one — a synthetic embed, whose target is
+ * its own table name.
+ */
+function writtenName(relation: RelationNode): string {
+  return relation.writtenName ?? relation.table;
+}
+
+/**
  * True for an embed that selects no column of its own and holds only embeds
  * that are empty as well (`clients()`, `users_tasks(tasks(projects()))`).
  *
@@ -2397,7 +2409,7 @@ async function embedRelation(
     parentTable.name,
     relation.table,
     relation.hints,
-    relation.alias,
+    writtenName(relation),
     relation.cardinality,
   );
   // A many-to-many embed (the target table named without a hint, through a
@@ -2491,10 +2503,10 @@ async function embedRelation(
       // Read under the name the request wrote (`relation.alias`), not the table
       // it resolved to: for a self reference the two are the same table, and only
       // the written name says which side `parent(*)` means.
-      ? schema.plainReference(parentTable.name, relation.alias, relation.hints, relation.table)
+      ? schema.plainReference(parentTable.name, relation.alias, relation.hints, writtenName(relation))
       : undefined) ??
     m2mReference ??
-    schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+    schema.reference(parentTable.name, relation.table, relation.hints, writtenName(relation), relation.cardinality);
   if (!relationMeta) {
     throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
@@ -4157,8 +4169,8 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
     // it does not cover (computed relations, many-to-many pairs), and an embed
     // that is genuinely ambiguous is still reported by `embedRelation`.
     const meta =
-      schema.plainReference(table.name, node.alias, node.hints ?? [], node.table) ??
-      schema.reference(table.name, node.table, node.hints, node.alias);
+      schema.plainReference(table.name, node.alias, node.hints ?? [], writtenName(node)) ??
+      schema.reference(table.name, node.table, node.hints, writtenName(node));
     if (!meta) continue;
     // A many-to-many pair is joined through its junction table, which carries
     // both ends' keys under its own names; a composite key joins on every

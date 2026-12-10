@@ -70,6 +70,16 @@ export interface RelationNode {
   alias: string;
   /** Table name to resolve the relation against (after alias resolution). */
   table: string;
+  /**
+   * The text the request wrote for this embed, before resolution: the part
+   * between `:` and `(`, or the item itself when unaliased
+   * (`parent:parent_id(id)` writes `parent_id`). `Plan.hs:595` passes it to
+   * `findRel` as `target`, and it is the only thing that tells a self
+   * reference's two rows apart (`Plan.hs:683-694`). Distinct from `alias`,
+   * which only names the output field (`Plan.hs:741`), and from `table`,
+   * which is the table the name resolved to.
+   */
+  writtenName?: string;
   children: SelectNode[];
   /** Optional `!inner` / `!left` join hint. */
   joinType: 'inner' | 'left';

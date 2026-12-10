@@ -908,6 +908,8 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     kind: 'relation',
     alias: alias ?? table,
     table: relatedTable,
+    // `table` is the name as written; `relatedTable` is what it resolved to.
+    ...(relatedTable === table ? {} : { writtenName: table }),
     children,
     joinType,
     ...(cardinality ? { cardinality } : {}),
