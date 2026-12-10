@@ -2341,7 +2341,12 @@ export function addViewM2OAndO2ORels(
     // (`contract` reaches `private.player`).
     const alreadySeeded = exposed(relation.sourceTable)?.forward.some((key) => key.name === relation.name) ?? false;
     if (!alreadySeeded) baseKeyRels.push({ ...relation, columns: relationPairs(relation).map((pair) => ({ ...pair })) });
-    relation.sourceTable = firstView;
+    // The base table keeps its name here on purpose. Its columns are still the
+    // base table's, so naming the view while keeping them would describe a
+    // relationship no catalog holds -- a view column of the base table's name.
+    // The derivation below rewrites both sides through the view's key
+    // dependency, which is where upstream's viewTableM2O arm gets them
+    // (SchemaCache.hs:468-477).
     baseRels.push(relation);
   }
   // `rels`: every many-to-one / one-to-one foreign key relation. A view's key
@@ -2697,7 +2702,15 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
  * many-to-one is listed as a forward and a reverse row (`addInverseRels`).
  */
 function pairIdentity(rel: RelationMeta): string {
-  if (rel.junction === undefined) return `${rel.sourceTable}|${rel.sourceColumn}|${rel.targetTable}|${rel.targetColumn}|${rel.name}`;
+  // Every column of a composite key takes part: two keys between the same tables
+  // that share their first column (`(t1_a1, t1_b1)` and `(t1_a1, t1_b2)`) are
+  // distinct relationships, and `sourceColumn` holds only the first pair.
+  if (rel.junction === undefined) {
+    const pairs = (rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }])
+      .map((pair) => `${pair.column}|${pair.foreignColumn}`)
+      .join(",");
+    return `${rel.sourceTable}|${pairs}|${rel.targetTable}|${rel.name}`;
+  }
   const { table, sourceName, targetName } = rel.junction;
   // `addM2MRels` derives a pair from both key directions, and `cons1 /= cons2`
   // keeps the same junction's keys apart by their columns (`site_id_1` pairs
