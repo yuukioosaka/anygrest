@@ -4162,7 +4162,10 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
                 // table, so `column` is this table's side in either direction
                 // -- the same rule the join reads its parent values by.
                 meta.meta.columns.map((pair) => pair.column)
-              : [meta.forward ? meta.meta.sourceColumn : meta.meta.targetColumn],
+              : // Same rule for a single column: `inverseRow` swapped it with the
+                // endpoints, so it already names this table's side and a `forward`
+                // flip would hand back the far table's column.
+                [meta.meta.sourceColumn],
           ].flat();
     for (const key of names) {
       if (key === undefined) continue;
