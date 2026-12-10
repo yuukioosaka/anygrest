@@ -955,6 +955,23 @@ function hasSpreadStar(relation: RelationNode): boolean {
   return relation.spread === true && relation.children.some((node) => node.kind === 'column' && node.column === '*');
 }
 
+/**
+ * Spells out every spread's `(*)` in place, through the whole select tree, so
+ * the names it lifts are the same wherever they are read: the SQL selected, the
+ * row shaped, the names lifted onto the parent and the order the response puts
+ * them in (`Plan.hs` `expandStars` runs over the whole read plan).
+ */
+function expandSpreadStars(schema: SchemaCache, nodes: SelectNode[]): void {
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    if (node.spread === true && hasSpreadStar(node)) {
+      const table = schema.table(node.table);
+      if (table) node.children = spreadStar(node, table);
+    }
+    expandSpreadStars(schema, node.children);
+  }
+}
+
 function spreadStar(relation: RelationNode, childTable: TableMeta): SelectNode[] {
   if (!hasSpreadStar(relation)) return relation.children;
   const columns: SelectNode[] = childTable.columns.map((column) => ({
@@ -1247,6 +1264,7 @@ async function readEntity(
   fromAlias: string = table.name,
 ): Promise<ReadResult> {
   const { knex } = database;
+  expandSpreadStars(schema, select);
   const columns = new Set(table.columns.map((column) => column.name));
   const filters = filterForEntity(resolve(options.filters), columns);
   // A whole-embed null test reads the embed's own rows (`addNullEmbedFilters`);
@@ -2777,7 +2795,9 @@ async function embedRelation(
   // expansion `buildSelectList` gives a top-level `*`. It is spelled out once
   // here so the whole embed — the SQL it reads, the row it shapes and the
   // names it lifts — sees the same columns.
-  if (relation.spread === true) relation = { ...relation, children: spreadStar(relation, childTable) };
+  if (relation.spread === true && hasSpreadStar(relation)) {
+    relation.children = spreadStar(relation, childTable);
+  }
   const childSelect = relation.children;
   // An order written against an embed of *this* embed (`tasks(projects(id))`)
   // sorts the child rows by the related row's column, the same correlated read
@@ -3035,6 +3055,20 @@ async function embedRelation(
       // lifted, which the enclosing spread answers per row, while the names it
       // lifts are answered with their values.
       const holder: Record<string, unknown> = {};
+      // A spread written inside a *plain* embed answers its lifted names on the
+      // row that embed renders -- the rule `shapeTopLevel` applies one level up,
+      // which is why an aliased embed answers them the same way ("works inside a
+      // normal embed"). The row it renders is named by no key, so the alias the
+      // spread lifts under is dropped rather than answered.
+      // A spread inside another spread keeps its own key instead, answered as
+      // one list per row ("should select spread columns from a nested
+      // one-to-many relationship"), which the holder below collects.
+      if (relation.spread !== true) {
+        for (const [name, cells] of liftedHere) {
+          if (name === constraints.liftedFrom?.get(child)) continue;
+          setOwn(copy, name, cells as unknown);
+        }
+      }
       for (const [alias, cells] of liftedHere) {
         // A spread nested in the spread that read this row keeps the list it
         // lifted on the row, which the enclosing spread answers per row of its
@@ -3138,7 +3172,7 @@ async function embedRelation(
           [relation.alias, keys.map(value)],
           ...keys.map((name): [string, unknown] => [name, value(name)]),
         ]);
-        if (isSingle) {
+        if (isScalarSpread) {
           const scalars = (constraints.liftedScalars ??= new Map());
           scalars.set(liftOwner, output);
         } else {

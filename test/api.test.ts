@@ -346,23 +346,25 @@ describe('GET /:table', () => {
       { name: 'Grace Hopper', title: [] },
     ]);
 
-    // A spread nested in a to-many embed stays an array of arrays under the
-    // embed's own key, one list of values per related row.
+    // A spread nested in a plain embed lifts onto the object that embed renders,
+    // the way one written at the top level lifts onto the row
+    // (`SpreadQueriesSpec.hs` "works inside a normal embed" answers
+    // `parent_name` beside the embed's own `name`). A spread renders no key, so
+    // `comments` is not one; only a spread inside another spread keeps a key,
+    // one list per row ("should select spread columns from a nested one-to-many
+    // relationship").
     const nested = await request('/users?select=name,posts(id,...comments(who:author_name))&id=eq.1');
-    const users = nested.body as Array<{ posts: Array<{ id: number; comments: string[][] }> }>;
+    const users = nested.body as Array<{ posts: Array<{ id: number; who?: string | null }> }>;
     const posts = users[0]?.posts ?? [];
     assert.ok(posts.length > 0);
-    // Each value is a list per related row, so the key holds arrays of arrays.
-    for (const post of posts) {
-      assert.ok(Array.isArray(post.comments), String(post.id));
-      for (const values of post.comments) assert.ok(Array.isArray(values), String(post.id));
-    }
-    // The fixture gives the first post one comment and the second a comment
-    // whose author is null, which is one null element, not an empty list
-    // (`SpreadQueriesSpec.hs` "should return a single null element array, not an
-    // empty one, when the row exists but the value happens to be null").
-    assert.deepEqual(posts[0]?.comments, [['Alan']]);
-    assert.deepEqual(posts[1]?.comments, [[null]]);
+    for (const post of posts) assert.equal(Object.hasOwn(post, 'comments'), false, String(post.id));
+    // The fixture gives the first post one comment authored by Alan and the
+    // second a comment whose author is null, which is one null value rather
+    // than an empty list (`SpreadQueriesSpec.hs` "should return a single null
+    // element array, not an empty one, when the row exists but the value
+    // happens to be null").
+    assert.deepEqual(posts[0]?.who, 'Alan');
+    assert.deepEqual(posts[1]?.who, null);
   });
 
   it('resolves an ambiguous relation with a !hint', async () => {
