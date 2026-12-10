@@ -2553,7 +2553,13 @@ async function embedRelation(
   let isSingle =
     relation.cardinality !== undefined
       ? relation.cardinality === 'one'
-      : isForward || meta.cardinality === 'one';
+      : // `relIsToOne` of `Relationship.hs:115-120` names `M2O` and `O2O` and
+        // nothing else, so a many-to-many pair is never one row: a junction is
+        // listed from either end and neither reading makes it to-one, which is
+        // why the direction cannot stand in for the cardinality here.
+        meta.junction !== undefined
+        ? false
+        : isForward || meta.cardinality === 'one';
   const isSingleRow = isSingle && !emptyEmbed;
   if (parents.length === 0) return null;
 
