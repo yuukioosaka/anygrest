@@ -1799,8 +1799,9 @@ async function embedJunction(
   const junction = reference?.meta.junction;
   if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   // From the reverse side of the pair the parent is the junction's target, and
-  // the related table is the junction's source table.
-  const forward = parentTable.forward.includes(reference.meta);
+  // the related table is the junction's source table; `reference.forward` says
+  // which side the parent stands on.
+  const forward = reference.forward;
   const childTable = schema.table(forward ? reference.meta.targetTable : reference.meta.sourceTable);
   if (!childTable) throw AnygrestError.notFound(relation.table);
   const junctionTable = schema.table(junction.table);
@@ -2401,7 +2402,7 @@ async function embedRelation(
   // many-to-many relationship").
   const junctionRelation =
     relationMeta?.meta.junction !== undefined &&
-    (relationMeta.forward || parentTable.forward.includes(relationMeta.meta));
+    (relationMeta.forward || relationMeta.meta.role !== 'inverse');
   // A spread's `(*)` is every column of the *child* table, which is the same
   // expansion `buildSelectList` gives a top-level `*`. It is spelled out before
   // the embed is routed, so every path — a junction, a to-one or a to-many
@@ -2418,10 +2419,12 @@ async function embedRelation(
   // also a table of its own (`client`, alongside the `client` foreign key) still
   // names the relationship when the cache resolves it (`Plan.hs` `findRel` looks
   // the relation up first and the table only when no relation matches).
-  const childTable =
+  // The embedded table is the one the relation points at. A row read from this
+  // table's side already names it as its target (`addInverseRels` swaps the two
+  // ends for the inverse reading), so the direction only picks the fallback.
+  let childTable =
     relationMeta !== undefined && relationMeta.meta.junction === undefined
-      ? (schema.table(relationMeta.forward ? relationMeta.meta.targetTable : relationMeta.meta.sourceTable) ??
-        schema.table(relation.table))
+      ? (schema.table(relationMeta.meta.targetTable) ?? schema.table(relation.table))
       : schema.table(relation.table);
   // An embed listed after a column of this table names the relation that column
   // keys: a one-to-one pair lists the foreign key on the side holding it and the
@@ -2496,7 +2499,7 @@ async function embedRelation(
   // direction comes from this table's own relation list instead. A plain
   // reference picks its own direction, and the pair may be listed in both.
   if (!relationMeta.forward && relationMeta.meta.junction !== undefined) {
-    relationMeta = { meta: relationMeta.meta, forward: parentTable.forward.includes(relationMeta.meta) };
+    relationMeta = { meta: relationMeta.meta, forward: relationMeta.meta.role !== 'inverse' };
   }
   if (!childTable) {
     // Not a table: the embed stands for the relation's target.
@@ -2528,11 +2531,13 @@ async function embedRelation(
   // Reverse relation (one-to-many): parent.pk <- child.fk
   const isForward = relationMeta.forward;
   const meta = relationMeta.meta;
-  // The parent's key is the first column of the foreign key: a composite key's
-  const parentKey = isForward ? meta.sourceColumn : meta.targetColumn;
+  // The row is read from the parent's side already: `sourceColumn` is the
+  // parent's key and `targetColumn` the child's (`addInverseRels` swaps the two
+  // for the inverse reading), so the direction only decides the shape.
+  const parentKey = meta.sourceColumn;
   // The child's side of the key, as its own column (the parent's fk column is
   // usually the child's pk name; a self-relationship reuses the fk's name).
-  const childColumn = isForward ? meta.targetColumn : meta.sourceColumn;
+  const childColumn = meta.targetColumn;
   const childKey = childColumn;
   // `!one` / `!many` win over the inferred direction (PostgREST lets a request
   // force the shape of the embed). A self reference has both sides on the same
@@ -3748,9 +3753,8 @@ function nestedInnerExists(
   // A self-referential chain would recurse forever; one hop per table is enough
   // to decide the joins a request can express.
   if (seen.has(child.name)) return null;
-  const isForward = meta.forward;
-  const parentColumn = isForward ? meta.meta.sourceColumn : meta.meta.targetColumn;
-  const childColumn = isForward ? meta.meta.targetColumn : meta.meta.sourceColumn;
+  const parentColumn = meta.meta.sourceColumn;
+  const childColumn = meta.meta.targetColumn;
   const nested = database.knex(child.name).select(database.knex.raw('1'));
   nested.whereRaw('?? = ??', [`${child.name}.${childColumn}`, `${parentTable.name}.${parentColumn}`]);
   const filters = relation.filters ?? null;
@@ -4325,7 +4329,7 @@ export function embedNullCondition(
     // The parent stands on one side of the junction, the related row on the
     // other; a plain reference picks its own direction, a junction listed both
     // ways takes this table's.
-    const forward = reference.forward || !table.forward.includes(meta);
+    const forward = reference.forward || meta.role !== 'inverse';
     const near = forward ? junction.sourceColumns : junction.targetColumns;
     const far = forward ? junction.targetColumns : junction.sourceColumns;
     childName = forward ? meta.targetTable : meta.sourceTable;
