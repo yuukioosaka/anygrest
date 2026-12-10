@@ -2331,7 +2331,16 @@ export function addViewM2OAndO2ORels(
     // its place, under the key's own column names.
     const firstView = viewOfBase.get(relation.sourceTable.toLowerCase());
     if (firstView === undefined) continue;
-    baseKeyRels.push({ ...relation, columns: relationPairs(relation).map((pair) => ({ ...pair })) });
+    // `SchemaCache.hs:453-455` seeds this pass with `m2oRels`, which reads
+    // `pg_constraint` alone: one row per constraint, exposed or not. A base
+    // table that *is* served already contributes its key through
+    // `table.forward`, so seeding it again here would hand the same relation
+    // to `viewRels` twice and derive the same view row twice. Coverage of the
+    // key, not the base table's existence, is what decides it: an exposed
+    // table still needs this seed when the key did not reach its list
+    // (`contract` reaches `private.player`).
+    const alreadySeeded = exposed(relation.sourceTable)?.forward.some((key) => key.name === relation.name) ?? false;
+    if (!alreadySeeded) baseKeyRels.push({ ...relation, columns: relationPairs(relation).map((pair) => ({ ...pair })) });
     relation.sourceTable = firstView;
     baseRels.push(relation);
   }
