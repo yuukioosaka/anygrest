@@ -991,7 +991,12 @@ export function relationNameResolution(
   const byKey = [...parent.forward, ...parent.reverse].filter(
     (relation) =>
       relation.junction === undefined &&
-      !farIsView(parent, relation) &&
+      // Plan.hs:675-694 gives a self reference its own branch, and that branch
+      // carries no view guard: both ends are the parent, so a view standing in
+      // for it (job over private.internal_job) is the ordinary case, not a
+      // second reading of the same key. The guard belongs to the non-self
+      // branch, where counting a view would make one key look like several.
+      (relation.sourceTable === relation.targetTable || !farIsView(parent, relation)) &&
       (relation.name === name ||
         relation.sourceColumn === name ||
         (!ownColumn && relation.targetColumn === name)),
