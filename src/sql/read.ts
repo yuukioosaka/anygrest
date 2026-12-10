@@ -2685,10 +2685,13 @@ async function embedRelation(
             (column) => row[column] !== null && row[column] !== undefined,
           ),
         );
-  // A star keeps every column of its own level, so a join key it already
-  // reads is never rendered as a hidden column: `fst_shift(*)` answers the
-  // composite key the embed joins on like any other column of the row.
+  // A star decides what is *rendered*, never what is *projected*: the join
+  // reads its key from the child query, so every column of a composite key has
+  // to be selected even under `(*)`. Hiding is a separate question -- a `(*)`
+  // shows the whole row, so its key columns stay visible, while an explicit
+  // select lists only what was asked for and the join keys stay hidden.
   const compositeHiddenKeys = starSelect ? [] : (compositeChildColumns ?? []);
+  const compositeRequiredKeys = compositeChildColumns ?? [];
   const childHidden = [
     ...childHiddenKeys,
     ...requiredJoinKeys(schema, childTable, relation.children),
@@ -2698,7 +2701,8 @@ async function embedRelation(
   ];
   // The window's partition key is the child's foreign key: it must be in this
   // level's output (hidden again by `hidden`), and it is the only column added.
-  const childRequired = childHidden.includes(childKey) ? childHidden : [...childHidden, childKey];
+  const childRequired = [...new Set([...childHidden, ...compositeRequiredKeys])];
+  if (!childRequired.includes(childKey)) childRequired.push(childKey);
   // A per-parent window orders by the embed's own order; an unordered embed is
   // paged in the child's key order so the result is deterministic. An order that
   // does not end on the child's key leaves ties to the key, as `orderByPK`
@@ -4154,7 +4158,10 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
         ? pairs.map((pair) => (meta.forward ? pair.foreignColumn : pair.column))
         : [
             meta.meta.columns && meta.meta.columns.length > 1
-              ? (meta.forward ? meta.meta.columns.map((pair) => pair.column) : meta.meta.columns.map((pair) => pair.foreignColumn))
+              ? // `addInverseRels` swapped a key's endpoints along with its
+                // table, so `column` is this table's side in either direction
+                // -- the same rule the join reads its parent values by.
+                meta.meta.columns.map((pair) => pair.column)
               : [meta.forward ? meta.meta.sourceColumn : meta.meta.targetColumn],
           ].flat();
     for (const key of names) {
