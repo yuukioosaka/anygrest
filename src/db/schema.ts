@@ -729,6 +729,22 @@ export class SchemaCache {
       return hintedRelationMatches(this, table, rel, alias, hint);
     };
     const relations = [...table.forward, ...table.reverse];
+    // `Plan.hs:700-712` `matchFKSingleCol target relCardinality`: the name the
+    // request wrote may be the own column of a single-column key of this table,
+    // which is what tells two keys to the same table apart (`sender` and
+    // `recipient` on `message`, `referee` and `auditor` on `organizations`).
+    // It is `reference`'s tie-break without the throw: `plainReference` reports
+    // no match instead of `PGRST201`, so the rule is applied here as a
+    // preference and never as an ambiguity check.
+    const namesOwnColumn = (rel: RelationMeta): boolean => {
+      if (!eligible(rel)) return false;
+      const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
+      if (keyColumns.length !== 1) return false;
+      // An inverse row has its endpoints swapped (`addInverseRels`), so the
+      // column the key is on this table is the one it points at.
+      const own = rel.role === 'inverse' ? keyColumns[0]!.foreignColumn : keyColumns[0]!.column;
+      return own === alias;
+    };
     // Every hint has to select a relation on its own (`Plan.hs:713-730`), so an
     // unknown one leaves the embed unresolved instead of being ignored.
     for (const written of hints) {
@@ -749,6 +765,10 @@ export class SchemaCache {
     const meta =
       relations.find(names) ??
       relations.find((rel) => rel.junction !== undefined && hintTable !== undefined && rel.junction.table === hintTable.name && farTable(table, rel) === alias) ??
+      // `Plan.hs:700-712`: among the keys that reach the same table, the one the
+      // request named by a single key column is the relationship it means. A row
+      // a hint did not name must never win, so this only runs without a hint.
+      (hint === undefined ? relations.find(namesOwnColumn) : undefined) ??
       // With a hint written, only a relation it names can be chosen: an unknown
       // hint leaves the embed unresolved rather than picking a key at random.
       (hint === undefined ? relations.find(eligible) : undefined);
