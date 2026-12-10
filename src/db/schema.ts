@@ -685,8 +685,12 @@ export class SchemaCache {
       // the same table, so `matchesSelf` tells them apart by cardinality; a row
       // read from this table's side names its far end as `targetTable`
       // (`addInverseRels` swaps the endpoints).
+      // A self reference names both rows the same table, so the only thing that
+      // can tell them apart is the name the request wrote -- `alias` -- and not
+      // the table it resolved to (`relationTable`, which is the parent itself
+      // for `parent(*)`).
       (rel.sourceTable === rel.targetTable
-        ? matchesSelf(rel, tableName, relationTable)
+        ? matchesSelf(rel, tableName, alias)
         : rel.targetTable === relationTable);
     const hint = hints.length > 0 ? hints[hints.length - 1] : undefined;
     const hintTable = hint !== undefined ? this.table(hint) : undefined;

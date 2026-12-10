@@ -2482,7 +2482,10 @@ async function embedRelation(
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
     (childTable && m2mReference?.meta.junction === undefined
-      ? schema.plainReference(parentTable.name, relation.table, relation.hints, relation.alias)
+      // Read under the name the request wrote (`relation.alias`), not the table
+      // it resolved to: for a self reference the two are the same table, and only
+      // the written name says which side `parent(*)` means.
+      ? schema.plainReference(parentTable.name, relation.alias, relation.hints, relation.table)
       : undefined) ??
     m2mReference ??
     schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
@@ -4126,7 +4129,16 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
   const keys: string[] = [];
   for (const node of select) {
     if (node.kind !== 'relation') continue;
-    const meta = schema.reference(table.name, node.table, node.hints, node.alias);
+    // The relation the embed means is the one `plainReference` picks, read under
+    // the name the request wrote (`node.alias`); the join keys have to come from
+    // that row, not from one picked by the table's name (`user1(*)` beside
+    // `user2`). `plainReference` answers `undefined` instead of `PGRST201` when
+    // it finds nothing, so the plain lookup keeps the existing behaviour for what
+    // it does not cover (computed relations, many-to-many pairs), and an embed
+    // that is genuinely ambiguous is still reported by `embedRelation`.
+    const meta =
+      schema.plainReference(table.name, node.alias, node.hints ?? [], node.table) ??
+      schema.reference(table.name, node.table, node.hints, node.alias);
     if (!meta) continue;
     // A many-to-many pair is joined through its junction table, which carries
     // both ends' keys under its own names; a composite key joins on every
