@@ -893,7 +893,17 @@ function hintedRelationMatches(
   // `Plan.hs:709-720`: the written name is the foreign table, and the hint is
   // the constraint, a single-column key of either side, or -- for many-to-many
   // -- the junction (handled above).
-  if (rel.name === hint) return true;
+  if (rel.name === hint) {
+    // A view over the far table carries the base key's constraint name
+    // (`addViewM2OAndO2ORels`), so the constraint test names this relationship
+    // only when the far end is the table the request wrote
+    // (`not relFTableIsView`, `Plan.hs:704-708`); the projections of that key
+    // are separate relationships (`clients!client` asks for `projects`, not for
+    // `projects_view`). A request that writes the view itself keeps it
+    // (`projects_view!project`, `person_detail!message_sender_fkey`).
+    if (rel.foreignTableIsView === true && farTable(table, rel) !== alias) return false;
+    return true;
+  }
   // `Plan.hs:691-694`, the hinted case of a self reference:
   //
   //   target == qiName relForeignTable && isO2M relCardinality
@@ -1019,6 +1029,13 @@ function inverseRow(relation: RelationMeta): RelationMeta {
     sourceColumn: relation.targetColumn,
     targetTable: relation.sourceTable,
     targetColumn: relation.sourceColumn,
+    // The view flags describe the ends, so they swap with them
+    // (`addInverseRels` of `SchemaCache.hs` passes `fTableIsView tableIsView`).
+    // Without this a row read from the real table names the view it reaches as
+    // its *own* table, and the far-end test that excludes view relations
+    // (`Plan.hs:704-708`) never sees it.
+    tableIsView: relation.foreignTableIsView,
+    foreignTableIsView: relation.tableIsView,
     columns: (relation.columns ?? [{ column: relation.sourceColumn, foreignColumn: relation.targetColumn }]).map(
       (pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column }),
     ),
@@ -1132,24 +1149,35 @@ function compressedRelation(
   // hands `compressedRel` the relation from the origin table (`relTable`), so
   // the reverse view is read backwards: its own columns belong to `table` and
   // the key's to the far table.
-  const forwardRow = rel.sourceTable === table.name;
+  // Two directions decide two different things, so they are kept apart.
+  // `stored` is which end the row is written on: an inverse row has its
+  // endpoints swapped, so the columns are read backwards and its own columns
+  // belong to `table`.
+  const stored = rel.sourceTable === table.name;
   const pairs = (rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }]).map((pair) =>
-    forwardRow ? pair : { column: pair.foreignColumn, foreignColumn: pair.column },
+    stored ? pair : { column: pair.foreignColumn, foreignColumn: pair.column },
   );
   const origin = table.name;
-  const referenced = forwardRow ? rel.targetTable : rel.sourceTable;
+  const referenced = stored ? rel.targetTable : rel.sourceTable;
+  // `toOne` is which way the key points, which is the row's own direction
+  // (`addInverseRels` derives one row per reading and records which,
+  // `assignRelationRoles`): an inverse row is one-to-many however the key it
+  // came from was written (`departments_head_id_fkey` is one-to-many on
+  // `agents`). Reading it off `sourceTable === table.name` called the inverse
+  // row forward and then judged it by the *far* table's unique key.
+  const toOne = rel.role !== 'inverse';
   // `allM2OandO2ORels` refines a many-to-one into a one-to-one when the key
   // columns are a primary or unique key of the referencing table (`first` has
   // two unique keys to `second`, so both views are one-to-one). A many-to-many
   // pair names the junction, not a key of either end.
-  const keyOwner = forwardRow ? rel.sourceTable : rel.targetTable;
+  const keyOwner = toOne ? rel.sourceTable : rel.targetTable;
   const oneToOne =
     rel.cardinality === 'one' ||
-    (forwardRow &&
+    (toOne &&
       rel.junction === undefined &&
       isUniqueKey(schema.table(keyOwner) ?? table, pairs.map((pair) => pair.column)));
   return {
-    cardinality: oneToOne ? 'one-to-one' : forwardRow ? 'many-to-one' : 'one-to-many',
+    cardinality: oneToOne ? 'one-to-one' : toOne ? 'many-to-one' : 'one-to-many',
     embedding: `${table.name} with ${alias}`,
     relationship:
       `${rel.name} using ${origin}${format(pairs.map((pair) => pair.column))}` +
@@ -2035,9 +2063,18 @@ interface ForeignKeyRow {
 function byConstraintOrder(left: RelationMeta, right: RelationMeta): number {
   const pairText = (columns: Array<{ column: string; foreignColumn: string }>): string =>
     columns.map((pair) => `${pair.column}\u0000${pair.foreignColumn}`).join("\u0001");
-  const kind = (rel: RelationMeta): string => (rel.junction !== undefined ? "3" : String(rel.cardinality === 'one' ? 2 : rel.sourceTable === rel.targetTable ? 1 : 0));
+  // `Relationship.hs:85` derives `Ord` over `relTable, relForeignTable,
+  // relIsSelf, relCardinality, ...` and `Cardinality` declares `O2M` before
+  // `M2O` (`Relationship.hs:89-98`). Both rows of one key name the same two
+  // tables, so the cardinality is what separates them: the one-to-many row comes
+  // first (`/agents?select=*,departments(*)` lists `departments_head_id_fkey`
+  // before `agents_department_id_fkey`). `role` carries that direction, so it is
+  // read here rather than derived from the endpoints, which `addInverseRels`
+  // has already swapped.
+  const kind = (rel: RelationMeta): string =>
+    rel.junction !== undefined ? '4' : rel.role === 'inverse' ? '0' : String(rel.cardinality === 'one' ? 3 : rel.sourceTable === rel.targetTable ? 2 : 1);
   const key = (rel: RelationMeta): string => {
-    const head = [rel.targetTable, rel.sourceTable, kind(rel)].join("\u0002");
+    const head = [kind(rel), rel.targetTable, rel.sourceTable].join("\u0002");
     if (rel.junction !== undefined) {
       const junction = rel.junction;
       return [head, junction.table, junction.sourceName, pairText(junction.sourcePairs), junction.targetName, pairText(junction.targetPairs)].join("\u0002");
