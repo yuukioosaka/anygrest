@@ -2664,14 +2664,18 @@ async function embedRelation(
       ? null
       : compositeKeys.map((pair) => {
           if (meta.junction) return forwardSide ? pair.foreignColumn : pair.column;
-          return forwardSide ? pair.column : pair.foreignColumn;
+          // `addInverseRels` has already swapped a key's endpoints, so `column`
+          // is this table's side whichever direction the row is read in. A self
+          // reference's pairs are swapped again above, which points them the same
+          // way, so applying the direction here would undo one swap too many.
+          return pair.column;
         });
   const compositeChildColumns =
     compositeKeys === null
       ? null
       : compositeKeys.map((pair) => {
           if (meta.junction) return forwardSide ? pair.column : pair.foreignColumn;
-          return forwardSide ? pair.foreignColumn : pair.column;
+          return pair.foreignColumn;
         });
   const compositeValues =
     compositeParentColumns === null
