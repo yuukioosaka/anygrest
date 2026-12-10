@@ -870,6 +870,18 @@ function hintedRelationMatches(
   // the constraint, a single-column key of either side, or -- for many-to-many
   // -- the junction (handled above).
   if (rel.name === hint) return true;
+  // `Plan.hs:691-694`, the hinted case of a self reference:
+  //
+  //   target == qiName relForeignTable && isO2M relCardinality
+  //     && matchFKRefSingleCol hnt relCardinality
+  //
+  // A self reference lists the same key twice with the endpoints swapped, so a
+  // hint names both rows equally; only the one-to-many row `addInverseRels`
+  // derives answers, and only through the column the key references there.
+  if (rel.sourceTable === rel.targetTable) {
+    const selfColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
+    return rel.role === 'inverse' && selfColumns.length === 1 && selfColumns[0]!.foreignColumn === hint;
+  }
   const columns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
   if (columns.length !== 1) return false;
   return columns[0]!.column === hint || columns[0]!.foreignColumn === hint;
@@ -2597,7 +2609,7 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
  * many-to-one is listed as a forward and a reverse row (`addInverseRels`).
  */
 function pairIdentity(rel: RelationMeta): string {
-  if (rel.junction === undefined) return `${rel.sourceTable}|${rel.targetTable}|${rel.name}`;
+  if (rel.junction === undefined) return `${rel.sourceTable}|${rel.sourceColumn}|${rel.targetTable}|${rel.targetColumn}|${rel.name}`;
   const { table, sourceName, targetName } = rel.junction;
   // `addM2MRels` derives a pair from both key directions, and `cons1 /= cons2`
   // keeps the same junction's keys apart by their columns (`site_id_1` pairs

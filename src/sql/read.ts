@@ -2543,6 +2543,10 @@ async function embedRelation(
   // force the shape of the embed). A self reference has both sides on the same
   // table, so its side comes from the resolved direction, which reads the
   // written name (`SchemaCache.reference`).
+  // `Plan.hs` `relIsToOne`: the row the written name selected decides the shape
+  // -- one it starts from is a many-to-one, the inverse `addInverseRels` derives
+  // is a one-to-many -- whatever the key's uniqueness says (a self reference's
+  // key is not unique, so both readings come from one key).
   let isSingle =
     relation.cardinality !== undefined
       ? relation.cardinality === 'one'
