@@ -2680,12 +2680,16 @@ function addManyToManyRelations(tables: Map<string, TableMeta>, baseRelations?: 
     );
   for (const { source, target, relation } of added) {
     const inverse = inversePair(relation);
+    // `addInverseRels` builds a row of its own for every table it reaches, so no
+    // two lists ever share one object. A shared row would carry one `role` for
+    // both readings, and the table that starts it would be told it is the
+    // inverse of itself.
     if (!listed(source.forward, relation)) source.forward.unshift({ ...relation, role: 'forward' });
     if (!listed(target.forward, inverse)) target.forward.unshift({ ...inverse, role: 'forward' });
-    if (!listed(source.reverse, relation)) source.reverse.unshift(relation);
-    if (!listed(target.reverse, inverse)) target.reverse.unshift(inverse);
-    if (!listed(source.reverse, inverse)) source.reverse.unshift(inverse);
-    if (!listed(target.reverse, relation)) target.reverse.unshift(relation);
+    if (!listed(source.reverse, relation)) source.reverse.unshift({ ...relation, role: 'inverse' });
+    if (!listed(target.reverse, inverse)) target.reverse.unshift({ ...inverse, role: 'inverse' });
+    if (!listed(source.reverse, inverse)) source.reverse.unshift({ ...inverse, role: 'inverse' });
+    if (!listed(target.reverse, relation)) target.reverse.unshift({ ...relation, role: 'inverse' });
   }
 }
 
