@@ -558,7 +558,7 @@ export class SchemaCache {
       // reference's side, so it is applied here.
       return override({
         meta: hinted.meta,
-        forward: isForwardReference(table, hinted.meta, embed ?? alias),
+        forward: isForwardReference(table, hinted.meta),
       });
     }
 
@@ -618,7 +618,9 @@ export class SchemaCache {
     // (`relTable`) and as the one-to-many row its inverse makes of the same
     // object, so it is not folded by identity.
     const matched = [...new Set([...table.forward, ...table.reverse])].filter((rel) => {
-      if (!isForwardRelation(table, rel) && !isInverseRelation(table, rel)) return false;
+      if ((rel.role ?? 'forward') === 'inverse') {
+        if (!isInverseRelation(table, rel)) return false;
+      } else if (!isForwardRelation(table, rel)) return false;
       // A many-to-many pair is reached by the table it points at; its mirror is
       // the same pair read backwards, which no unhinted embed can name.
       if (rel.junction !== undefined) return matchesM2M(table, rel, alias);
@@ -644,10 +646,10 @@ export class SchemaCache {
     // The one-to-many view of a self reference is the inverse row, not the
     // relation itself. The name that decides it is the one the request wrote
     // (`parent(*)` on `family_tree` is `embed`, `alias` is the table it names).
-    return override({
-      meta,
-      forward: isForwardReference(table, meta, embed ?? alias),
-    });  }
+    // The direction is a property of the row (`addInverseRels`), so it is read
+    // off it -- a self reference's two rows differ exactly by it, whichever of
+    // them the written name selected.
+    return override({ meta, forward: isForwardRelation(table, meta) });  }
 
 
   /**
@@ -684,7 +686,14 @@ export class SchemaCache {
       // (`Plan.hs:683-694`) and only the row that carries it answers.
       (rel.sourceTable === rel.targetTable && rel.sourceTable === tableName
         ? matchesSelf(rel, tableName, alias)
-        : (isInverseRelation(table, rel) ? rel.sourceTable : rel.targetTable) === alias);
+        : // A self key where the far end is this same table is selected exactly
+          // as it is on the table itself; only the table test happens outside
+          // `matchesSelf` there (`Plan.hs:683-694`).
+          rel.sourceTable === rel.targetTable && alias === tableName
+          ? matchesSelf(rel, tableName, alias)
+          : // A row read from this table's side names its far end as `targetTable`
+            // (`addInverseRels` swaps the endpoints), so that is the far table.
+            rel.targetTable === alias);
     const hint = hints.length > 0 ? hints[hints.length - 1] : undefined;
     const hintTable = hint !== undefined ? this.table(hint) : undefined;
     // A hint naming the intermediate table of a many-to-many pair replaces the
@@ -731,7 +740,7 @@ export class SchemaCache {
     // inverse, one-to-many view (`Plan.hs` `relIsToOne`).
     return {
       meta,
-      forward: isForwardReference(table, meta, embed ?? alias),
+      forward: isForwardReference(table, meta),
     };
   }
 
@@ -819,7 +828,7 @@ export class SchemaCache {
       // names only when the written name is that key too: an alias
       // (`children:family_tree!parent`) asks for the inverse, one-to-many view.
       // `alias` is the table the embed names, `embed` the name it wrote.
-      return { meta, forward: isForwardReference(table, meta, embed ?? alias) };
+      return { meta, forward: isForwardReference(table, meta) };
     }
     throw new AnygrestError(
       400,
@@ -887,10 +896,10 @@ function matchesUnhinted(schema: SchemaCache, table: TableMeta, rel: RelationMet
   // self reference is selected by the table name; its many-to-one view by the
   // key column (`/family_tree?select=parent(*)`).
   if (rel.sourceTable === rel.targetTable) {
-    // The relation itself is the many-to-one view (`relTable` is the table); the
-    // same relation listed only as a reverse one is the one-to-many view.
-    if (rel.sourceTable === table.name && alias === rel.name) return true;
-    return isInverseRelation(table, rel) && alias === rel.targetTable;
+    // The forward row is the many-to-one view (`relTable` is the table); the
+    // inverse row, which swaps the endpoints, is the one-to-many view.
+    if ((rel.role ?? 'forward') === 'inverse') return alias === rel.targetTable;
+    return alias === rel.name;
   }
   // `Plan.hs:700-712`, the unhinted case of `findRel`:
   //
@@ -939,13 +948,23 @@ function matchesM2M(table: TableMeta, rel: RelationMeta, alias: string): boolean
  * constraint, its column) is the many-to-one one as well.
  */
 function matchesSelf(rel: RelationMeta, tableName: string, alias: string): boolean {
-  // The table's own name alone is the one-to-many view; the key names the
-  // many-to-one one (`Plan.hs:683-694`).
-  if (alias === rel.targetTable || alias === tableName) return rel.role === 'inverse';
-  if (rel.sourceTable !== tableName) return false;
-  if (alias === rel.sourceColumn) return rel.role === 'inverse';
+  // `Plan.hs:683-694`, the hintless case of `findRel`:
+  //
+  //   target == qiName relForeignTable && isO2M card
+  //     || matchFKSingleCol target card && isM2O card
+  //
+  // The two rows of a self reference name the same table, so the written name
+  // is what tells them apart: the table's own name is the one-to-many row, the
+  // key column the many-to-one one.
   const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
-  return keyColumns.length === 1 && alias === keyColumns[0]!.column;
+  const namesKey =
+    (alias === rel.sourceColumn || alias === rel.targetColumn) &&
+    keyColumns.length === 1;
+  if (rel.role === 'inverse') return rel.sourceTable === tableName && alias === rel.sourceTable;
+  // With two self keys on one table both rows name the same table, so the row
+  // only stands for the key whose columns the name spells out.
+  const ownKey = (rel.columns ?? []).some((pair) => alias === pair.column) || alias === rel.sourceColumn;
+  return rel.sourceTable === tableName && namesKey && ownKey;
 }
 
 /** Whether `rel` is listed on `table` as the relation starting from it. */
@@ -1271,6 +1290,8 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
       sortOrder: (sourceOrder.get(sourceTable) ?? 0) * 1_000,
       role: 'forward',
     };
+
+
     source.forward.push(relation);
     target.reverse.push(inverseRow(relation));
   }
@@ -1390,13 +1411,12 @@ function isOwnColumn(table: TableMeta, name: string): boolean {
   return table.columns.some((column) => column.name === name);
 }
 
-function isForwardReference(table: TableMeta, meta: RelationMeta, alias: string): boolean {
+function isForwardReference(table: TableMeta, meta: RelationMeta): boolean {
   if (meta.junction === undefined) {
     // A self reference is two rows over one key (`addInverseRels`), and the row
     // the request read is the one its written name selected: the key column
     // names the many-to-one row (`Plan.hs` `relIsToOne`), the table name the
-    // inverse one.
-    if (meta.sourceTable === meta.targetTable) return meta.role !== 'inverse';
+    // inverse one. That is a property of the row, so it is read off it.
     return isForwardRelation(table, meta);
   }
   // A pair starts from its junction (`addM2MRels`), so the table whose own key

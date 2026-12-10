@@ -2060,7 +2060,7 @@ async function embedJunction(
       // keeps the parents that have a related row.
       if (presence(matches.length) && (relation.joinType !== 'inner' || matches.length > 0)) keptParents.add(parent);
       narrowed = narrowed || !presence(matches.length) || (relation.joinType === 'inner' && matches.length === 0);
-    } else setOwn(parent, relation.alias, isSingle ? matches[0] ?? null : matches);
+    } else setOwn(parent, relation.alias, isSingle ? (matches[0] ?? null) : matches);
   }
   // Only a narrowing - a filter on the spread's own name - reports survivors;
   // a `!left` spread keeps every parent, which the embed then reads itself.
