@@ -636,11 +636,31 @@ export class SchemaCache {
     // (`addM2MRels`); an unqualified embed names one relationship, not two. A
     // self reference lists the same key in both `forward` and `reverse`, and
     // the forward row is the one that starts here, so it is kept.
-    const distinct = [
-      ...new Map(
-        [...matched].reverse().map((rel) => [pairIdentity(rel), rel]),
-      ).values(),
-    ];
+    // `Plan.hs:700-712` `matchFKSingleCol target relCardinality`: when the name
+    // the request wrote (`embed`) is the own column of a single-column key of
+    // the parent, that key is the relationship it means -- `referee` and
+    // `auditor` on `organizations` are two keys on the parent, not two
+    // readings of the same one, and `user1`/`user2` on `user_friend` are told
+    // apart the same way. A composite key never matches (`columns.length === 1`
+    // is the upstream guard).
+    const written = embed ?? alias;
+    const distinct = (() => {
+      const rows = [
+        ...new Map(
+          [...matched].reverse().map((rel) => [pairIdentity(rel), rel]),
+        ).values(),
+      ];
+      if (rows.length < 2) return rows;
+      const byOwnColumn = rows.filter((rel) => {
+        const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
+        if (keyColumns.length !== 1) return false;
+        // An inverse row has its endpoints swapped (`addInverseRels`), so the
+        // column the key is on this table is the one it points at.
+        const own = rel.role === 'inverse' ? keyColumns[0]!.foreignColumn : keyColumns[0]!.column;
+        return own === written;
+      });
+      return byOwnColumn.length > 0 ? byOwnColumn : rows;
+    })();
     if (distinct.length > 1) throw ambiguousRelationError(this, table, alias, distinct.sort(byConstraintOrder));
     const meta = distinct[0]!;
     // The one-to-many view of a self reference is the inverse row, not the
