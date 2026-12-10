@@ -150,6 +150,13 @@ interface Constraints {
   parentFilters?: FilterNode | null;
   /** The scalars each to-one nested spread lifted, keyed the same way. */
   liftedScalars?: Map<Record<string, unknown>, Map<string, unknown>>;
+  /**
+   * The names a spread nested inside an embed lifted. Such a spread answers its
+   * values on the row that embed renders, so the level holding that row
+   * collects one flat list across the rows it read rather than a list per row
+   * ("should select spread columns from a nested one-to-one relationship").
+   */
+  liftedFlat?: Set<string>;
   maxRows?: number;
   /**
    * Whether an aggregate select is served (PostgREST `db-aggregates-enabled`,
@@ -1985,6 +1992,11 @@ async function embedJunction(
     rows,
     relatedNode,
     nestedConstraints,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    true,
   );
   // junction columns are dropped. A composite key groups on all of them; the
   // junctions' own columns are grouped under whichever of the pair's two names
@@ -2059,7 +2071,21 @@ async function embedJunction(
       );
       if (!owner) continue;
       claimed.add(owner);
-      for (const name of spreadColumns) setOwn(owner, name, matches.map((row) => row[name] ?? null));
+      for (const name of spreadColumns) {
+        // A name lifted by a spread that sits inside an embed answers one value
+        // per row of that embed, so the rows flatten into the single list the
+        // key holds rather than one list each ("should show spread columns from
+        // a nested one-to-one relationship").
+        if (constraints.liftedFlat?.has(name)) {
+          setOwn(
+            owner,
+            name,
+            matches.flatMap((row) => (Array.isArray(row[name]) ? (row[name] as unknown[]) : [row[name] ?? null])),
+          );
+          continue;
+        }
+        setOwn(owner, name, matches.map((row) => row[name] ?? null));
+      }
     }
     // Any narrowing — an `!inner` join or a filter on the spread's own name —
     // is reported so the payload keeps only the parents that survived.
@@ -2412,6 +2438,16 @@ async function embedRelation(
    * columns read from the parent table, which are re-shaped afterwards.
    */
   owners?: Record<string, unknown>[],
+  /**
+   * Set when the embed this call builds sits inside another embed rather than
+   * beside the selected columns. A spread nested in an embed answers its names
+   * on the row that embed renders, so the rows it read flatten into one list
+   * there; one written at the top level answers one list per row instead, and a
+   * top-level to-one spread lifts a scalar ("works on a many-to-one
+   * relationship"). The caller knows which of the two it builds, so it says so
+   * rather than the row being read back to guess.
+   */
+  withinEmbed = false,
 ): Promise<Set<Record<string, unknown>> | null> {
   // The relationship is resolved *before* the child's own existence is checked.
   // PostgREST's `wrappedReadPlan` (`Plan.hs:216-222`) looks the root table up
@@ -2491,6 +2527,7 @@ async function embedRelation(
           target,
           liftOwner,
           owners,
+          withinEmbed,
         );
       }
     }
@@ -2555,6 +2592,7 @@ async function embedRelation(
       target,
       liftOwner,
       owners,
+      withinEmbed,
     );
   }
   if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
@@ -2948,7 +2986,19 @@ async function embedRelation(
   if (nested.length > 0 && children.length > 0) {
     const matched = await Promise.all(
       plainNested.map(async (nestedRelation) => {
-        const survivors = await embedRelation(database, schema, childTable, children, nestedRelation, constraints);
+        const survivors = await embedRelation(
+          database,
+          schema,
+          childTable,
+          children,
+          nestedRelation,
+          constraints,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        );
         return [nestedRelation.alias, survivors] as const;
       }),
     );
@@ -2968,6 +3018,8 @@ async function embedRelation(
                 undefined,
                 undefined,
                 child,
+                undefined,
+                true,
               );
               return [nestedRelation.alias, survivors] as const;
             }),
@@ -3104,8 +3156,12 @@ async function embedRelation(
       // The holder keeps what a spread nested in this embed lifted for this one
       // row; an embed answers an array of those, one list per row of its own
       // (`...comments(who:author_name)` answers `[["Alan"], [null]]`).
+      // A name lifted by a spread that sits inside an embed answers one value per
+      // row of that embed, so the rows flatten into the single list the key
+      // holds rather than one list each.
       const list = (row[alias] as unknown[]) ?? [];
-      list.push(cells);
+      if (constraints.liftedFlat?.has(alias)) list.push(...(Array.isArray(cells) ? (cells as unknown[]) : [cells]));
+      else list.push(cells);
       setOwn(row, alias, list);
     }
     for (const alias of liftedAliases) if (!(alias in row)) setOwn(row, alias, []);
@@ -3172,6 +3228,18 @@ async function embedRelation(
           [relation.alias, keys.map(value)],
           ...keys.map((name): [string, unknown] => [name, value(name)]),
         ]);
+        // A spread nested inside an embed answers its values on the row that
+        // embed renders, so the level holding that row flattens them into one
+        // list. The enclosing spread of a top-level one is itself top level, so
+        // the nesting has to be recorded here, where it is known.
+        // A spread nested inside an embed that reads one row per row of its own
+        // answers a single value for each of them, so the level holding that
+        // embed flattens them into one list. One that reads many rows keeps a
+        // list per row ("should select spread columns from a nested one-to-many
+        // relationship"), which is why the cardinality, not the nesting alone,
+        // decides.
+        if (withinEmbed && relationMeta.meta.cardinality === 'one')
+          for (const name of keys) (constraints.liftedFlat ??= new Set()).add(name);
         if (isScalarSpread) {
           const scalars = (constraints.liftedScalars ??= new Map());
           scalars.set(liftOwner, output);
@@ -3214,6 +3282,20 @@ async function embedRelation(
           // The list a nested spread lifted on the row is already in the shape
           // the enclosing spread answers, an array of values.
           if (Array.isArray(owner[name])) continue;
+          // A spread inside an embed answers its names on the row that embed
+          // renders, so the rows it read flatten into one list there
+          // ("should select spread columns from a nested one-to-one
+          // relationship"). One written at the top level answers one list per
+          // row, which is also what keeps a top-level to-one spread a scalar
+          // ("works on a many-to-one relationship").
+          if (constraints.liftedFlat?.has(name)) {
+            setOwn(
+              owner,
+              name,
+              rows.flatMap((row) => (Array.isArray(row[name]) ? (row[name] as unknown[]) : [row[name] ?? null])),
+            );
+            continue;
+          }
           setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
         // A plain embed the spread holds answers the key of each row it read, the
@@ -4006,6 +4088,11 @@ async function embedCounts(
           nestedRows,
           nestedRelation,
           constraints,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
         ),
       ),
     );
