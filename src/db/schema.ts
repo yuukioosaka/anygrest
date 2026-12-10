@@ -670,8 +670,8 @@ export class SchemaCache {
     if (matched?.computed) return matched;
     const matches = (rel: RelationMeta): boolean =>
       rel.junction === undefined &&
-      (rel.targetTable === alias ||
-        rel.sourceTable === alias ||
+      // `Plan.hs:702`: the written name is the foreign table the row decides.
+      ((isInverseRelation(table, rel) ? rel.sourceTable : rel.targetTable) === alias ||
         // A self reference is named by its key column too (`family_tree?select=id,parent(*)`).
         (rel.sourceTable === rel.targetTable &&
           rel.sourceTable === tableName &&
@@ -871,7 +871,11 @@ function hintedRelationMatches(
   // -- the junction (handled above). The far table is whichever end the
   // relation is read from: `/country?select=name,capital_fkey(name)` embeds
   // through the reverse row, where the written name is the referenced table.
-  if (rel.targetTable !== alias && rel.sourceTable !== alias) return false;
+  // `Plan.hs:713-720`: `target == qiName relForeignTable`. The row decides
+  // which end is foreign: a relation listed forward reaches its target, the
+  // reverse reading of it reaches the table it came from.
+  const foreignTable = isInverseRelation(table, rel) ? rel.sourceTable : rel.targetTable;
+  if (foreignTable !== alias) return false;
   if (rel.name === hint) return true;
   const columns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
   if (columns.length !== 1) return false;
@@ -949,9 +953,9 @@ function matchesSelf(rel: RelationMeta, tableName: string, alias: string): boole
   // many-to-one one (`Plan.hs:683-694`).
   if (alias === rel.targetTable || alias === tableName) return true;
   if (rel.sourceTable !== tableName) return false;
-  if (alias === rel.sourceColumn || alias === rel.name) return true;
+  if (alias === rel.sourceColumn) return true;
   const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
-  return keyColumns.length !== 1 || alias === keyColumns[0]!.column;
+  return keyColumns.length === 1 && alias === keyColumns[0]!.column;
 }
 
 /** Whether `rel` is listed on `table` as the relation starting from it. */
