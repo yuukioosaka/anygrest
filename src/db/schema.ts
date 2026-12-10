@@ -680,20 +680,14 @@ export class SchemaCache {
     const relationTable = embed ?? alias;
     const matches = (rel: RelationMeta): boolean =>
       rel.junction === undefined &&
-      // `Plan.hs:702`: the written name is the foreign table the row decides.
-      // A self reference's two rows name the same table, so the written name
-      // cannot select one on its own; `matchesSelf` reads the cardinality
-      // (`Plan.hs:683-694`) and only the row that carries it answers.
-      (rel.sourceTable === rel.targetTable && rel.sourceTable === tableName
-        ? matchesSelf(rel, tableName, alias)
-        : // A self key where the far end is this same table is selected exactly
-          // as it is on the table itself; only the table test happens outside
-          // `matchesSelf` there (`Plan.hs:683-694`).
-          rel.sourceTable === rel.targetTable && alias === tableName
-          ? matchesSelf(rel, tableName, alias)
-          : // A row read from this table's side names its far end as `targetTable`
-            // (`addInverseRels` swaps the endpoints), so that is the far table.
-            rel.targetTable === alias);
+      // `Plan.hs:683-702`: the name the request wrote decides, not the one the
+      // embed renders under (`relationTable`). A self reference's two rows name
+      // the same table, so `matchesSelf` tells them apart by cardinality; a row
+      // read from this table's side names its far end as `targetTable`
+      // (`addInverseRels` swaps the endpoints).
+      (rel.sourceTable === rel.targetTable
+        ? matchesSelf(rel, tableName, relationTable)
+        : rel.targetTable === relationTable);
     const hint = hints.length > 0 ? hints[hints.length - 1] : undefined;
     const hintTable = hint !== undefined ? this.table(hint) : undefined;
     // A hint naming the intermediate table of a many-to-many pair replaces the
@@ -956,15 +950,14 @@ function matchesSelf(rel: RelationMeta, tableName: string, alias: string): boole
   // The two rows of a self reference name the same table, so the written name
   // is what tells them apart: the table's own name is the one-to-many row, the
   // key column the many-to-one one.
-  const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
-  const namesKey =
-    (alias === rel.sourceColumn || alias === rel.targetColumn) &&
-    keyColumns.length === 1;
+  // An inverse row (`addInverseRels` swapped its columns) answers to the table
+  // name only; a forward row answers to the column its own key is on
+  // (`matchFKSingleCol`, the second disjunct). The far column of a forward row
+  // is the inverse row's key column, so reading either end would let the two
+  // rows name each other.
   if (rel.role === 'inverse') return rel.sourceTable === tableName && alias === rel.sourceTable;
-  // With two self keys on one table both rows name the same table, so the row
-  // only stands for the key whose columns the name spells out.
-  const ownKey = (rel.columns ?? []).some((pair) => alias === pair.column) || alias === rel.sourceColumn;
-  return rel.sourceTable === tableName && namesKey && ownKey;
+  const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
+  return rel.sourceTable === tableName && keyColumns.length === 1 && alias === rel.sourceColumn;
 }
 
 /** Whether `rel` is listed on `table` as the relation starting from it. */
