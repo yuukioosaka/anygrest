@@ -1798,10 +1798,16 @@ async function embedJunction(
   }
   const junction = reference?.meta.junction;
   if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
-  // From the reverse side of the pair the parent is the junction's target, and
-  // the related table is the junction's source table; `reference.forward` says
-  // which side the parent stands on.
-  const forward = reference.forward;
+  // Which end of the junction the parent stands on is a fact about the parent
+  // table, not about the list the resolved row happened to sit in. A pair has
+  // no direction upstream -- `relIsToOne` is `False` for every `M2M`
+  // (`Relationship.hs:115-120`) and `addInverseRels` never mirrors one
+  // (`SchemaCache.hs:508-512`) -- so `findRel` picks the row by the schema of
+  // the origin and reads the near/far sides off the junction
+  // (`Plan.hs:619` `getJoinConditions`). The row here may be either reading of
+  // the pair, and both name a `sourceTable`; the parent is the source side
+  // exactly when that table is the parent.
+  const forward = reference.meta.sourceTable === parentTable.name;
   const childTable = schema.table(forward ? reference.meta.targetTable : reference.meta.sourceTable);
   if (!childTable) throw AnygrestError.notFound(relation.table);
   const junctionTable = schema.table(junction.table);
