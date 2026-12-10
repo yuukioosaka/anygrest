@@ -1000,7 +1000,12 @@ export function relationNameResolution(
   if (keyTables.size === 1) {
     // The related table is the far side of the key from this table.
     const key = byKey[0]!;
-    return { table: farTableOf(parent, key), hints: [name] };
+    // A column of the parent embeds that key's far table, but the written name
+    // is not a hint: it is the target text `Plan.hs:683-694` reads in its
+    // hintless branch (`matchFKSingleCol`), and it is what tells a self
+    // reference's two rows apart (`parent(*)` is the many-to-one row, the
+    // table's own name the one-to-many one).
+    return { table: farTableOf(parent, key), ...(name === key.sourceColumn ? {} : { hints: [name] }) };
   }
   for (const relation of parent.forward) {
     if (relation.junction) {
