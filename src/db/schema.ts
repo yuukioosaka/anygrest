@@ -1407,7 +1407,6 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     source.forward.push(relation);
     target.reverse.push(inverseRow(relation));
   }
-  if (process.env.DBGSORT) console.log("FKORDER", JSON.stringify(foreignKeyRelations.filter((r) => r.sourceTable === 'whatev_jobs').map((r) => r.name)));
   addManyToManyRelations(tables, [...foreignKeyRelations, ...viewRelations.filter((relation) => relation.junction === undefined)]);
   // `SchemaCache.hs:143`: addInverseRels is applied to the finished list of
   // relations, so every row reaching a table is a row of its own with its own
@@ -1415,7 +1414,6 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   // `relForeignTable` off the row instead of guessing it from which list the
   // object happens to sit in (`Relationship.hs:67-97`).
   assignRelationRoles(tables);
-  if (process.env.DBGSORT) console.log("M2MORDER", JSON.stringify(tables.get('whatev_sites')?.forward.filter((r) => r.junction).map((r) => [r.junction?.sourceName, r.junction?.targetName])));
 
   // A set-returning function reports its type name; when that type is one of
   // the exposed tables the result can be selected like an entity.
