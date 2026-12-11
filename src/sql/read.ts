@@ -2071,7 +2071,17 @@ async function embedJunction(
       );
       if (!owner) continue;
       claimed.add(owner);
-      for (const name of spreadColumns) {
+      // A plain embed the spread holds renders its own key on the row the
+      // spread reads, beside the names it lifts, so it is lifted too
+      // (`...processes(process:name,process_supervisor(supervisor_id))`
+      // answers `"process_supervisor":[[{"supervisor_id":3}],[]]`,
+      // `SpreadQueriesSpec.hs`). A spread nested here is not: what it lifts is
+      // already among `spreadColumns`, and `spreadNestedKeys` names the spread
+      // itself as well as the plain embeds.
+      const plainEmbedKeys = childEmbeds(relation)
+        .filter((child) => child.spread !== true)
+        .map((child) => child.alias);
+      for (const name of [...spreadColumns, ...plainEmbedKeys]) {
         // A name lifted by a spread that sits inside an embed answers one value
         // per row of that embed, so the rows flatten into the single list the
         // key holds rather than one list each ("should show spread columns from
