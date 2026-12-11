@@ -996,9 +996,14 @@ export function relationNameResolution(
       // for it (job over private.internal_job) is the ordinary case, not a
       // second reading of the same key. The guard belongs to the non-self
       // branch, where counting a view would make one key look like several.
-      (relation.sourceTable === relation.targetTable || !farIsView(parent, relation)) &&
       (relation.name === name ||
-        relation.sourceColumn === name ||
+        // A row that reaches this table has had its columns swapped with its
+        // ends (`addInverseRels`, `inverseRow`), so its `sourceColumn` is this
+        // *parent's* key. A filter term must never read that as a name, or
+        // `/users?select=id,posts(*)` turns every `id` into an embed of itself;
+        // a select item may (`country?select=name,id(name)` names the column
+        // `capital.country_id` points at), which is what `isEmbed` allows.
+        (!ownColumn && relation.sourceColumn === name) ||
         (!ownColumn && relation.targetColumn === name)),
   );
   const keyTables = new Set(byKey.map((relation) => farTableOf(parent, relation)));

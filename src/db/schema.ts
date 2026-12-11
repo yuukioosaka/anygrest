@@ -977,6 +977,16 @@ function matchesUnhinted(schema: SchemaCache, table: TableMeta, rel: RelationMet
   if (farName === alias) return true;
   if (rel.foreignTableIsView === true) return false;
   if (rel.name === alias) return true;
+  // `relColumns` is `(col-from-relTable, col-from-relForeignTable)`, and
+  // `addInverseRels` swaps it together with the endpoints, so an inverse row's
+  // own column is still the one on `relTable` -- the *parent's* key. Naming a
+  // row by its own column is how upstream spells the many-to-one view of a self
+  // reference (`/family_tree?select=parent(*)`, see `matchesSelf`), and there the
+  // row is listed on its own table. A row that only reaches this table must not
+  // answer to a column of it: `/users?select=id,posts(*)` reaches `users.id`
+  // through the `posts` key, and reading that as a relation name would turn the
+  // request's every `id` filter into an embed of itself.
+  if ((rel.role ?? 'forward') === 'inverse') return false;
   const keyColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
   return keyColumns.length === 1 && keyColumns[0]!.column === alias;
 }

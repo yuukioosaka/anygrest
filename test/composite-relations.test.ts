@@ -95,18 +95,21 @@ after(async () => {
 describe('composite foreign keys', () => {
   it('makes one relation of a foreign key over several columns', () => {
     const models = anygrest.schema.table('models');
-    const relations = models?.reverse.filter((relation) => relation.sourceTable === 'sales') ?? [];
+    // A row that reaches a table is the inverse of the key (`addInverseRels`),
+    // so its ends and its column pairs are swapped: `sales` is now its target.
+    const relations = models?.reverse.filter((relation) => relation.targetTable === 'sales') ?? [];
     // A relation per column pair would make the embed ambiguous (PGRST201) and
     // would list the embed twice in the hint.
     assert.equal(relations.length, 1);
+    assert.equal(relations[0]?.role, 'inverse');
     assert.deepEqual(
       [...(relations[0]?.columns ?? [])].sort((left, right) => left.column.localeCompare(right.column)),
       [
-        { column: 'model_name', foreignColumn: 'name' },
-        { column: 'model_year', foreignColumn: 'year' },
+        { column: 'name', foreignColumn: 'model_name' },
+        { column: 'year', foreignColumn: 'model_year' },
       ],
     );
-    assert.equal(anygrest.schema.table('dealers')?.reverse.filter((rel) => rel.sourceTable === 'sales').length, 1);
+    assert.equal(anygrest.schema.table('dealers')?.reverse.filter((rel) => rel.targetTable === 'sales').length, 1);
   });
 
   it('embeds by every column pair of the foreign key', async () => {
