@@ -4514,26 +4514,26 @@ export function embedNullCondition(
   // whole-embed test inside another one (`child_entities.grandchild_entities`)
   // does not shadow the outer sub-query's rows.
   const childAlias = childAliasOf(outer.alias);
+  // The row is oriented once, by whoever built it: `inverseRow` swapped an
+  // inverse row's ends and its junction's two sides, so the related table is
+  // `targetTable` and the junction's `sourceColumns` pair this table's side
+  // with the junction's in either direction. A second swap by `forward` would
+  // name the parent on both sides.
   if (meta.junction !== undefined) {
     const junction = meta.junction;
     // The parent stands on one side of the junction, the related row on the
-    // other; a plain reference picks its own direction, a junction listed both
-    // ways takes this table's.
-    const forward = reference.forward || meta.role !== 'inverse';
-    const near = forward ? junction.sourceColumns : junction.targetColumns;
-    const far = forward ? junction.targetColumns : junction.sourceColumns;
-    childName = forward ? meta.targetTable : meta.sourceTable;
-    // `near` pairs a junction column with this table's; `far` pairs one with the
-    // related table's, which is the child alias side.
+    // other. `sourceColumns` pair the junction's columns with this table's;
+    // `targetColumns` pair one with the related table's, the child alias side.
+    const near = junction.sourceColumns;
+    const far = junction.targetColumns;
+    childName = meta.targetTable;
     inner = `${from(junction.table, 'j')} INNER JOIN ${from(childName, childAlias)} ON ${pairsOf(far, 'j', childAlias)}`;
     where = pairsFrom(near, outer.alias, 'j');
   } else {
-    childName = reference.forward ? meta.targetTable : meta.sourceTable;
+    childName = meta.targetTable;
     const pairs = meta.columns && meta.columns.length > 1 ? meta.columns : [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
-    // A parent that does not hold the key reads the other pair's column.
-    const join = reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column }));
     inner = from(childName, childAlias);
-    where = pairsOf(join, outer.alias, childAlias);
+    where = pairsOf(pairs, outer.alias, childAlias);
   }
   const child = schema.table(childName);
   if (!child) return undefined;
