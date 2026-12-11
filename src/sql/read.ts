@@ -2194,7 +2194,7 @@ function orderBy(
   alias: (column: string) => string,
 ): Record<string, unknown>[] {
   if (orders.length === 0) return rows;
-  const terms = [...orders].reverse();
+  const terms = [...orders];
   return [...rows].sort((left, right) => {
     for (const term of terms) {
       const key = alias(term.column);
