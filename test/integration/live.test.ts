@@ -358,7 +358,10 @@ for (const target of targets) {
         assert.ok(posts, 'posts discovered');
         assert.deepEqual(fold(posts.primaryKey), ['id']);
         assert.deepEqual(
-          posts.reverse.map((rel) => [rel.sourceTable, rel.sourceColumn.toLowerCase()]),
+          // A row that reaches a table is the inverse of the key (`addInverseRels`):
+          // its ends and columns are swapped, so `comments` is its target and
+          // `post_id` the column it points at.
+          posts.reverse.map((rel) => [rel.targetTable, rel.targetColumn.toLowerCase()]),
           [['comments', 'post_id']],
         );
         assert.deepEqual(
