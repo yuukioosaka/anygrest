@@ -4386,10 +4386,13 @@ function relatedOrderJoin(
     if (!join) throw notAnEmbeddedResource(relation.alias);
     return { from: `${join.call(table.name)} AS ${quoteIdentifier(join.child.name)}`, child: join.child };
   }
-  // The far table is the parent's key's target when the parent holds the key
-  // (many-to-one) and its owner when the key points here (one-to-one read
-  // backwards, `trash` reading `trash_details`).
-  const child = schema.table(reference.forward ? meta.targetTable : meta.sourceTable);
+  // The embedded table is the row's target: `addInverseRels` already swapped an
+  // inverse row's ends, so the far table is `targetTable` in either direction
+  // (a one-to-one read backwards, `trash` reading `trash_details`, resolves to
+  // the inverse row, whose target is already `trash_details`). `Plan.hs:936-954`
+  // resolves a related term to the embed's own alias for the same reason, and
+  // `SqlFragment.hs:398-399` writes `<alias>.<field>`.
+  const child = schema.table(meta.targetTable);
   if (!child) {
     throw missingRelation(table, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
@@ -4399,9 +4402,11 @@ function relatedOrderJoin(
   const from = `${quoteIdentifier(schema.schema)}.${quoteIdentifier(child.name)}`;
   // The related table is qualified by its own name, the parent's column by the
   // level's table, which the outer query names too (`readEntity` reads
-  // `FROM <table>`). The key points the other way round when the parent does
-  // not hold it, so each side reads the other pair's column.
-  const condition = (reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column })))
+  // `FROM <table>`). The pairs are already oriented by the row itself
+  // (`inverseRow` swapped an inverse row's columns with its ends), so `column`
+  // is the parent's side and `foreignColumn` the child's in either direction --
+  // a second swap by `forward` would name the parent on both sides.
+  const condition = pairs
     .map((pair) => `${quoteIdentifier(child.name)}.${quoteIdentifier(pair.foreignColumn)} = ${quoteIdentifier(table.name)}.${quoteIdentifier(pair.column)}`)
     .join(' AND ');
   // A to-one relation has at most one related row per parent, so `LIMIT 1` is
