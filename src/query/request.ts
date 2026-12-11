@@ -991,16 +991,31 @@ export function relationNameResolution(
   const byKey = [...parent.forward, ...parent.reverse].filter(
     (relation) =>
       relation.junction === undefined &&
-      !farIsView(parent, relation) &&
+      // Plan.hs:675-694 gives a self reference its own branch, and that branch
+      // carries no view guard: both ends are the parent, so a view standing in
+      // for it (job over private.internal_job) is the ordinary case, not a
+      // second reading of the same key. The guard belongs to the non-self
+      // branch, where counting a view would make one key look like several.
       (relation.name === name ||
-        relation.sourceColumn === name ||
+        // A row that reaches this table has had its columns swapped with its
+        // ends (`addInverseRels`, `inverseRow`), so its `sourceColumn` is this
+        // *parent's* key. A filter term must never read that as a name, or
+        // `/users?select=id,posts(*)` turns every `id` into an embed of itself;
+        // a select item may (`country?select=name,id(name)` names the column
+        // `capital.country_id` points at), which is what `isEmbed` allows.
+        (!ownColumn && relation.sourceColumn === name) ||
         (!ownColumn && relation.targetColumn === name)),
   );
   const keyTables = new Set(byKey.map((relation) => farTableOf(parent, relation)));
   if (keyTables.size === 1) {
     // The related table is the far side of the key from this table.
     const key = byKey[0]!;
-    return { table: farTableOf(parent, key), hints: [name] };
+    // A column of the parent embeds that key's far table, but the written name
+    // is not a hint: it is the target text `Plan.hs:683-694` reads in its
+    // hintless branch (`matchFKSingleCol`), and it is what tells a self
+    // reference's two rows apart (`parent(*)` is the many-to-one row, the
+    // table's own name the one-to-many one).
+    return { table: farTableOf(parent, key), ...(name === key.sourceColumn ? {} : { hints: [name] }) };
   }
   for (const relation of parent.forward) {
     if (relation.junction) {

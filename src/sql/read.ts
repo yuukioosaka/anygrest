@@ -150,6 +150,13 @@ interface Constraints {
   parentFilters?: FilterNode | null;
   /** The scalars each to-one nested spread lifted, keyed the same way. */
   liftedScalars?: Map<Record<string, unknown>, Map<string, unknown>>;
+  /**
+   * The names a spread nested inside an embed lifted. Such a spread answers its
+   * values on the row that embed renders, so the level holding that row
+   * collects one flat list across the rows it read rather than a list per row
+   * ("should select spread columns from a nested one-to-one relationship").
+   */
+  liftedFlat?: Set<string>;
   maxRows?: number;
   /**
    * Whether an aggregate select is served (PostgREST `db-aggregates-enabled`,
@@ -774,6 +781,18 @@ function notAnEmbeddedResource(name: string): AnygrestError {
 }
 
 /**
+ * The name the request wrote for an embed, which is what `findRel` receives as
+ * `target` (`Plan.hs:595`, bound to `relName`). It is the text between `:`
+ * and `(` (`parent:parent_id(id)` writes `parent_id`), not the alias the embed
+ * renders under (`Plan.hs:741`) nor the table it resolved to. Falls back to
+ * `table` for a node built without one — a synthetic embed, whose target is
+ * its own table name.
+ */
+function writtenName(relation: RelationNode): string {
+  return relation.writtenName ?? relation.table;
+}
+
+/**
  * True for an embed that selects no column of its own and holds only embeds
  * that are empty as well (`clients()`, `users_tasks(tasks(projects()))`).
  *
@@ -941,6 +960,23 @@ function liftNames(relation: RelationNode): string[] {
 /** True for a spread written as `...rel(*)`, which lifts every child column. */
 function hasSpreadStar(relation: RelationNode): boolean {
   return relation.spread === true && relation.children.some((node) => node.kind === 'column' && node.column === '*');
+}
+
+/**
+ * Spells out every spread's `(*)` in place, through the whole select tree, so
+ * the names it lifts are the same wherever they are read: the SQL selected, the
+ * row shaped, the names lifted onto the parent and the order the response puts
+ * them in (`Plan.hs` `expandStars` runs over the whole read plan).
+ */
+function expandSpreadStars(schema: SchemaCache, nodes: SelectNode[]): void {
+  for (const node of nodes) {
+    if (node.kind !== 'relation') continue;
+    if (node.spread === true && hasSpreadStar(node)) {
+      const table = schema.table(node.table);
+      if (table) node.children = spreadStar(node, table);
+    }
+    expandSpreadStars(schema, node.children);
+  }
 }
 
 function spreadStar(relation: RelationNode, childTable: TableMeta): SelectNode[] {
@@ -1235,6 +1271,7 @@ async function readEntity(
   fromAlias: string = table.name,
 ): Promise<ReadResult> {
   const { knex } = database;
+  expandSpreadStars(schema, select);
   const columns = new Set(table.columns.map((column) => column.name));
   const filters = filterForEntity(resolve(options.filters), columns);
   // A whole-embed null test reads the embed's own rows (`addNullEmbedFilters`);
@@ -1798,9 +1835,16 @@ async function embedJunction(
   }
   const junction = reference?.meta.junction;
   if (!reference || !junction) throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
-  // From the reverse side of the pair the parent is the junction's target, and
-  // the related table is the junction's source table.
-  const forward = parentTable.forward.includes(reference.meta);
+  // Which end of the junction the parent stands on is a fact about the parent
+  // table, not about the list the resolved row happened to sit in. A pair has
+  // no direction upstream -- `relIsToOne` is `False` for every `M2M`
+  // (`Relationship.hs:115-120`) and `addInverseRels` never mirrors one
+  // (`SchemaCache.hs:508-512`) -- so `findRel` picks the row by the schema of
+  // the origin and reads the near/far sides off the junction
+  // (`Plan.hs:619` `getJoinConditions`). The row here may be either reading of
+  // the pair, and both name a `sourceTable`; the parent is the source side
+  // exactly when that table is the parent.
+  const forward = reference.meta.sourceTable === parentTable.name;
   const childTable = schema.table(forward ? reference.meta.targetTable : reference.meta.sourceTable);
   if (!childTable) throw AnygrestError.notFound(relation.table);
   const junctionTable = schema.table(junction.table);
@@ -1948,6 +1992,11 @@ async function embedJunction(
     rows,
     relatedNode,
     nestedConstraints,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    true,
   );
   // junction columns are dropped. A composite key groups on all of them; the
   // junctions' own columns are grouped under whichever of the pair's two names
@@ -2022,7 +2071,31 @@ async function embedJunction(
       );
       if (!owner) continue;
       claimed.add(owner);
-      for (const name of spreadColumns) setOwn(owner, name, matches.map((row) => row[name] ?? null));
+      // A plain embed the spread holds renders its own key on the row the
+      // spread reads, beside the names it lifts, so it is lifted too
+      // (`...processes(process:name,process_supervisor(supervisor_id))`
+      // answers `"process_supervisor":[[{"supervisor_id":3}],[]]`,
+      // `SpreadQueriesSpec.hs`). A spread nested here is not: what it lifts is
+      // already among `spreadColumns`, and `spreadNestedKeys` names the spread
+      // itself as well as the plain embeds.
+      const plainEmbedKeys = childEmbeds(relation)
+        .filter((child) => child.spread !== true)
+        .map((child) => child.alias);
+      for (const name of [...spreadColumns, ...plainEmbedKeys]) {
+        // A name lifted by a spread that sits inside an embed answers one value
+        // per row of that embed, so the rows flatten into the single list the
+        // key holds rather than one list each ("should show spread columns from
+        // a nested one-to-one relationship").
+        if (constraints.liftedFlat?.has(name)) {
+          setOwn(
+            owner,
+            name,
+            matches.flatMap((row) => (Array.isArray(row[name]) ? (row[name] as unknown[]) : [row[name] ?? null])),
+          );
+          continue;
+        }
+        setOwn(owner, name, matches.map((row) => row[name] ?? null));
+      }
     }
     // Any narrowing — an `!inner` join or a filter on the spread's own name —
     // is reported so the payload keeps only the parents that survived.
@@ -2059,7 +2132,7 @@ async function embedJunction(
       // keeps the parents that have a related row.
       if (presence(matches.length) && (relation.joinType !== 'inner' || matches.length > 0)) keptParents.add(parent);
       narrowed = narrowed || !presence(matches.length) || (relation.joinType === 'inner' && matches.length === 0);
-    } else setOwn(parent, relation.alias, isSingle ? matches[0] ?? null : matches);
+    } else setOwn(parent, relation.alias, isSingle ? (matches[0] ?? null) : matches);
   }
   // Only a narrowing - a filter on the spread's own name - reports survivors;
   // a `!left` spread keeps every parent, which the embed then reads itself.
@@ -2131,7 +2204,7 @@ function orderBy(
   alias: (column: string) => string,
 ): Record<string, unknown>[] {
   if (orders.length === 0) return rows;
-  const terms = [...orders].reverse();
+  const terms = [...orders];
   return [...rows].sort((left, right) => {
     for (const term of terms) {
       const key = alias(term.column);
@@ -2375,6 +2448,16 @@ async function embedRelation(
    * columns read from the parent table, which are re-shaped afterwards.
    */
   owners?: Record<string, unknown>[],
+  /**
+   * Set when the embed this call builds sits inside another embed rather than
+   * beside the selected columns. A spread nested in an embed answers its names
+   * on the row that embed renders, so the rows it read flatten into one list
+   * there; one written at the top level answers one list per row instead, and a
+   * top-level to-one spread lifts a scalar ("works on a many-to-one
+   * relationship"). The caller knows which of the two it builds, so it says so
+   * rather than the row being read back to guess.
+   */
+  withinEmbed = false,
 ): Promise<Set<Record<string, unknown>> | null> {
   // The relationship is resolved *before* the child's own existence is checked.
   // PostgREST's `wrappedReadPlan` (`Plan.hs:216-222`) looks the root table up
@@ -2390,7 +2473,7 @@ async function embedRelation(
     parentTable.name,
     relation.table,
     relation.hints,
-    relation.alias,
+    writtenName(relation),
     relation.cardinality,
   );
   // A many-to-many embed (the target table named without a hint, through a
@@ -2401,7 +2484,7 @@ async function embedRelation(
   // many-to-many relationship").
   const junctionRelation =
     relationMeta?.meta.junction !== undefined &&
-    (relationMeta.forward || parentTable.forward.includes(relationMeta.meta));
+    (relationMeta.forward || relationMeta.meta.role !== 'inverse');
   // A spread's `(*)` is every column of the *child* table, which is the same
   // expansion `buildSelectList` gives a top-level `*`. It is spelled out before
   // the embed is routed, so every path — a junction, a to-one or a to-many
@@ -2418,10 +2501,12 @@ async function embedRelation(
   // also a table of its own (`client`, alongside the `client` foreign key) still
   // names the relationship when the cache resolves it (`Plan.hs` `findRel` looks
   // the relation up first and the table only when no relation matches).
-  const childTable =
+  // The embedded table is the one the relation points at. A row read from this
+  // table's side already names it as its target (`addInverseRels` swaps the two
+  // ends for the inverse reading), so the direction only picks the fallback.
+  let childTable =
     relationMeta !== undefined && relationMeta.meta.junction === undefined
-      ? (schema.table(relationMeta.forward ? relationMeta.meta.targetTable : relationMeta.meta.sourceTable) ??
-        schema.table(relation.table))
+      ? (schema.table(relationMeta.meta.targetTable) ?? schema.table(relation.table))
       : schema.table(relation.table);
   // An embed listed after a column of this table names the relation that column
   // keys: a one-to-one pair lists the foreign key on the side holding it and the
@@ -2452,6 +2537,7 @@ async function embedRelation(
           target,
           liftOwner,
           owners,
+          withinEmbed,
         );
       }
     }
@@ -2479,10 +2565,13 @@ async function embedRelation(
   // junction's edges are intermediate rows, not the embed's content.
   relationMeta =
     (childTable && m2mReference?.meta.junction === undefined
-      ? schema.plainReference(parentTable.name, relation.table, relation.hints, relation.alias)
+      // Read under the name the request wrote (`relation.alias`), not the table
+      // it resolved to: for a self reference the two are the same table, and only
+      // the written name says which side `parent(*)` means.
+      ? schema.plainReference(parentTable.name, relation.alias, relation.hints, writtenName(relation))
       : undefined) ??
     m2mReference ??
-    schema.reference(parentTable.name, relation.table, relation.hints, relation.alias, relation.cardinality);
+    schema.reference(parentTable.name, relation.table, relation.hints, writtenName(relation), relation.cardinality);
   if (!relationMeta) {
     throw missingRelation(parentTable, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
@@ -2496,7 +2585,7 @@ async function embedRelation(
   // direction comes from this table's own relation list instead. A plain
   // reference picks its own direction, and the pair may be listed in both.
   if (!relationMeta.forward && relationMeta.meta.junction !== undefined) {
-    relationMeta = { meta: relationMeta.meta, forward: parentTable.forward.includes(relationMeta.meta) };
+    relationMeta = { meta: relationMeta.meta, forward: relationMeta.meta.role !== 'inverse' };
   }
   if (!childTable) {
     // Not a table: the embed stands for the relation's target.
@@ -2513,6 +2602,7 @@ async function embedRelation(
       target,
       liftOwner,
       owners,
+      withinEmbed,
     );
   }
   if (!childTable) throw AnygrestError.notFound(relation.table, schema.schema);
@@ -2528,20 +2618,32 @@ async function embedRelation(
   // Reverse relation (one-to-many): parent.pk <- child.fk
   const isForward = relationMeta.forward;
   const meta = relationMeta.meta;
-  // The parent's key is the first column of the foreign key: a composite key's
-  const parentKey = isForward ? meta.sourceColumn : meta.targetColumn;
+  // The row is read from the parent's side already: `sourceColumn` is the
+  // parent's key and `targetColumn` the child's (`addInverseRels` swaps the two
+  // for the inverse reading), so the direction only decides the shape.
+  const parentKey = meta.sourceColumn;
   // The child's side of the key, as its own column (the parent's fk column is
   // usually the child's pk name; a self-relationship reuses the fk's name).
-  const childColumn = isForward ? meta.targetColumn : meta.sourceColumn;
+  const childColumn = meta.targetColumn;
   const childKey = childColumn;
   // `!one` / `!many` win over the inferred direction (PostgREST lets a request
   // force the shape of the embed). A self reference has both sides on the same
   // table, so its side comes from the resolved direction, which reads the
   // written name (`SchemaCache.reference`).
+  // `Plan.hs` `relIsToOne`: the row the written name selected decides the shape
+  // -- one it starts from is a many-to-one, the inverse `addInverseRels` derives
+  // is a one-to-many -- whatever the key's uniqueness says (a self reference's
+  // key is not unique, so both readings come from one key).
   let isSingle =
     relation.cardinality !== undefined
       ? relation.cardinality === 'one'
-      : isForward || meta.cardinality === 'one';
+      : // `relIsToOne` of `Relationship.hs:115-120` names `M2O` and `O2O` and
+        // nothing else, so a many-to-many pair is never one row: a junction is
+        // listed from either end and neither reading makes it to-one, which is
+        // why the direction cannot stand in for the cardinality here.
+        meta.junction !== undefined
+        ? false
+        : isForward || meta.cardinality === 'one';
   const isSingleRow = isSingle && !emptyEmbed;
   if (parents.length === 0) return null;
 
@@ -2652,14 +2754,18 @@ async function embedRelation(
       ? null
       : compositeKeys.map((pair) => {
           if (meta.junction) return forwardSide ? pair.foreignColumn : pair.column;
-          return forwardSide ? pair.column : pair.foreignColumn;
+          // `addInverseRels` has already swapped a key's endpoints, so `column`
+          // is this table's side whichever direction the row is read in. A self
+          // reference's pairs are swapped again above, which points them the same
+          // way, so applying the direction here would undo one swap too many.
+          return pair.column;
         });
   const compositeChildColumns =
     compositeKeys === null
       ? null
       : compositeKeys.map((pair) => {
           if (meta.junction) return forwardSide ? pair.column : pair.foreignColumn;
-          return forwardSide ? pair.foreignColumn : pair.column;
+          return pair.foreignColumn;
         });
   const compositeValues =
     compositeParentColumns === null
@@ -2669,10 +2775,13 @@ async function embedRelation(
             (column) => row[column] !== null && row[column] !== undefined,
           ),
         );
-  // A star keeps every column of its own level, so a join key it already
-  // reads is never rendered as a hidden column: `fst_shift(*)` answers the
-  // composite key the embed joins on like any other column of the row.
+  // A star decides what is *rendered*, never what is *projected*: the join
+  // reads its key from the child query, so every column of a composite key has
+  // to be selected even under `(*)`. Hiding is a separate question -- a `(*)`
+  // shows the whole row, so its key columns stay visible, while an explicit
+  // select lists only what was asked for and the join keys stay hidden.
   const compositeHiddenKeys = starSelect ? [] : (compositeChildColumns ?? []);
+  const compositeRequiredKeys = compositeChildColumns ?? [];
   const childHidden = [
     ...childHiddenKeys,
     ...requiredJoinKeys(schema, childTable, relation.children),
@@ -2682,7 +2791,8 @@ async function embedRelation(
   ];
   // The window's partition key is the child's foreign key: it must be in this
   // level's output (hidden again by `hidden`), and it is the only column added.
-  const childRequired = childHidden.includes(childKey) ? childHidden : [...childHidden, childKey];
+  const childRequired = [...new Set([...childHidden, ...compositeRequiredKeys])];
+  if (!childRequired.includes(childKey)) childRequired.push(childKey);
   // A per-parent window orders by the embed's own order; an unordered embed is
   // paged in the child's key order so the result is deterministic. An order that
   // does not end on the child's key leaves ties to the key, as `orderByPK`
@@ -2733,7 +2843,9 @@ async function embedRelation(
   // expansion `buildSelectList` gives a top-level `*`. It is spelled out once
   // here so the whole embed — the SQL it reads, the row it shapes and the
   // names it lifts — sees the same columns.
-  if (relation.spread === true) relation = { ...relation, children: spreadStar(relation, childTable) };
+  if (relation.spread === true && hasSpreadStar(relation)) {
+    relation.children = spreadStar(relation, childTable);
+  }
   const childSelect = relation.children;
   // An order written against an embed of *this* embed (`tasks(projects(id))`)
   // sorts the child rows by the related row's column, the same correlated read
@@ -2884,7 +2996,19 @@ async function embedRelation(
   if (nested.length > 0 && children.length > 0) {
     const matched = await Promise.all(
       plainNested.map(async (nestedRelation) => {
-        const survivors = await embedRelation(database, schema, childTable, children, nestedRelation, constraints);
+        const survivors = await embedRelation(
+          database,
+          schema,
+          childTable,
+          children,
+          nestedRelation,
+          constraints,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
+        );
         return [nestedRelation.alias, survivors] as const;
       }),
     );
@@ -2904,6 +3028,8 @@ async function embedRelation(
                 undefined,
                 undefined,
                 child,
+                undefined,
+                true,
               );
               return [nestedRelation.alias, survivors] as const;
             }),
@@ -2991,6 +3117,20 @@ async function embedRelation(
       // lifted, which the enclosing spread answers per row, while the names it
       // lifts are answered with their values.
       const holder: Record<string, unknown> = {};
+      // A spread written inside a *plain* embed answers its lifted names on the
+      // row that embed renders -- the rule `shapeTopLevel` applies one level up,
+      // which is why an aliased embed answers them the same way ("works inside a
+      // normal embed"). The row it renders is named by no key, so the alias the
+      // spread lifts under is dropped rather than answered.
+      // A spread inside another spread keeps its own key instead, answered as
+      // one list per row ("should select spread columns from a nested
+      // one-to-many relationship"), which the holder below collects.
+      if (relation.spread !== true) {
+        for (const [name, cells] of liftedHere) {
+          if (name === constraints.liftedFrom?.get(child)) continue;
+          setOwn(copy, name, cells as unknown);
+        }
+      }
       for (const [alias, cells] of liftedHere) {
         // A spread nested in the spread that read this row keeps the list it
         // lifted on the row, which the enclosing spread answers per row of its
@@ -3026,8 +3166,12 @@ async function embedRelation(
       // The holder keeps what a spread nested in this embed lifted for this one
       // row; an embed answers an array of those, one list per row of its own
       // (`...comments(who:author_name)` answers `[["Alan"], [null]]`).
+      // A name lifted by a spread that sits inside an embed answers one value per
+      // row of that embed, so the rows flatten into the single list the key
+      // holds rather than one list each.
       const list = (row[alias] as unknown[]) ?? [];
-      list.push(cells);
+      if (constraints.liftedFlat?.has(alias)) list.push(...(Array.isArray(cells) ? (cells as unknown[]) : [cells]));
+      else list.push(cells);
       setOwn(row, alias, list);
     }
     for (const alias of liftedAliases) if (!(alias in row)) setOwn(row, alias, []);
@@ -3094,7 +3238,19 @@ async function embedRelation(
           [relation.alias, keys.map(value)],
           ...keys.map((name): [string, unknown] => [name, value(name)]),
         ]);
-        if (isSingle) {
+        // A spread nested inside an embed answers its values on the row that
+        // embed renders, so the level holding that row flattens them into one
+        // list. The enclosing spread of a top-level one is itself top level, so
+        // the nesting has to be recorded here, where it is known.
+        // A spread nested inside an embed that reads one row per row of its own
+        // answers a single value for each of them, so the level holding that
+        // embed flattens them into one list. One that reads many rows keeps a
+        // list per row ("should select spread columns from a nested one-to-many
+        // relationship"), which is why the cardinality, not the nesting alone,
+        // decides.
+        if (withinEmbed && relationMeta.meta.cardinality === 'one')
+          for (const name of keys) (constraints.liftedFlat ??= new Set()).add(name);
+        if (isScalarSpread) {
           const scalars = (constraints.liftedScalars ??= new Map());
           scalars.set(liftOwner, output);
         } else {
@@ -3136,6 +3292,20 @@ async function embedRelation(
           // The list a nested spread lifted on the row is already in the shape
           // the enclosing spread answers, an array of values.
           if (Array.isArray(owner[name])) continue;
+          // A spread inside an embed answers its names on the row that embed
+          // renders, so the rows it read flatten into one list there
+          // ("should select spread columns from a nested one-to-one
+          // relationship"). One written at the top level answers one list per
+          // row, which is also what keeps a top-level to-one spread a scalar
+          // ("works on a many-to-one relationship").
+          if (constraints.liftedFlat?.has(name)) {
+            setOwn(
+              owner,
+              name,
+              rows.flatMap((row) => (Array.isArray(row[name]) ? (row[name] as unknown[]) : [row[name] ?? null])),
+            );
+            continue;
+          }
           setOwn(owner, name, isSingle ? (rows[0]?.[name] ?? null) : rows.map((row) => row[name] ?? null));
         }
         // A plain embed the spread holds answers the key of each row it read, the
@@ -3748,9 +3918,8 @@ function nestedInnerExists(
   // A self-referential chain would recurse forever; one hop per table is enough
   // to decide the joins a request can express.
   if (seen.has(child.name)) return null;
-  const isForward = meta.forward;
-  const parentColumn = isForward ? meta.meta.sourceColumn : meta.meta.targetColumn;
-  const childColumn = isForward ? meta.meta.targetColumn : meta.meta.sourceColumn;
+  const parentColumn = meta.meta.sourceColumn;
+  const childColumn = meta.meta.targetColumn;
   const nested = database.knex(child.name).select(database.knex.raw('1'));
   nested.whereRaw('?? = ??', [`${child.name}.${childColumn}`, `${parentTable.name}.${parentColumn}`]);
   const filters = relation.filters ?? null;
@@ -3929,6 +4098,11 @@ async function embedCounts(
           nestedRows,
           nestedRelation,
           constraints,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          true,
         ),
       ),
     );
@@ -4118,7 +4292,16 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
   const keys: string[] = [];
   for (const node of select) {
     if (node.kind !== 'relation') continue;
-    const meta = schema.reference(table.name, node.table, node.hints, node.alias);
+    // The relation the embed means is the one `plainReference` picks, read under
+    // the name the request wrote (`node.alias`); the join keys have to come from
+    // that row, not from one picked by the table's name (`user1(*)` beside
+    // `user2`). `plainReference` answers `undefined` instead of `PGRST201` when
+    // it finds nothing, so the plain lookup keeps the existing behaviour for what
+    // it does not cover (computed relations, many-to-many pairs), and an embed
+    // that is genuinely ambiguous is still reported by `embedRelation`.
+    const meta =
+      schema.plainReference(table.name, node.alias, node.hints ?? [], writtenName(node)) ??
+      schema.reference(table.name, node.table, node.hints, writtenName(node));
     if (!meta) continue;
     // A many-to-many pair is joined through its junction table, which carries
     // both ends' keys under its own names; a composite key joins on every
@@ -4130,8 +4313,14 @@ function requiredJoinKeys(schema: SchemaCache, table: TableMeta, select: SelectN
         ? pairs.map((pair) => (meta.forward ? pair.foreignColumn : pair.column))
         : [
             meta.meta.columns && meta.meta.columns.length > 1
-              ? (meta.forward ? meta.meta.columns.map((pair) => pair.column) : meta.meta.columns.map((pair) => pair.foreignColumn))
-              : [meta.forward ? meta.meta.sourceColumn : meta.meta.targetColumn],
+              ? // `addInverseRels` swapped a key's endpoints along with its
+                // table, so `column` is this table's side in either direction
+                // -- the same rule the join reads its parent values by.
+                meta.meta.columns.map((pair) => pair.column)
+              : // Same rule for a single column: `inverseRow` swapped it with the
+                // endpoints, so it already names this table's side and a `forward`
+                // flip would hand back the far table's column.
+                [meta.meta.sourceColumn],
           ].flat();
     for (const key of names) {
       if (key === undefined) continue;
@@ -4197,10 +4386,13 @@ function relatedOrderJoin(
     if (!join) throw notAnEmbeddedResource(relation.alias);
     return { from: `${join.call(table.name)} AS ${quoteIdentifier(join.child.name)}`, child: join.child };
   }
-  // The far table is the parent's key's target when the parent holds the key
-  // (many-to-one) and its owner when the key points here (one-to-one read
-  // backwards, `trash` reading `trash_details`).
-  const child = schema.table(reference.forward ? meta.targetTable : meta.sourceTable);
+  // The embedded table is the row's target: `addInverseRels` already swapped an
+  // inverse row's ends, so the far table is `targetTable` in either direction
+  // (a one-to-one read backwards, `trash` reading `trash_details`, resolves to
+  // the inverse row, whose target is already `trash_details`). `Plan.hs:936-954`
+  // resolves a related term to the embed's own alias for the same reason, and
+  // `SqlFragment.hs:398-399` writes `<alias>.<field>`.
+  const child = schema.table(meta.targetTable);
   if (!child) {
     throw missingRelation(table, relation.table, schema, relation.hints?.length ? relation.hints[relation.hints.length - 1] : undefined);
   }
@@ -4210,9 +4402,11 @@ function relatedOrderJoin(
   const from = `${quoteIdentifier(schema.schema)}.${quoteIdentifier(child.name)}`;
   // The related table is qualified by its own name, the parent's column by the
   // level's table, which the outer query names too (`readEntity` reads
-  // `FROM <table>`). The key points the other way round when the parent does
-  // not hold it, so each side reads the other pair's column.
-  const condition = (reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column })))
+  // `FROM <table>`). The pairs are already oriented by the row itself
+  // (`inverseRow` swapped an inverse row's columns with its ends), so `column`
+  // is the parent's side and `foreignColumn` the child's in either direction --
+  // a second swap by `forward` would name the parent on both sides.
+  const condition = pairs
     .map((pair) => `${quoteIdentifier(child.name)}.${quoteIdentifier(pair.foreignColumn)} = ${quoteIdentifier(table.name)}.${quoteIdentifier(pair.column)}`)
     .join(' AND ');
   // A to-one relation has at most one related row per parent, so `LIMIT 1` is
@@ -4320,26 +4514,26 @@ export function embedNullCondition(
   // whole-embed test inside another one (`child_entities.grandchild_entities`)
   // does not shadow the outer sub-query's rows.
   const childAlias = childAliasOf(outer.alias);
+  // The row is oriented once, by whoever built it: `inverseRow` swapped an
+  // inverse row's ends and its junction's two sides, so the related table is
+  // `targetTable` and the junction's `sourceColumns` pair this table's side
+  // with the junction's in either direction. A second swap by `forward` would
+  // name the parent on both sides.
   if (meta.junction !== undefined) {
     const junction = meta.junction;
     // The parent stands on one side of the junction, the related row on the
-    // other; a plain reference picks its own direction, a junction listed both
-    // ways takes this table's.
-    const forward = reference.forward || !table.forward.includes(meta);
-    const near = forward ? junction.sourceColumns : junction.targetColumns;
-    const far = forward ? junction.targetColumns : junction.sourceColumns;
-    childName = forward ? meta.targetTable : meta.sourceTable;
-    // `near` pairs a junction column with this table's; `far` pairs one with the
-    // related table's, which is the child alias side.
+    // other. `sourceColumns` pair the junction's columns with this table's;
+    // `targetColumns` pair one with the related table's, the child alias side.
+    const near = junction.sourceColumns;
+    const far = junction.targetColumns;
+    childName = meta.targetTable;
     inner = `${from(junction.table, 'j')} INNER JOIN ${from(childName, childAlias)} ON ${pairsOf(far, 'j', childAlias)}`;
     where = pairsFrom(near, outer.alias, 'j');
   } else {
-    childName = reference.forward ? meta.targetTable : meta.sourceTable;
+    childName = meta.targetTable;
     const pairs = meta.columns && meta.columns.length > 1 ? meta.columns : [{ column: meta.sourceColumn, foreignColumn: meta.targetColumn }];
-    // A parent that does not hold the key reads the other pair's column.
-    const join = reference.forward ? pairs : pairs.map((pair) => ({ column: pair.foreignColumn, foreignColumn: pair.column }));
     inner = from(childName, childAlias);
-    where = pairsOf(join, outer.alias, childAlias);
+    where = pairsOf(pairs, outer.alias, childAlias);
   }
   const child = schema.table(childName);
   if (!child) return undefined;

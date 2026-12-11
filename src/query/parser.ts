@@ -369,13 +369,17 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
   if (bare === 'count' && outerTable && options.isColumn && !options.isColumn(outerTable, 'count')) {
     return { kind: 'column', column: '', alias: 'count', aggregate: 'count' };
   }
-  // An aggregate is `count()` or `col.fn()`, optionally followed by a cast
-  // (`sum()::text`); an embed is `rel(...)`, whose braces hold no dot before
-  // them. Only the aggregate form skips the embed check.
-  if (isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
   // A spread embed (`...projects(name)`) is an embed whose columns are lifted
   // onto the parent row, so it is parsed exactly like one.
   const spread = isSpreadItem(entry) || options.spread === true;
+  // An aggregate is `count()` or `col.fn()`, optionally followed by a cast
+  // (`sum()::text`); an embed is `rel(...)`, whose braces hold no dot before
+  // them. Only the aggregate form skips the embed check. A spread is never an
+  // aggregate: the `...` prefix reads as a `col.fn()` separator to that form,
+  // so `...processes()` would become the column it names instead of the empty
+  // spread it is. Upstream keeps the two apart by constructor
+  // (`ApiRequest/Types.hs:101-121` `SelectField` / `SpreadRelation`).
+  if (!spread && isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
   const head = spread ? entry.trimStart().slice(3) : entry;
   const braceIndex = findEmbedBrace(head);
   // A trailing character after the closing brace (`projects(count)'`, as the
@@ -908,6 +912,8 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     kind: 'relation',
     alias: alias ?? table,
     table: relatedTable,
+    // `table` is the name as written; `relatedTable` is what it resolved to.
+    ...(relatedTable === table ? {} : { writtenName: table }),
     children,
     joinType,
     ...(cardinality ? { cardinality } : {}),
