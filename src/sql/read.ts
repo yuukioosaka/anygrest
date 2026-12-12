@@ -2876,6 +2876,25 @@ async function embedRelation(
   const childQuery = knex(childTable.name).select(
     buildSelectList(childTable, childSelect, knex, undefined, childRequired, false, columnFormatter(schema), database.dialect),
   );
+  // A computed relationship nested in this embed belongs to the child's own
+  // query: PostgREST reads it from the child `ReadPlan`'s forest, joined to the
+  // child row (`Plan.hs` `addRels`, `QueryBuilder.hs` `getJoin`). It is joined
+  // here under the child table's alias so the call takes the child's row.
+  const childComputed: ComputedJoin[] = [];
+  for (const node of childSelect) {
+    if (node.kind !== 'relation') continue;
+    const join = computedEmbed(schema, childTable, node, database);
+    if (join) childComputed.push(join);
+  }
+  if (childComputed.length > 0) {
+    // The row the call reads is the child's, qualified by the child table name.
+    childQuery.select(
+      ...childComputed.map((join) => knex.raw('??.?? AS ??', [joinJoinAlias(join), 'anygrest_value', computedColumnAlias(join)])),
+    );
+    for (const join of childComputed) {
+      childQuery.joinRaw(`LEFT JOIN ${join.from(childTable.name, join.filters ?? null)} AS ${quoteIdentifier(joinJoinAlias(join))} ON TRUE`);
+    }
+  }
   // Every join filters the related rows in its own query, as PostgREST's
   // `LEFT JOIN … ON` does (`QueryBuilder.hs:85-129`): the engine compares the
   // column in its own type, never a re-parsed copy of the row.
@@ -2939,6 +2958,7 @@ async function embedRelation(
     )) as Record<string, unknown>[];
   }
   foldKeys(children);
+  for (const join of childComputed) foldComputedJoin(join, children);
   const hidden = new Set(childHidden);
   for (const child of children) deleteOwn(child, WINDOW_RANK);
   // The junction filter still runs in memory, so it must compare the domain's
@@ -3324,12 +3344,19 @@ export function computedEmbed(
         // (`inlineBindings`).
         return `(SELECT * FROM ${call(fromAlias)} AS ${quoteIdentifier(alias)} WHERE ${fillPlaceholders(condition.sql, condition.bindings)}) AS ${quoteIdentifier(alias)}`;
       };
-      // A to-one result is one row: its `to_jsonb` is the embed's value.
-      if (single) return `LATERAL (SELECT to_jsonb(anygrest_cr) AS anygrest_value FROM ${filtered('anygrest_cr')} LIMIT 1)`;
+      // The row the call returns is a read of the function's result type, so its
+      // columns carry the table's data representations (`pgFmtTableCoerce`,
+      // `Query/SqlFragment.hs:298-301`). Building the JSON from the formatted
+      // columns is what makes a presentation function apply to a computed
+      // relationship (`ComputedRelsSpec.hs`, "applies data representations to
+      // response"); `to_jsonb` on the bare row would hand back the stored value.
+      const rowJson = computedRowJson(schema, child);
+      // A to-one result is one row: its row object is the embed's value.
+      if (single) return `LATERAL (SELECT ${rowJson} AS anygrest_value FROM ${filtered('anygrest_cr')} LIMIT 1)`;
       // A to-many result is aggregated per parent. The call is already
       // correlated (`LATERAL`), so its scan is aggregated as it stands, and an
       // empty result is `[]` rather than a row of `NULL`s.
-      return `LATERAL (SELECT ${COMPUTED_AGGREGATE} AS anygrest_value FROM ${filtered('anygrest_cr')})`;
+      return `LATERAL (SELECT ${computedAggregate(rowJson)} AS anygrest_value FROM ${filtered('anygrest_cr')})`;
     },
   };
 }
@@ -3408,8 +3435,29 @@ export function computedColumnAlias(join: ComputedJoin): string {
   return `anygrest_cr_${join.relation.alias}`;
 }
 
+/**
+ * One row of a computed relationship's result, as JSON with the result table's
+ * data representations applied.
+ *
+ * `pgFmtTableCoerce` writes the formatter in front of the column for the level's
+ * own select list (`Query/SqlFragment.hs:298-301`), and a computed relationship
+ * is read as a whole `ReadPlan` of the result type (`QueryBuilder.hs` `getJoin`
+ * -> `readPlanToQuery`), so the same formatter decides what the embed renders.
+ * A column without one is handed over as it stands, through `to_jsonb`, which
+ * is what the select list's bare projection gives the driver.
+ */
+function computedRowJson(schema: SchemaCache, table: TableMeta): string {
+  const columns = table.columns.map((column) => {
+    const formatter = columnFormatter(schema)(column);
+    return `'${column.name.replace(/'/g, "''")}', ${formatter ? `${formatter}(anygrest_cr.${quoteIdentifier(column.name)})` : `to_jsonb(anygrest_cr.${quoteIdentifier(column.name)})`}`;
+  });
+  return `jsonb_build_object(${columns.join(', ')})`;
+}
+
 /** The to-many join's aggregate: the call's rows as one array per parent. */
-const COMPUTED_AGGREGATE = `COALESCE(jsonb_agg(to_jsonb(anygrest_cr)), '[]'::jsonb)`;
+function computedAggregate(rowJson: string): string {
+  return `COALESCE(jsonb_agg(${rowJson}), '[]'::jsonb)`;
+}
 
 /** Drops the private aliases a computed join projected (`computedColumnAlias`). */
 export function stripComputedColumns(joins: readonly ComputedJoin[], rows: Record<string, unknown>[]): void {
