@@ -119,6 +119,28 @@ describe('RPC overload resolution (K3/K4)', () => {
     );
   });
 
+  it('suggests the closest parameter list when the request adds an argument', () => {
+    // `RpcSpec` "should not ignore unknown args and fail with 404": the hint
+    // comes from `Data.FuzzySet` (gram sizes 3 then 2, Levenshtein scoring,
+    // 0.33 minimum), where `(a, b)` scores 0.375 against `(a, b, smthelse)`.
+    // A longest-common-substring ratio gives 0.3125 and loses the hint.
+    const addThem = fn({ name: 'add_them', arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'integer' }] });
+    assert.throws(
+      () =>
+        resolveFunction(
+          schema([addThem]),
+          'add_them',
+          matchQueryString(new URLSearchParams('a=1&b=2&smthelse=blabla'), schema([addThem]), 'add_them'),
+          'GET',
+        ),
+      (error: unknown) =>
+        error instanceof AnygrestError &&
+        error.status === 404 &&
+        error.code === 'PGRST202' &&
+        error.hint === 'Perhaps you meant to call the function public.add_them(a, b)',
+    );
+  });
+
   it('suggests no function for an unknown name without a close match', () => {
     const hello = fn({ name: 'sayhello', arguments: [{ name: 'name', type: 'text' }] });
     assert.throws(
