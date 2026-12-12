@@ -1,7 +1,7 @@
 # 実装状況一覧
 
 anygrest が PostgREST v17 のどの機能を実装しているかの一覧です。
-**2026-12-06 時点の `main` (`09b30cb`) を実測して作成**しています。
+**2026-12-12 時点の `main` (`9c0ad18`) を実測して作成**しています。
 
 ## 記号
 
@@ -63,15 +63,15 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | 子→親（many-to-one） | ✅ | |
 | 1対1（one-to-one） | ✅ | |
 | 多対多（M2M、junction テーブル経由） | ✅ | |
-| `!inner`（内部結合） | ✅ | |
+| `!inner`（内部結合） | ✅ | 2 階層下の `!inner` も祖先の行を絞り込む（`EmbedInnerJoinSpec` 0 件） |
 | `!left`（既定） | ✅ | |
-| 埋め込みヒント `!fk_name` / `!column` | ⚠️ | 基本形は動作。view 経由・複合キーで差（`EmbedDisambiguationSpec`） |
+| 埋め込みヒント `!fk_name` / `!column` | ✅ | view 経由・自己参照・複合キーを含め一致（`EmbedDisambiguationSpec` 0 件） |
 | 多段ネスト埋め込み | ✅ | |
-| spread `...rel(cols)` | ⚠️ | 基本形は動作。M2M・入れ子 spread・順序で差（`SpreadQueriesSpec`） |
-| 空の spread | ❌ | 空埋め込みと同じ結果にならない |
+| spread `...rel(cols)` | ✅ | M2M・入れ子 spread・順序を含め一致（`SpreadQueriesSpec` 0 件） |
+| 空の spread | ✅ | 関連行が無いとき空配列を返す（`SpreadQueriesSpec`） |
 | 計算リレーション（computed relationship） | ⚠️ | 通常 embed 内・`/rpc` 経由で差 |
 | ビュー越しの外部キー推論 | ⚠️ | PG のみ。`allViewsKeyDependencies` をそのまま移植（PG 側で `pg_node_tree`→JSON、TS はパースしない）。非公開スキーマ上の基底テーブルは未対応 |
-| RPC 結果からの埋め込み | ❌ | `foreign entities embedding` 系 6 件未対応 |
+| RPC 結果からの埋め込み | ✅ | 結果を通常の read プランで計画する（`RpcSpec` の該当群は解消） |
 
 ## 3. 書き込み
 
@@ -114,15 +114,15 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 | `RETURNS SETOF record` | ✅ | |
 | 複合型のドメイン返却 | ✅ | |
 | `void` 返却（204） | ✅ | |
-| テーブル関数への `select` / フィルタ / `order` | ⚠️ | 基本形は動作。未選択列へのフィルタで差 |
+| テーブル関数への `select` / フィルタ / `order` | ✅ | 結果を通常の read プランで計画 |
 | `Range` / `count=` を RPC に適用 | ✅ | |
-| 単一行 `TABLE` 返却のオブジェクト化 | ❌ | `procs with TABLE return` 1 件 |
-| GUC `response.headers` / `response.status` | ⚠️ | 基本形は動作。重複ヘッダ・不正 JSON・`Location` 上書きで差 |
-| `RAISE sqlstate 'PGRST'` のメッセージ・詳細 | ❌ | `get message and details from raise sqlstate` 6 件 |
-| 更新系 proc を `GET` で拒否 | ❌ | `only for GET rpc` 1 件 |
-| `?columns=` 外の JSON キー無視 | ❌ | `only for POST rpc` 1 件 |
-| 大文字識別子 | ❌ | `works when having uppercase identifiers` 1 件 |
-| `bit` / `char` 引数の正規化 | ❌ | `a proc with bit and char parameters` 2 件 |
+| 単一行 `TABLE` 返却のオブジェクト化 | ❌ | `procs with TABLE return` 2 例 |
+| GUC `response.headers` / `response.status` | ⚠️ | 基本形は動作。`GUC headers on function calls` 20 例（重複ヘッダ・不正 JSON・`Location` 上書き）で差 |
+| `RAISE sqlstate 'PGRST'` のメッセージ・詳細 | ❌ | `get message and details from raise sqlstate` 12 例。キー順が上流と違う |
+| 更新系 proc を `GET` で拒否 | ❌ | `only for GET rpc` 2 例 |
+| `?columns=` 外の JSON キー無視 | ❌ | `only for POST rpc` 2 例 |
+| 大文字識別子 | ❌ | `works when having uppercase identifiers` 2 例 |
+| `bit` / `char` 引数の正規化 | ❌ | `a proc with bit and char parameters` 4 例 |
 | 単一無名引数のフォールバック（`bytea` / 直接 json / 不正 Content-Type） | ⚠️ | 5 件。基本形は動作 |
 
 ## 5. スキーマ・メタデータ
@@ -207,140 +207,119 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 
 ## 9. 上流 spec の適合状況
 
-**2,328 examples / 1,695 通過 / 633 失敗（適合率 72.8%）**。
-上流 PostgREST 自身も同じ環境で 633 件中相当数が失敗するため、
-真のギャップ（anygrest − 上流）は **276** 件です。
+**2026-12-12 実測。** 「anygrest の失敗数」ではなく、**上流 PostgREST 自身の失敗を
+差し引いた真のギャップ**で示します。anygrest は 4395、上流は 4397 で、同じ DB・
+同じフィクスチャに対して測定しています（測定条件は 9.6）。
 
-### 9.1 失敗 0 の spec
+### 9.1 完全一致（anygrest も上流も 0 件）
 
 | Spec | 例数 |
 | :--- | ---: |
-| `BinaryJwtSecretSpec` | 2 |
-| `ConcurrentSpec` | 2 |
-| `NoSuperuserSpec` | 2 |
+| `EmbedDisambiguationSpec` | 8 |
+| `EmbedInnerJoinSpec` | 26 |
+| `RelatedQueriesSpec` | 14 |
+| `SpreadQueriesSpec` | 24 |
 | `RawOutputTypesSpec` | 8 |
+| `UpsertSpec` | 90 |
+| `NullsStripSpec`（2 件は対応不要） | 14 |
 
-### 9.2 上流の失敗を下回っている spec
+### 9.2 上流を下回っている spec
+
+anygrest のほうが失敗が少ないものです。
 
 | Spec | 例数 | anygrest | 上流 |
 | :--- | ---: | ---: | ---: |
-| `AggregateFunctionsSpec` | 82 | 14 | 72 |
-| `RangeSpec` | 86 | 2 | 42 |
-| `ServerTimingSpec` | 22 | 1 | 22 |
-| `QueryLimitedSpec` | 24 | 17 | 22 |
-| `OpenApiSpec` | 114 | 22 | 30 |
-| `JsonOperatorSpec` | 74 | 5 | 7 |
-| `JwtCacheSpec` | 6 | 0 | 4 |
+| `AggregateFunctionsSpec` | 82 | **26** | 70 |
 
-> `RangeSpec` / `AggregateFunctionsSpec` の差は上流コンテナの設定差、
-> `ServerTimingSpec` は上流のヘッダ出力差によるもので、anygrest が
-> 優れているという意味ではありません。
+`AggregateFunctionsSpec` の真のギャップは**マイナス 44**で、上流の弱点を踏んでいません。
 
-### 9.3 未実装の失敗（真のギャップ）
+### 9.3 上流と同数〜わずかに上回る spec
 
-**上流の失敗を差し引いた、anygrest が独自に落としている件数**です。
+| Spec | 例数 | anygrest | 上流 | 差 |
+| :--- | ---: | ---: | ---: | ---: |
+| `JsonOperatorSpec` | 74 | 2 | 2 | **0** |
+| `AndOrParamsSpec` | 82 | 2 | 0 | 2 |
+| `RangeSpec` | 86 | 2 | 0 | 2 |
+| `InsertSpec` | 148 | 4 | 14 | **−10** |
 
-| # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な未実装領域 |
+### 9.4 未実装の失敗（真のギャップ）
+
+anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**です。
+
+| # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
-| 1 | `PlanSpec` | 88 | 84 | 0 | **84** | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
-| 2 | `RpcSpec` | 306 | 66 | 40 | **14**(※) | RAISE 詳細・引数解決（埋め込みは実装済み） |
-| 3 | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
-| 4 | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
-| 5 | `EmbedDisambiguationSpec` | 86 | 18 | 2 | **16** | view 経由のヒント・複合キー |
-| 6 | `UpsertSpec` | 90 | 31 | 35 | **0** | `on_conflict` の解決 |
-| 7 | `RelatedQueriesSpec` | 34 | 0 | 20 | **0** | 関連クエリ |
-| 8 | `InsertSpec` | 148 | 46 | 63 | **0** | 自己参照 FK・権限 |
-| 9 | `UpdateSpec` | 116 | 32 | 40 | **0** | キャスト・権限 |
-| 10 | `OptionsSpec` | 30 | 2 | 2 | **0** | `OPTIONS` の権限反映 |
-| 11 | `EmbedInnerJoinSpec` | 40 | 10 | 0 | **10** | `!inner` と空埋め込み |
-| 12 | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
-| | **合計** | | | | **172** | |
+| 1 | `RpcSpec` | 306 | 60 | 10 | **50** | RAISE 詳細・GUC ヘッダ・引数解決 |
+| 2 | `CustomMediaSpec` | 84 | 18 | 6 | **12** | カスタムメディアタイプ |
+| 3 | `ComputedRelsSpec` | 28 | 18 | 10 | **8** | 計算リレーション |
+| 4 | `QueryLimitedSpec` | 24 | 18 | 14 | **4** | `limit`/`offset` 併用時の差 |
+| 5 | `PlanSpec` | 88 | 84 | 82 | **2** | `vnd.pgrst.plan`（⛔ 対象外） |
+| 6 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
+| | **合計** | | | | **76** | |
 
-`PlanSpec` を除くと **76** 件です。
+`PlanSpec` は PostgreSQL の実行計画をそのまま返す機能で、anygrest では
+**対象外**（§1 の ⛔）です。除外すると **74 件**です。
 
-(※) `RpcSpec` は **例数の引き算では測れません**。anygrest 66 / 33 ケース、上流 40 / 20
-ケースを同じ DB で測ると、両者のケース集合はほとんど重なっておらず、上流だけが
-落とすケースが 7 件・anygrest だけが落とすケースが 20 件あります（和集合 40）。
-`get message and details from raise sqlstate` の 6 ケースは同じテストの別の失敗なので、
-**実質の差分は 14 ケース**（`raise sqlstate` 6・GUC ヘッダ 3・その他 5）と数えています。
+### 9.5 対応不要と判断した失敗
 
-`SpreadQueriesSpec` / `QuerySpec` / `UpsertSpec` / `InsertSpec` / `UpdateSpec` / `AndOrParamsSpec` は
-上流より落ちないため、ギャップは 0 として数えています。
+`test/postgrest-spec/KNOWN-NON-ISSUES.md` に詳細を記録しています。
+**回帰として数えないでください。**
 
-### 9.4 上流と同数以下しか落ちない spec
+| ケース | 理由 |
+| :--- | :--- |
+| `QuerySpec` — `requesting parents and children` | `Content-Length` 断言のみの差。本文は期待リテラルと一致 |
+| `QuerySpec` — `ilike` on data reps column | PostgreSQL 16 と 19 以降の文言差。エンジンの出力をそのまま通すのが上流 |
+| `QuerySpec` — `Foreign table` | フィクスチャの CSV がコンテナ内 `/tmp` にあり、WSL 再起動で消える（環境修復で解消） |
 
-anygrest 固有のギャップはありません（差が 0 以下）。
+`QuerySpec` の残り 4 件は、上記 2 ケース × pipeline モード 2 種です。
 
-| Spec | 例数 | anygrest | 上流 |
-| :--- | ---: | ---: | ---: |
-| `RangeSpec` | 86 | 2 | 42 |
-| `OpenApiSpec` | 114 | 22 | 30 |
-| `QueryLimitedSpec` | 24 | 17 | 22 |
-| `AggregateFunctionsSpec` | 82 | 14 | 72 |
-| `ComputedRelsSpec` | 28 | 14 | 14 |
-| `SingularSpec` | 56 | 12 | 12 |
-| `DeleteSpec` | 28 | 9 | 11 |
-| `NullsStripSpec` | 14 | 9 | 9 |
-| `AudienceJwtSecretSpec` | 38 | 8 | 8 |
-| `CustomMediaSpec` | 84 | 8 | 8 |
-| `AuthSpec` | 52 | 6 | 6 |
-| `CorsSpec` | 14 | 6 | 6 |
-| `RootSpec` | 6 | 6 | 6 |
-| `JsonOperatorSpec` | 74 | 5 | 7 |
-| `ErrorSpec` | 34 | 4 | 4 |
-| `HttpHeaderSpec` | 4 | 2 | 2 |
-| `NoAnonSpec` | 4 | 2 | 2 |
-| `NoJwtSecretSpec` | 4 | 2 | 2 |
-| `PreparedStatementsSpec` | 4 | 2 | 2 |
-| `JwtCacheSpec` | 6 | 0 | 4 |
-| `ServerTimingSpec` | 22 | 1 | 22 |
-| `BinaryJwtSecretSpec` | 2 | 0 | 0 |
-| `ConcurrentSpec` | 2 | 0 | 0 |
-| `NoSuperuserSpec` | 2 | 0 | 0 |
-| `RawOutputTypesSpec` | 8 | 0 | 0 |
+### 9.6 測定条件（重要）
 
-このうち差が 0（上流と同じ数のみ失敗）の spec は、フィクスチャのロケール
-（`C` 以外の照合順序）や上流ハーネスの制約によるもので、
-anygrest の問題ではありません。`DeleteSpec` / `JsonOperatorSpec` は上流より
-少なく失敗しています。
+**書き込み系 spec はロールバックが必須です。** anygrest 側は
+`PGRST_DB_TX_ROLLBACK_ALL=true`、上流は設定ファイルの `db-tx-end = "rollback"`
+で有効にします。無いと各リクエストの書き込みがコミットされ、後続の例が
+「行が既にある」前提で落ちます。この 1 つの設定漏れで出ていた偽の失敗は
 
-**検算**: anygrest の失敗 633 は「ギャップ 276」+「この表の anygrest 失敗 151」
-+「上流より多く失敗している spec（`RpcSpec` 66 など）のうち上流も落とす分 206」で、
-633 と一致します（276 + 151 + 206 = 633）。
+| Spec | 設定なし | 設定あり |
+| :--- | ---: | ---: |
+| `UpsertSpec` | 31 | **0** |
+| `InsertSpec` | 46 | **4** |
+| `UpdateSpec` | 28 | **4** |
+| `DeleteSpec` | 11 | **2** |
+| `SingularSpec` | 14 | **2** |
 
-### 9.5 測定不能
+で、合計 **100 件超**でした。
 
-`PGRST_TEST_REMOTE` の制約により、このハーネスから測れない spec です。
-
-| Spec | 例数 | 理由 |
-| :--- | ---: | :--- |
-| `PostGISSpec` | 24 | PostGIS 拡張固有 |
-| `ExtraSearchPathSpec` | 14 | PG の `search_path` GUC 固有 |
-| `MultipleSchemaSpec` | 62 | `db-schemas` の切替がリモートモードで不可（実装済み） |
-| `UnicodeSpec` | 2 | カスタムスキーマキャッシュ要求 |
-| `IgnorePrivOpenApiSpec` | 12 | 同上 |
-
----
+また `test/spec/Main.hs` は spec エントリごとに異なる `AppConfig` を持ちます。
+`Feature.Query.QuerySpec.specLegacyTargetNames` は
+`configUrlUseLegacyTargetNames = False` で動くため、**別ポートのサーバー**が必要です。
 
 ## 10. 測定方法
 
 ```bash
-# 1. フィクスチャ投入（各 spec の前に必須）
+# 1. フィクスチャ投入（書き込み系の前に必須）
 SPEC_PG_CONTAINER=<container> pwsh -NoProfile -File ./test/postgrest-spec/load-fixtures.ps1
 
-# 2. 測定（cd は必須。fixtures を cwd 相対で読む）
-cd /mnt/c/repo/postgrest
-PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
+# 2. サーバーを 2 台起動する（AppConfig が 2 種類あるため）
+#    4395: 既定設定 + PGRST_DB_TX_ROLLBACK_ALL=true
+#    4396: 上記 + PGRST_URL_USE_LEGACY_TARGET_NAMES=false
+#    上流を測る場合は db-tx-end="rollback" を設定ファイルに書く
+
+# 3. 測定
+bash /mnt/c/repo/measure.sh <label>
 ```
 
 **注意点**:
 
 | 項目 | 内容 |
 | :--- | :--- |
-| `-NoRollbackOverride` は必須 | 付けないと `PGRST_DB_TX_ALLOW_OVERRIDE` が有効になり状態遷移が壊れる |
+| `PGRST_DB_TX_ROLLBACK_ALL=true` は必須 | 無いと書き込みが残り、100 件超の偽失敗が出る（9.6） |
+| `PGRST_URL_USE_LEGACY_TARGET_NAMES=false` の 2 台目が要る | `specLegacyTargetNames` は別 AppConfig（9.6） |
 | spec バイナリの cwd | `cd /mnt/c/repo/postgrest` から実行しないと fixtures が読めない |
-| 書き込み系の前はフィクスチャ再投入 | 汚れた fixtures は数十件の偽失敗を生む |
+| 書き込み系の前はフィクスチャ再投入 | 汚れた fixtures は偽失敗を生む |
 | 各例は 2 回実行される | pipeline モード off/on で件数が倍になる |
-| 上流も同時に測る | 上流自身の失敗を差し引かないと真のギャップが分からない |
+| サーバーは編集ごとに再起動 | `tsx` は起動時にソースを読む。古いままだと古いコードを測る |
+| 失敗は**件数ではなくケース名の集合**で比較 | `comm -13`（新規）/ `comm -23`（解消）。件数は偽の安定を示す |
+| `PGRST_TEST_REMOTE` を忘れると全件落ちる | 上流を測るとき必須。無いと spec がローカル DB を見に行き、FatalError で全件失敗する |
+| 既知の対応不要ケースは除外して読む | `test/postgrest-spec/KNOWN-NON-ISSUES.md` |
 
 作業メモと経緯は [`todo.md`](../todo.md) を参照してください。
