@@ -1252,6 +1252,20 @@ function unprojectedGroupKeys(select: SelectNode[], grouping: string[]): SelectN
  * does not recognise `EXPLAIN (…)` as a statement it can place `?` for and
  * would leave the placeholders empty (`Expected 1 bindings, saw 0`).
  */
+/**
+ * `count=estimated` (`MainTx.hs:266-274` `counted`): the planner's guess stands
+ * in for the total only when the page was capped. `tableTotal` is what the
+ * `maxRows + 1`-capped count query reported, so `tableTotal > db-max-rows`
+ * means "more rows remain" -- the guess is then the total, raised to
+ * `tableTotal` when it is smaller so the header never claims fewer rows than
+ * were counted. Below the cap the request saw every row and that count is the
+ * total, whatever the planner guessed.
+ */
+function estimatedCount(tableTotal: number, maxRows: number | undefined, guess: number): number {
+  if (maxRows === undefined || tableTotal <= maxRows) return tableTotal;
+  return Math.max(tableTotal, guess);
+}
+
 async function plannedCount(
   database: DatabaseClient,
   countQuery: { toString(): string },
@@ -1316,10 +1330,26 @@ async function readEntity(
       const row = raw ? (caseInsensitiveKeys(raw) as { c?: number | string }) : undefined;
       return Number(row?.c ?? 0);
     };
-    // `planned` and `estimated` both read the planner's own estimate; only
-    // `exact` counts the rows (`Query.hs:63` `shouldExplainCount` covers the two
-    // estimate modes, `MainTx.hs:254-264` `counted`).
-    count = options.count === 'exact' ? await exact() : await plannedCount(database, explained, exact);
+    // Every mode still counts the rows: `count=` always fills the count CTE
+    // (`countF` with `shouldCount`), and only `planned` reports the explain as
+    // the total. `estimated` compares the two (`MainTx.hs:266-274` `counted`):
+    // the planner's guess wins only once the page was capped, i.e. when the
+    // exact count exceeds `db-max-rows`; otherwise the exact count is right and
+    // the guess is ignored. That is why an estimate can disagree with the page
+    // and still be reported as the `Content-Range` total.
+    if (options.count === 'planned') {
+      count = await plannedCount(database, explained, exact);
+    } else {
+      // `count=estimated` never learns the exact total: its count query is
+      // capped at `maxRows + 1` rows (`Statements.hs:130-133`), which is all it
+      // needs to tell "capped" from "not capped". A view whose exact count is 4
+      // under a cap of 2 therefore reports 3, not 4.
+      const counted = await exact();
+      const tableTotal = constraints.maxRows === undefined ? counted : Math.min(counted, constraints.maxRows + 1);
+      count = options.count === 'estimated'
+        ? estimatedCount(tableTotal, constraints.maxRows, await plannedCount(database, explained, exact))
+        : counted;
+    }
   }
 
   const required = [
