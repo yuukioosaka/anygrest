@@ -321,7 +321,7 @@ function missingEmbedOf(
 ): string | undefined {
   for (const node of nodes) {
     if (node.kind !== 'relation') continue;
-    const resolution = relationNameResolution(schema, parent, node.table);
+    const resolution = relationNameResolution(schema, parent, node.table, true);
     // A written name that names a foreign key of the parent (`client`, next to
     // the `client` foreign key) resolves to that key's far table even when a
     // table of the same name exists: `Plan.hs` `findRel` looks the relation up
@@ -973,6 +973,13 @@ export function relationNameResolution(
   // `computed_videogames` names a function and a plain column of `designers`
   // alike, so for a select item the function wins over the column.
   const resolvesComputed = hasComputedRelation(parent.name, name, schema);
+  // `Plan.hs:679-686`: a self reference names its many-to-one row after the
+  // key column and its one-to-many row after the table itself, so the table
+  // name is a relation here even though `test` is also a table. The far end is
+  // the parent in both directions, so no row carries the name as a constraint.
+  if (name === parent.name && parent.forward.some((relation) => relation.junction === undefined && relation.targetTable === parent.name)) {
+    return { table: parent.name };
+  }
   if (schema.table(name) !== undefined) return resolvesComputed ? { table: name } : undefined;
   if (resolvesComputed) return { table: name };
   const candidates: Array<{ table: string; hint: string }> = [];
@@ -984,27 +991,28 @@ export function relationNameResolution(
   // (`QuerySpec.hs:843-861`). A column the parent owns is a plain column unless
   // it is the target of a select item, so `or=(id.eq.99)` stays a column.
   const ownColumn = !isEmbed && parent.columns.some((column) => column.name === name);
-  // `Plan.hs:652-663` `matchFKSingleCol` / `matchFKRefSingleCol` only match on a
-  // column when the far table is not a view (`not relFTableIsView`): a view
-  // standing in for a table repeats the key under the same constraint and
-  // column names, so counting it would make one key look like several.
+  // `Plan.hs:652-663` matches a column only when the far table is not a view
+  // (`not relFTableIsView`): a view standing in for the key's table repeats
+  // the key under the same constraint and column names, so counting it would
+  // make one key look like several. A self reference is exempt
+  // (`Plan.hs:675-694`): both ends are the parent, so a view standing in for
+  // it (`job` over the private `job` table) is the ordinary case, not a second
+  // reading of the same key.
   const byKey = [...parent.forward, ...parent.reverse].filter(
     (relation) =>
       relation.junction === undefined &&
-      // Plan.hs:675-694 gives a self reference its own branch, and that branch
-      // carries no view guard: both ends are the parent, so a view standing in
-      // for it (job over private.internal_job) is the ordinary case, not a
-      // second reading of the same key. The guard belongs to the non-self
-      // branch, where counting a view would make one key look like several.
+      (isSelfReference(parent, relation) || !farIsView(parent, relation)) &&
       (relation.name === name ||
-        // A row that reaches this table has had its columns swapped with its
+        // A row that has reached this table had its columns swapped with its
         // ends (`addInverseRels`, `inverseRow`), so its `sourceColumn` is this
-        // *parent's* key. A filter term must never read that as a name, or
-        // `/users?select=id,posts(*)` turns every `id` into an embed of itself;
-        // a select item may (`country?select=name,id(name)` names the column
-        // `capital.country_id` points at), which is what `isEmbed` allows.
-        (!ownColumn && relation.sourceColumn === name) ||
-        (!ownColumn && relation.targetColumn === name)),
+        // *parent's* key and its `targetColumn` the far one. A filter term must
+        // never read the swapped column as a name, or `/users?select=id,posts(*)`
+        // turns every `id` into an embed of itself. A select item may:
+        // `Plan.hs:652` `matchFKRefSingleCol` reads the far side of the key,
+        // which is `sourceColumn` on a row that reached this table, and
+        // `matchFKSingleCol` reads the side the parent holds.
+        ((relation.role === 'forward' || isEmbed) && relation.sourceColumn === name) ||
+        ((!ownColumn || isEmbed) && relation.targetColumn === name)),
   );
   const keyTables = new Set(byKey.map((relation) => farTableOf(parent, relation)));
   if (keyTables.size === 1) {
@@ -1040,6 +1048,11 @@ export function relationNameResolution(
   const tables = new Set(candidates.map((candidate) => candidate.table));
   if (tables.size !== 1) return undefined;
   return { table: candidates[0]!.table, hints: [candidates[0]!.hint] };
+}
+
+/** `Plan.hs:675-694`: both ends of the key are the parent itself. */
+function isSelfReference(parent: TableMeta, relation: RelationMeta): boolean {
+  return relation.sourceTable === parent.name && relation.targetTable === parent.name;
 }
 
 /**
