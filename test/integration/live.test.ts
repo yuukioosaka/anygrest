@@ -547,12 +547,25 @@ for (const target of targets) {
         assert.equal((rows.body as unknown[]).length, 2);
       });
 
-      it('calls a volatile function with GET and rejects unknown functions', async () => {
+      it('refuses a volatile function over GET and rejects unknown functions', async () => {
         if (hasVolatile()) {
-          // `getAction` (`ApiRequest.hs:189-196`) allows GET on every routine.
+          // `getAction` (`ApiRequest.hs:189-196`) allows GET on every routine,
+          // but `planTxMode` (`Plan.hs:241-245`) runs an `InvRead` under `READ
+          // ONLY` whatever the volatility, so the routine's own write is refused
+          // by PostgreSQL (`25006` -> 405), exactly as upstream asserts of
+          // `get "/rpc/callcounter"` (`RpcSpec.hs:1072`).
           const volatile = await request('/rpc/bump?id=1');
-          assert.equal(volatile.status, 200);
-          assert.equal(volatile.body, 1);
+          assert.equal(volatile.status, 405);
+
+          // The same routine over `POST` is an `Inv`, which runs `READ WRITE`,
+          // so the call takes effect and answers the scalar.
+          const invoked = await request('/rpc/bump', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: 1 }),
+          });
+          assert.equal(invoked.status, 200);
+          assert.equal(invoked.body, 1);
         }
 
         const missing = await request('/rpc/nope');
