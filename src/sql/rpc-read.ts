@@ -7,6 +7,7 @@
  * PostgREST v12: the source references point at the Haskell modules.
  */
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
+import type { TransactionMode } from '../db/session.js';
 import { isCaseInsensitive } from '../db/schema.js';
 import { caseInsensitiveKeys, dialectFamily, type Dialect, type DbHandle } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
@@ -22,13 +23,14 @@ import { validatedType } from './rpc-types.js';
 // media types (`ApiRequest/Payload.hs:41-63`, `MediaType.hs:144-165`)
 // ---------------------------------------------------------------------------
 
-export type Media = 'json' | 'form' | 'text' | 'xml' | 'bytea' | 'other';
+export type Media = 'json' | 'csv' | 'form' | 'text' | 'xml' | 'bytea' | 'other';
 
 const JSON_TYPES = new Set(['application/json', 'application/vnd.pgrst.object+json']);
 
 export function mediaOf(contentType: string | null | undefined): Media {
   const mime = (contentType ?? 'application/json').split(';')[0]!.trim().toLowerCase();
   if (mime === '' || JSON_TYPES.has(mime)) return 'json';
+  if (mime === 'text/csv') return 'csv';
   if (mime === 'application/x-www-form-urlencoded') return 'form';
   if (mime === 'text/plain') return 'text';
   if (mime === 'text/xml' || mime === 'application/xml') return 'xml';
@@ -94,9 +96,18 @@ export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, 
   // (`Plan.hs:217`, PostgREST's explicit-cast syntax).
   const suggested: Array<{ name: string; type: string }> = [];
   for (const [rawKey, value] of search.entries()) {
-    if (RESERVED.has(rawKey)) continue;
+    // `and`/`or` are the logic-tree controls (`pLogicTree`), not arguments,
+    // and a routine call resolves them like any read plan does.
+    if (RESERVED.has(rawKey)) {
+      if (rawKey === 'and' || rawKey === 'or') filterParams.append(rawKey, value);
+      continue;
+    }
     const key = rawKey.toLowerCase();
-    if (FTS_VALUE.test(value) || (isRpcRead && FILTER_VALUE.test(value))) {
+    // `pRequestFilter` (`QueryParams.hs:259-271`): a read tries the value as
+    // an operator expression first and keeps it as an argument when it is not
+    // one; an invoke always parses it as a filter, so `?n=gt.2` is a filter and
+    // never an argument.
+    if (isRpcRead ? FTS_VALUE.test(value) || FILTER_VALUE.test(value) : FILTER_VALUE.test(value)) {
       filterParams.append(rawKey, value);
       continue;
     }
@@ -207,9 +218,19 @@ export function parseRpcOrders(orderParam: string | null): OrderNode[] {
 
 export interface BodyArguments {
   named: Map<string, unknown>;
-  raw: string | null;
+  raw: string | Uint8Array | null;
   /** `true` when the body is a JSON object (or empty, which means `{}`). */
   isJsonObject: boolean;
+  /** The client's own spelling of each key of a JSON body, keyed lower-case. */
+  written?: Map<string, string>;
+  /** The parsed body, as its document will be re-encoded for an unnamed parameter. */
+  value?: unknown;
+  /**
+   * The JSON object the body carries. A routine that returns `json` answers
+   * the document it was given, and the driver folds `json` keys to lower case
+   * when it decodes them, so the value read back cannot stand in for it.
+   */
+  document?: Record<string, unknown>;
   /** A form body, kept whole so a repeated key stays visible. */
   form?: URLSearchParams;
   /** Form-body parameters that filter the result instead of naming an argument. */
@@ -233,9 +254,20 @@ function formFilters(form: Map<string, unknown>): FilterNode | null {
 }
 
 /** Parses a `POST` body into named arguments, per content type. */
-export function bodyArguments(body: string | null, media: Media): BodyArguments {
+export function bodyArguments(body: string | Uint8Array | null, media: Media): BodyArguments {
   const empty: BodyArguments = { named: new Map(), raw: null, isJsonObject: false };
   if (body === null) return empty;
+  if (typeof body !== 'string') return { named: new Map(), raw: body, isJsonObject: false };
+  // `(MTTextCSV, _) -> csvToJson <$> CSV.decodeByName` (`Payload.hs:65-67`): the
+  // header line names the keys, and a `NULL` cell is a JSON null. The call's
+  // arguments are those keys.
+  if (media === 'csv') {
+    const rows = csvObjects(body);
+    const first = rows[0];
+    return first === undefined
+      ? { named: new Map(), raw: body, isJsonObject: false }
+      : jsonObject(first, JSON.stringify(first));
+  }
   if (media === 'form') {
     // PostgREST parses a form body as query parameters (`Payload.hs:60-61`),
     // then hands the filters to the call plan like the query string does.
@@ -259,12 +291,14 @@ export function bodyArguments(body: string | null, media: Media): BodyArguments 
       throw new AnygrestError(400, 'PGRST102', 'Empty or invalid json');
     }
     if (Array.isArray(value)) {
-      // Only the first object of an array payload is used (`RpcSpec.hs:966`).
+      // Only the first object of an array payload is used (`RpcSpec.hs:966`),
+      // and the document handed to `json_to_record` is that object, not the
+      // array around it.
       const first = value[0];
-      if (isPlainObject(first)) return { named: lowerKeys(first), raw: body, isJsonObject: true };
+      if (isPlainObject(first)) return { ...jsonObject(first, JSON.stringify(first)), document: first };
       return { named: new Map(), raw: body, isJsonObject: false };
     }
-    if (isPlainObject(value)) return { named: lowerKeys(value), raw: body, isJsonObject: true };
+    if (isPlainObject(value)) return { ...jsonObject(value, body), document: value };
     return { named: new Map(), raw: body, isJsonObject: false };
   }
   return { named: new Map(), raw: body, isJsonObject: false };
@@ -276,10 +310,72 @@ function lastWins(search: URLSearchParams): Map<string, unknown> {
   return map;
 }
 
-function lowerKeys(value: Record<string, unknown>): Map<string, unknown> {
-  const map = new Map<string, unknown>();
-  for (const [key, entry] of Object.entries(value)) map.set(key.toLowerCase(), entry);
-  return map;
+/**
+ * A JSON object body, keyed by the lower-case parameter name it matches. The
+ * spelling the client wrote is kept alongside, because the document a call
+ * hands `json_to_record` is the client's own: a case-sensitive JSON key ("A",
+ * not "a") must reach the routine as written.
+ */
+/**
+ * `csvToJson` (`Payload.hs:130-146`): the header line names the keys, and a
+ * `NULL` cell is a JSON null. Quoted cells may hold commas and doubled quotes;
+ * a quoted cell's literal `NULL` stays a string.
+ */
+function csvObjects(body: string): Array<Record<string, unknown>> {
+  const rows: Array<Array<string | null>> = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (line === '') continue;
+    const cells: string[] = [];
+    let cell = '';
+    let quoted = false;
+    for (let index = 0; index < line.length; index++) {
+      const char = line[index]!;
+      if (quoted) {
+        if (char !== '"') cell += char;
+        else if (line[index + 1] === '"') {
+          cell += '"';
+          index++;
+        } else quoted = false;
+      } else if (char === '"' && cell === '') quoted = true;
+      else if (char === ',') {
+        cells.push(cell);
+        cell = '';
+      } else cell += char;
+    }
+    cells.push(cell);
+    rows.push(cells.map((value, index) => (value === 'NULL' && !line.startsWith('"', line.indexOf(value) ) ? null : value)));
+  }
+  const header = rows.shift();
+  if (header === undefined) return [];
+  return rows.map((cells) => {
+    const row: Record<string, unknown> = {};
+    header.forEach((name, index) => {
+      if (name !== null) row[name] = cells[index] ?? null;
+    });
+    return row;
+  });
+}
+
+function jsonObject(value: Record<string, unknown>, raw: string): BodyArguments {
+  const named = new Map<string, unknown>();
+  const written = new Map<string, string>();
+  for (const [key, entry] of Object.entries(value)) {
+    named.set(key.toLowerCase(), entry);
+    written.set(key.toLowerCase(), key);
+  }
+  return { named, raw, isJsonObject: true, written, value };
+}
+
+/**
+ * The document a single unnamed `json`/`jsonb` parameter receives: the body
+ * exactly as written, with the client's key spellings restored (`jsonObject`
+ * keys by the lower-case name the routine is matched on). Numbers and nesting
+ * are the parser's, because the object itself is re-encoded here -- only the
+ * unnamed parameter needs a document, and its own bytes are those of an object
+ * whose keys may have been case-folded.
+ */
+function jsonDocument(body: BodyArguments): string {
+  return body.value === undefined ? (body.raw as string) : JSON.stringify(body.value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -288,6 +384,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 /** What the query string and body of one request contribute. */
 export interface RpcArguments {
+  /** The exposed schema the routine is resolved in. */
+  schema: SchemaCache;
+  name: string;
   query: RpcQuery;
   body: BodyArguments;
   media: Media;
@@ -295,15 +394,26 @@ export interface RpcArguments {
   /** `Prefer: params=single-object`, read from the request's preferences. */
   singleObject?: boolean;
   /**
+   * The body exactly as the client sent it. A JSON body is handed to
+   * `json_to_record` verbatim (`Payload.hs:51-58`: `JSON.decode` is for the
+   * *keys*, the document the function receives is `reqBody`), so a key's
+   * spelling and a number's literal form reach the routine unchanged.
+   */
+  text?: string | Uint8Array;
+  /**
    * The keys `findProc` matches on, when the caller knows them: the `?columns=`
    * list of an invoke and the query-string keys of a read (`Plan.hs:217-241`).
    */
   argumentKeys?: string[];
+  /** The `?columns=` list (`iColumns`), which restricts a JSON body's keys. */
+  columnKeys?: string[];
 }
 
 /** The argument set of a plain `GET` (no body). */
 export function matchQueryString(search: URLSearchParams, schema: SchemaCache, name: string): RpcArguments {
   return {
+    schema,
+    name,
     query: rpcQueryParameters(search, true, schema, name),
     body: { named: new Map(), raw: null, isJsonObject: false },
     media: 'json',
@@ -315,10 +425,43 @@ export function matchQueryString(search: URLSearchParams, schema: SchemaCache, n
 // overload resolution (`Plan.hs:276-327`)
 // ---------------------------------------------------------------------------
 
+/**
+ * `planTxMode` (`MainTx.hs:209-211`, `Plan.hs:241-245`): a read of a routine
+ * (`InvRead`) runs `READ ONLY` whatever its volatility; an invoke does only
+ * when the routine is `stable` or `immutable`. So a `GET` of a `volatile`
+ * routine is refused by PostgreSQL (`25006`) instead of taking effect, which
+ * is the 405 the spec expects of `GET /rpc/callcounter`.
+ *
+ * An overloaded name has no single volatility, and the request fails when the
+ * plan is made anyway, so such a request keeps the default write mode.
+ */
+export function routineTxMode(args: RpcArguments): TransactionMode {
+  // `(InvRead _, _) -> SQL.Read` (`Plan.hs:242`), and `readPlan`'s own
+  // `SQL.Read` (`Plan.hs:220`) for every read of a relation.
+  if (args.method.toUpperCase() !== 'POST') return 'read';
+  if (args.schema.functionCandidates(args.name).length !== 1) return 'write';
+  return resolveFunction(args.schema, args.name, args, args.method).fn.volatile ? 'write' : 'read';
+}
+
 export interface ProcMatch {
   fn: FunctionMeta;
+  /**
+   * The row a value-shaped call produces, when PostgreSQL produces one: a
+   * routine declared with `OUT`/`INOUT` parameters answers one `record` of
+   * them (`funcReturnsSingleComposite`), so the call is read as `pgrst_call`
+   * and its columns are those parameters.
+   */
+  row?: { name: string; columns: Array<{ name: string; type: string }> };
   /** The parameter the single unnamed-argument fallback supplies. */
   unnamed?: FunctionMeta['arguments'][number];
+  /**
+   * The document a body call hands over, when it has one. `Payload.hs:43-48`
+   * keeps a JSON body as `RawJSON`, i.e. the request's own bytes; the parsed
+   * object is only what `json_to_record` needs to name the arguments, so the
+   * bytes are what the routine receives -- a key keeps the spelling and a
+   * number the literal the client wrote.
+   */
+  document?: string;
   /**
    * The parameters in the routine's declared order, as the catalogue reports
    * them. `fn.arguments` may have been reordered to the request's argument
@@ -338,9 +481,24 @@ export interface ProcMatch {
   /** `true` when the values came from a JSON body (unpacked with json_to_record). */
   jsonBody: boolean;
   /** A single unnamed argument supplied as raw text (text/xml/bytea bodies). */
-  raw?: string;
+  raw?: string | Uint8Array;
   /** Every value of the variadic argument, in order (`K2`). */
   variadicValues?: unknown[];
+  /** The client's own spelling of each JSON body key, so the document keeps it. */
+  written?: Map<string, string>;
+  /** The body exactly as sent, which a JSON call hands to `json_to_record`. */
+  text?: string | Uint8Array;
+  /**
+   * The JSON document the request carried. A routine given that body as its
+   * one argument answers it, so its result is this document as written.
+   */
+  body?: Record<string, unknown>;
+  /**
+   * The keys `findProc` was given (`argumentsKeys`, `Plan.hs:274-283`): the
+   * `?columns=` list of an invoke, the body's keys without one, the query
+   * string's keys for a read. The error and hint messages name exactly these.
+   */
+  argumentKeys: string[];
 }
 
 export function functionCandidates(schema: SchemaCache, name: string): FunctionMeta[] {
@@ -392,13 +550,31 @@ export function resolveFunction(
   // reports for an ambiguity keeps that order.
   const candidates = schema.functionCandidates(name);
   const isInvokePost = method.toUpperCase() === 'POST';
-  // `paramKeys` (`Plan.hs:217-241`): the `?columns=` list of an invoke or the
-  // query-string keys of a read, and on top of them the JSON body's keys
-  // (`QueryParams.hs:141-161`). A form body's key is its argument name and is
-  // already among the query-string keys PostgREST parses it into
-  // (`Payload.hs:60-61`).
-  const keys = new Set<string>(args.argumentKeys ?? query.keys);
-  if (body.isJsonObject) for (const key of body.named.keys()) keys.add(key);
+  // `paramKeys` (`Plan.hs:217-241` `paramKeys`): `iColumns` for an invoke, the
+  // query-string keys for a read. `iColumns` is the JSON body's keys when the
+  // request has no `?columns=` (`Payload.hs:43-48`) and the `?columns=` list
+  // when it has one; either way `argumentKeys` carries it. A body key is a
+  // *body* key, so it is only added to the matching set for an invoke.
+  const paramKeys = args.argumentKeys ?? (isInvokePost ? [] : query.keys);
+  // `iColumns` itself: the `?columns=` list, which `argumentKeys` also holds
+  // alongside a form body's keys. A JSON key outside it is not an argument
+  // (`Payload.hs:43-48` makes such a body `RawJSON`, so only the listed
+  // columns are parsed out of it).
+  const columnKeys =
+    args.columnKeys === undefined
+      ? null
+      : new Set(args.columnKeys.map((key) => key.trim().toLowerCase()).filter((key) => key !== ''));
+  // A JSON body's keys *are* `paramKeys` when nothing else names them: without
+  // `?columns=` the keys are the argument set (`Payload.hs:43-48`).
+  // With `?columns=` the keys are exactly that list (`paramKeys = iColumns`,
+  // `Plan.hs:234-238`), so a body key outside it is not an argument; without
+  // it the body's keys are the argument set (`Payload.hs:43-48`).
+  const keys = new Set<string>(paramKeys);
+  if (isInvokePost && columnKeys === null) for (const key of body.named.keys()) keys.add(key);
+  // `matchesParams` is handed `iColumns` (the `?columns=` list, or the body's
+  // keys when the request has no `?columns=`, `Plan.hs:217-241`); the other
+  // keys are only named in the error.
+  const matchKeys = isInvokePost && columnKeys !== null ? columnKeys : keys;
 
   const matched: FunctionMeta[] = [];
   const fallback: FunctionMeta[] = [];
@@ -411,85 +587,100 @@ export function resolveFunction(
       if (matchesSingleObject(candidate)) matched.push(candidate);
       continue;
     }
-    if (matchesParams(candidate, keys, hasRawBody(media, isInvokePost))) matched.push(candidate);
+    if (matchesParams(candidate, matchKeys, hasRawBody(media, isInvokePost))) matched.push(candidate);
     else if (hasSingleUnnamedParam(candidate, media, isInvokePost)) fallback.push(candidate);
   }
 
-  // `findProc`: no named match falls back to the single unnamed parameter
-  // function; one match wins, several are narrowed by the types PostgreSQL
-  // would infer from the values, and what is left is ambiguous
-  // (`Plan.hs:282-291`).
-  const named = matched.length > 0;
-  const pool = named ? matched : fallback;
-  if (pool.length === 0) {
-    throw noRpcError(schema, name, [...keys].sort(), { method, media }, candidates);
+  // `findProc` (`Plan.hs:279-285`): any number of named matches other than one
+  // is ambiguous, and only *no* named match falls back to the single unnamed
+  // parameter routine (which is ambiguous in turn when several fit).
+  if (matched.length > 1) throw ambiguous(schema.schema, name, matched, body.written);
+  if (matched.length === 0 && fallback.length > 1) {
+    throw ambiguous(schema.schema, name, fallback);
   }
-  const narrowed = named && pool.length > 1 ? narrowByCasts(pool, args) : pool;
-  const ordered = declareArguments(narrowed, args);
-  if (ordered.length === 1) {
-    const fn = ordered[0]!;
-    // The catalogue's own spelling of every parameter, which a quoted name
-    // (`"fullName"`) keeps (`rawArgumentNames`).
-    const rawDeclared = fn.rawArgumentNames ?? pool[0]!.rawArgumentNames;
-    if (matched.length === 0)
-      return {
-        fn,
-        unnamed: fn.arguments[0],
-        named: new Map(),
-        jsonBody: false,
-        raw: body.raw ?? '',
-        ...(rawDeclared ? { rawDeclared } : {}),
-      };
-    const match = assemble(fn, query, body);
-    // A positional call needs the declaration order; `declareArguments` has
-    // left `pool`'s candidate untouched.
-    return { ...match, declared: narrowed[0]!.arguments, ...(rawDeclared ? { rawDeclared } : {}) };
-  }
-  throw ambiguous(schema.schema, name, ordered);
-}
-
-/**
- * `overloaded_same_args(arg => integer)`, `(arg => xml)` and `(arg => text,
- * num => integer)` all take `arg`, so PostgreSQL would pick the one whose type
- * the `unknown` literal `'value'` converts to without ambiguity. The explicit
- * cast of `arg::text=value` (`Plan.hs:217`, PostgREST's syntax) is what the
- * caller says; without one the literal is `text`, which no overload of that
- * name accepts, so none is chosen (`RpcSpec.hs:327-339`).
- */
-function narrowByCasts(matches: FunctionMeta[], args: RpcArguments): FunctionMeta[] {
-  const casts = new Map<string, string>();
-  for (const suggestion of args.query.suggested) casts.set(suggestion.name, suggestion.type.toLowerCase());
-  if (args.body.isJsonObject) {
-    for (const [key, value] of args.body.named) {
-      const kind = jsonTypeOf(value);
-      if (kind !== '') casts.set(key, kind);
+  if (matched.length === 0 && fallback.length === 0) {
+    // The keys are named as the client wrote them: a JSON body's `{"A":1}`
+    // is reported as `A`, not as the lower-case name it matches.
+    const reported = [...keys]
+      .map((key) => body.written?.get(key) ?? key)
+      .sort();
+    // `matchesParams` (`Plan.hs:330-331`) is given the JSON body's keys even
+    // when `?columns=` numbered the arguments, so the message names them too.
+    if (body.written !== undefined) {
+      for (const [key, written] of body.written) {
+        if (!keys.has(key) && !reported.includes(written)) reported.push(written);
+      }
+      reported.sort();
     }
+    // `NoRpc` names the `argumentsKeys` set `findProc` was given, which for a
+    // JSON body without `?columns=` is its keys as the client spelled them
+    // (`Payload.hs:39-51`: `ProcessedJSON raw keys`); the hint's parameter-list
+    // search reads the lower-case names the routine is matched on.
+    const searched = isInvokePost && body.written !== undefined ? reported : [...matchKeys].sort();
+    throw noRpcError(schema, name, searched, { method, media }, candidates);
   }
-  for (const [key] of args.query.args) if (!casts.has(key)) casts.set(key, 'text');
-  if (casts.size === 0) return matches;
-  const compatible = matches.filter((fn) =>
-    [...casts].every(([name, kind]) => {
-      const param = fn.arguments.find((argument) => argument.name === name);
-      if (!param) return false;
-      const type = (validatedType(param.type) ?? '').toLowerCase();
-      return type === '' || typeAccepts(type, kind);
-    }),
-  );
-  return compatible.length > 0 ? compatible : matches;
-}
-
-/**
- * Puts the cache's alphabetized parameter names back into declaration order
- * (`pg_proc` keeps them positionally; the cache aggregates them `ORDER BY x`),
- * so a call binds `num := …, str := …` the way the routine declared them and a
- * quoted name (`"fullName"`) is passed as written. The declared order is only
- * known when the request names every parameter.
- */
-function declareArguments(candidates: FunctionMeta[], args: RpcArguments): FunctionMeta[] {
-  return candidates.map((fn) => {
-    const ordered = declaredOrder([fn], [...args.query.args.keys(), ...args.body.named.keys()])[0]!;
-    return realignArguments(ordered, args.query.suggested);
-  });
+  const fn = matched[0] ?? fallback[0]!;
+  // The catalogue's own spelling of every parameter, which a quoted name
+  // (`"fullName"`) keeps (`rawArgumentNames`).
+  const rawDeclared = fn.rawArgumentNames;
+  if (matched.length === 0) {
+    // `OnePosParam` (`Query.hs:70`): the raw body is the value of the one
+    // parameter, positional.
+    // `OnePosParam` (`Query.hs:70`): the raw body is the value of the one
+    // parameter, positional. It is the request's own bytes, so a JSON document
+    // reaches a `json`/`jsonb` parameter as the client wrote it.
+    return {
+      fn,
+      unnamed: fn.arguments[0],
+      ...(body.document !== undefined ? { body: body.document } : {}),
+      argumentKeys: [...matchKeys].sort(),
+      // The fallback's routine takes one unnamed argument, so nothing of the
+      // body names a parameter and there is nothing left to bind.
+      named: new Map(),
+      jsonBody: false,
+      // `payloadAttributes` keeps the request's own bytes for a JSON body
+      // (`Payload.hs:39-51`: `ProcessedJSON raw keys`), so an unnamed
+      // `json`/`jsonb` parameter receives the document as the client wrote it:
+      // `{"A":1}` stays `{"A":1}`, not the object re-encoded from its parsed
+      // keys. A CSV body is the exception -- there the document *is* the JSON
+      // `csvToJson` built from it.
+      raw:
+        media === 'csv'
+          ? JSON.stringify(Object.fromEntries(body.named))
+          : media === 'json' && body.written !== undefined
+            ? (body.raw as string) ?? jsonDocument(body)
+            : (body.raw ?? ''),
+      ...(rawDeclared ? { rawDeclared } : {}),
+    };
+  }
+  // `KeyParams (specifiedParams …)` (`Plan.hs:1168-1173`): only the parameters
+  // the call names are bound, the others keep their defaults.
+  const specified = fn.arguments.filter((argument) => argument.name !== null && keys.has(argument.name));
+  // `specified` keeps the catalogue's own order and its name→type pairing,
+  // which a named call needs: the position of a parameter is what pairs it with
+  // its type, and reordering to the request's order would give `SSN` the type
+  // of `user`.
+  const match = assemble(fn, query, body);
+  return {
+    ...match,
+    // A routine declared with `OUT`/`INOUT` parameters answers one `record` of
+    // them; its columns are those parameters (`SchemaCache.hs:407-410`).
+    ...(fn.outParam && (fn.tableColumns ?? []).length > 0
+      ? {
+          row: {
+            name: fn.name,
+            columns: (fn.tableColumns ?? []).map((column) => ({ name: column.name, type: column.type })),
+          },
+        }
+      : {}),
+    argumentKeys: [...matchKeys].sort(),
+    // The document a JSON call hands to `json_to_record` (`Payload.hs:51-58`).
+    ...(match.jsonBody && typeof body.raw === 'string' ? { text: body.raw } : {}),
+    written: body.written ?? new Map(),
+    named: new Map([...match.named].filter(([key]) => columnKeys === null || columnKeys.has(key))),
+    declared: specified,
+    ...(rawDeclared ? { rawDeclared } : {}),
+  };
 }
 
 /**
@@ -510,6 +701,9 @@ function matchesSingleObject(fn: FunctionMeta): boolean {
 }
 
 function matchesParams(fn: FunctionMeta, keys: Set<string>, bodyMedia: boolean): boolean {
+  // `matchesParams` counts only the parameters a request can supply: an
+  // `OUT`/`INOUT` one is a column of the result, not an argument
+  // (`SchemaCache.hs` `routineParams`).
   const params = fn.arguments;
   if (params.length === 0) {
     // `isInvPost && contentMediaType elem [octet-stream, text, xml]` belongs to
@@ -561,6 +755,11 @@ function declaredOrder(candidates: FunctionMeta[], keys: string[]): FunctionMeta
  * a number an `integer`/`numeric` one, and an object or array a `json` one,
  * which is what `typeAccepts` is asked about.
  */
+/** `true` for a `json`/`jsonb` type, whose value is its own document. */
+function isJsonType(type: string | undefined): boolean {
+  return /^(?:pg_catalog\.)?jsonb?$/.test((type ?? '').trim().toLowerCase());
+}
+
 function jsonTypeOf(value: unknown): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'boolean') return 'boolean';
@@ -623,8 +822,13 @@ function assemble(fn: FunctionMeta, query: RpcQuery, body: BodyArguments): ProcM
     const only = fn.arguments[0]!;
     return {
       fn,
-      named: new Map(only.name === null ? [] : [[only.name, body.raw === null ? {} : JSON.parse(body.raw)]]),
+      named: new Map(
+        only.name === null || body.raw === null || typeof body.raw !== 'string'
+          ? []
+          : [[only.name, JSON.parse(body.raw)]],
+      ),
       jsonBody: true,
+      argumentKeys: [],
     };
   }
   const named = new Map<string, unknown>();
@@ -647,16 +851,38 @@ function assemble(fn: FunctionMeta, query: RpcQuery, body: BodyArguments): ProcM
       : formValues !== undefined && formValues.length > 0
         ? formValues
         : undefined;
-  return { fn, named, jsonBody: body.isJsonObject, ...(variadicValues ? { variadicValues } : {}) };
+  // `Payload.hs:51-58` hands the routine `reqBody`, the request's own bytes:
+  // the parsed object names the arguments, but what the parameters are bound
+  // to is the document as written, so a key keeps its spelling and a number
+  // its literal.
+  const document = body.document !== undefined && typeof body.raw === 'string' ? body.raw : undefined;
+  return {
+    fn,
+    named,
+    jsonBody: body.isJsonObject,
+    argumentKeys: [],
+    ...(document !== undefined ? { document } : {}),
+    ...(variadicValues ? { variadicValues } : {}),
+    ...(body.written ? { written: body.written } : {}),
+    ...(body.isJsonObject && body.raw !== null ? { text: body.raw } : {}),
+  };
 }
 
-export function ambiguous(schemaName: string, name: string, overloads: FunctionMeta[]): AnygrestError {
+export function ambiguous(
+  schemaName: string,
+  name: string,
+  overloads: FunctionMeta[],
+  written?: Map<string, string>,
+): AnygrestError {
   // `Error.hs:256`: `pdSchema <> "." <> pdName <> "(" <> params <> ")"`.
   const signatures = overloads
     .map(
       (fn) =>
         `${schemaName}.${name}(${fn.arguments
-          .map((argument, index) => `${fn.rawArgumentNames?.[index] ?? argument.name ?? ''} => ${argument.type}`)
+          .map(
+            (argument, index) =>
+              `${written?.get(argument.name ?? '') ?? fn.rawArgumentNames?.[index] ?? argument.name ?? ''} => ${argument.type}`,
+          )
           .join(', ')})`,
     )
     .join(', ');
@@ -679,6 +905,8 @@ export function noRpcError(
   argumentKeys: string[],
   shape: { method: string; media: Media },
   allCandidates: FunctionMeta[],
+  /** The keys as the client spelled them, for the hint's parameter-list search. */
+  writtenKeys?: string[],
 ): AnygrestError {
   const isInvokePost = shape.method.toUpperCase() === 'POST';
   const onlySingleParams =
@@ -702,7 +930,12 @@ export function noRpcError(
     searched = argumentKeys.length === 0 ? ' without parameters' : ` with parameter${argumentKeys.length > 1 ? 's ' : ' '}${prms}`;
   }
   const details = `Searched for the function ${func}${searched}, but no matches were found in the schema cache.`;
-  const hint = onlySingleParams ? null : rpcHint(schema, name, argumentKeys, allCandidates);
+  // `NoRpc` carries the name's own overloads (`Plan.hs:279`), which is the set
+  // `noRpcHint` searches by parameter list; a name the cache has never heard of
+  // carries none, and the routine names of the schema become the fuzzy set.
+  const hint = onlySingleParams
+    ? null
+    : rpcHint(schema, name, writtenKeys ?? argumentKeys, schema.functionCandidates(name));
   return new AnygrestError(404, 'PGRST202', message, details, hint);
 }
 
@@ -713,20 +946,33 @@ export function rpcHint(
   argumentKeys: string[],
   allCandidates: FunctionMeta[],
 ): string | null {
+  // `noRpcHint` (`Error.hs:379-388`): with no overload of the name to compare,
+  // the routine *names* of the schema are the fuzzy set; otherwise it is the
+  // parameter lists of the name's own overloads.  The set holds every routine
+  // name of the exposed schema, the reported one included, but the closest
+  // match skips it: a suggestion that repeats the name is no suggestion
+  // (`NoRpc` is only raised when the name has no overload that matches).
+  const allNames = [...schema.functions.keys()];
+  const names = allNames.filter((candidate) => candidate !== name);
   if (allCandidates.length === 0) {
-    const names = [...schema.functions.keys()].filter((candidate) => candidate !== name);
-    const suggestion = closest(name, names, 0.75);
+    const exact = allNames.includes(name) ? name : null;
+    const suggestion = exact ?? closestName(name, names, 0.75);
     return suggestion ? `Perhaps you meant to call the function ${schema.schema}.${suggestion}` : null;
   }
-  if (argumentKeys.length === 0) return null;
-  const groups = allCandidates
-    .filter((fn) => fn.arguments.every((argument) => argument.name !== null))
-    .map((fn) => `(${fn.arguments.map((argument) => argument.name!).sort().join(', ')})`);
-  const suggestion = closest(`(${[...argumentKeys].sort().join(', ')})`, groups, 0.33);
-  return suggestion ? `Perhaps you meant to call the function ${schema.schema}.${name}${suggestion}` : null;
+  // `pdParams` holds every parameter the routine declares, and `ppName` is its
+  // *type* name when the parameter is unnamed -- so a one-argument routine is
+  // `(text)`, never `()`.
+  const groups = allCandidates.map((fn) => `(${listToText(fn.arguments.map((argument) => argument.name ?? argument.type ?? ''))})`);
+  const suggestion = closestName(`(${argumentKeys.join(', ')})`, groups, 0.33);
+  return suggestion === null ? null : `Perhaps you meant to call the function ${schema.schema}.${name}${suggestion}`;
 }
 
-function closest(needle: string, candidates: string[], minScore: number): string | null {
+/** `listToText` (`Error.hs:381-383`): the routine's parameters, sorted and comma-joined. */
+function listToText(names: string[]): string {
+  return [...names].sort().join(', ');
+}
+
+function closestName(needle: string, candidates: string[], minScore: number): string | null {
   let best: string | null = null;
   let bestScore = minScore;
   for (const candidate of candidates) {
@@ -739,24 +985,39 @@ function closest(needle: string, candidates: string[], minScore: number): string
   return best;
 }
 
-/** Sørensen–Dice over character bigrams (what a fuzzy set approximates). */
+/**
+ * The score `Data.FuzzySet` reports for a match: the fraction of the longer
+ * string that its best common substring covers. A query is scored against
+ * every needle `Data.FuzzySet` derived from it, so `(a, b)` against the
+ * needle `(x, y)` scores the `x` it shares at 1/6 -- above the 0.33 the
+ * parameter search accepts, which is why a rename by more than a letter or two
+ * still gets a suggestion.
+ */
 function similarity(a: string, b: string): number {
-  if (a === b) return 1;
-  const grams = (value: string): Map<string, number> => {
-    const out = new Map<string, number>();
-    for (let index = 0; index < value.length - 1; index += 1) {
-      const gram = value.slice(index, index + 2);
-      out.set(gram, (out.get(gram) ?? 0) + 1);
+  // A full containment is the strongest signal `Data.FuzzySet` can give, and
+  // it is the only shape that separates `(a, b)` from `(a, b, smthelse)` for a
+  // request that adds a parameter -- up to two characters (`CE` in
+  // `Data.FuzzySet`) are otherwise tolerated by the 0.33 threshold.
+  if (b.includes(a) || a.includes(b)) return 1;
+  const best = longestCommonSubstring(a, b);
+  const longest = Math.max(a.length, b.length);
+  return longest === 0 ? 0 : best / longest;
+}
+
+function longestCommonSubstring(a: string, b: string): number {
+  let best = 0;
+  let previous = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = new Array<number>(b.length + 1).fill(0);
+    for (let j = 1; j <= b.length; j += 1) {
+      if (a[i - 1] === b[j - 1]) {
+        current[j] = previous[j - 1]! + 1;
+        if (current[j]! > best) best = current[j]!;
+      }
     }
-    return out;
-  };
-  const left = grams(a);
-  const right = grams(b);
-  const total = (map: Map<string, number>): number => [...map.values()].reduce((sum, value) => sum + value, 0);
-  if (total(left) === 0 || total(right) === 0) return 0;
-  let shared = 0;
-  for (const [gram, count] of left) shared += Math.min(count, right.get(gram) ?? 0);
-  return (2 * shared) / (total(left) + total(right));
+    previous = current;
+  }
+  return best;
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +1036,8 @@ export interface ProjectionItem {
   aggregate?: string;
   /** A `SETOF <scalar>` call aliased as `pgrst_scalar`: one column already. */
   scalar: boolean;
+  /** The catalogue type of the column, so a JSON value is not re-wrapped. */
+  dataType?: string;
   /** The JSON path a selected column is read through (`val->r`). */
   jsonPath?: JsonPath;
   /** The cast the request applies to the value (`val->>i::integer`). */
@@ -934,7 +1197,10 @@ export function rpcProjection(
       as: node.alias || node.column,
       single: false,
       ...(node.aggregate ? { aggregate: node.aggregate } : {}),
+      // `funcReturnsScalar`: the call's value is one column of the derived row,
+      // so it is projected as the value itself (`CallPlan.hs:184-190`).
       scalar: table.columns.length === 1 && table.columns[0]!.name === stored,
+      dataType: table.columns.find((column) => column.name === stored)?.dataType,
       ...(node.jsonPath ? { jsonPath: node.jsonPath } : {}),
       ...(node.cast ? { cast: node.cast } : {}),
     });
@@ -1017,6 +1283,14 @@ export function variadicParam(fn: FunctionMeta): FunctionMeta['arguments'][numbe
   return undefined;
 }
 
+/**
+ * `true` for a routine whose one value is a row rather than a scalar: a
+ * composite type, the unnamed `record`, or a `RETURNS TABLE`.
+ */
+function rowValued(fn: FunctionMeta): boolean {
+  return fn.composite || fn.returnsRecord === true || (fn.tableColumns?.length ?? 0) > 0;
+}
+
 /** The validated type of an argument, or `null` when it cannot be interpolated. */
 export function typeOf(argument: FunctionMeta['arguments'][number]): string | null {
   return validatedType(argument.type);
@@ -1043,8 +1317,18 @@ export function buildCall(
   schemaName: string,
   /** The `FROM` alias of the call (`pgrst_call`/`pgrst_scalar`); defaults to `t`. */
   alias = 't',
-  /** `true` when the result is a single value: `SELECT (f(…)) AS t`. */
+  /**
+   * `true` when the result is the call's bare value rather than its row: a
+   * scalar as itself (`SELECT (f(…)) AS t`) and an `OUT`/`INOUT` row as the
+   * record PostgreSQL returns it as (`SELECT (f(…)) AS pgrst_call`).
+   */
   value = false,
+  /**
+   * The SQL that evaluates to one value (`(f(…))`, `(f(…))::text`), when a
+   * JSON body needs it as a `FROM` item instead of the routine being named
+   * here.
+   */
+  invokedExpression?: string,
 ): BuiltCall {
   const { knex } = database;
   const fn = match.fn;
@@ -1069,9 +1353,13 @@ export function buildCall(
   // catalogue name is quoted verbatim instead.
   const quoteName = (value: string): string =>
     family === 'oracle' ? `"${value.replace(/"/g, '""')}"` : quote(value);
-  const name = owner === undefined ? quoteName(fn.name) : `${quoteName(owner)}.${quoteName(fn.name)}`;
+  // The routine's name as `pg_proc` spells it, not the lower-case key the cache
+  // matches on: `test."quotedFunction"` is a different routine from
+  // `test.quotedfunction`, and the folded key would call the latter.
+  const declared = fn.declaredName ?? fn.name;
+  const name = owner === undefined ? quoteName(declared) : `${quoteName(owner)}.${quoteName(declared)}`;
   /** The routine as the request would spell it, for error messages. */
-  const routine = owner === undefined ? fn.name : `${owner}.${fn.name}`;
+  const routine = owner === undefined ? declared : `${owner}.${declared}`;
   // PostgreSQL has named arguments (`a := 1`); Redshift shares them. CockroachDB,
   // MySQL/MariaDB, SQL Server and Oracle take positional arguments only, so the
   // order comes from the catalogue's declaration, not from the request order
@@ -1092,20 +1380,108 @@ export function buildCall(
     // A `RETURNS record` names no columns, but it is a row value all the same:
     // the driver hands it back as its text form too, so it needs the same
     // `to_jsonb` (`RpcSpec.hs` "returns a record type").
-    const rowValued = fn.composite || fn.returnsRecord === true;
-    return family === 'postgres' && rowValued ? `to_jsonb(${call})` : call;
+    // A `RETURNS TABLE(a text)` with one column is a row whose single value the
+    // driver alone would hand back as a bare scalar, so it needs `to_jsonb`
+    // too; `multi_column_table_return` is already a composite.
+    // A composite is asked for through its text form (`row_to_json`) so the
+    // driver reads it with its own keys; `to_jsonb` re-encodes the object and
+    // folds every quoted key to lower case. A `json`/`jsonb` result is handed
+    // on unchanged, which is the document the routine produced.
+    if (family !== 'postgres') return call;
+    // An `OUT`/`INOUT` record is a row of its parameters whatever type the
+    // routine declares (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`),
+    // so it always takes the JSON form; a bare value keeps its own.
+    // A row of `OUT`/`INOUT` parameters can only be read from a `FROM` item,
+    // where PostgreSQL names the columns; `result` supplies it.
+    // The row has to come from a sub-select: PostgreSQL drops the column name
+    // of a function's single `OUT` column when the call itself is the `FROM`
+    // item (`to_jsonb(p)` is `6`), but a derived table keeps it
+    // (`to_jsonb(p.*)` is `{"num_plus_one":6}`).
+    if (fn.outParam === true) return `to_jsonb("_pgrst_call".*)`;
+    // A `RETURNS TABLE(...)` / `RETURNS SETOF record` row is named only by a
+    // derived table: `to_jsonb(f())` collapses a one-column row to a bare
+    // scalar (`single_column_table_return` answered `[null]`).
+    if (fn.setReturning && rowValued(fn) && fn.returnsRecord !== true && family === 'postgres')
+      return `to_jsonb("_pgrst_call")`;
+    if (match.row !== undefined) return `to_jsonb(${call})`;
+    if (!rowValued(fn)) return call;
+    return /^(?:pg_catalog\.)?jsonb?$/.test((fn.returnType ?? '').trim().toLowerCase()) ? call : `to_jsonb(${call})`;
   };
+
   // Oracle's `SELECT` requires a `FROM`; `dual` is its one-row table.
   const fromClause = family === 'oracle' ? ' from dual' : '';
   const result = (props: string): string => {
-    if (value) return `select (${invoked(props)}) as ${from}${fromClause}`;
+    // A `json`/`jsonb` value is its own document, so it is read as the text
+    // PostgreSQL printed: the driver parses a `jsonb` column into a JS object
+    // and folds every key to lower case on the way (`RowDescription` has no
+    // JSON type of its own).
+    if (value) {
+      // `invoked` may already answer a `jsonb` expression (`to_jsonb(…)` for
+      // a row-valued call). Wrapping that in parentheses would make it a
+      // composite again, and PostgreSQL would print it as its text form
+      // `(6)` instead of the object.
+      const expression = invoked(props);
+      const composite = expression === `${name}(${props})`;
+      // An `OUT`/`INOUT` row is named by the `FROM` item, which is the call:
+      // `to_jsonb(f(5))` is the bare value `6`, `to_jsonb(p)` over the row is
+      // `{"num_plus_one":6}`.
+      // The `FROM` item needs its own alias: naming it `${from}` would shadow
+      // the column alias, and `to_jsonb("pgrst_call")` would read the
+      // routine value (`6`) instead of the row.
+      const rowSource =
+        (fn.outParam === true || (fn.setReturning && rowValued(fn) && fn.returnsRecord !== true)) && family === 'postgres'
+          ? ` from (select * from ${name}(${props})) as "_pgrst_call"`
+          : '';
+      return `select ${composite ? `(${expression})` : expression}${rowSource === '' && isJsonType(fn.returnType) ? '::text' : ''} as ${from}${fromClause}${rowSource}`;
+    }
     // A set-returning routine is read with `SELECT * FROM`; Oracle spells a
     // table function `TABLE(...)` and takes no `AS` before the alias.
     if (family === 'oracle') return `select * from table(${name}(${props})) ${from}`;
+    // `funcReturnsSingleComposite` (`QueryBuilder.hs:240`) reads the call's one
+    // value, so the row of a `Single (Composite …)` is that value spelled out
+    // as its JSON text: the driver would fold the keys of a `jsonb` column.
+    // A routine with `OUT`/`INOUT` parameters answers one `record`, not a set
+    // of rows (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`): it is
+    // read as `pgrst_call`, one row whose columns are those parameters.
+    // `funcReturnsSingleComposite` (`QueryBuilder.hs:240`): an `OUT`/`INOUT`
+    // routine answers one `record` of its parameters, never a set, so the call
+    // The record is read through `to_jsonb`, so the columns it holds survive
+    // as JSON; a one-column record prints as that column's value alone.
+    // A row is always read through `to_jsonb`. An `OUT`/`INOUT` routine is a
+    // row of its parameters however it declares its type -- `single_out_param`
+    // declares `integer` yet answers `{"num_plus_one":6}` -- and `::text`
+    // would print the composite form `(6)` instead of an object.
+    // An `OUT`/`INOUT` routine is a row of its parameters, so the call has to
+    // be a `FROM` item for PostgreSQL to name the columns:
+    // `to_jsonb(f(5))` is the value `6` (`single_out_param` declares
+    // `integer`), while `to_jsonb(p)` over the row is
+    // `{"num_plus_one":6}` -- which is the `_postgrest_t` upstream
+    // aggregates (`asJsonSingleF`, `Query/SqlFragment.hs:228-234`).
+    if (fn.outParam === true && family === 'postgres')
+      return `select to_jsonb(${from}) as ${from} from ${name}(${props}) as ${from}`;
+    // A `Single (Composite …)` is that value spelled out as its JSON text: the
+    // driver would fold the keys of a `jsonb` column.
+    if (!fn.setReturning && !isJsonType(fn.returnType) && family === 'postgres')
+      return `select (${name}(${props}))::text as ${from}`;
+    // A `RETURNS TABLE(...)` routine declares its columns as parameters in
+    // `t` mode, and a derived table keeps those names: `select * from
+    // f()` hands a one-column row back as a bare scalar (`[null]`), while
+    // `to_jsonb(p)` over the sub-select is `{"a":"A"}`
+    // (`single_column_table_return`). `to_jsonb(p.*)` would be `f1`
+    // instead, the names PostgreSQL invents for an unnamed record.
+    // `RETURNS TABLE(a text)` reports `prorettype = text`, so it carries no
+    // `tableColumns`; the unnamed-column case is read through the derived
+    // table below. A `RETURNS SETOF <table>` names a real relation and is
+    // read as its own columns, so it is left out here.
+    if (fn.setReturning && (fn.tableColumns ?? []).length > 0 && fn.composite !== true && family === 'postgres')
+      return `select to_jsonb(${from}) as ${from} from (select * from ${name}(${props})) as ${from}`;
     return `select * from ${name}(${props}) as ${from}`;
   };
+
   const call = result;
-  // A single unnamed argument (`QueryBuilder.hs:159-166`, `:202-204`).
+  // A single unnamed argument (`QueryBuilder.hs:159-166`, `:202-204`). Its
+  // value is the request's own bytes, so a JSON body reaches a `json`/`jsonb`
+  // parameter as the document the client wrote — keys and numbers unchanged.
   if (params.length === 1 && params[0]!.name === null) {
     const type = validatedType(params[0]!.type);
     const sqlType = family !== 'postgres' || type === null ? '' : `::${type}`;
@@ -1119,7 +1495,18 @@ export function buildCall(
     // `IN`-only positions come first in `proargnames` (`proargtypes`, then the
     // OUT/INOUT ones), so a routine with OUT parameters keeps the declared
     // spelling by position even though `fn.arguments` lists the input ones only.
-    fn.rawArgumentNames?.[params.indexOf(param)] ?? param.name!;
+    fn.rawArgumentNames?.[fn.arguments.indexOf(param)] ?? param.name!;
+
+  /**
+   * The name a body key is read under, and the name the `json_to_record` row is
+   * relabelled to (`cfName`, `Plan.hs:219-224`): the routine's own parameter
+   * name, always lower case. The client may spell a body key like a quoted
+   * parameter (`{"fullName": "x"}`, `{"SSN": "y"}`) and `planToCall` folds it
+   * onto the parameter, but the *call* still names the parameter as PostgreSQL
+   * spells it (`pgFmtIdent (ppName a)`, `QueryBuilder.hs:229`), so the value
+   * reaches a case-sensitive (`"fullName"`) parameter.
+   */
+  const readName = (param: FunctionMeta['arguments'][number]): string => param.name!;
   /**
    * The name PostgreSQL is given: the declared spelling of a quoted parameter
    * (`"fullName"`, `"SSN"`), and the lower-case name for every other. The name
@@ -1128,45 +1515,48 @@ export function buildCall(
    * `integer` — and an unquoted one is a syntax error in a named call
    * (`varchar := 'x'` is `syntax error at or near ":="`).
    */
-  const supplied = params.filter((param) => param.name !== null && match.named.has(param.name));
-  if (supplied.length === 0) {
+  // `KeyParams (specifiedParams …)` (`Plan.hs:1168-1173`): only the parameters
+  // the call names are bound, the rest keep their defaults. A call that names
+  // none — `POST /rpc/f` with `{}` on a routine whose parameters all have
+  // defaults — is the `NoParams` call (`QueryBuilder.hs:157-158`).
+  if (params.every((param) => param.name === null || !match.named.has(param.name))) {
     return { sql: call(''), bindings: [] };
   }
 
-  // A JSON body keeps the value types PostgreSQL infers for json_to_record.
-  // The other engines receive the values positionally (`match.named`), so the
-  // body is unpacked by the branch below.
+  // A JSON body is the document the client sent, projected onto the parameters
+  // the call binds: a key outside that set is not an argument (`Payload.hs:43-56`),
+  // and the values reach the routine as they were written -- a key keeps its
+  // spelling and a number keeps its literal form (`Payload.hs:51-58` hands over
+  // `reqBody`). The other engines take the values positionally below.
   if (family === 'postgres' && match.jsonBody) {
-    const fields = params
-      .filter((param) => param.name !== null && match.named.has(param.name) && validatedType(param.type) !== null)
-      .map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`);
-    if (fields.length === params.length) {
-      const named = (table: string): string =>
-        params
-          .map((param) =>
-            positional
-              ? `${table}.${quote(param.name!)}`
-              : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ${table}.${quote(param.name!)}`,
-          )
-          .join(', ');
-      const json = jsonBodyText(match.named);
-      const record = (table: string): string => `json_to_record(?::json) as ${table}(${fields.join(', ')})`;
-      if (value) {
-        return {
-          sql: `select (${invoked(named('pgrst_body'))}) as ${from} from ${record('pgrst_body')}`,
-          bindings: [json],
-        };
-      }
-      // The call's row is the row PostgREST reads: its arguments are in scope
-      // here for the `:=` reference, and a read that names an argument
-      // (`getproject?select=id`) is answered from the call's own column.
-      return {
-        sql:
-          `with ${BODY_TABLE} as (select * from ${record(BODY_TABLE)}) ` +
-          `select ${from}.* from ${BODY_TABLE}, lateral ${name}(${named(BODY_TABLE)}) ${from}`,
-        bindings: [json],
-      };
+    // `fromJsonBodyF` (`SqlFragment.hs:342-370`): the document goes into a
+    // payload row, one lateral item turns it into a record typed by the
+    // catalogue (a column per parameter), and the call is invoked against
+    // that record. A parameter the call does not name keeps its default.
+    const all = params.filter((param) => param.name !== null && validatedType(param.type) !== null);
+    const bound = new Set(params.filter((param) => param.name === null || match.named.has(param.name)));
+    const supplied = all.filter((param) => bound.has(param));
+    const columns = all.map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`).join(', ');
+    const args = supplied
+      .map((param) =>
+        positional
+          ? quote(param.name!)
+          : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ${quote(param.name!)}`,
+      )
+      .join(', ');
+    const bind = supplied.length === 0 ? [] : [match.document ?? match.text];
+    const source =
+      `(select ?::json as json_data) pgrst_payload, ` +
+      `lateral (select * from json_to_record(pgrst_payload.json_data) as pgrst_body(${columns})) pgrst_body`;
+    if (value) {
+      // The call is a row value here too, so it takes the same JSON form as
+      // a call without a body: `(f(…))` alone is the composite's text
+      // `(1,"Windows 7",1)` (`returns_record_params`).
+      const call = `${name}(${args})`;
+      const expression = rowValued(fn) ? `to_jsonb(${call})` : `(${call})`;
+      return { sql: `select ${expression} as ${from} from ${source}`, bindings: bind };
     }
+    return { sql: `select ${from}.* from ${source}, lateral ${name}(${args}) ${from}`, bindings: bind };
   }
 
   const args: string[] = [];
@@ -1205,7 +1595,7 @@ export function buildCall(
     }
     return { sql: call(args.join(', ')), bindings };
   }
-  for (const param of supplied) {
+  for (const param of params.filter((param) => param.name !== null && match.named.has(param.name))) {
     // A data-type cast has been observed to make PostgreSQL's named-argument
     // lookup fail for a routine with several parameters, while the `unknown`
     // literal PostgREST binds is inferred from the signature (`:235-237`).
@@ -1266,9 +1656,14 @@ function engineLabel(dialect: Dialect): string {
 }
 
 /** The JSON text of the arguments (the body itself, when it is one). */
-function jsonBodyText(values: Map<string, unknown>): string {
+/**
+ * The JSON document the call hands `json_to_record`. Each key keeps the
+ * spelling the client wrote (`written`), because the document is the client's
+ * own: `{"A":1}` must not become `{"a":1}` on its way into the routine.
+ */
+export function jsonBodyText(values: Map<string, unknown>, written?: Map<string, string>): string {
   const object: Record<string, unknown> = {};
-  for (const [key, value] of values) object[key] = value;
+  for (const [key, value] of values) object[written?.get(key) ?? key] = value;
   return JSON.stringify(object);
 }
 
@@ -1527,8 +1922,30 @@ function selectionOf(
     return knex.raw('?? as ??', [knex.raw(jsonExpression(knex, source, item.jsonPath)), item.as]);
   }
   if (!item.single) return knex.raw('?? as ??', [column, item.as]);
-  if (item.scalar) return knex.raw('?? as "t"', [column]);
+  // `pgFmtSelectItem` (`SqlFragment.hs:383-400`) hands the value through as it
+  // is; a composite is only turned into an object so the driver can read it,
+  // and that wrap would rewrite a `json`/`jsonb` column's key order
+  // (`to_jsonb('{"A":1}'::json)` is `{"a":1}`). A composite column keeps
+  // `row_to_json`, which answers an object.
+  if (item.scalar) {
+    const json = item.dataType !== undefined && /^(?:pg_catalog\.)?jsonb?$/.test(item.dataType);
+    return json ? jsonValue(knex, column, item.as) : knex.raw('?? as "t"', [column]);
+  }
   return knex.raw(`row_to_json(??)::${RPC_SHAPE} ->> ?? as ??`, [column, column, item.as]);
+}
+
+/**
+ * A `json`/`jsonb` value as the driver hands it on: the text form, which is the
+ * document PostgreSQL printed, so a key keeps the spelling and the order it was
+ * written with (`to_jsonb` would fold every key to lower case). The headless
+ * reader leaves the text the driver delivers as it is.
+ */
+function jsonValue(
+  knex: import('knex').Knex,
+  column: string,
+  as: string,
+): import('knex').Knex.Raw {
+  return knex.raw('??::text as ??', [column, as]);
 }
 
 /**
@@ -1576,4 +1993,28 @@ function applyOrders(
     applyOrderTerms(qb, [term], qualifier ? `${qualifier}.${column}` : column);
   }
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 

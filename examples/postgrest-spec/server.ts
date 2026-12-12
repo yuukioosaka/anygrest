@@ -43,7 +43,10 @@ const anygrest: Anygrest = await createAnygrest(
     jwt: {
       // `PGRST_JWT_SECRET=` (empty) is PostgREST started without a secret: an
       // attempted auth then answers 500 PGRST300 and everything else works.
-      ...(process.env.PGRST_JWT_SECRET === '' ? {} : { secret: process.env.JWT_SECRET ?? 'secret' }),
+      // `baseCfg`'s `secret` (`SpecHelper.hs:152`: `reallyreallyreallyreallyverysafe`).
+      ...(process.env.PGRST_JWT_SECRET === ''
+        ? {}
+        : { secret: process.env.JWT_SECRET ?? 'reallyreallyreallyreallyverysafe' }),
       // `jwt-aud` (`PGRST_JWT_AUD`); a configured audience is matched against
       // the `aud` claim (`Auth/Jwt.hs:75-81`), an absent one ignores it.
       ...(process.env.JWT_AUD ? { audience: process.env.JWT_AUD } : {}),
@@ -109,6 +112,12 @@ const anygrest: Anygrest = await createAnygrest(
         .split(',')
         .map((name) => name.trim())
         .filter((name) => name !== ''),
+      // `configAppSettings` (`SpecHelper.hs:153`): every request's transaction
+      // writes these, so a routine reads them with `current_setting`.
+      appSettings: {
+        'app.settings.app_host': 'localhost',
+        'app.settings.external_api_secret': '0123456789abcdef',
+      },
     },
     // `db-pre-request`; the suite sets it per spec (`test.load_safeupdate`).
     preRequest: process.env.ANYGREST_PRE_REQUEST,

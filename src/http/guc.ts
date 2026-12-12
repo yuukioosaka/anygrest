@@ -100,12 +100,25 @@ function gucStatusError(): AnygrestError {
  */
 export function applyGucHeaders(response: Response, headers: readonly GucHeader[]): Response {
   if (headers.length === 0) return response;
-  const out = new Headers(response.headers);
+  // `addHeadersIfNotIncluded` prepends the GUC headers to the response's own,
+  // so a name the response does not carry is added and a repeated name (two
+  // `Set-Cookie`s) keeps every value.
+  const out = new Headers();
+  const carried = new Set<string>();
   for (const header of headers) {
     const name = header.name.toLowerCase();
     if (BODY_FRAMING.has(name)) continue;
-    if (name === CONTENT_TYPE || !out.has(name)) out.set(header.name, header.value);
+    // A media type is only added when the response has none: the arms that
+    // send one compose it after the GUC list (`Response.hs:137,178`), the arms
+    // that send none let the GUC provide it (`Response.hs:125,163`).
+    if (name !== CONTENT_TYPE && response.headers.has(name)) continue;
+    out.append(header.name, header.value);
+    carried.add(name);
   }
+  response.headers.forEach((value, name) => {
+    if (carried.has(name.toLowerCase())) return;
+    out.append(name, value);
+  });
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers: out });
 }
 

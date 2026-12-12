@@ -96,9 +96,6 @@ export class AnygrestError extends Error {
    */
   origin?: 'hook';
 
-  /** Merged into the body first for a custom `PGRST` raise (see `toJSON`). */
-  customBody?: Record<string, unknown>;
-
   /**
    * The body/`Proxy-Status` code of a custom `PGRST` raise. It is the author's
    * own string (`getCode`, `Error.hs:482-486`) and need not fit
@@ -126,10 +123,11 @@ export class AnygrestError extends Error {
     // `details` and `hint` follow, as `null` when the error has none. JSON
     // preserves this insertion order.
     if (verbosity === 'minimal') return { code, message: this.message } as ErrorBody;
+    // Every error body has the same four keys in the same order
+    // (`errorPayload`, `Error.hs:61-74`), a `PGRST` raise included: the author
+    // only supplies the values.
     const body = {} as ErrorBody;
-    // A custom `PGRST` raise answers with the body its author gave
-    // (`parseRaisePGRST`, `Error.hs:740-760`), whichever verbosity is set.
-    Object.assign(body, this.customBody ?? {}, { code, details: this.details, hint: this.hint, message: this.message });
+    Object.assign(body, { code, details: this.details, hint: this.hint, message: this.message });
     return body;
   }
 
@@ -267,10 +265,13 @@ export function sqlStateStatus(state: string, message = '', authed = true): numb
       break;
   }
   // `PT<code>` is a custom `RAISE sqlstate` status: the digits are the HTTP
-  // status itself (`Error.hs:583`), e.g. `PT402` → 402.
-  if (/^PT\d+$/.test(state)) {
-    const status = Number(state.slice(2));
-    return status >= 100 && status <= 599 ? status : 500;
+  // status itself (`'P' : 'T' : n -> fromMaybe HTTP.status500 (HTTP.mkStatus
+  // <$> readMaybe n <*> pure m)`, `Error.hs:583-584`), e.g. `PT402` → 402. A
+  // code that is not a number at all (`PT40A`) falls back to 500.
+  if (state.startsWith('PT')) {
+    const digits = state.slice(2);
+    const status = /^\d+$/.test(digits) ? Number(digits) : NaN;
+    return Number.isInteger(status) && status >= 100 && status <= 599 ? status : 500;
   }
   switch (head) {
     case '08':
@@ -331,10 +332,12 @@ function sqlStateBody(
     // error's own text, and the specs pin it (`QuerySpec.hs:1600`
     // `invalid input syntax for type integer: ""`, `JsonOperatorSpec.hs:31`
     // `…: "baz"`).
+    // `22001` and `22003` are *not* special-cased either: PostgreSQL's own text
+    // names the type (`value too long for type character(5)`, `RpcSpec.hs:1671`),
+    // and the driver's prefix is stripped before it gets here.
     case '22001':
-      return { message: 'value too long for type', details: null, hint: null };
     case '22003':
-      return { message: 'numeric value out of range', details: null, hint: null };
+      return null;
     case '21000':
       return { message: 'cardinality violation', details: null, hint: null };
     case '42501':
@@ -413,42 +416,152 @@ function engineFailure(
 }
 
 /**
+ * The `message` object of a `RAISE sqlstate 'PGRST'` (`PgRaiseErrMessage` in
+ * `Error.hs:690-706`): `code` and `message` are obligatory strings, `details`
+ * and `hint` optional.
+ */
+type RaiseMessage = {
+  code: string;
+  message: string;
+  details?: unknown;
+  hint?: unknown;
+};
+
+/**
+ * The `detail` object of a `RAISE sqlstate 'PGRST'` (`PgRaiseErrDetails` in
+ * `Error.hs:708-718`): `status` and `headers` are obligatory, `status_text`
+ * optional.
+ */
+type RaiseDetail = {
+  status: number;
+  statusText?: string;
+  headers: Record<string, unknown>;
+};
+
+/** Why {@link parseRaisePGRST} refused a raise (`RaiseError`). */
+type RaiseError = 'msg-parse' | 'det-parse' | 'no-detail';
+
+/** `pgrstParseErrorDetails` (`Error.hs:439-443`). */
+function raiseErrorDetails(kind: RaiseError, raw: string): string {
+  switch (kind) {
+    case 'msg-parse':
+      return `Invalid JSON value for MESSAGE: '${raw}'`;
+    case 'det-parse':
+      return `Invalid JSON value for DETAIL: '${raw}'`;
+    case 'no-detail':
+      return 'DETAIL is missing in the RAISE statement';
+  }
+}
+
+/** `pgrstParseErrorHint` (`Error.hs:445-448`). */
+function raiseErrorHint(kind: RaiseError): string {
+  return kind === 'msg-parse'
+    ? "MESSAGE must be a JSON object with obligatory keys: 'code', 'message' and optional keys: 'details', 'hint'."
+    : "DETAIL must be a JSON object with obligatory keys: 'status', 'headers' and optional key: 'status_text'.";
+}
+
+/** `PGRSTParseError` (`ApiRequestError`): 500 `PGRST121`. */
+function raiseParseError(kind: RaiseError, raw = ''): AnygrestError {
+  return new AnygrestError(
+    500,
+    'PGRST121',
+    `Could not parse JSON in the "RAISE SQLSTATE 'PGRST'" error`,
+    raiseErrorDetails(kind, raw),
+    raiseErrorHint(kind),
+  );
+}
+
+/**
+ * `parseRaisePGRST` (`Error.hs:720-725`): the `MESSAGE` must decode as
+ * {@link RaiseMessage} and the `DETAIL` must be present and decode as
+ * {@link RaiseDetail}. A failure of either is `PGRST121`, in the order upstream
+ * checks them (message first).
+ */
+function parseRaisePGRST(
+  message: string,
+  detail: string | null,
+): { msg: RaiseMessage; det: RaiseDetail } | AnygrestError {
+  // A driver may prefix its message with the statement (`select … - {json}`);
+  // PostgreSQL's own text is the JSON the routine raised.
+  const rawMessage = stripStatement(message);
+  const msg = decodeRaiseMessage(rawMessage);
+  if (!msg) return raiseParseError('msg-parse', rawMessage);
+  if (detail === null) return raiseParseError('no-detail');
+  const det = decodeRaiseDetail(detail);
+  if (!det) return raiseParseError('det-parse', detail);
+  return { msg, det };
+}
+
+function decodeRaiseMessage(raw: string): RaiseMessage | null {
+  const parsed = decodeJsonObject(raw);
+  if (!parsed) return null;
+  const { code, message } = parsed;
+  if (typeof code !== 'string' || typeof message !== 'string') return null;
+  return { code, message, details: parsed.details, hint: parsed.hint };
+}
+
+function decodeRaiseDetail(raw: string): RaiseDetail | null {
+  const parsed = decodeJsonObject(raw);
+  if (!parsed) return null;
+  const { status, status_text: statusText, headers } = parsed;
+  if (typeof status !== 'number' || !Number.isFinite(status)) return null;
+  if (!isObject(headers)) return null;
+  return { status, statusText: typeof statusText === 'string' ? statusText : undefined, headers };
+}
+
+function decodeJsonObject(raw: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The `MESSAGE`/`DETAIL` raw text of a `RAISE sqlstate 'PGRST'` (the `Maybe
+ * ByteString` arguments of `parseRaisePGRST`). `pg` reports them as strings on
+ * `message`/`detail`; Oracle's driver reports an object on `details`.
+ */
+function raiseTexts(error: DriverError, message: string): { message: string; detail: string | null } {
+  return {
+    message,
+    detail: firstText(error.detail, typeof error.details === 'string' ? error.details : undefined),
+  };
+}
+
+/**
  * `RAISE sqlstate 'PGRST'` with a JSON `message` (`{"code","message",…}`) and a
  * JSON `detail` (`{"status","status_text","headers"}`), which lets a routine
  * control the whole response (`Error.hs:471-490` `parseRaisePGRST`). The code,
  * message, details and hint come from the object; the status and any extra
  * headers from the detail. A body that does not parse is PostgREST's
- * `PGRSTParseError` (500).
+ * `PGRSTParseError` (`PGRST121`, 500).
  */
 function pgrstRaise(message: string, error: DriverError): AnygrestError {
-  let body: unknown;
-  let detail: unknown;
-  try {
-    // A driver prefixes its message with the statement (`select ... - {json}`).
-    body = JSON.parse(stripStatement(message));
-    const raw = firstText(error.detail, typeof error.details === 'string' ? error.details : undefined);
-    detail = raw === null ? undefined : JSON.parse(raw);
-  } catch {
-    return new AnygrestError(500, 'PGRSTX00', 'Parse error in RAISE sqlstate PGRST');
-  }
-  if (!isObject(body) || typeof body.code !== 'string' || typeof body.message !== 'string') {
-    return new AnygrestError(500, 'PGRSTX00', 'Parse error in RAISE sqlstate PGRST');
-  }
-  const info = isObject(detail) ? detail : {};
-  const status = typeof info.status === 'number' && Number.isFinite(info.status) ? info.status : 500;
-  const statusText = typeof info.status_text === 'string' ? stripHttpReason(info.status_text) : undefined;
+  const texts = raiseTexts(error, message);
+  const parsed = parseRaisePGRST(texts.message, texts.detail);
+  if (parsed instanceof AnygrestError) return parsed;
+  const { msg, det } = parsed;
+  const statusText = det.statusText === undefined ? undefined : stripHttpReason(det.statusText);
   const raised = new AnygrestError(
-    status,
-    body.code,
-    body.message,
-    body.details === undefined ? null : stringifyValue(body.details),
-    body.hint === undefined ? null : stringifyValue(body.hint),
-    headerRecord(info.headers),
+    httpStatus(det.status),
+    msg.code,
+    msg.message,
+    msg.details === undefined ? null : stringifyValue(msg.details),
+    // The author's `hint` is only meaningful in the body; the SQLSTATE itself
+    // carries no hint, so an absent one stays `null` (`Error.hs:519-522`).
+    msg.hint === undefined ? null : stringifyValue(msg.hint),
+    headerRecord(det.headers),
   );
-  raised.customBody = body;
-  raised.customCode = body.code;
-  if (statusText !== undefined) raised.statusText = statusText;
+  raised.customCode = msg.code;
+  raised.statusText = statusText;
   return raised;
+}
+
+/** `HTTP.mkStatus` keeps a valid code and falls back to 500 otherwise. */
+function httpStatus(code: number): number {
+  return Number.isInteger(code) && code >= 100 && code <= 599 ? code : 500;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {
@@ -489,7 +602,11 @@ function engineText(...values: unknown[]): string | null {
  * PostgREST never echoes the statement.
  */
 export function stripStatement(message: string): string {
-  const marker = message.indexOf(' - ');
+  // Knex puts the statement first ("<sql> - <reason>"), so the marker is the
+  // first one; when the statement itself contains ` - ` (a comparison, say)
+  // that marker is the statement's own, and the reason is found by walking
+  // back from the end.
+  const marker = message.includes(' - ') ? message.lastIndexOf(' - ') : -1;
   if (marker === -1) return message;
   // `SET CONSTRAINTS ALL IMMEDIATE` is the statement anygrest ends a
   // transaction with, and PostgreSQL puts it in front of the deferred check it
