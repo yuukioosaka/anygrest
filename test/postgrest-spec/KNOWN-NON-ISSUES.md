@@ -52,6 +52,27 @@ anygrest can make PostgreSQL 16 produce PostgreSQL 19's `details` text.
 Status (`404`, from `42883`), `code` and `message` all match. Fails in both
 pipeline modes. Ignore it on PostgreSQL 16.
 
+`Feature.Query.JsonOperatorSpec` fails on the same wording, from the same
+branch, in `fails when a double arrow ->> is followed with a single arrow ->`:
+
+```
+GET /json_arr?select=data->>c->1
+
+expected: {"code":"42883","details":"No operator of that name accepts the given argument types.","hint":"You might need to add explicit type casts.",
+           "message":"operator does not exist: text -> integer"}
+anygrest: {"code":"42883","details":null,
+           "hint":"No operator matches the given name and argument types. You might need to add explicit type casts.",
+           "message":"operator does not exist: text -> integer"}
+```
+
+`details` and `hint` are PostgreSQL's own text for the version that produced
+it, the same cause as the entry above.
+
+Worth noting what this proves: **anygrest and the running PostgREST answer
+this request byte for byte identically**, so the failure is the spec picking
+its `actualPgVersion >= 19` expected literal on a PostgreSQL 16 fixture.
+Neither server can pass it here. Fails in both pipeline modes. Ignore it.
+
 ### Foreign table with a missing CSV
 
 `Feature.Query.QuerySpec`, context `Foreign table`:

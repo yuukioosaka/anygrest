@@ -106,6 +106,13 @@ const DDL = `
   -- bare RETURNS record; only its OUT arguments say it has a shape.
   create function ${SCHEMA}.table_row() returns table (id integer, label text)
     language sql stable as $$ select 1, 'one'::text $$;
+  -- The same shape with a composite column, reachable one column at a time:
+  -- proargtypes is empty for a RETURNS TABLE routine (every parameter is in
+  -- mode t), so the declared columns only survive if the introspection pairs
+  -- proargmodes with proallargtypes rather than proargtypes.
+  create type ${SCHEMA}.pair as (x numeric, y numeric);
+  create function ${SCHEMA}.table_pair() returns table (id integer, p ${SCHEMA}.pair)
+    language sql stable as $$ select 1, row(0.1, 0.5)::${SCHEMA}.pair $$;
 `;
 
 if (!URL) {
@@ -367,6 +374,24 @@ if (!URL) {
       const found = await request('/rpc/table_row');
       assert.equal(found.status, 200);
       assert.deepEqual(found.body, [{ id: 1, label: 'one' }]);
+    });
+
+    // A RETURNS TABLE routine declares no IN argument, so its `proargtypes`
+    // is empty while `proargmodes` is `{t,t}`. Pairing the mode list with the
+    // IN-only type list found no column at all, and every name was then
+    // rejected as unknown (`42703`) even though the rows were read correctly.
+    it('selects, filters and orders by the columns a RETURNS TABLE declares', async () => {
+      const selected = await request('/rpc/table_pair?select=p->y');
+      assert.equal(selected.status, 200);
+      assert.deepEqual(selected.body, [{ y: 0.5 }]);
+
+      const filtered = await request('/rpc/table_pair?select=id&p->x=gt.0');
+      assert.equal(filtered.status, 200);
+      assert.deepEqual(filtered.body, [{ id: 1 }]);
+
+      const ordered = await request('/rpc/table_pair?select=id&order=id.desc');
+      assert.equal(ordered.status, 200);
+      assert.deepEqual(ordered.body, [{ id: 1 }]);
     });
 
     // A composite sent through the JSON-body path (`id := pgrst_body."id"`,

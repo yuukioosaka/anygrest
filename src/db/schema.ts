@@ -1563,6 +1563,7 @@ async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Prom
     argumentNames: unknown;
     argumentTypes: unknown;
     argumentModes: unknown;
+    modeArgumentTypes: unknown;
     allArgumentNames: unknown;
     allArgumentNamesRaw: unknown;
     returnType: string;
@@ -1990,16 +1991,23 @@ function viewSearchSchemas(options: IntrospectOptions): string[] {
 
 /**
  * The `RETURNS TABLE(...)` columns of a function: the `t` (and `b`, for an
- * `INOUT`) modes of `proargmodes`, paired with `proargtypes`. The two arrays
- * line up by index for a routine without `IN` parameters.
+ * `INOUT`) modes of `proargmodes`, paired with the type of each parameter.
+ *
+ * `proargmodes` covers every parameter, including the `o`/`b`/`t` ones that
+ * are part of the result, so it only lines up with `proallargtypes` — the mode
+ * list and the IN-only `proargtypes` are different lengths. A
+ * `RETURNS TABLE(a int, b text)` declares no IN argument at all: its
+ * `proargtypes` is empty while `proargmodes` is `{t,t}`. Pairing the two
+ * skipped every column, and the result then had no names to `select`, filter
+ * or order by. `modeArgumentTypes` is the `proallargtypes` list.
  */
 function tableColumnsOf(row: {
   argumentModes: unknown;
-  argumentTypes: unknown;
+  modeArgumentTypes: unknown;
   allArgumentNames?: unknown;
 }): Array<{ name: string; type: string }> {
   const modes = toArray(row.argumentModes);
-  const all = toArray(row.argumentTypes);
+  const all = toArray(row.modeArgumentTypes);
   const names = toArray(row.allArgumentNames ?? []);
   if (modes.length === 0 || all.length === 0) return [];
   const columns: Array<{ name: string; type: string }> = [];
@@ -2049,6 +2057,12 @@ const PG_FUNCTIONS_SQL = `
          ARRAY(SELECT ${PG_ARGUMENT_TYPE} FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
          COALESCE(p.proargmodes::text[], ARRAY[]::text[]) AS "argumentModes",
          COALESCE(p.proargnames::text[], ARRAY[]::text[]) AS "allArgumentNames",
+         -- The type of each parameter *by declared mode*. proargtypes holds
+         -- the IN arguments only, so it cannot be paired with proargmodes
+         -- (which covers o/b/t too): a RETURNS TABLE(a int, b text) leaves
+         -- proargtypes empty and puts every type in proallargtypes
+         -- (SchemaCache.hs:407-410 reads the latter).
+         ARRAY(SELECT ${PG_ARGUMENT_TYPE} FROM unnest(p.proallargtypes::oid[]) t) AS "modeArgumentTypes",
          p.prorettype AS "returnTypeOid",
          format_type(p.prorettype, NULL) AS "returnType",
          p.proretset AS "setReturning",
