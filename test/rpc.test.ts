@@ -113,6 +113,13 @@ const DDL = `
   create type ${SCHEMA}.pair as (x numeric, y numeric);
   create function ${SCHEMA}.table_pair() returns table (id integer, p ${SCHEMA}.pair)
     language sql stable as $$ select 1, row(0.1, 0.5)::${SCHEMA}.pair $$;
+  -- A quoted parameter keeps its case in proargnames, so a JSON body key has to
+  -- be matched against the declared spelling: the columns of the json_to_record
+  -- row and the names the call passes are both "fullName"/"SSN", never folded.
+  create function ${SCHEMA}."quoted_params"("user" text, "fullName" text, "SSN" text)
+    returns jsonb language sql immutable as $$
+      select jsonb_build_object('user', "user", 'fullName', "fullName", 'SSN', "SSN")
+    $$;
 `;
 
 if (!URL) {
@@ -392,6 +399,27 @@ if (!URL) {
       const ordered = await request('/rpc/table_pair?select=id&order=id.desc');
       assert.equal(ordered.status, 200);
       assert.deepEqual(ordered.body, [{ id: 1 }]);
+    });
+
+    // `RpcSpec` "works when having uppercase identifiers": a quoted parameter
+    // is spelled `"fullName"`/`"SSN"` in `proargnames`, and the JSON body's keys
+    // are the client's, so both the `json_to_record` column and the argument
+    // reference must keep the declared case. Folding them to lower case left
+    // every value empty (`{"ssn": "", "fullname": ""}`).
+    it('binds a JSON body to a quoted parameter by its declared spelling', async () => {
+      const posted = await request('/rpc/quoted_params', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ user: 'dschrute', fullName: 'Dwight Schrute', SSN: '030-18-XXXX' }),
+      });
+      assert.equal(posted.status, 200);
+      assert.deepEqual(posted.body, { user: 'dschrute', fullName: 'Dwight Schrute', SSN: '030-18-XXXX' });
+
+      const got = await request(
+        '/rpc/quoted_params?user=mscott&fullName=Michael%20Scott&SSN=401-32-XXXX',
+      );
+      assert.equal(got.status, 200);
+      assert.deepEqual(got.body, { user: 'mscott', fullName: 'Michael Scott', SSN: '401-32-XXXX' });
     });
 
     // A composite sent through the JSON-body path (`id := pgrst_body."id"`,

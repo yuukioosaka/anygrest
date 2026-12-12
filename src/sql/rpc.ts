@@ -943,8 +943,7 @@ async function callRows(
 ): Promise<Record<string, unknown>[]> {
   const columns = match.row?.columns ?? [];
   return (await callResult(database, call)).map((row) => {
-    const keys = (row ?? {}) as Record<string, unknown>;
-    const value = (caseInsensitiveKeys(keys) as { pgrst_call?: unknown }).pgrst_call;
+    const value = foldedEntry(row, 'pgrst_call');
     if (value === null || value === undefined) return {};
     if (typeof value !== 'string') {
       if (typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
@@ -1015,6 +1014,21 @@ function recordFields(text: string): unknown[] {
   return fields;
 }
 
+/**
+ * The result row's own key, folded without regard to case (`Oracle` reports an
+ * unquoted alias upper-case). Only the row's key is folded: the value it holds
+ * is the routine's JSON, which the client reads verbatim, so a nested key keeps
+ * the spelling the routine chose (`{"fullName": "x"}` must not become
+ * `{"fullname": "x"}`). `caseInsensitiveKeys` recurses, so it would fold the
+ * value too and cannot be used here.
+ */
+function foldedEntry(row: unknown, key: string): unknown {
+  for (const [name, entry] of Object.entries((row ?? {}) as Record<string, unknown>)) {
+    if (name.toLowerCase() === key) return entry;
+  }
+  return undefined;
+}
+
 function parseJson(text: string): unknown {
   try {
     return JSON.parse(text);
@@ -1034,8 +1048,7 @@ async function rawCall(
   return (await callResult(database, call)).map((row) => {
     // Oracle folds an unquoted alias to upper case, so its `t` column arrives
     // as `T`; the other drivers keep the alias as written.
-    const keys = (row ?? {}) as Record<string, unknown>;
-    const value = (caseInsensitiveKeys(keys) as { t?: unknown }).t;
+    const value = foldedEntry(row, 't');
     // `null` is kept so the caller can tell "the routine returned NULL" from
     // "the routine returned nothing".
     if (value === null) return { t: null };

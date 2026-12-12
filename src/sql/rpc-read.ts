@@ -1540,12 +1540,19 @@ export function buildCall(
     const all = params.filter((param) => param.name !== null && validatedType(param.type) !== null);
     const bound = new Set(params.filter((param) => param.name === null || match.named.has(param.name)));
     const supplied = all.filter((param) => bound.has(param));
-    const columns = all.map((param) => `${quote(param.name!)} ${validatedType(param.type)!}`).join(', ');
+    // `typedCols` names each `json_to_record` column as PostgreSQL spelled the
+    // parameter (`pgFmtIdent . cfName`, `SqlFragment.hs:356`), and `proargnames`
+    // reaches `cfName` unfolded (`SchemaCache.hs:394`), so a quoted parameter
+    // keeps its case: `{"fullName": "x"}` needs the column `"fullName"`, and a
+    // lower-cased `fullname` would leave the value empty.
+    const columns = all
+      .map((param) => `${quote(written(param))} ${validatedType(param.type)!}`)
+      .join(', ');
     const args = supplied
       .map((param) =>
         positional
           ? quote(param.name!)
-          : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ${quote(param.name!)}`,
+          : `${param === variadic ? 'variadic ' : ''}${quote(written(param))} := ${quote(written(param))}`,
       )
       .join(', ');
     const bind = supplied.length === 0 ? [] : [match.document ?? match.text];
