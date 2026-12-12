@@ -1,7 +1,7 @@
 # 実装状況一覧
 
 anygrest が PostgREST v17 のどの機能を実装しているかの一覧です。
-**2026-12-12 時点の `main` (`9c0ad18`) を実測して作成**しています。
+**2026-12-12 時点の `main` (`9ead756`) を実測して作成**しています。
 
 ## 記号
 
@@ -248,16 +248,20 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
-| 1 | `RpcSpec` | 306 | 60 | 10 | **50** | RAISE 詳細・GUC ヘッダ・引数解決 |
-| 2 | `CustomMediaSpec` | 84 | 18 | 6 | **12** | カスタムメディアタイプ |
-| 3 | `ComputedRelsSpec` | 28 | 18 | 10 | **8** | 計算リレーション |
-| 4 | `QueryLimitedSpec` | 24 | 18 | 14 | **4** | `limit`/`offset` 併用時の差 |
-| 5 | `PlanSpec` | 88 | 84 | 82 | **2** | `vnd.pgrst.plan`（⛔ 対象外） |
-| 6 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
-| | **合計** | | | | **76** | |
+| 1 | `QueryLimitedSpec` | 24 | 10 | 0 | **10** | `db-max-rows` の適用範囲 |
+| 2 | `RpcSpec` | 306 | 18 | 10 | **8** | GUC ヘッダ・引数解決・埋め込み |
+| 3 | `ComputedRelsSpec` | 28 | 13 | 10 | **3** | 計算リレーション |
+| 4 | `CustomMediaSpec` | 84 | 8 | 6 | **2** | カスタムメディアタイプ |
+| 5 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
+| 6 | `PlanSpec` | 88 | 84 | 82 | **2** | `vnd.pgrst.plan`（⛔ 対象外） |
+| | **合計** | | | | **27** | |
 
 `PlanSpec` は PostgreSQL の実行計画をそのまま返す機能で、anygrest では
-**対象外**（§1 の ⛔）です。除外すると **74 件**です。
+**対象外**（§1 の ⛔）です。除外すると **25 件**です。
+
+`QueryLimitedSpec` の 10 件は §10 の `db-max-rows=2` サーバーで測った値です。
+この設定の無いサーバーで測ると失敗は 18 件出ますが、それは**測定条件の
+取り違え**であって実装の差ではありません（§10 の表を参照）。
 
 ### 9.5 対応不要と判断した失敗
 
@@ -290,8 +294,15 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 で、合計 **100 件超**でした。
 
 また `test/spec/Main.hs` は spec エントリごとに異なる `AppConfig` を持ちます。
-`Feature.Query.QuerySpec.specLegacyTargetNames` は
-`configUrlUseLegacyTargetNames = False` で動くため、**別ポートのサーバー**が必要です。
+`baseCfg` 以外で動くのは 2 エントリです。
+
+| エントリ | 差分 | 必要なサーバー |
+| :--- | :--- | :--- |
+| `Feature.Query.QuerySpec.specLegacyTargetNames` | `configUrlUseLegacyTargetNames = False` | `PGRST_URL_USE_LEGACY_TARGET_NAMES=false`（4396） |
+| `Feature.Query.QueryLimitedSpec` | `configDbMaxRows = Just 2` | `MAX_ROWS=2`（4398） |
+
+**`QueryLimitedSpec` を既定のサーバーで測ってはいけません。** `db-max-rows` が
+無いと上限が働かず、上流は 0 件・anygrest は 18 件という無意味な差が出ます。
 
 ## 10. 測定方法
 
@@ -299,9 +310,10 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 # 1. フィクスチャ投入（書き込み系の前に必須）
 SPEC_PG_CONTAINER=<container> pwsh -NoProfile -File ./test/postgrest-spec/load-fixtures.ps1
 
-# 2. サーバーを 2 台起動する（AppConfig が 2 種類あるため）
+# 2. サーバーを 3 台起動する（baseCfg 以外で動くエントリが 2 つあるため）
 #    4395: 既定設定 + PGRST_DB_TX_ROLLBACK_ALL=true
 #    4396: 上記 + PGRST_URL_USE_LEGACY_TARGET_NAMES=false
+#    4398: 上記 + MAX_ROWS=2
 #    上流を測る場合は db-tx-end="rollback" を設定ファイルに書く
 
 # 3. 測定
@@ -314,6 +326,7 @@ bash /mnt/c/repo/measure.sh <label>
 | :--- | :--- |
 | `PGRST_DB_TX_ROLLBACK_ALL=true` は必須 | 無いと書き込みが残り、100 件超の偽失敗が出る（9.6） |
 | `PGRST_URL_USE_LEGACY_TARGET_NAMES=false` の 2 台目が要る | `specLegacyTargetNames` は別 AppConfig（9.6） |
+| `MAX_ROWS=2` の 3 台目が要る | `QueryLimitedSpec` は `configDbMaxRows = Just 2`。無いと上流 0 件／anygrest 18 件になる |
 | spec バイナリの cwd | `cd /mnt/c/repo/postgrest` から実行しないと fixtures が読めない |
 | 書き込み系の前はフィクスチャ再投入 | 汚れた fixtures は偽失敗を生む |
 | 各例は 2 回実行される | pipeline モード off/on で件数が倍になる |
