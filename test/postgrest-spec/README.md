@@ -95,6 +95,21 @@ CREATE DATABASE postgrest_c TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C' ENCOD
 | `db-pre-request=test.load_safeupdate` | `preRequest` |
 | `jwt-secret` | `JWT_SECRET` |
 
+Most spec entries run with `baseCfg`, but `test/spec/Main.hs` registers a few
+with a different `AppConfig`. A remote server cannot change its config per
+request, so such an entry needs a server started with that config. Among the
+entries this port exercises, `Feature.Query.QuerySpec.specLegacyTargetNames`
+uses `configUrlUseLegacyTargetNames = False` (`QuerySpec.hs:1941-1942`):
+
+```powershell
+$env:PORT='4301'
+$env:PGRST_URL_USE_LEGACY_TARGET_NAMES='false'
+```
+
+Start that server on its own port and run only
+`Feature.Query.QuerySpec.specLegacyTargetNames` against it; the rest of
+`Feature.Query.QuerySpec` runs against a server with the default config.
+
 ```powershell
 $env:DATABASE_URL='postgres://Postgrest_Test_Authenticator:postgres@127.0.0.1:5432/postgres'
 $env:ANYGREST_SCHEMA='test'
