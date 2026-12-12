@@ -304,6 +304,19 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 **`QueryLimitedSpec` を既定のサーバーで測ってはいけません。** `db-max-rows` が
 無いと上限が働かず、上流は 0 件・anygrest は 18 件という無意味な差が出ます。
 
+**フィクスチャを入れたら必ず `VACUUM ANALYZE` を流してください。** 上流は
+フィクスチャ投入の 2 手目として実行しています（`nix/tools/withTools.nix:154-155`）。
+無いと全テーブルの `reltuples` が `-1` のままになり、`count=planned` が読む
+実行計画の行数見積り（`MainTx.hs:270`）がまったくのでたらめになります。
+`RangeSpec` の `count=planned` 4 例が、**実装は正しいのに**落ちます。
+
+| 設定なし | 設定あり |
+| :--- | :--- |
+| `RangeSpec` 10 件 | **2 件**（残りは 9.5 の `Content-Length` のみ） |
+
+`/items?id=gt.8` が `Content-Range: 0-6/753` を返したらこれです（正しくは
+`0-6/8`）。`C:\repo\reload.sh` が投入と `VACUUM ANALYZE` をまとめて行います。
+
 ## 10. 測定方法
 
 ```bash

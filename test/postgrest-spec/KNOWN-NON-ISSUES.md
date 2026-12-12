@@ -77,3 +77,54 @@ docker exec -i spec-pg psql -U postgres -d app < fixcsv.sql
 
 (Use a file: PowerShell mangles the inline quoting.) Or re-run
 `load-fixtures.ps1`. Do not add a workaround to the server.
+
+### `Content-Length` of a routine's JSON body (`RangeSpec`)
+
+`Feature.Query.RangeSpec`, context `GET /rpc/getitemrange / with range headers /
+of acceptable range`:
+
+```
+GET /rpc/getitemrange?min=0&max=15
+Range: 0-1
+```
+
+Upstream expects `Content-Length: 22`; anygrest sends `19`. The bytes differ by
+whitespace only:
+
+```
+upstream  [{"id":1}, \n {"id":2}]     (22 bytes)
+anygrest  [{"id":1},{"id":2}]          (19 bytes)
+```
+
+`getitemrange` is `RETURNS SETOF items`, a set of a composite type, so upstream
+renders it with `asJsonF`'s `coalesce(json_agg(_postgrest_t), '[]')`
+(`Query/SqlFragment.hs:240`) — **no `::jsonb` cast**. `json_agg` over a composite
+delegates to `array_to_json`, which separates elements with `", \n "`; the cast
+to `jsonb` (used for a *scalar* set, line 239, and for every embed) collapses
+that to `", "` and would still be 19 bytes. The 22 is PostgreSQL's own `json`
+text rendering leaking into the body.
+
+anygrest does not build the envelope in SQL: it assembles the rows in JS and
+renders them with `JSON.stringify` (`src/http/response.ts` `jsonResponse`), which
+is compact by construction. Reproducing the spacing means concatenating the
+body from `json_agg`'s text for *every* JSON response, including the
+`jsonb`-bound paths that depend on compact rendering — a change to how all JSON
+is serialised, to match a whitespace artefact, with no client-visible meaning.
+`Content-Range`, the status and the parsed body all match.
+
+Fails in both pipeline modes. Ignore it.
+
+### Any `count=planned` failure, before checking anything else
+
+The planner's estimate (`MainTx.hs:270`, `Just PlannedCount -> explainTotal`) is
+only meaningful once the relations have statistics. **If the fixture database was
+loaded without `VACUUM ANALYZE`, `reltuples` is `-1` for every table and the
+estimates are blind guesses.** Five `RangeSpec` cases (`obtains a filtered
+range`, `obtains the full range`, `ignores limit/offset on the planned count`,
+`works with two levels`) fail against a server that is behaving perfectly —
+`/items?id=gt.8` reports `Content-Range: 0-6/753` instead of `0-6/8`.
+
+Upstream runs `VACUUM ANALYZE` as the second half of its fixture load
+(`nix/tools/withTools.nix:154-155`). Use `C:\repo\reload.sh`, which does the
+same. This is a measurement-setup trap, not a code issue: with statistics
+present all five pass unchanged.
