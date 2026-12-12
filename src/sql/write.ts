@@ -55,7 +55,13 @@ interface UpsertWritten {
 export interface WriteContext {
   database: DatabaseClient;
   schema: SchemaCache;
-  maxRows?: number;
+  // No `db-max-rows`: it caps the page a *read* answers with, and a mutation
+  // has no page. Its `RETURNING` rows are every row it wrote, so a cap here
+  // would drop written rows from the answer -- and, where the re-read names the
+  // rows to act on, narrow the statement itself (`QueryLimitedSpec`
+  // "max-rows=2 on mutations"). Upstream limits only `mainRead`
+  // (`Query/Statements.hs`: `limitedQuery` has no other caller), and `mainWrite`
+  // takes no `maxRows` at all.
 }
 
 /** The Allow header a refused write reports (	ableAllow). */
@@ -431,7 +437,6 @@ export async function insertRows(
       // The representation is filtered by the conflict target, which the
       // request need not select.
       ...(keyColumns.length > 0 ? { extraColumns: keyColumns } : {}),
-      ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}),
     },
   );
 
@@ -1207,7 +1212,13 @@ export async function updateRows(
       // `Content-Range` only reports the total when `count=` was asked for
       // (`Response.hs:130-131` `shouldCount`); the count itself still bounds the
       // singular check and names the rows it wrote.
-      if (!keyColumn || complete) return { rows: selected, count };
+      // `order=` is honoured by the read plan, which `mainWrite` applies to the
+      // rows the mutation returned (`WITH source AS (UPDATE ... RETURNING)
+      // SELECT ... FROM source`). `RETURNING` itself yields them in whatever
+      // order the statement happened to write them, so an ordered request is
+      // always read back rather than handed the raw result
+      // (`QueryLimitedSpec` "max-rows=2 on mutations" orders by `last_name`).
+      if (!keyColumn || (complete && query.orders.length === 0)) return { rows: selected, count };
       const updated = result
         .map((row) => (caseInsensitiveKeys(row) as Record<string, unknown>)[keyColumn])
         .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
@@ -1415,8 +1426,14 @@ export async function deleteRows(
     // engines that have it, and the re-read below needs the keys otherwise.
     // PostgREST validates (and drops) embedded relation columns of the select.
     if (wantsRepresentation) assertSelectedEmbeds(ctx.schema, table, query.select);
+    // The rows are read before the statement whenever a representation is
+    // wanted, bounded or not: `RETURNING` cannot report them once they are
+    // gone, and a bounded delete carries only keys in its selection, not the
+    // selected columns. `order=` (`order=last_name`) bounds the statement, so
+    // gating this re-read on `selection === null` answered every ordered delete
+    // with an empty body (`QueryLimitedSpec` "max-rows=2 on mutations").
     let deleted: Record<string, unknown>[] = [];
-    if (wantsRepresentation && selection === null && keys.length > 0) {
+    if (wantsRepresentation) {
       deleted = await readSelectedRows(ctx, table, query, filters);
     }
 
@@ -1527,7 +1544,15 @@ function selectedKeys(selection: RowSelection | null): Array<string | number> {
     .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
 }
 
-/** The rows a filter matches, read with the request's select (used before a delete). */
+/**
+ * The rows a mutation is about to touch, read with the request's select. This
+ * is how a delete names the rows to remove and how an update keeps the order
+ * `order=` asked for, so `db-max-rows` must not apply: the page cap belongs to
+ * the answer the request returns, not to the set of rows the statement acts on
+ * (`QueryLimitedSpec` "max-rows=2 on mutations" asserts all three written rows
+ * come back; upstream never limits a mutation, `limitedQuery` is reached only
+ * from `mainRead`).
+ */
 async function readSelectedRows(
   ctx: WriteContext,
   table: TableMeta,
@@ -1540,7 +1565,7 @@ async function readSelectedRows(
     ctx.schema,
     table.name,
     { ...query, filters: null, select },
-    { filters, orders: query.orders, ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}) },
+    { filters, orders: query.orders },
   );
   return selected.rows;
 }
@@ -2352,16 +2377,20 @@ async function readReturnedRows(
   const orders = pk === undefined
     ? query.orders
     : [...query.orders, { column: pk, ascending: true, sourceStart: 0 }];
+  // The paging of the request is dropped: `limit`/`offset` decided *which* rows
+  // the statement wrote, and that is already settled by the key filter above.
+  // Carrying them here paged the answer, so an offset beyond the rows it read
+  // back answered nothing (`write-bounded.test.ts` W7).
+  const { limit: _limit, offset: _offset, ...unpaged } = query;
   return executeRead(
     ctx.database,
     ctx.schema,
     table.name,
-    { ...query, filters: null },
+    { ...unpaged, filters: null },
     {
       filters,
       orders,
       ...(options.count !== undefined ? { count: options.count } : {}),
-      ...(ctx.maxRows !== undefined ? { maxRows: ctx.maxRows } : {}),
     },
   );
 }
