@@ -82,6 +82,10 @@ Run the suite against a `C`-collation database:
 CREATE DATABASE postgrest_c TEMPLATE template0 LC_COLLATE 'C' LC_CTYPE 'C' ENCODING 'UTF8';
 ```
 
+Failing examples that cannot or need not pass are catalogued in
+[KNOWN-NON-ISSUES.md](KNOWN-NON-ISSUES.md)
+— check there before investigating a spec failure.
+
 ## Endpoint
 
 `examples/postgrest-spec/server.ts` configures anygrest the way
