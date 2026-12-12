@@ -64,6 +64,14 @@ export interface RpcQuery {
   selectExplicit: boolean;
   filters: FilterNode | null;
   orders: OrderNode[];
+  /**
+   * The parameters the result read plans (`Plan.hs` `readPlan`): the filter
+   * parameters and the controls of embeds, without the routine's arguments.
+   * A dotted filter (`clients.id=eq.1`) is a filter of that embed, not a column
+   * of the call's derived table, so the read resolves it exactly as a table
+   * read does. Present on a read (`GET`/`HEAD`) only.
+   */
+  readSearch?: URLSearchParams;
   limit?: number;
   offset?: number;
 }
@@ -115,9 +123,34 @@ export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, 
     selectExplicit,
     filters: parseRpcFilters(filterParams),
     orders: parseRpcOrders(search.get('order')),
+    ...(isRpcRead ? { readSearch: rpcReadSearch(search, filterParams) } : {}),
     ...(numberParam(search.get('limit'), 'limit') !== undefined ? { limit: numberParam(search.get('limit'), 'limit')! } : {}),
     ...(numberParam(search.get('offset'), 'offset') !== undefined ? { offset: numberParam(search.get('offset'), 'offset')! } : {}),
   };
+}
+
+/**
+ * The parameters of the result's own read plan. The query string is split the
+ * way `pRequestFilter isRpcRead` splits it: a filter-shaped value is a filter
+ * of the result, and a dotted key names a control or a filter of the embed it
+ * starts with (`clients.order`, `clients.id=eq.1`). Every other parameter is a
+ * routine argument and never reaches the read, so an argument name is not read
+ * as a column.
+ */
+function rpcReadSearch(search: URLSearchParams, filterParams: URLSearchParams): URLSearchParams {
+  const read = new URLSearchParams();
+  const select = search.get('select');
+  if (select !== null) read.set('select', select);
+  const filters = new Set<string>();
+  for (const [key, value] of filterParams.entries()) {
+    read.append(key, value);
+    filters.add(key);
+  }
+  for (const [key, value] of search.entries()) {
+    if (!key.includes('.') || filters.has(key)) continue;
+    read.append(key, value);
+  }
+  return read;
 }
 
 function numberParam(value: string | null, name: string): number | undefined {

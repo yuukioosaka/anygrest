@@ -7,6 +7,7 @@ import { filterForEntity } from './filters.js';
 import { computedEmbed, executeRead } from './read.js';
 import { serializeValue } from './serialize.js';
 import { filterParseError, splitOperator } from '../query/parser.js';
+import { parseReadQuery } from '../query/request.js';
 import {
   bodyArguments,
   buildCall,
@@ -629,6 +630,8 @@ async function readCallEmbeds(
     select: SelectNode[];
     filters: FilterNode | null;
     orders: OrderNode[];
+    /** The read plan's own parameters, present on `GET`/`HEAD` (see `RpcQuery`). */
+    readSearch?: URLSearchParams;
   },
   page: { limit?: number; offset?: number },
   options: RpcOptions,
@@ -651,16 +654,32 @@ async function readCallEmbeds(
     ...rowType.columns.map((column) => column.name),
     ...(rowType.computedColumns ?? []).map((computed) => computed.name),
   ]);
-  const filters = filterForEntity(controls.filters, columns);
+  // The call's rows are the relation's rows, so the request is planned as the
+  // ordinary read of that relation (`Plan.hs:600-608` only swaps `from` and
+  // `fromAlias`): `clients.id=eq.1` becomes a filter of the `clients` embed
+  // instead of a column of the derived table. The routine's own arguments are
+  // not part of that plan (`rpcReadSearch`).
+  const planned = controls.readSearch === undefined
+    ? undefined
+    : parseReadQuery(rowType.name, controls.readSearch, undefined, schema);
+  const filters = filterForEntity(planned === undefined ? controls.filters : planned.filters, columns);
   const result = await executeRead(
     database,
     schema,
     rowType.name,
-    { table: rowType.name, select, filters: null, orders: [] },
+    {
+      table: rowType.name,
+      select,
+      filters: null,
+      orders: [],
+      ...(planned?.embeddings === undefined ? {} : { embeddings: planned.embeddings }),
+    },
     {
       select,
       filters,
       orders: controls.orders,
+      ...(planned?.ambientFilters === undefined ? {} : { ambientFilters: planned.ambientFilters }),
+      ...(planned?.ambientFilterPaths === undefined ? {} : { ambientFilterPaths: planned.ambientFilterPaths }),
       source: { sql: call.sql, bindings: call.bindings },
       ...(page.limit !== undefined ? { limit: page.limit } : {}),
       ...(page.offset !== undefined ? { offset: page.offset } : {}),

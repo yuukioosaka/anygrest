@@ -1658,37 +1658,29 @@ async function readEntity(
       !isEmptyEmbed(relation) &&
       relation.spread !== true,
   );
-  const jointed = ED.some((survivors) => survivors !== null);
-  if (filtered || jointed) {
-    // The rows decided by SQL are reported by the embed that decided them; the
-    // other relations are read off the payload. An embed that decided its
-    // parents is not read again (it renders no key).
-    //
-    // A spread renders no key at all: its values are lifted onto the parent
-    // row, so it never decides its parents here (a `!inner` spread already
-    // narrowed the rows it was read for).
-    const survivors = relations
-      .map((relation, index) => ({ relation, rows: ED[index] }))
-      .filter((each) => each.rows !== null);
-    const kept = new Set<Record<string, unknown>>();
-    for (const { rows } of survivors) for (const row of rows ?? []) kept.add(row);
-    const decided = new Set(survivors.map((each) => each.relation));
-    // An empty `!inner` embed renders no key, so it is decided from the payload;
-    // a `!inner` spread lifts its names instead and was narrowed by its own
-    // embed (`...processes!inner(name)` answers no key to inspect).
-    const observable = relations.filter((relation) => relation.spread !== true && !decided.has(relation));
-    // A computed embed renders its own key, which `matchesInner` reads after
-    // folding: it is decided by its call's rows instead (`keptByCall`), like
-    // the inner joins SQL already resolved.
-    const filterable = observable.filter(
-      (relation) => !retainedComputed(computedJoins, relation) && !narrowsParent(relation),
+  // Every embed that can narrow its parents reports the parent rows it keeps:
+  // a `!inner` join keeps the rows that produced a match and a filter on a
+  // spread's own name keeps the rows it accepts (`embedRelation`,
+  // `embedJunction`). PostgREST joins each embed with an `INNER JOIN LATERAL
+  // ... ON <alias> IS NOT NULL` and conjoins the join conditions into the
+  // read's single `WHERE` (`QueryBuilder.hs:49-62,105-129`), so a row survives
+  // only when every such embed kept it.
+  const survivors = ED.filter((kept): kept is Set<Record<string, unknown>> => kept !== null);
+  const decided = new Set(relations.filter((_relation, index) => ED[index] !== null));
+  // The relations that report no survivors are still read off the payload: an
+  // aggregate embed is a grouped join whose absence shows as a missing value
+  // (`matchesInner`). A computed embed renders its own key, which is read after
+  // folding (`keptByCall`).
+  const observable = relations.filter((relation) => relation.spread !== true && !decided.has(relation));
+  const filterable = observable.filter((relation) => !retainedComputed(computedJoins, relation));
+  const narrowed = filtered || survivors.length > 0;
+  if (narrowed) {
+    result = rows.filter(
+      (row) =>
+        survivors.every((kept) => kept.has(row)) &&
+        matchesInner(row, filterable) &&
+        keptByCall(row),
     );
-    result = rows.filter((row) => {
-      if (kept.has(row)) return true;
-      if (observable.length === 0) return false;
-      // A computed embed, whose call decides it, is not observable until folding.
-      return matchesInner(row, filterable) && keptByCall(row);
-    });
   }
 
     // A computed relationship renders its own key (`QueryBuilder.hs:85-129`
@@ -1777,7 +1769,7 @@ async function readEntity(
 
   // The count describes the rows a `!inner` filter kept, and an emptied result
   // is itself the (single) inner relation's result.
-  if (filtered) {
+  if (narrowed) {
     count = count === null ? null : count - (rows.length - result.length);
     if (count === null && result.length === 0) count = 0;
   }
@@ -2026,11 +2018,15 @@ async function embedJunction(
   for (const [key, matches] of [...grouped]) {
     const kept: Record<string, unknown>[] = [];
     for (const match of matches) {
-      // An empty inner embed renders no key, so its related row is observable
-      // only as the junction row's membership in the survivor set
-      // (`QuerySpec.hs:1677-1684`).
+      // The related embed reports the junction rows its `!inner` join kept. A
+      // related row that did not survive a nested inner join takes its junction
+      // row with it, and one whose embed renders no key is observable only
+      // through that membership (`QuerySpec.hs:1677-1684`).
       if (relatedSurvivors !== null) {
-        if (relatedSurvivors.has(match)) kept.push(match);
+        if (!relatedSurvivors.has(match)) continue;
+        const related = match[relation.alias];
+        const value = Array.isArray(related) ? related[0] ?? null : related ?? null;
+        kept.push((value ?? match) as Record<string, unknown>);
         continue;
       }
       const related = match[relation.alias];
@@ -2113,8 +2109,6 @@ async function embedJunction(
     return narrowed.length !== parents.length ? new Set(narrowed) : null;
   }
   const keptParents = new Set<Record<string, unknown>>();
-  const presence = spreadPresence(constraints, relation);
-  let narrowed = false;
   for (const parent of parents) {
     const matches =
       junctionColumns.length === 1
@@ -2122,29 +2116,18 @@ async function embedJunction(
         : (grouped.get(JSON.stringify(parentColumns.map((column) => parent[column]))) ?? []);
     if (emptyEmbed) {
       // The key an empty embed would have carried is dropped; only the join it
-      // represents stays observable, as the parents it kept
-      // (`QuerySpec.hs:1651-1700`). A `left` embed keeps every parent, so it
-      // reports no survivors at all and cannot narrow anything.
+      // represents stays observable (`QuerySpec.hs:1651-1700`).
       deleteOwn(parent, relation.alias);
-      if (relation.joinType !== 'inner') {
-        keptParents.add(parent);
-      } else if (matches.length > 0) {
-        keptParents.add(parent);
-      } else {
-        // The `!inner` join drops this parent, which is a narrowing.
-        narrowed = true;
-      }
-    } else if (relation.spread) {
-      // A spread renders no key of its own; a filter on its name decides
-      // whether the parent survives (`processes=is.null`), and a `!inner` one
-      // keeps the parents that have a related row.
-      if (presence(matches.length) && (relation.joinType !== 'inner' || matches.length > 0)) keptParents.add(parent);
-      narrowed = narrowed || !presence(matches.length) || (relation.joinType === 'inner' && matches.length === 0);
-    } else setOwn(parent, relation.alias, isSingle ? (matches[0] ?? null) : matches);
+    } else {
+      setOwn(parent, relation.alias, isSingle ? (matches[0] ?? null) : matches);
+    }
+    if (matches.length > 0) keptParents.add(parent);
   }
-  // Only a narrowing - a filter on the spread's own name - reports survivors;
-  // a `!left` spread keeps every parent, which the embed then reads itself.
-  return narrowed ? keptParents : null;
+  // The embed's `!inner` join is a condition on its parents: a parent whose
+  // junction rows all fell away is not a row of the level above
+  // (`QueryBuilder.hs:49-62,105-129`). A `!left` embed keeps every parent and
+  // reports no survivors.
+  return relation.joinType === 'inner' ? keptParents : null;
 }
 
 /**
@@ -2348,50 +2331,6 @@ function shapeTopLevel(
       if (!requested.has(column) && !keys.has(column) && hidden.has(column)) deleteOwn(row, column);
     }
   }
-}
-
-/**
- * True when this embed holds a `!inner` below it that selects a column.
- * PostgREST renders every embed as a correlated `LEFT JOIN LATERAL ... ON
- * <conditions>` one level at a time (`QueryBuilder.hs:105-129` `getJoin`), so an
- * inner join that matches nothing yields no row for the level holding it, and
- * that level drops out of its own parent in turn.
- */
-function narrowsParent(relation: RelationNode): boolean {
-  return nestedInnerEmbeds(relation).length > 0;
-}
-
-/**
- * The `!inner` embeds below `relation` that render a key, which are the ones
- * whose match can be read off the payload. An empty one renders nothing to
- * inspect and reports the rows it kept instead (`nestedSurvivors`).
- *
- * A nested `!inner` is written `projects.clients!inner` as well as
- * `clients!inner`, and the parser puts the hint in the table name, so the node
- * may sit one level deeper than it looks; both spellings are the same join.
- */
-function nestedInnerEmbeds(relation: RelationNode): RelationNode[] {
-  const inner: RelationNode[] = [];
-  const walk = (nodes: SelectNode[]): void => {
-    for (const node of nodes) {
-      if (node.kind !== 'relation') continue;
-      if (node.joinType === 'inner' && !isEmptyEmbed(node)) inner.push(node);
-      walk(node.children);
-    }
-  };
-  walk(relation.children);
-  return inner;
-}
-
-/**
- * True when every `!inner` embed below `relation` matched for `row`, so the
- * level it holds is not narrowed away.
- */
-function nestedMatched(row: Record<string, unknown>, relation: RelationNode): boolean {
-  return nestedInnerEmbeds(relation).every((nested) => {
-    const value = row[nested.alias];
-    return Array.isArray(value) ? value.length > 0 : value !== null && value !== undefined;
-  });
 }
 
 /**
@@ -3114,22 +3053,10 @@ async function embedRelation(
       deleteOwn(row, nestedRelation.alias);
     }
   }
-  // A nested `!inner` embed that selects columns is a join with this level: the
-  // children it did not match are dropped here, so the parent sees an array
-  // without them (`QueryBuilder.hs:85-129`). An empty one renders no key and is
-  // read from `nestedSurvivors` instead, because there is nothing to inspect.
-  const innerNested = nested.filter((node) => node.joinType === 'inner' && !isEmptyEmbed(node));
-  const emptyInner = new Set<Record<string, unknown>>();
-  for (const [child, row] of shaped) {
-    for (const nestedRelation of innerNested) {
-      const value = row[nestedRelation.alias];
-      if (Array.isArray(value) ? value.length === 0 : value === null || value === undefined) {
-        emptyInner.add(child);
-        break;
-      }
-    }
-  }
-  const keepsInner = (child: Record<string, unknown>): boolean => !emptyInner.has(child);
+  // Every embed below reports the child rows its `!inner` join kept
+  // (`nestedSurvivors`); a row outside any of those sets did not survive a join
+  // this level holds and is not a row of this embed (`QueryBuilder.hs:85-129`
+  // renders the nested joins inside this level's correlated subquery).
   // The rows were shaped before their embeds were resolved, so the keys those
   // embeds wrote are stitched on now. A spread nested here renders no key of its
   // own: the values it answered are written under their own names, and a plain
@@ -3158,6 +3085,10 @@ async function embedRelation(
   // (or a filter on its own name) drops a parent without a related row rather
   // than lifting an empty list into it.
   const dropped = owners ? new Set<Record<string, unknown>>() : null;
+  // The parents this embed's own `!inner` join keeps: their row is where the
+  // join condition PostgREST conjoins into the enclosing read's `WHERE` lands
+  // (`QueryBuilder.hs:49-62,105-129`).
+  const keptParents = new Set<Record<string, unknown>>();
   for (const parent of parents) {
     const key = stitchKeys
       ? JSON.stringify(compositeParentColumns!.map((column) => parent[column]))
@@ -3173,7 +3104,7 @@ async function embedRelation(
       // (`SpreadQueriesSpec.hs`, "orders all the resulting arrays according to
       // the spread relationship ordering columns").
       const ordered = orderBy(
-        pool.filter(keepsInner).filter(keepsChildren),
+        pool.filter(keepsChildren),
         relation.orders ?? [],
         (column) => column,
       );
@@ -3214,39 +3145,23 @@ async function embedRelation(
       continue;
     }
     const matches = grouped.get(key) ?? [];
-    // A nested `!inner` that matched nothing leaves this level out of its own
-    // parent's embed, the level staying without it (`QueryBuilder.hs:105-129`
-    // `getJoin`): a to-one parent answers `null` where the level would have
-    // been, a to-many one lists only the children that matched.
-    const kept = matches.filter(
-      (match) => keptByNested(match, shaped, relation),
-    );
+    // A nested `!inner` that matched nothing leaves its row out of this embed,
+    // the embed staying without it (`QueryBuilder.hs:105-129` `getJoin`): a
+    // to-one parent answers `null` where the row would have been, a to-many one
+    // lists only the rows that matched.
+    const kept = matches.filter(keepsChildren);
     if (isSingle) {
       setOwn(parent, relation.alias, kept[0] ? (shaped.get(kept[0]) ?? null) : null);
     } else {
       setOwn(parent, relation.alias, kept.map((match) => shaped.get(match) ?? {}));
     }
+    if (kept.length > 0) keptParents.add(parent);
   }
   if (dropped && dropped.size > 0) return new Set(parents.filter((parent) => !dropped.has(parent)));
-  // Only a nested empty `!inner` embed makes the row's own survival decided
-  // here; every other embed is read from the payload after stitching.
-  if (nestedSurvivors.size === 0) return null;
-  return new Set(
-    [...grouped.values()]
-      .flat()
-      // A child the `!inner` below it emptied is not a survivor of its own level.
-      .filter((child) => keptByNested(child, shaped, relation))
-      .filter(keepsChildren),
-  );
-}
-
-/** True when `child` was not emptied by a `!inner` below it. */
-function keptByNested(
-  child: Record<string, unknown>,
-  shaped: Map<Record<string, unknown>, Record<string, unknown>>,
-  relation: RelationNode,
-): boolean {
-  return !narrowsParent(relation) || nestedMatched(shaped.get(child) ?? {}, relation);
+  // The embed's `!inner` join is a condition on its parents: a parent with no
+  // surviving row is not a row of the level above (`QueryBuilder.hs:105-129`,
+  // `JOIN LATERAL ... ON <alias> IS NOT NULL`).
+  return relation.joinType === 'inner' ? keptParents : null;
 }
 
 /**
