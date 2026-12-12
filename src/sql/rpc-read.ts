@@ -617,6 +617,9 @@ export function resolveFunction(
     // (`Payload.hs:39-51`: `ProcessedJSON raw keys`); the hint's parameter-list
     // search reads the lower-case names the routine is matched on.
     const searched = isInvokePost && body.written !== undefined ? reported : [...matchKeys].sort();
+    // `NoRpc` carries `lookupProcName` (`Plan.hs:279`) -- *every* routine that
+    // shares the name, not the partition `findProc` just took apart -- so the
+    // hint can compare parameter lists even though none of them matched.
     throw noRpcError(schema, name, searched, { method, media }, candidates);
   }
   const fn = matched[0] ?? fallback[0]!;
@@ -933,9 +936,7 @@ export function noRpcError(
   // `NoRpc` carries the name's own overloads (`Plan.hs:279`), which is the set
   // `noRpcHint` searches by parameter list; a name the cache has never heard of
   // carries none, and the routine names of the schema become the fuzzy set.
-  const hint = onlySingleParams
-    ? null
-    : rpcHint(schema, name, writtenKeys ?? argumentKeys, schema.functionCandidates(name));
+  const hint = onlySingleParams ? null : rpcHint(schema, name, writtenKeys ?? argumentKeys, allCandidates);
   return new AnygrestError(404, 'PGRST202', message, details, hint);
 }
 
@@ -972,52 +973,108 @@ function listToText(names: string[]): string {
   return [...names].sort().join(', ');
 }
 
+/**
+ * `Fuzzy.getOneWithMinScore` (`Data.FuzzySet` 0.2.4, which PostgREST imports as
+ * `Fuzzy`, `Error.hs:35`): the closest candidate at or above `minScore`, or
+ * `null`. `fromList` builds a `defaultSet` -- gram sizes 2 and 3, Levenshtein
+ * scoring -- and `getOne` asks for 0.33, so the scores here are Levenshtein
+ * similarities of the case-folded strings, not a longest-common-substring
+ * ratio: `(a, b)` scores 0.375 against `(a, b, smthelse)` and 0.333 against
+ * `(a, b, zzzzzzzzzz)`, and both clear the threshold.
+ */
 function closestName(needle: string, candidates: string[], minScore: number): string | null {
-  let best: string | null = null;
-  let bestScore = minScore;
-  for (const candidate of candidates) {
-    const score = similarity(needle.toLowerCase(), candidate.toLowerCase());
-    if (score > bestScore) {
-      best = candidate;
-      bestScore = score;
-    }
+  const key = needle.toLowerCase();
+  // `getWithMinScore` answers an exact (case-folded) entry with 1 before it
+  // looks at any gram.
+  if (candidates.some((candidate) => candidate.toLowerCase() === key)) return needle;
+  // `sizes = reverse (enumFromTo lower upper)`: the trigrams are tried first,
+  // and the bigrams only when the larger size produced no match at all.
+  for (const size of [3, 2]) {
+    const found = matchesAt(candidates, key, size, minScore);
+    if (found !== null) return found;
   }
-  return best;
+  return null;
 }
 
 /**
- * The score `Data.FuzzySet` reports for a match: the fraction of the longer
- * string that its best common substring covers. A query is scored against
- * every needle `Data.FuzzySet` derived from it, so `(a, b)` against the
- * needle `(x, y)` scores the `x` it shares at 1/6 -- above the 0.33 the
- * parameter search accepts, which is why a rename by more than a letter or two
- * still gets a suggestion.
+ * `getMatches` for one gram size: the cosine similarity of each candidate's
+ * gram vector against the query's, keeping the top 50 by cosine. With
+ * `useLevenshtein` on (the `defaultSet`) those are re-scored by
+ * `levenshteinNorm`, and that is the score `getWithMinScore` filters on.
  */
-function similarity(a: string, b: string): number {
-  // A full containment is the strongest signal `Data.FuzzySet` can give, and
-  // it is the only shape that separates `(a, b)` from `(a, b, smthelse)` for a
-  // request that adds a parameter -- up to two characters (`CE` in
-  // `Data.FuzzySet`) are otherwise tolerated by the 0.33 threshold.
-  if (b.includes(a) || a.includes(b)) return 1;
-  const best = longestCommonSubstring(a, b);
-  const longest = Math.max(a.length, b.length);
-  return longest === 0 ? 0 : best / longest;
+function matchesAt(candidates: string[], query: string, size: number, minScore: number): string | null {
+  const queryVector = gramVector(query, size);
+  const queryMagnitude = norm([...queryVector.values()]);
+  const scored: Array<{ score: number; candidate: string }> = [];
+  for (const candidate of candidates) {
+    const vector = gramVector(candidate, size);
+    let dot = 0;
+    for (const [gram, count] of queryVector) dot += count * (vector.get(gram) ?? 0);
+    if (dot === 0) continue;
+    const magnitude = norm([...vector.values()]);
+    const denominator = queryMagnitude * magnitude;
+    scored.push({ score: denominator === 0 ? 0 : dot / denominator, candidate });
+  }
+  if (scored.length === 0) return null;
+  scored.sort((a, b) => b.score - a.score);
+  const rescored = scored
+    .slice(0, 50)
+    // `distance query entry`: both sides are the case-folded strings, since
+    // `getWithMinScore` hands `getMatches` its `key` and an entry stores its own
+    // lower-cased spelling. The score is what `getWithMinScore` filters on --
+    // the cosine only decides which 50 survive to be re-scored.
+    .map((entry) => ({ score: levenshteinNorm(query, entry.candidate.toLowerCase()), candidate: entry.candidate }));
+  rescored.sort((a, b) => b.score - a.score);
+  const best = rescored.find((entry) => entry.score >= minScore);
+  // `getMatches` maps the entry back through `exactSet`, so the suggestion is
+  // spelled the way the set was given it, not as it was case-folded.
+  return best === undefined ? null : best.candidate;
 }
 
-function longestCommonSubstring(a: string, b: string): number {
-  let best = 0;
-  let previous = new Array<number>(b.length + 1).fill(0);
-  for (let i = 1; i <= a.length; i += 1) {
-    const current = new Array<number>(b.length + 1).fill(0);
-    for (let j = 1; j <= b.length; j += 1) {
-      if (a[i - 1] === b[j - 1]) {
-        current[j] = previous[j - 1]! + 1;
-        if (current[j]! > best) best = current[j]!;
-      }
+/**
+ * `normalized` (`Data.FuzzySet.Util`): lower-case, keeping only alphanumerics,
+ * spaces and commas -- so the parentheses and underscores of a parameter list
+ * are dropped before the grams are taken.
+ */
+function normalizedFuzzy(value: string): string {
+  return [...value.toLowerCase()].filter((char) => /[\p{L}\p{N} ]/u.test(char) || char === ',').join('');
+}
+
+/** `gramVector` (`Data.FuzzySet.Internal`): the n-grams of the hyphen-wrapped value, counted. */
+function gramVector(value: string, size: number): Map<string, number> {
+  const wrapped = `-${normalizedFuzzy(value)}-`;
+  const counts = new Map<string, number>();
+  for (let offset = 0; offset + size <= wrapped.length; offset += 1) {
+    const gram = wrapped.slice(offset, offset + size);
+    counts.set(gram, (counts.get(gram) ?? 0) + 1);
+  }
+  return counts;
+}
+
+/** `Util.norm`: the euclidean norm of the gram counts. */
+function norm(counts: number[]): number {
+  return Math.sqrt(counts.reduce((sum, count) => sum + count * count, 0));
+}
+
+/**
+ * `levenshteinNorm` (`Data.Text.Metrics`): `1 - distance / max length`, the
+ * edit distance measured over the two strings' code points.
+ */
+function levenshteinNorm(a: string, b: string): number {
+  const left = [...a];
+  const right = [...b];
+  if (left.length === 0 && right.length === 0) return 1;
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= left.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= right.length; j += 1) {
+      const substitution = previous[j - 1]! + (left[i - 1] === right[j - 1] ? 0 : 1);
+      current[j] = Math.min(previous[j]! + 1, current[j - 1]! + 1, substitution);
     }
     previous = current;
   }
-  return best;
+  const distance = previous[right.length]!;
+  return 1 - distance / Math.max(left.length, right.length);
 }
 
 // ---------------------------------------------------------------------------

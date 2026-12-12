@@ -2086,6 +2086,24 @@ const PG_FUNCTIONS_SQL = `
   WHERE n.nspname = ANY(COALESCE(NULLIF(?::text[], ARRAY[]::text[]), ARRAY[current_schema()::text]))
     AND p.prokind = 'f'
     AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+    -- callable (Catalog/Query.hs:119-125): every parameter named, or exactly
+    -- one unnamed parameter of a type a body can carry. A routine whose only
+    -- parameter is an unnamed integer cannot be called by any request, so the
+    -- cache leaves it out -- and its name is then absent from the set noRpcHint
+    -- suggests from (RpcSpec: unnamed_int_param must not be suggested for
+    -- itself, and its own overloads must not become the parameter-list set).
+    AND COALESCE(
+      (SELECT CASE COUNT(*) - COUNT(x.name)
+                WHEN 0 THEN true
+                WHEN 1 THEN (array_agg(x.type))[1] IN ('bytea'::regtype, 'json'::regtype,
+                                                       'jsonb'::regtype, 'text'::regtype,
+                                                       'xml'::regtype)
+                ELSE false
+              END
+       FROM unnest(p.proargnames, p.proargtypes) WITH ORDINALITY AS x(name, type, idx)),
+      -- A routine with no parameters unnests no rows: COUNT(*) is 0, so it is
+      -- callable.
+      true)
   ORDER BY p.proname, p.oid
 `;
 

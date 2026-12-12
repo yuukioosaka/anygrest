@@ -248,17 +248,40 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
-| 1 | `RpcSpec` | 306 | 12 | 10 | **2** | GUC ヘッダ・引数解決・埋め込み |
+| 1 | `RpcSpec` | 306 | 6 | 10 | **−4**※ | 埋め込み・可変長引数 |
 | 2 | `ComputedRelsSpec` | 28 | 13 | 10 | **3** | 計算リレーション |
 | 3 | `CustomMediaSpec` | 84 | 8 | 6 | **2** | カスタムメディアタイプ |
 | 4 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
 | 5 | `PlanSpec` | 88 | 84 | 82 | **2** | `vnd.pgrst.plan`（⛔ 対象外） |
-| | **合計** | | | | **11** | |
+| | **合計** | | | | **3** | |
 
 `PlanSpec` は PostgreSQL の実行計画をそのまま返す機能で、anygrest では
-**対象外**（§1 の ⛔）です。除外すると **9 件**です。
+**対象外**（§1 の ⛔）です。除外すると **1 件**です。
 
-`RpcSpec` は 14 → 12 件です。引用符付きの引数名（`"fullName"`、`"SSN"`）を
+※ `RpcSpec` は anygrest 6 件・上流 10 件で、**anygrest の方が少なく**なって
+います。ただしこれは上流側が環境依存で 6 件落ちているためです（`HTTP request
+env vars` 2 件・`executes the proc exactly once per request`・`proc return
+types, cannot return composite type in hidden schema`）。両者に共通する失敗は
+`temp_file_limit` の 1 件だけなので、**実質的なギャップは 4 件**（`foreign
+entities embedding`・`accepts a variety of arguments` の各 2 モード）です。
+件数だけを比べると過小評価になるので、必ず `comm` でケース名を突き合わせて
+ください。
+
+`RpcSpec` は 14 → 6 件です（上流は 10 件ですが、うち 6 件は環境依存）。
+内訳は 2 段階の修正でした。
+
+**1. 引用符付き引数名**: `"fullName"` のような引数を JSON ボディで渡すと空文字に
+なっていました。原因は 3 箇所で名前を小文字に畳んでいたことです — `json_to_record`
+の列名、呼び出し側の引数参照、そして結果 JSON のキー（`caseInsensitiveKeys` は
+再帰するため、関数が返した `{"fullName": …}` まで畳んでいた）。
+
+**2. ヒントの類似度**: `Perhaps you meant …` の候補選択が独自の
+最長共通部分文字列比で、`Data.FuzzySet` の**bigram/trigram コサイン類似度 +
+Levenshtein** ではありませんでした。`(a, b)` 対 `(a, b, smthelse)` は本来 0.375
+（閾値 0.33 超）ですが、0.3125 と出てヒントが出ませんでした。あわせて
+`noRpcError` が渡された候補集合を無視して名前で引き直していた点、および
+`SchemaCache.hs` の `callable` 判定（引数が全て名前付き、または無名 1 個が
+text/xml/json/jsonb/bytea）を欠いていた点も直しています。引用符付きの引数名（`"fullName"`、`"SSN"`）を
 持つ関数を JSON ボディで呼ぶと、引数が空文字で返っていました。原因は 3 箇所で
 名前を小文字に畳んでいたことです — `json_to_record` の列名、呼び出し側の引数
 参照、そして結果 JSON のキー（`caseInsensitiveKeys` は再帰するため、関数が
