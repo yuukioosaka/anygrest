@@ -1464,16 +1464,20 @@ export function buildCall(
     if (!fn.setReturning && !isJsonType(fn.returnType) && family === 'postgres')
       return `select (${name}(${props}))::text as ${from}`;
     // A `RETURNS TABLE(...)` routine declares its columns as parameters in
-    // `t` mode, and a derived table keeps those names: `select * from
-    // f()` hands a one-column row back as a bare scalar (`[null]`), while
-    // `to_jsonb(p)` over the sub-select is `{"a":"A"}`
-    // (`single_column_table_return`). `to_jsonb(p.*)` would be `f1`
-    // instead, the names PostgreSQL invents for an unnamed record.
-    // `RETURNS TABLE(a text)` reports `prorettype = text`, so it carries no
-    // `tableColumns`; the unnamed-column case is read through the derived
-    // table below. A `RETURNS SETOF <table>` names a real relation and is
-    // read as its own columns, so it is left out here.
-    if (fn.setReturning && (fn.tableColumns ?? []).length > 0 && fn.composite !== true && family === 'postgres')
+    // `t` mode, and a derived table keeps those names: `select * from f()`
+    // hands back `a | b`, so the read can project, filter and order by them
+    // (`Plan.hs:594-608` swaps only the read `from`). The names are
+    // `tableColumns`, which `tableColumnsOf` fills from `proallargtypes`.
+    //
+    // A one-column `RETURNS TABLE(a text)` is the exception, and only because
+    // it carries no `tableColumns`: it reports `prorettype = text`, so
+    // PostgreSQL names its column `f1` rather than after the OUT parameter,
+    // and `to_jsonb(p)` over the sub-select recovers `{"a":"A"}`
+    // (`single_column_table_return`). `to_jsonb(p.*)` would keep `f1`.
+    //
+    // A `RETURNS SETOF <table>` names a real relation and is read as its own
+    // columns, so it is left out here.
+    if (fn.setReturning && (fn.tableColumns ?? []).length === 0 && fn.returnsRecord === true && fn.composite !== true && family === 'postgres')
       return `select to_jsonb(${from}) as ${from} from (select * from ${name}(${props})) as ${from}`;
     return `select * from ${name}(${props}) as ${from}`;
   };
