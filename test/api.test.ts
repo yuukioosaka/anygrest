@@ -354,17 +354,17 @@ describe('GET /:table', () => {
     // one list per row ("should select spread columns from a nested one-to-many
     // relationship").
     const nested = await request('/users?select=name,posts(id,...comments(who:author_name))&id=eq.1');
-    const users = nested.body as Array<{ posts: Array<{ id: number; who?: string | null }> }>;
+    const users = nested.body as Array<{ posts: Array<{ id: number; who?: Array<string | null> }> }>;
     const posts = users[0]?.posts ?? [];
     assert.ok(posts.length > 0);
     for (const post of posts) assert.equal(Object.hasOwn(post, 'comments'), false, String(post.id));
-    // The fixture gives the first post one comment authored by Alan and the
-    // second a comment whose author is null, which is one null value rather
-    // than an empty list (`SpreadQueriesSpec.hs` "should return a single null
-    // element array, not an empty one, when the row exists but the value
-    // happens to be null").
-    assert.deepEqual(posts[0]?.who, 'Alan');
-    assert.deepEqual(posts[1]?.who, null);
+    // A spread reads many rows through a to-many relation, so the level that
+    // renders the embed answers one list per row of it: PostgREST aggregates
+    // the join into `COALESCE(json_agg(...), '[]')` (`QueryBuilder.hs`
+    // `getJoin`, the `ToManySpread` case). The first post holds two comments;
+    // the second holds none, which is an empty list, not a missing key.
+    assert.deepEqual(posts[0]?.who, ['Alan', 'Grace']);
+    assert.deepEqual(posts[1]?.who, []);
   });
 
   it('resolves an ambiguous relation with a !hint', async () => {
