@@ -162,7 +162,11 @@ describe('translateDbError', () => {
       translate({ code: '22P02', message: 'invalid input syntax for type integer: "x"' }).message,
       'invalid input syntax for type integer: "x"',
     );
-    assert.equal(translate({ code: '22001', message: 'value too long for type character varying(2)' }).message, 'value too long for type');
+    // `22001` keeps it too: `RpcSpec.hs:1671` expects the type name to be quoted.
+    assert.equal(
+      translate({ code: '22001', message: 'value too long for type character varying(2)' }).message,
+      'value too long for type character varying(2)',
+    );
   });
 
   it('names the relation in a 42501 message when the engine does (Error.hs:583)', () => {

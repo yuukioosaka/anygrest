@@ -242,8 +242,12 @@ export interface ComputedRelationMeta {
 /** A stored function exposed at `/rpc/:name` (PostgREST `pg_proc` entry). */
 export interface FunctionMeta {
   name: string;
-  /** Lower-case argument names; unnamed arguments are `null`. */
-  arguments: Array<{ name: string | null; type: string }>;
+  /**
+   * Every parameter of the routine in `proargnames` order, out-parameter names
+   * included: a request binds only the `inParam` ones, and a call lists them
+   * all so an omitted `DEFAULT` keeps its position.
+   */
+  arguments: Array<{ name: string | null; type: string; inParam?: boolean }>;
   /** Return type name with its modifiers (`SETOF` is stripped); `void` when none. */
   returnType: string;
   /** `true` for `RETURNS SETOF` / `RETURNS TABLE` / a set-returning type. */
@@ -267,7 +271,7 @@ export interface FunctionMeta {
    * `proargmodes`/`proallargtypes`. Its row type is the anonymous
    * `pg_catalog.record`, so these are the only place its columns are known.
    */
-  tableColumns?: Array<{ name: string | null; type: string }>;
+  tableColumns?: Array<{ name: string; type: string }>;
   /**
    * The declared spelling of every parameter, in `proargnames` order (positional
    * parameters first, then OUT/INOUT ones). Only set when it differs from the
@@ -275,6 +279,12 @@ export interface FunctionMeta {
    * routine as written (`QueryBuilder.hs:229` `pgFmtIdent (ppName a)`).
    */
   rawArgumentNames?: Array<string | null>;
+  /**
+   * The routine's own name as `pg_proc` spells it, when it differs from the
+   * lower-case key the cache files it under: `test."quotedFunction"` is a
+   * different routine from `test.quotedfunction`.
+   */
+  declaredName?: string;
   /** `RETURNS record`/`SETOF record` with no OUT parameters: the row shape is unknown up front. */
   returnsRecord?: boolean;
   /** The routine declares an OUT or INOUT parameter (`proargmodes` holds `o`/`b`). */
@@ -1552,7 +1562,6 @@ async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Prom
     name: string;
     argumentNames: unknown;
     argumentTypes: unknown;
-    allArgumentTypes: unknown;
     argumentModes: unknown;
     allArgumentNames: unknown;
     allArgumentNamesRaw: unknown;
@@ -1576,6 +1585,10 @@ async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Prom
     const outParam = toBool(row.outParam);
     const meta: FunctionMeta = {
       name,
+      // `SchemaCache.hs` keys a routine by its name as written and calls it by
+      // that name; the cache also keys the lower-case form so a request can
+      // spell it either way, so the declared spelling is kept beside it.
+      ...(String(row.name) !== name ? { declaredName: String(row.name) } : {}),
       arguments: types.map((type, index) => ({
         name: names[index] ? String(names[index]).toLowerCase() : null,
         type: String(type),
@@ -1592,7 +1605,8 @@ async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Prom
     };
     // The declared spelling of each IN parameter, which `arguments` lost to
     // lower case (`Plan.hs` calls a routine with the names as written).
-    if (rawNames.some((raw, index) => raw !== null && raw !== names[index])) {
+    // Compare against the lower-cased name the cache keeps, not the raw array.
+    if (rawNames.some((raw) => raw !== null && raw !== String(raw).toLowerCase())) {
       meta.rawArgumentNames = rawNames.map((raw) => (raw === null ? null : String(raw)));
     }
     const tableColumns = tableColumnsOf(row);
@@ -1748,7 +1762,7 @@ async function readMssqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>
     db,
     MSSQL_FUNCTION_COLUMNS_SQL,
   );
-  const columnsByFunction = new Map<string, Array<{ name: string | null; type: string }>>();
+  const columnsByFunction = new Map<string, Array<{ name: string; type: string }>>();
   for (const row of columnRows) {
     const list = columnsByFunction.get(String(row.name)) ?? [];
     list.push({ name: String(row.columnName), type: mssqlTypeName(row) });
@@ -1921,7 +1935,7 @@ async function readOracleFunctions(db: Knex, options: IntrospectOptions): Promis
       if (tableColumns.length > 0) {
         meta.composite = true;
         meta.returnType = 'record';
-        meta.tableColumns = tableColumns;
+        meta.tableColumns = tableColumns.map((column) => ({ name: column.name ?? '', type: column.type }));
       } else if (!meta.setReturning) {
         meta.returnType = oracleTypeName(row) || 'void';
       } else {
@@ -1976,24 +1990,26 @@ function viewSearchSchemas(options: IntrospectOptions): string[] {
 
 /**
  * The `RETURNS TABLE(...)` columns of a function: the `t` (and `b`, for an
- * `INOUT`) modes of `proargmodes`, paired with `proallargtypes`. `allargtypes`
- * covers the input arguments too, so the two arrays line up by index.
+ * `INOUT`) modes of `proargmodes`, paired with `proargtypes`. The two arrays
+ * line up by index for a routine without `IN` parameters.
  */
 function tableColumnsOf(row: {
   argumentModes: unknown;
-  allArgumentTypes: unknown;
+  argumentTypes: unknown;
   allArgumentNames?: unknown;
-}): Array<{ name: string | null; type: string }> {
+}): Array<{ name: string; type: string }> {
   const modes = toArray(row.argumentModes);
-  const all = toArray(row.allArgumentTypes);
+  const all = toArray(row.argumentTypes);
   const names = toArray(row.allArgumentNames ?? []);
   if (modes.length === 0 || all.length === 0) return [];
-  const columns: Array<{ name: string | null; type: string }> = [];
+  const columns: Array<{ name: string; type: string }> = [];
   for (let index = 0; index < modes.length && index < all.length; index++) {
     const mode = String(modes[index]);
     if (mode !== 't' && mode !== 'o' && mode !== 'b') continue;
     const columnName = names[index];
-    columns.push({ name: columnName ? String(columnName) : null, type: String(all[index]) });
+    // An OUT parameter the routine never named is column `f1`, `f2`, … —
+    // PostgreSQL's own choice for an unnamed result column.
+    columns.push({ name: columnName ? String(columnName) : `f${columns.length + 1}`, type: String(all[index] ?? '') });
   }
   return columns;
 }
@@ -2007,12 +2023,30 @@ const PG_SCOPE = `COALESCE(NULLIF(?, '')::text, current_schema())`;
  * the functions are callable from — `db-schemas` followed by
  * `db-extra-search-path`, which is what `/rpc/<name>` resolves against.
  */
+/*
+ * A parameter's type, with the two types PostgreSQL reports at their declared
+ * length widened to the varying form that accepts any value: `bit` ignores
+ * everything past its length and `character` pads to it, while
+ * `bit varying`/`character varying` bind what the caller sent (`arguments`
+ * CTE, `SchemaCache.hs:381-387` "convert types that ignore the length and
+ * accept any value till maximum size").
+ */
+const PG_ARGUMENT_TYPE = `CASE t::regtype
+           WHEN 'bit'::regtype THEN 'bit varying'
+           WHEN 'bit[]'::regtype THEN 'bit varying[]'
+           WHEN 'character'::regtype THEN 'character varying'
+           WHEN 'character[]'::regtype THEN 'character varying[]'
+           ELSE format_type(t, NULL)
+         END`;
+
+// `proargnames` holds an empty string for a parameter with no declared name, and
+// both `Plan.hs:276-327` and `Error.hs:379-388` read that as no name at all
+// (`ppName`), so `argumentNames` lists only a written one.
 const PG_FUNCTIONS_SQL = `
   SELECT p.proname AS "name",
-         p.proargnames AS "allArgumentNamesRaw",
-         ARRAY(SELECT x FROM unnest(p.proargnames) WITH ORDINALITY AS t(x, i) WHERE x IS NOT NULL ORDER BY i) AS "argumentNames",
-         ARRAY(SELECT format_type(t, NULL) FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
-         ARRAY(SELECT format_type(t, NULL) FROM unnest(COALESCE(p.proallargtypes, p.proargtypes::oid[])) t) AS "allArgumentTypes",
+         p.proargnames::text[] AS "allArgumentNamesRaw",
+         ARRAY(SELECT x FROM unnest(p.proargnames) WITH ORDINALITY AS t(x, i) WHERE x IS NOT NULL AND x <> '' ORDER BY i) AS "argumentNames",
+         ARRAY(SELECT ${PG_ARGUMENT_TYPE} FROM unnest(p.proargtypes::oid[]) t) AS "argumentTypes",
          COALESCE(p.proargmodes::text[], ARRAY[]::text[]) AS "argumentModes",
          COALESCE(p.proargnames::text[], ARRAY[]::text[]) AS "allArgumentNames",
          p.prorettype AS "returnTypeOid",
@@ -3958,13 +3992,40 @@ const PG_RETURNED_RELATIONS_SQL = `
     AND bn.nspname = ANY(?::text[])
     AND p.prokind = 'f'
     AND t.typtype = 'd'
+  UNION ALL
+  SELECT t.typname AS "domain", c.relname AS "relation"
+  FROM pg_type t
+  JOIN pg_proc p ON p.prorettype = t.oid
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+  JOIN pg_class c ON c.oid = t.typrelid
+  JOIN pg_namespace bn ON bn.oid = c.relnamespace
+  WHERE n.nspname IN (SELECT unnest(?::text[]))
+    AND bn.nspname = ANY(?::text[])
+    AND p.prokind = 'f'
+    AND t.typtype = 'c'
 `;
 
 async function readReturnedRelations(db: Knex, schemas: readonly string[]): Promise<Map<string, string>> {
   const scope = schemas.length > 0 ? schemas : [''];
   try {
-    const rows = await queryRows<Record<string, unknown>>(db, PG_RETURNED_RELATIONS_SQL, [[...scope], [...scope]]);
-    return new Map(rows.map((row) => [String(row.domain), String(row.relation)] as const));
+    const rows = await queryRows<Record<string, unknown>>(db, PG_RETURNED_RELATIONS_SQL, [
+      [...scope],
+      [...scope],
+      [...scope],
+      [...scope],
+    ]);
+    // Keyed by every spelling of the type a request can name: the routine's
+    // own name and its (possibly quoted) return type both look the relation up
+    // (`Plan.hs:600-608` reduces a `RETURNS <relation>` to the relation).
+    const map = new Map<string, string>();
+    for (const row of rows) {
+      const relation = String(row.relation);
+      const domain = String(row.domain);
+      map.set(domain, relation);
+      const short = domain.includes('.') ? domain.slice(domain.lastIndexOf('.') + 1) : domain;
+      if (!map.has(short)) map.set(short, relation);
+    }
+    return map;
   } catch {
     return new Map();
   }
@@ -4457,3 +4518,4 @@ function unwrapRows(result: unknown): unknown[] {
   }
   return [];
 }
+

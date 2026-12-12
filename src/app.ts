@@ -35,6 +35,7 @@ import {
   type DialectSession,
   type GucOverrides,
   type RequestContext,
+  type TransactionMode,
 } from './db/session.js';
 import { AnygrestError, errorResponseInit, errorVerbosity, translateDbError, type ErrorVerbosity } from './errors.js';
 import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus } from './http/guc.js';
@@ -111,6 +112,7 @@ import {
 } from './query/request.js';
 import { executeRead, handlerStatement, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
+import { bodyArguments, mediaOf, rpcQueryParameters, routineTxMode } from './sql/rpc-read.js';
 import { assertIdentifier } from './sql/select.js';
 import { deleteRows, insertRows, replaceRows, updateRows } from './sql/write.js';
 import { insertLocation, singularityError, writeResponse, type WriteResponse } from './sql/write-read.js';
@@ -492,8 +494,11 @@ export async function createAnygrest(
   const inTransaction = <T>(
     state: RequestState,
     work: (database: DbHandle) => Promise<T>,
-    rollback = state.vars.rollback === true,
+    // `db-tx-rollback-all`, or the transaction the plan asked for
+    // (`MainTx.hs:183` `planTxMode`).
+    planOptions: { rollback?: boolean; mode?: TransactionMode } = {},
   ): Promise<T> => timed(state, 'transaction', async () => {
+    const rollback = planOptions.rollback ?? state.vars.rollback === true;
     if (!session) return work(database);
     const context = buildRequestContext(state, options.jwt, options.trustForwardedFor === true);
     const run = (trx: DbHandle['knex']): Promise<T> =>
@@ -506,6 +511,7 @@ export async function createAnygrest(
       );
     return withRequestContext(database.knex, session, context, run, {
       rollback,
+      ...(planOptions.mode !== undefined ? { mode: planOptions.mode } : {}),
       deferredConstraints: dialectChecksDeferred(database.dialect),
       // A `response.*` GUC lives only inside the transaction (`Response.hs`
       // `overrideStatusHeaders`), so it is copied out before the transaction ends.
@@ -720,7 +726,15 @@ export async function createAnygrest(
       // recorded so far (`ServerTimingSpec.hs:157-164`).
       if (outcome?.failed !== true) markPhase(state, 'response');
       const serverTiming = serverTimings(state.vars.timings ?? {});
-      const gucd = applyGucs(response, state.vars.guc);
+      // A malformed `response.headers`/`response.status` GUC is the request's
+      // failure (`PGRST111`/`PGRST112`, `Response.hs:242-258`), so it replaces
+      // the response instead of escaping the hook.
+      let gucd: Response;
+      try {
+        gucd = applyGucs(response, state.vars.guc);
+      } catch (gucError) {
+        gucd = errorResponse(state, gucError, options.debug === true);
+      }
       const applied = preferenceApplied(gucd, { tx: state.vars.txApplied, count: state.vars.countApplied });
       if (logger !== null) writeAccessLine(logger, logAt, c.request, state, applied);
       return finish(c.request, applied, protocol(state), {
@@ -1041,7 +1055,7 @@ function timed<T>(state: RequestState, phase: ServerTimingPhase, work: () => Pro
 type InTransaction = <T>(
   state: RequestState,
   work: (database: DbHandle) => Promise<T>,
-  rollback?: boolean,
+  planOptions?: { rollback?: boolean; mode?: TransactionMode },
 ) => Promise<T>;
 
 async function handleRequest(
@@ -1447,19 +1461,30 @@ function routineArgumentKeys(
   method: string,
   contentType: string | null,
   body: string | null,
-): string[] | undefined {
+): { keys: string[]; columnKeys?: string[] } | undefined {
   if (method !== 'POST') return undefined;
-  const keys = (search.get('columns') ?? '')
-    .split(',')
-    .map((column) => column.trim().toLowerCase())
-    .filter((column) => column !== '');
+  const columns = search.get('columns');
+  // `?columns=` decides the argument keys by itself; a body key of its own is
+  // then not an argument (`Payload.hs:43-48` makes such a body `RawJSON`, so
+  // only the listed columns are parsed out of it).
+  const keys: string[] = [];
+  if (columns !== null) {
+    for (const column of columns.split(',')) {
+      const name = column.trim().toLowerCase();
+      if (name !== '' && !keys.includes(name)) keys.push(name);
+    }
+  }
+  const restrict = columns !== null;
   if (body !== null && (contentType ?? '').toLowerCase().includes('application/x-www-form-urlencoded')) {
     for (const key of new URLSearchParams(body).keys()) {
       const name = key.toLowerCase();
       if (!keys.includes(name)) keys.push(name);
     }
   }
-  return keys;
+  // `iColumns` is `?columns=` when the request has it and the body's keys
+  // otherwise (`Payload.hs:43-48`); the matching keys are that list, and the
+  // body's own keys are only named in the error.
+  return { keys, columnKeys: restrict ? keys : undefined };
 }
 
 /**
@@ -1502,7 +1527,17 @@ async function handleRpc(
       return false;
     }
   })();
-  const text = method === 'POST' ? await state.request.text() : null;
+  // An `octet-stream` body is bytes, not text (`Payload.hs:66`: `RawPay reqBody`
+  // keeps the request's own `ByteString`, which `singleParameter`
+  // (`SqlFragment.hs:159-166`) binds as a `bytea` value). Decoding it as UTF-8
+  // would reject `0x00` and rewrite every non-ASCII byte.
+  const payload: string | Uint8Array | null =
+    method !== 'POST'
+      ? null
+      : mediaOf(contentType ?? null) === 'bytea'
+        ? new Uint8Array(await state.request.arrayBuffer())
+        : await state.request.text();
+  const text = typeof payload === 'string' ? payload : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
   // `Payload.hs:41-63`: with `Prefer: params=single-object` the body is the
   // routine's one argument whatever its media type (`Query.hs:68` sends it as
@@ -1525,6 +1560,24 @@ async function handleRpc(
   if (preferHeader.count) state.vars.countApplied = preferHeader.count;
   // A routine call is `ActRoutine`, which is always a database action
   // (`Plan.hs:191-198` `actionPlan`).
+  // `planTxMode` (`MainTx.hs:209-211`): a read runs `READ ONLY`, and so does an
+  // invoke of a `stable`/`immutable` routine, so a routine that writes is
+  // refused by PostgreSQL (`25006`) instead of taking effect. The plan is
+  // computed before the transaction it describes opens, as upstream builds it.
+  const txMode = routineTxMode({
+    schema,
+    name,
+    query: rpcQueryParameters(search, method !== 'POST', schema, name),
+    // The raw body, not `rpcBody`'s parsed document: the mode only needs the
+    // keys `findProc` matches on, which `bodyArguments` reads the same way.
+    body: bodyArguments(payload, mediaOf(contentType ?? null)),
+    media: mediaOf(contentType ?? null),
+    method,
+    ...(singleObjectBody ? { singleObject: true } : {}),
+    ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
+      ...(argumentKeys?.columnKeys !== undefined ? { columnKeys: argumentKeys.columnKeys } : {}),
+  });
+  const dbgArgs = { schema, name, query: search.toString(), body, method };
   const result = await inTransaction(state, (handle) => callFunction(
     handle,
     schema,
@@ -1534,7 +1587,7 @@ async function handleRpc(
     method,
     {
       ...(contentType !== null ? { contentType } : {}),
-      ...(text !== null ? { text } : {}),
+      ...(payload !== null ? { text: payload } : {}),
       ...(preferHeader ? { count: preferHeader.count } : {}),
       ...(wantsObject ? { object: true } : {}),
       ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
@@ -1543,9 +1596,9 @@ async function handleRpc(
       // intersected it with any `limit`/`offset`.
       ...(window.offset !== 0 ? { offset: window.offset } : {}),
       ...(window.limit !== undefined ? { limit: window.limit } : {}),
-      ...(argumentKeys !== null ? { argumentKeys } : {}),
+      ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
     },
-  ));
+  ), { mode: txMode });
   // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
   // its rows under the relation they are read from, a scalar under the domain
   // type it returns. A composite result answers rows, so it only offers JSON,

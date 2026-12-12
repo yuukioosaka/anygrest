@@ -67,10 +67,13 @@ describe('RPC query parameters (K4)', () => {
     assert.equal(parsed.offset, 1);
   });
 
-  it('keeps filter-looking values as arguments on POST', () => {
+  it('parses a filter-looking value on POST as the filter it is', () => {
+    // `pRequestFilter` (`QueryParams.hs:259-271`) takes the value as an
+    // operator expression for an invoke: an invoke's query string carries no
+    // arguments, and `?id=gt.2` filters the rows the call answers.
     const parsed = rpcQueryParameters(new URLSearchParams('id=gt.2'), false, schema([]), 'f');
-    assert.equal(parsed.args.get('id'), 'gt.2');
-    assert.equal(parsed.filters, null);
+    assert.equal(parsed.args.get('id'), undefined);
+    assert.ok(parsed.filters, 'gt.2 is a filter');
   });
 
   it('keeps the last value of a repeated argument', () => {
@@ -160,7 +163,7 @@ describe('RPC call construction (K1)', () => {
       'GET',
     );
     const call = buildCall(callDb('cockroachdb'), match, 'public');
-    assert.equal(call.sql, 'select * from "public"."add"(?, ?) as "t"');
+    assert.equal(call.sql, 'select ("public"."add"(?, ?))::text as "t"');
     assert.deepEqual(call.bindings, ['1', '2']);
   });
 
@@ -186,15 +189,16 @@ describe('RPC call construction (K1)', () => {
       name: 'mix',
       arguments: [{ name: 'a', type: 'integer' }, { name: 'b', type: 'text' }],
     });
+    // CockroachDB takes positional arguments only, so a JSON body is bound by
+    // position from the request's own document.
     const call = buildCall(
       callDb('cockroachdb'),
-      { fn: mix, declared: mix.arguments, named: new Map<string, unknown>([['a', 1], ['b', 'x']]), jsonBody: true },
+      { fn: mix, declared: mix.arguments, named: new Map<string, unknown>([['a', 1], ['b', 'x']]), jsonBody: true, argumentKeys: [], text: '{"a":1,"b":"x"}' },
       'public',
     );
     assert.equal(
       call.sql,
-      'with pgrst_payload as (select * from json_to_record(?::json) as pgrst_payload("a" integer, "b" text))' +
-        ' select "t".* from pgrst_payload, lateral "public"."mix"(pgrst_payload."a", pgrst_payload."b") "t"',
+      'select "t".* from (select ?::json as json_data) pgrst_payload, lateral (select * from json_to_record(pgrst_payload.json_data) as pgrst_body("a" integer, "b" text)) pgrst_body, lateral "public"."mix"("a", "b") "t"',
     );
     assert.deepEqual(call.bindings, ['{"a":1,"b":"x"}']);
   });
@@ -214,7 +218,7 @@ describe('RPC call construction (K1)', () => {
       () =>
         buildCall(
           callDb('cockroachdb'),
-          { fn: gappy, declared: gappy.arguments, named: new Map<string, unknown>([['a', '1'], ['c', '3']]), jsonBody: false },
+          { fn: gappy, declared: gappy.arguments, named: new Map<string, unknown>([['a', '1'], ['c', '3']]), jsonBody: false, argumentKeys: [] },
           'public',
         ),
       (error: unknown) =>
@@ -235,7 +239,10 @@ describe('RPC call construction (K1)', () => {
       'GET',
     );
     const call = buildCall(callDb('postgres'), match, 'public');
-    assert.equal(call.sql, 'select * from "public"."add"("a" := ?, "b" := ?) as "t"');
+    // A routine with no declared return type of its own answers one composite,
+    // which is read as its JSON text (`funcReturnsSingleComposite`,
+    // `QueryBuilder.hs:240`): `SELECT * FROM` would need a row description.
+    assert.equal(call.sql, 'select ("public"."add"("a" := ?, "b" := ?))::text as "t"');
     assert.deepEqual(call.bindings, ['1', '2']);
   });
 
@@ -257,7 +264,7 @@ describe('RPC call construction (K1)', () => {
       'GET',
     );
     const call = buildCall(callDb('postgres'), match, 'public');
-    assert.equal(call.sql, 'select * from "public"."varied"("varchar" := ?, "integer" := ?) as "t"');
+    assert.equal(call.sql, 'select ("public"."varied"("varchar" := ?, "integer" := ?))::text as "t"');
     assert.deepEqual(call.bindings, ['hi', '1']);
   });
 
@@ -269,7 +276,7 @@ describe('RPC call construction (K1)', () => {
     const record = fn({ name: 'returns_record', returnType: 'record', returnsRecord: true });
     const match = resolveFunction(schema([record]), 'returns_record', matchQueryString(new URLSearchParams(''), schema([record]), 'returns_record'), 'POST');
     const call = buildCall(callDb('postgres'), match, 'public', 't', true);
-    assert.equal(call.sql, 'select (to_jsonb("public"."returns_record"())) as "t"');
+    assert.equal(call.sql, 'select to_jsonb("public"."returns_record"()) as "t"');
   });
 
   it('leaves a scalar result unencoded', () => {
@@ -284,7 +291,9 @@ describe('RPC result projection (K4)', () => {
   const users = table('users', ['id', 'name']);
   it('projects the requested columns', () => {
     const projection = rpcProjection(users, [{ kind: 'column', column: 'name', alias: 'name' }]);
-    assert.deepEqual(projection, [{ column: 'name', as: 'name', single: false, scalar: false }]);
+    // The column's type travels with the projection, so the driver's text form
+    // of the value is formatted the way PostgREST sends it.
+    assert.deepEqual(projection, [{ column: 'name', as: 'name', dataType: 'text', single: false, scalar: false }]);
   });
 
   it('rejects an unknown column with 42703', () => {

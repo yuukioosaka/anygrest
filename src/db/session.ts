@@ -66,6 +66,13 @@ export const DEFAULT_CONTEXT_PACKAGE = 'anygrest_ctx';
 
 export interface ContextOptions {
   /**
+   * `app.settings.*` (PostgREST `app.settings`): written on every request with
+   * `set_config(…, true)` before the request's own SQL, so a routine or a
+   * trigger reads them through `current_setting` (`PreQuery.hs:57`
+   * `appSettingsSql`).
+   */
+  appSettings?: Record<string, string>;
+  /**
    * Exposed schema (PostgREST `db-schemas`). On PostgreSQL it is applied as the
    * transaction-local `search_path`, exactly like PostgREST.
    */
@@ -89,6 +96,13 @@ export interface DialectSession {
   /** How the state is scoped. */
   readonly scope: 'transaction' | 'connection' | 'session';
   apply(trx: Knex.Transaction, context: RequestContext): Promise<void>;
+  /**
+   * PostgREST opens the request transaction `READ ONLY` when its plan mode is
+   * `Read` (`MainTx.hs:183` `planTxMode`, `Hasql/Transaction/Sessions.hs:50-51`
+   * `beginStmt`), so a routine that writes raises PostgreSQL's `25006`
+   * instead of taking effect. Only PostgreSQL and CockroachDB have the mode.
+   */
+  begin?(trx: Knex.Transaction, mode: TransactionMode): Promise<void>;
   /** Clears connection/session state. Only for non-transactional engines. */
   reset?(trx: Knex.Transaction): Promise<void>;
   /**
@@ -112,6 +126,9 @@ export interface GucOverrides {
   headers?: string;
   status?: string;
 }
+
+/** `Hasql.Transaction.Config.Mode`: a transaction that permits writes, or one that does not. */
+export type TransactionMode = 'read' | 'write';
 
 export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): DialectSession {
   const name = typeof dialect === 'string' ? dialect : dialect.dialect;
@@ -144,7 +161,13 @@ export async function withRequestContext<T>(
   session: DialectSession,
   context: RequestContext,
   work: (query: Knex) => Promise<T>,
-  options: { rollback?: boolean; deferredConstraints?: boolean; capture?: (overrides: GucOverrides) => void } = {},
+  options: {
+    rollback?: boolean;
+    deferredConstraints?: boolean;
+    capture?: (overrides: GucOverrides) => void;
+    /** The plan's `SQL.Mode`; omitted leaves the transaction writable. */
+    mode?: TransactionMode;
+  } = {},
 ): Promise<T> {
   // CockroachDB rejects custom settings until the first round trip has told the
   // session which form it accepts, and a refused statement aborts the
@@ -163,6 +186,7 @@ export async function withRequestContext<T>(
           config: { connection: unknown },
         ) => Promise<Knex.Transaction>;
       }).transaction(undefined, { connection });
+      if (session.begin && options.mode !== undefined) await session.begin(transaction, options.mode);
       await session.apply(transaction, context);
       const result = await work(transaction);
       // The `response.*` GUCs only exist until the transaction ends, so they
@@ -236,6 +260,16 @@ export class PostgresSession implements DialectSession {
     private readonly options: ContextOptions = {},
   ) {}
 
+  /**
+   * `BEGIN … READ ONLY` (`Hasql/Transaction/Sessions.hs:50-51` `beginStmt`):
+   * the driver has already opened the transaction, so its mode is set on it.
+   * Either engine rejects a write from it with `25006`.
+   */
+  async begin(trx: Knex.Transaction, mode: TransactionMode): Promise<void> {
+    if (mode === 'write') return;
+    await trx.raw('set transaction read only');
+  }
+
   async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
     await this.setConfig(trx, context);
     if (context.role) {
@@ -280,6 +314,10 @@ export class PostgresSession implements DialectSession {
       ['request.headers', stringifyJson(lowercaseKeys(context.headers))],
       ['request.cookies', stringifyJson(context.cookies)],
       ...(context.timezone ? ([['timezone', context.timezone]] as Array<[string, string]>) : []),
+      // `app.settings.*` (`PreQuery.hs:57` `appSettingsSql`): the instance's own
+      // settings, written on every request so a routine can read them with
+      // `current_setting('app.settings.…')`.
+      ...Object.entries(this.options.appSettings ?? {}),
     ];
 
     const custom = this.customGuc === true;
