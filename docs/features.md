@@ -248,7 +248,7 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
-| 1 | `RpcSpec` | 306 | 4 | 10 | **−6**※ | 埋め込み（GET のみ） |
+| 1 | `RpcSpec` | 306 | 2 | 10 | **−8**※ | （上流のみ環境依存で失敗） |
 | 2 | `ComputedRelsSpec` | 28 | 2 | 2 | **0** | 計算リレーション |
 | 3 | `CustomMediaSpec` | 84 | 8 | 6 | **2** | カスタムメディアタイプ |
 | 4 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
@@ -262,8 +262,7 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 います。ただしこれは上流側が環境依存で 6 件落ちているためです（`HTTP request
 env vars` 2 件・`executes the proc exactly once per request`・`proc return
 types, cannot return composite type in hidden schema`）。両者に共通する失敗は
-`temp_file_limit` の 1 件だけなので、**実質的なギャップは 2 件**（`foreign
-entities embedding` の 2 モード）です。
+`temp_file_limit` の 1 件だけになりました。**実質的なギャップは 0 件**です。
 件数だけを比べると過小評価になるので、必ず `comm` でケース名を突き合わせて
 ください。
 
@@ -307,16 +306,17 @@ text/xml/json/jsonb/bytea）を欠いていた点も直しています。引用�
 この設定の無いサーバーで測ると失敗が 18 件出ますが、それは**測定条件の
 取り違え**であって実装の差ではありません（§10 の表を参照）。
 
-**残る 1 件（`foreign entities embedding`）の `GET` 側**は未解決です。
-`POST /rpc/single_article?select=id,articleStars(userId)` は
-`{"id":2,"articleStars":[{"userId":3}]}` を返しますが、同じ select を `GET`
-で渡すと `42703 column "id" does not exist` になります。`GET` は
-`readSearch` から結果の読み取り計画を組み立てる経路を通り、そこでは
-`articleStars` が列として扱われて埋め込みが落ちます。
-（`parseReadQuery` を直接呼んでも `embeddings: []` になることを確認済み。
-`relationNameResolution` が `articleStars` に対して `undefined` を返すのが
-直接の原因ですが、`ownColumn` 判定を広げると `embed-by-key` の絞り込みが
-壊れるため、場当たりな修正はしていません。）
+**4. `Single (Composite …)` の `::text` キャスト**: `single_article` のような
+複合型を返す関数を `GET` で呼ぶと、結果が `(2,…)::text as "t"` の **1 列**に畳まれていました。上流の `funcTableName`
+（`Catalog/Routine.hs:135-139`）は `SetOf (Composite …)` と `Single (Composite …)` の
+**両方**でテーブル名を返すので、単一複合型もそのテーブルの行として読むのが正解です。
+`buildCall` の `::text` 分岐に `!rowValued(fn)` を足し、真のスカラーだけがその分岐を
+通るようにしました。これで `GET` も `POST` と同じ lateral join の経路を通ります。
+あわせて、ルーティンの引数（`?id=2` の `id`）が結果の列フィルタとして読み取り計画に
+混入していたのを止めています（`rpcReadSearch`）。
+
+これにより `RpcSpec` は **4 → 2 件**（残るのは上流でも落ちる `temp_file_limit` のみ）に
+なり、`foreign entities embedding` の `GET`/`POST` 両方が通ります。
 
 ### 9.5 対応不要と判断した失敗
 
