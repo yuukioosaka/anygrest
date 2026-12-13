@@ -162,7 +162,16 @@ describe('RPC argument types (K1)', () => {
     assert.equal(validatedType('CHARACTER VARYING(5)'), 'character varying(5)');
     assert.equal(validatedType('integer; drop table users'), null);
     assert.equal(validatedType('integer) as x; select pg_sleep(10); --'), null);
-    assert.equal(validatedType('my_unknown_domain'), null);
+    // A name outside `pg_catalog` is what `format_type()` writes for an enum, a
+    // domain or a composite argument (`test.enum_menagerie_type`), so a bare
+    // name is accepted; only statement text is refused.
+    assert.equal(validatedType('my_unknown_domain'), 'my_unknown_domain');
+    assert.equal(validatedType('test.enum_menagerie_type'), 'test.enum_menagerie_type');
+    // The spelling is case-folded like every other type name; PostgreSQL reads
+    // the quoted part case-sensitively, which is the caller's spelling.
+    assert.equal(validatedType('private."Music"'), 'private."music"');
+    assert.equal(validatedType('test.bad type'), null);
+    assert.equal(validatedType('a.b; drop table users'), null);
     assert.equal(validatedType('numeric(10,2)[]'), 'numeric(10,2)[]');
     const explicit = fn({ name: 'neg', arguments: [{ name: 'n', type: 'numeric(10,2)' }] });
     assert.equal(typeOf(explicit.arguments[0]!), 'numeric(10,2)');

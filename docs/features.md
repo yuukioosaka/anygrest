@@ -248,7 +248,7 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 
 | # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な領域 |
 | :-- | :--- | ---: | ---: | ---: | ---: | :--- |
-| 1 | `RpcSpec` | 306 | 6 | 10 | **−4**※ | 埋め込み・可変長引数 |
+| 1 | `RpcSpec` | 306 | 4 | 10 | **−6**※ | 埋め込み（GET のみ） |
 | 2 | `ComputedRelsSpec` | 28 | 2 | 2 | **0** | 計算リレーション |
 | 3 | `CustomMediaSpec` | 84 | 8 | 6 | **2** | カスタムメディアタイプ |
 | 4 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
@@ -262,13 +262,27 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 います。ただしこれは上流側が環境依存で 6 件落ちているためです（`HTTP request
 env vars` 2 件・`executes the proc exactly once per request`・`proc return
 types, cannot return composite type in hidden schema`）。両者に共通する失敗は
-`temp_file_limit` の 1 件だけなので、**実質的なギャップは 4 件**（`foreign
-entities embedding`・`accepts a variety of arguments` の各 2 モード）です。
+`temp_file_limit` の 1 件だけなので、**実質的なギャップは 2 件**（`foreign
+entities embedding` の 2 モード）です。
 件数だけを比べると過小評価になるので、必ず `comm` でケース名を突き合わせて
 ください。
 
-`RpcSpec` は 14 → 6 件です（上流は 10 件ですが、うち 6 件は環境依存）。
-内訳は 2 段階の修正でした。
+`RpcSpec` は 14 → 6 → **4 件**です（上流は 10 件ですが、うち 6 件は環境依存）。
+内訳は 3 段階の修正でした。
+
+**3. `varied_arguments`（可変長引数）**: 2 つの独立した原因がありました。
+ひとつは引数の型検証で、`format_type()` が `pg_catalog` 外の型を
+`test.enum_menagerie_type` のようにスキーマ修飾で返すため、素の型名だけを
+許す許可リストが enum・domain・composite の引数をすべて弾いていたこと。
+`QUALIFIED_TYPE`（ドット区切り・引用符付きの名前部分）を受理するようにしました。
+もうひとつは位置指定呼び出しで、配列引数にだけ `?::text[]` とキャストを付けて
+いたことです。上流は全引数を `unknown` リテラルとして束縛し（`QueryBuilder.hs:231-237`）、
+型は関数自身のシグネチャが決めます。キャストを外しました。
+
+`stripStatement` も直しています。文の接頭辞を判定する正規表現が
+単語の**どこかに** `select`/`set` 等を含むかを見ていたため、理由文の途中に
+その語があると理由が末尾だけに切り詰められていました。**行頭**の命令語だけを
+見るようにしています。
 
 **1. 引用符付き引数名**: `"fullName"` のような引数を JSON ボディで渡すと空文字に
 なっていました。原因は 3 箇所で名前を小文字に畳んでいたことです — `json_to_record`
@@ -292,6 +306,17 @@ text/xml/json/jsonb/bytea）を欠いていた点も直しています。引用�
 `QueryLimitedSpec` は §10 の `db-max-rows=2` サーバーで測る必要があります。
 この設定の無いサーバーで測ると失敗が 18 件出ますが、それは**測定条件の
 取り違え**であって実装の差ではありません（§10 の表を参照）。
+
+**残る 1 件（`foreign entities embedding`）の `GET` 側**は未解決です。
+`POST /rpc/single_article?select=id,articleStars(userId)` は
+`{"id":2,"articleStars":[{"userId":3}]}` を返しますが、同じ select を `GET`
+で渡すと `42703 column "id" does not exist` になります。`GET` は
+`readSearch` から結果の読み取り計画を組み立てる経路を通り、そこでは
+`articleStars` が列として扱われて埋め込みが落ちます。
+（`parseReadQuery` を直接呼んでも `embeddings: []` になることを確認済み。
+`relationNameResolution` が `articleStars` に対して `undefined` を返すのが
+直接の原因ですが、`ownColumn` 判定を広げると `embed-by-key` の絞り込みが
+壊れるため、場当たりな修正はしていません。）
 
 ### 9.5 対応不要と判断した失敗
 

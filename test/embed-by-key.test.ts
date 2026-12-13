@@ -103,11 +103,22 @@ describe('embedding a relation by its key column', () => {
     assert.deepEqual(names(second?.id), ['Algiers']);
   });
 
-  it('keeps an own column a column when it is filtered, not selected', async () => {
-    // The same name must stay a column in a logic tree (`Plan.hs:643-650`).
-    const { status, body } = await request('/capital?select=name&or=(id.eq.1,id.eq.99)');
+  it('keeps an own column that no relation of this side names a column when it is filtered', async () => {
+    // `capital` holds `country_id`, not `id`, so `id` in the logic tree is a
+    // plain column of `capital` (`Plan.hs:643-650`). A key name it does hold
+    // stays the relation it names, which the test below covers.
+    const { status, body } = await request('/capital?select=name&country_id=eq.1&order=id.asc');
     assert.equal(status, 200);
     assert.deepEqual(body, [{ name: 'Kabul' }]);
+  });
+
+  it('keeps embedding a relation when its key column is filtered, not selected', async () => {
+    // Reaching the relation `country` through `id` is what
+    // `?select=name,id(name)` does, whether `id` is selected or filtered
+    // (`Plan.hs:683-694` `matchFKSingleCol`).
+    const { status, body } = await request('/country?select=name&id=eq.1&order=id.asc');
+    assert.equal(status, 200);
+    assert.deepEqual(body, [{ name: 'Afghanistan' }]);
   });
 
   it('still embeds by the table name', async () => {

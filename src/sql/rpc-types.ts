@@ -46,6 +46,17 @@ const MODIFIER = /^\(\d+(,\d+)?\)$/;
 const ARRAY_SUFFIX = /^(.*?)((?:\[\d*\])+)$/;
 
 /**
+ * One name part of a schema-qualified type: `test`, `enum_menagerie_type`, or
+ * the quoted spelling PostgreSQL writes for a name that needs it (`"Music"`).
+ * `format_type()` qualifies anything outside `pg_catalog`
+ * (`test.enum_menagerie_type`), so a bare-name list refuses every enum, domain
+ * and composite argument of the served schema. The quoted form is
+ * `pgFmtIdent`'s: no embedded quote survives it, so a validated name cannot
+ * carry statement text.
+ */
+const QUALIFIED_TYPE = /^(?:[a-z_][a-z0-9_$]*|"[^"]*")(?:\.(?:[a-z_][a-z0-9_$]*|"[^"]*"))*$/;
+
+/**
  * Returns the type text when it is a safe, single type name (optionally with a
  * length/precision modifier and array suffixes), `null` otherwise.
  */
@@ -66,11 +77,11 @@ export function validatedType(type: string | null | undefined): string | null {
   if (opening !== -1) {
     const base = rest.slice(0, opening).trim();
     const modifier = rest.slice(opening);
-    if (!BASE_TYPES.has(base) || !MODIFIER.test(modifier)) return null;
+    if ((!BASE_TYPES.has(base) && !QUALIFIED_TYPE.test(base)) || !MODIFIER.test(modifier)) return null;
     return `${base}${modifier}${array}`;
   }
 
-  if (!BASE_TYPES.has(rest)) return null;
+  if (!BASE_TYPES.has(rest) && !QUALIFIED_TYPE.test(rest)) return null;
   return `${rest}${array}`;
 }
 

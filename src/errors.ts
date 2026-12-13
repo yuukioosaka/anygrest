@@ -611,7 +611,13 @@ export function stripStatement(message: string): string {
   // `SET CONSTRAINTS ALL IMMEDIATE` is the statement anygrest ends a
   // transaction with, and PostgreSQL puts it in front of the deferred check it
   // raises then ("SET CONSTRAINTS ALL IMMEDIATE - duplicate key ...").
-  if (/\b(?:select|insert|update|delete|with|set)\b/i.test(message.slice(0, marker))) {
+  //
+  // Only a *leading* command word makes the prefix a statement. A reason is a
+  // sentence, and a sentence may hold such a word further in ("temporary file
+  // size exceeds \"temp_file_limit\"" reads `file` as `file`, but a reason that
+  // mentions `set` or `update` is just as ordinary), so matching the word
+  // anywhere in the prefix cut the reason down to its tail.
+  if (/^\s*(?:select|insert|update|delete|with|set|call)\b/i.test(message.slice(0, marker))) {
     return message.slice(marker + 3);
   }
   return message;
