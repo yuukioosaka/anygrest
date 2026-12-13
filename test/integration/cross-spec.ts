@@ -303,7 +303,124 @@ const cases: Case[] = [
     },
   },
 
-];
+  // --- AggregateFunctionsSpec -------------------------------------------------
+  // Scalar aggregates only: `count()`, `sum()`, `min()`, `max()` and a group by.
+  // `avg()` is left out on purpose -- PostgreSQL returns numeric with a fixed
+  // scale (`1100.0000000000000000`), which no other engine reproduces.
+  {
+    id: 'AggregateFunctionsSpec — returns the count of all rows when no other fields are selected',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/entities?select=count()' },
+    status: 200,
+    body: [{ count: 4 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — allows you to specify an alias for the count',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/entities?select=cnt:count()' },
+    status: 200,
+    body: [{ cnt: 4 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — returns the count of all rows (backwards compat)',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/entities?select=count' },
+    status: 200,
+    body: [{ count: 4 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — supports sum()',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=invoice_total.sum()' },
+    status: 200,
+    body: [{ sum: 8800 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — supports min()',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=invoice_total.min()' },
+    status: 200,
+    body: [{ min: 100 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — supports max()',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=invoice_total.max()' },
+    status: 200,
+    body: [{ max: 4000 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — supports count() on a field',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=invoice_total.count()' },
+    status: 200,
+    body: [{ count: 8 }],
+  },
+  {
+    id: 'AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=invoice_total.sum(),invoice_total.max(),invoice_total.min(),project_id&order=project_id.desc' },
+    status: 200,
+    body: [
+      { sum: 4100, max: 4000, min: 100, project_id: 4 },
+      { sum: 3200, max: 2000, min: 1200, project_id: 3 },
+      { sum: 1200, max: 700, min: 500, project_id: 2 },
+      { sum: 300, max: 200, min: 100, project_id: 1 },
+    ],
+  },
+  {
+    id: 'AggregateFunctionsSpec — allows you to specify an alias for the aggregate',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=total_charged:invoice_total.sum(),project_id&order=project_id.desc' },
+    status: 200,
+    body: [
+      { total_charged: 4100, project_id: 4 },
+      { total_charged: 3200, project_id: 3 },
+      { total_charged: 1200, project_id: 2 },
+      { total_charged: 300, project_id: 1 },
+    ],
+  },
+  {
+    id: 'AggregateFunctionsSpec — allows you to cast the result of the aggregate',
+    spec: 'Feature.Query.AggregateFunctionsSpec',
+    request: { path: '/project_invoices?select=total_charged:invoice_total.sum()::text,project_id&order=project_id.desc' },
+    status: 200,
+    body: [
+      { total_charged: '4100', project_id: 4 },
+      { total_charged: '3200', project_id: 3 },
+      { total_charged: '1200', project_id: 2 },
+      { total_charged: '300', project_id: 1 },
+    ],
+  },
+
+  // --- SingularSpec -----------------------------------------------------------
+  // A single object out of `items`, which every engine has.
+  {
+    id: 'SingularSpec — will select an existing object',
+    spec: 'Feature.Query.SingularSpec',
+    request: { path: '/items?id=eq.5', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    status: 200,
+    body: { id: 5 },
+  },
+  {
+    id: 'SingularSpec — fails for zero rows',
+    spec: 'Feature.Query.SingularSpec',
+    request: { path: '/items?id=gt.0&id=lt.0', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    status: 406,
+  },
+  {
+    id: 'SingularSpec — raises an error for multiple rows',
+    spec: 'Feature.Query.SingularSpec',
+    request: { path: '/items?id=lt.3', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    status: 406,
+    body: {
+      code: 'PGRST116',
+      details: 'The result contains 2 rows',
+      hint: null,
+      message: 'Cannot coerce the result to a single JSON object',
+    },
+  },
+]
 
 type Outcome = 'pass' | 'fail' | 'unavailable';
 
@@ -578,6 +695,8 @@ async function main(): Promise<void> {
         // it: ErrorSpec's "works with Jwt error" expects 401 PGRST301 for a
         // malformed token even though a `db-anon-role` is configured.
         jwt: { secret: JWT_SECRET, roleClaimKey: '$.role', anonymousRole: engine.anonymousRole },
+        // AggregateFunctionsSpec runs under `dbAggregates = True`.
+        dbAggregates: true,
         context: (engine.schema ? { schema: engine.schema } : {}) as never,
       },
     );

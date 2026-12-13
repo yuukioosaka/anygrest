@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-13T07:37:11.786Z",
+  "generatedAt": "2026-12-13T08:08:41.720Z",
   "cases": [
     {
       "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
@@ -76,6 +76,58 @@
     {
       "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
       "spec": "Feature.Query.QuerySpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — supports sum()",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — supports min()",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — supports max()",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — supports count() on a field",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+      "spec": "Feature.Query.AggregateFunctionsSpec"
+    },
+    {
+      "id": "SingularSpec — will select an existing object",
+      "spec": "Feature.Query.SingularSpec"
+    },
+    {
+      "id": "SingularSpec — fails for zero rows",
+      "spec": "Feature.Query.SingularSpec"
+    },
+    {
+      "id": "SingularSpec — raises an error for multiple rows",
+      "spec": "Feature.Query.SingularSpec"
     }
   ],
   "results": {
@@ -174,6 +226,71 @@
         "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
         "spec": "Feature.Query.QuerySpec",
         "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports sum()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports min()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports max()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports count() on a field",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — will select an existing object",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — fails for zero rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — raises an error for multiple rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
       }
     ],
     "CockroachDB": [
@@ -270,6 +387,71 @@
       {
         "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
         "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports sum()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports min()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports max()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports count() on a field",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — will select an existing object",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — fails for zero rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — raises an error for multiple rows",
+        "spec": "Feature.Query.SingularSpec",
         "outcome": "pass"
       }
     ],
@@ -369,6 +551,71 @@
         "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
         "spec": "Feature.Query.QuerySpec",
         "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports sum()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports min()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports max()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports count() on a field",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — will select an existing object",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — fails for zero rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — raises an error for multiple rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
       }
     ],
     "MariaDB": [
@@ -467,6 +714,71 @@
         "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
         "spec": "Feature.Query.QuerySpec",
         "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports sum()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports min()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports max()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports count() on a field",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — will select an existing object",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — fails for zero rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — raises an error for multiple rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
       }
     ],
     "MSSQL": [
@@ -564,6 +876,71 @@
         "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
         "spec": "Feature.Query.QuerySpec",
         "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports sum()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports min()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports max()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports count() on a field",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — will select an existing object",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — fails for zero rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — raises an error for multiple rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
       }
     ],
     "Oracle": [
@@ -660,6 +1037,71 @@
       {
         "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
         "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows when no other fields are selected",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the count",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — returns the count of all rows (backwards compat)",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports sum()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports min()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports max()",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — supports count() on a field",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to specify an alias for the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "AggregateFunctionsSpec — allows you to cast the result of the aggregate",
+        "spec": "Feature.Query.AggregateFunctionsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — will select an existing object",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — fails for zero rows",
+        "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "SingularSpec — raises an error for multiple rows",
+        "spec": "Feature.Query.SingularSpec",
         "outcome": "pass"
       }
     ]

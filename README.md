@@ -511,7 +511,7 @@ all pass to zero failures on a correctly configured database. See
 the fixtures need.
 
 That suite is PostgreSQL-only by construction, so conformance on the other
-engines is measured separately: `npm run spec:cross` replays the 19 upstream
+engines is measured separately: `npm run spec:cross` replays the 32 upstream
 cases whose expected answer does not depend on PostgreSQL's type system or
 catalog, and all six engines match. See
 [docs/compatibility.md](docs/compatibility.md) for both measurements per engine.
