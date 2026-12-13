@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { applyFilters } from '../src/sql/filters.ts';
 import { parseFilters } from '../src/query/parser.ts';
-import { booleanTypeCast, type Dialect } from '../src/db/knex.ts';
+import { booleanTypeCast, connectDatabase, type Dialect } from '../src/db/knex.ts';
 
 // The `mssql` case asserts the grouping `applyFilters` builds, not the client's
 // own quoting/binding, so it compiles through the `?`-formatting client.
@@ -252,5 +252,28 @@ describe('boolean columns on an engine with no boolean type', () => {
     assert.equal(cast('TINY', 4, 7), 7);
     assert.equal(cast('LONG', 11, 0), 0);
     assert.equal(cast('INT', 1, 5), 5);
+  });
+});
+
+describe('a connection URL the driver will not parse itself', () => {
+  // `tedious` rejects a URL string outright ("config.options.port property must
+  // be of type number"), so `sqlserver://` has to reach it as an object. Before
+  // this, `sqlserver://` could not start a server at all.
+  it('hands SQL Server the object shape tedious expects', () => {
+    const { knex: instance } = connectDatabase({
+      client: 'mssql',
+      connection: 'sqlserver://sa:p%40ss@db.example:51433/upstream',
+    });
+    const connection = (instance.client.config.connection ?? {}) as {
+      server?: string;
+      user?: string;
+      password?: string;
+      options?: { port?: number; database?: string };
+    };
+    assert.equal(connection.server, 'db.example');
+    assert.equal(connection.user, 'sa');
+    assert.equal(connection.password, 'p@ss');
+    assert.equal(connection.options?.port, 51433);
+    assert.equal(connection.options?.database, 'upstream');
   });
 });
