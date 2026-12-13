@@ -74,8 +74,14 @@ describe('dialect normalization', () => {
       insertReturning: true,
       booleanLiterals: true,
       upsert: true,
+      explainJson: true,
     });
     assert.equal(dialectCapabilities('mysql').insertReturning, false);
+    // CockroachDB has EXPLAIN but refuses `FORMAT JSON`, and a refused
+    // statement aborts the transaction the read runs in (25P02), so the
+    // statement must not be emitted at all.
+    assert.equal(dialectCapabilities('cockroachdb').explainJson, false);
+    assert.equal(dialectCapabilities('mysql').explainJson, false);
     assert.equal(dialectCapabilities('mssql').nativeIlike, false);
     assert.equal(dialectCapabilities('oracle').upsert, false);
     assert.equal(dialectCapabilities('sqlite').insertReturning, true);

@@ -1,9 +1,12 @@
 # Database compatibility
 
-What anygrest can do on each supported engine. **Generated** from live servers by `test/integration/compat-probe.ts` on 2026-12-05; do not hand-edit.
+What anygrest can do on each supported engine. **Generated** from live servers by
+`npm run compat:probe` (measurement) and `npm run compat:doc` (this page) on 2026-12-13; do not hand-edit.
 
 `yes` means a real request against that engine returned a successful response.
-`no` means the feature could not be served, and the reasons table says why. A `no` is a property of the engine or of its type system, not of a missing code path, except where the reason says otherwise.
+`no` means the feature could not be served, and the reasons table says why. A `no` is
+a property of the engine or of its type system, not of a missing code path, except
+where the reason says otherwise.
 
 | | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -15,6 +18,13 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | ilike (case-insensitive LIKE) | yes | yes | yes | yes | yes | yes |
 | is null | yes | yes | yes | yes | yes | yes |
 | in list | yes | yes | yes | yes | yes | yes |
+| is.true / is.false (boolean literal) | yes | yes | yes | yes | yes | yes |
+| count=exact | yes | yes | yes | yes | yes | yes |
+| count=planned / estimated | yes | yes | yes | yes | yes | yes |
+| order by a nested embed | yes | yes | yes | yes | yes | yes |
+| inner join embed | yes | yes | yes | yes | yes | yes |
+| spread embed (...) | yes | yes | yes | yes | yes | yes |
+| Range header (partial content) | yes | yes | yes | yes | yes | yes |
 | (any) / (all) quantifier | yes | yes | no | no | no | no |
 | JSON path filter | yes | yes | yes | yes | yes | yes |
 | type cast (::text) | yes | yes | yes | yes | yes | yes |
@@ -25,6 +35,8 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 | adj (range adjacent) | yes | no | no | no | no | no |
 | **Writes** |  |  |  |  |  |  |
 | insert with representation | yes | yes | yes | yes | yes | yes |
+| insert with return=minimal | yes | yes | yes | yes | yes | yes |
+| insert a row id is generated for | yes | yes | yes | yes | yes | yes |
 | patch with filters | yes | yes | yes | yes | yes | yes |
 | upsert (merge-duplicates) | yes | yes | yes | yes | yes | yes |
 | delete with filters | yes | yes | yes | yes | yes | yes |
@@ -37,14 +49,17 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 
 | feature | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :--- | :--- | :--- | :--- | :--- | :--- |
-| (any) / (all) quantifier |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
-| fts / plfts (full-text search) |  |  | refused by the operator guard | refused by the operator guard | refused by the operator guard | refused by the operator guard |
-| cs (array contains) |  |  | statement emitted, engine rejects it | statement emitted, engine rejects it | no such column on this engine | no such column on this engine |
-| adj (range adjacent) |  | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine | no such column on this engine |
+| (any) / (all) quantifier |  |  | refused by name (PGRST100) | refused by name (PGRST100) | refused by name (PGRST100) | refused by name (PGRST100) |
+| fts / plfts (full-text search) |  |  | refused by name (PGRST100) | refused by name (PGRST100) | refused by name (PGRST100) | refused by name (PGRST100) |
+| cs (array contains) |  |  | refused by name (PGRST100) | refused by name (PGRST100) | the engine has no array type (its JSON has no containment operator) | the engine has no array type (its JSON has no containment operator) |
+| adj (range adjacent) |  | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type |
 | set-returning routine |  | no such routine in the fixture | the engine has no routine that returns a result set | the engine has no routine that returns a result set |  |  |
 
 ## Notes
 
+- **is.true / is.false (boolean literal)** — engines without a boolean type bind 1 / 0 (tinyint, bit, number(1))
+- **count=planned / estimated** — reads the planner estimate; needs VACUUM ANALYZE on the fixture
+- **Range header (partial content)** — 206 with Content-Range when the slice is a real subset
 - **(any) / (all) quantifier** — compiles to = ANY(array); no array type on the other engines
 - **JSON path filter** — each engine reads the path with its own JSON reader
 - **type cast (::text)** — each engine compiles the cast to its own CAST(...) target type
@@ -52,6 +67,8 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 - **fts / plfts (full-text search)** — PostgreSQL / CockroachDB only
 - **cs (array contains)** — needs a PostgreSQL array/jsonb column
 - **adj (range adjacent)** — needs a PostgreSQL range column/operand
+- **insert with return=minimal** — engines without RETURNING insert then re-read
+- **insert a row id is generated for** — reads back the identity/sequence value the insert produced
 - **upsert (merge-duplicates)** — ON CONFLICT on the PostgreSQL family, ON DUPLICATE KEY on MySQL/MariaDB, MERGE on MSSQL / Oracle
 - **routines (RPC)** — each engine's catalog is read; arguments are positional outside PostgreSQL
 - **set-returning routine** — PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function
@@ -60,4 +77,6 @@ What anygrest can do on each supported engine. **Generated** from live servers b
   system rather than the fixture.
 - SQLite is covered by the unit suite rather than this probe, because it needs no
   server; see `README.md` for its per-feature behaviour.
-
+- ``refused by name (PGRST100)`` is a deliberate refusal: the operator is rejected
+  before a statement is built, so the answer names what the engine cannot express.
+  Its opposite is a 500, which this page never records as a limitation.

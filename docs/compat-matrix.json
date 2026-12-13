@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T05:16:21.987Z",
+  "generatedAt": "2026-12-13T06:16:54.315Z",
   "features": [
     {
       "group": "Reads",
@@ -28,6 +28,37 @@
     {
       "group": "Reads",
       "feature": "in list"
+    },
+    {
+      "group": "Reads",
+      "feature": "is.true / is.false (boolean literal)",
+      "note": "engines without a boolean type bind 1 / 0 (tinyint, bit, number(1))"
+    },
+    {
+      "group": "Reads",
+      "feature": "count=exact"
+    },
+    {
+      "group": "Reads",
+      "feature": "count=planned / estimated",
+      "note": "reads the planner estimate; needs VACUUM ANALYZE on the fixture"
+    },
+    {
+      "group": "Reads",
+      "feature": "order by a nested embed"
+    },
+    {
+      "group": "Reads",
+      "feature": "inner join embed"
+    },
+    {
+      "group": "Reads",
+      "feature": "spread embed (...)"
+    },
+    {
+      "group": "Reads",
+      "feature": "Range header (partial content)",
+      "note": "206 with Content-Range when the slice is a real subset"
     },
     {
       "group": "Reads",
@@ -67,6 +98,16 @@
     {
       "group": "Writes",
       "feature": "insert with representation"
+    },
+    {
+      "group": "Writes",
+      "feature": "insert with return=minimal",
+      "note": "engines without RETURNING insert then re-read"
+    },
+    {
+      "group": "Writes",
+      "feature": "insert a row id is generated for",
+      "note": "reads back the identity/sequence value the insert produced"
     },
     {
       "group": "Writes",
@@ -287,6 +328,188 @@
         "status": 200
       }
     },
+    "Reads\u0000is.true / is.false (boolean literal)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000count=exact": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 206
+      }
+    },
+    "Reads\u0000count=planned / estimated": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 206
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 206
+      }
+    },
+    "Reads\u0000order by a nested embed": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000inner join embed": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000spread embed (...)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
+    "Reads\u0000Range header (partial content)": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 200
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 200
+      }
+    },
     "Reads\u0000(any) / (all) quantifier": {
       "PostgreSQL": {
         "outcome": "ok",
@@ -436,23 +659,23 @@
       },
       "MySQL": {
         "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "status": 400,
+        "detail": "PGRST100: the 'cs' operator is not supported by mysql"
       },
       "MariaDB": {
         "outcome": "unsupported",
-        "status": 500,
-        "detail": "PGRST500: Internal server error"
+        "status": 400,
+        "detail": "PGRST100: the 'cs' operator is not supported by mariadb"
       },
       "MSSQL": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'nums' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no array type (its JSON has no containment operator)"
       },
       "Oracle": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'nums' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no array type (its JSON has no containment operator)"
       }
     },
     "Operators\u0000adj (range adjacent)": {
@@ -462,31 +685,83 @@
       },
       "CockroachDB": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no range type"
       },
       "MySQL": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no range type"
       },
       "MariaDB": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no range type"
       },
       "MSSQL": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no range type"
       },
       "Oracle": {
         "outcome": "unsupported",
-        "status": 400,
-        "detail": "PGRST204: Could not find the 'span' column of 'compat_types' in the schema cache"
+        "status": 0,
+        "detail": "the engine has no range type"
       }
     },
     "Writes\u0000insert with representation": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 201
+      }
+    },
+    "Writes\u0000insert with return=minimal": {
+      "PostgreSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "CockroachDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MySQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MariaDB": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "MSSQL": {
+        "outcome": "ok",
+        "status": 201
+      },
+      "Oracle": {
+        "outcome": "ok",
+        "status": 201
+      }
+    },
+    "Writes\u0000insert a row id is generated for": {
       "PostgreSQL": {
         "outcome": "ok",
         "status": 201

@@ -582,6 +582,22 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // test/spec/Feature/Query/AndOrParamsSpec.hs:141 and :179).
       // `-|-` is written bare, as upstream does (`simpleOperator`,
       // SqlFragment.hs:138): PostgreSQL has no `-||-`, so the name resolves.
+      //
+      // Every one of these eight operators is a PostgreSQL array or range
+      // operator, and none of the engines below has either type. MySQL and
+      // MariaDB answer the emitted `@>` with a syntax error, which surfaced
+      // as an opaque 500 through the compat probe; Oracle's `@` is not an
+      // operator at all. Refusing names the operator, as `fts` and the
+      // quantifiers above already do.
+      //
+      // SQLite and SQL Server stay on the emit-and-let-the-engine-answer
+      // path, which is what `test/read.test.ts` pins for them.
+      if (options.dialect === 'mysql' || options.dialect === 'mariadb' || options.dialect === 'oracle') {
+        throw AnygrestError.badRequest(
+          `the '${operator}' operator is not supported by ${options.dialect}`,
+          'The contain/overlap/adjacency operators need array or range types (PostgreSQL)',
+        );
+      }
       const simple = SIMPLE_SQL_OPERATOR[operator];
       qb.whereRaw(`${cast} ${simple} ?`, [value as string]);
       return;

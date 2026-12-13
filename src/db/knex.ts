@@ -452,6 +452,12 @@ export interface DialectCapabilities {
   booleanLiterals: boolean;
   /** Upsert support (`ON CONFLICT` / `ON DUPLICATE KEY` / `MERGE`). */
   upsert: boolean;
+  /**
+   * `EXPLAIN (FORMAT JSON)` is available, which is how `count=planned` reads
+   * the planner's estimate. CockroachDB has `EXPLAIN` but not the `FORMAT
+   * JSON` option, and every other engine has neither.
+   */
+  explainJson: boolean;
 }
 
 export function dialectCapabilities(dialect: DialectInfo): DialectCapabilities {
@@ -462,6 +468,7 @@ export function dialectCapabilities(dialect: DialectInfo): DialectCapabilities {
     insertReturning: postgres || name === 'sqlite',
     booleanLiterals: postgres,
     upsert: name !== 'mssql' && name !== 'oracle',
+    explainJson: name === 'postgres',
   };
 }
 

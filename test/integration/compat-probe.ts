@@ -138,6 +138,11 @@ interface EngineProbe {
   /** Suffix on a boolean/array column, if the engine has one. */
   types?: { json?: string; intArray?: string; intRange?: string };
   /**
+  * Why a column the probe asked for is absent, keyed by column, so the
+  * reason reaches the matrix instead of being dropped at the DDL attempt.
+  */
+  absent?: Record<string, string>;
+  /**
    * `true` when the engine can define a routine that returns a result set
    * (`SETOF` a table type, a table-valued function, a pipelined function); a
    * MySQL/MariaDB function cannot.
@@ -213,6 +218,44 @@ const probes: Probe[] = [
   },
   {
     group: 'Reads',
+    feature: 'is.true / is.false (boolean literal)',
+    request: { path: '/posts?published=is.false&select=id&limit=1' },
+    note: 'engines without a boolean type bind 1 / 0 (tinyint, bit, number(1))',
+  },
+  {
+    group: 'Reads',
+    feature: 'count=exact',
+    request: { path: '/posts?select=id&limit=1', init: { headers: { prefer: 'count=exact' } } },
+  },
+  {
+    group: 'Reads',
+    feature: 'count=planned / estimated',
+    request: { path: '/posts?select=id&limit=1', init: { headers: { prefer: 'count=planned' } } },
+    note: 'reads the planner estimate; needs VACUUM ANALYZE on the fixture',
+  },
+  {
+    group: 'Reads',
+    feature: 'order by a nested embed',
+    request: { path: '/posts?select=id,comments(body)&order=id.desc&limit=1' },
+  },
+  {
+    group: 'Reads',
+    feature: 'inner join embed',
+    request: { path: '/posts?select=id,comments!inner(body)&limit=1' },
+  },
+  {
+    group: 'Reads',
+    feature: 'spread embed (...)',
+    request: { path: '/posts?select=id,...comments(body)&limit=1' },
+  },
+  {
+    group: 'Reads',
+    feature: 'Range header (partial content)',
+    request: { path: '/posts?select=id&order=id', init: { headers: { range: '0-0' } } },
+    note: '206 with Content-Range when the slice is a real subset',
+  },
+  {
+    group: 'Reads',
     feature: '(any) / (all) quantifier',
     request: { path: '/posts?id=eq(any).{1,2}' },
     expectedWhenUnsupported: 'error',
@@ -282,6 +325,32 @@ const probes: Probe[] = [
         body: JSON.stringify({ owner: 'user-1', title: 'compat insert', published: false }),
       },
     },
+  },
+  {
+    group: 'Writes',
+    feature: 'insert with return=minimal',
+    request: {
+      path: '/posts',
+      init: {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', prefer: 'return=minimal' },
+        body: JSON.stringify({ owner: 'user-1', title: 'compat minimal', published: false }),
+      },
+    },
+    note: 'engines without RETURNING insert then re-read',
+  },
+  {
+    group: 'Writes',
+    feature: 'insert a row id is generated for',
+    request: {
+      path: '/posts',
+      init: {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+        body: JSON.stringify({ owner: 'user-1', title: 'compat generated', published: false }),
+      },
+    },
+    note: 'reads back the identity/sequence value the insert produced',
   },
   {
     group: 'Writes',
@@ -466,39 +535,44 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
         : 'id integer primary key';
 
   // The engine's own spelling of the three ideas; null means it has none.
-  const wanted: { column: 'doc' | 'nums' | 'span'; type: string | null }[] =
+  const NO_RANGE = 'the engine has no range type';
+  const NO_ARRAY = "the engine has no array type (its JSON has no containment operator)";
+  const wanted: { column: 'doc' | 'nums' | 'span'; type: string | null; why?: string }[] =
     engine.client === 'postgres' || engine.client === 'cockroachdb'
       ? [
           { column: 'doc', type: 'jsonb' },
           { column: 'nums', type: 'integer[]' },
-          // CockroachDB has no range types.
-          { column: 'span', type: engine.client === 'postgres' ? 'int4range' : null },
+          { column: 'span', type: engine.client === 'postgres' ? 'int4range' : null, why: NO_RANGE },
         ]
       : engine.client === 'mysql' || engine.client === 'mariadb'
         ? [
             { column: 'doc', type: 'json' },
             { column: 'nums', type: 'json' },
-            { column: 'span', type: null },
+            { column: 'span', type: null, why: NO_RANGE },
           ]
         : [
             { column: 'doc', type: engine.client === 'mssql' ? 'nvarchar(max)' : 'clob' },
-            { column: 'nums', type: null },
-            { column: 'span', type: null },
+            { column: 'nums', type: null, why: NO_ARRAY },
+            { column: 'span', type: null, why: NO_RANGE },
           ];
 
   const accepted: { column: string; type: string }[] = [];
+  const absent: Record<string, string> = {};
   for (const candidate of wanted) {
-    if (candidate.type === null) continue;
+    if (candidate.type === null) {
+      if (candidate.why) absent[candidate.column] = candidate.why;
+      continue;
+    }
     const scratch = `compat_probe_${candidate.column}`;
     if (await runAdmin(`create table ${scratch} (id integer, v ${candidate.type})`)) {
       accepted.push({ column: candidate.column, type: candidate.type });
       await runAdmin(`drop table ${scratch}`);
     }
   }
-  if (accepted.length === 0) return {};
+  if (accepted.length === 0) return { absent };
 
   const columns = accepted.map((c) => `${c.column} ${c.type}`).join(', ');
-  if (!(await runAdmin(`create table ${qualified} (${id}, ${columns})`))) return {};
+  if (!(await runAdmin(`create table ${qualified} (${id}, ${columns})`))) return { absent };
   const names = accepted.map((c) => c.column).join(', ');
   const values = accepted.map(() => 'null').join(', ');
   await runAdmin(`insert into ${qualified} (${names}) values (${values})`);
@@ -576,6 +650,7 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
     table: qualified,
     name: 'compat_types',
     types,
+    absent,
     setReturningRoutine: engine.client !== 'mysql' && engine.client !== 'mariadb',
   };
 }
@@ -689,6 +764,17 @@ async function main(): Promise<void> {
       if (needsType && !pb.table) {
         matrix.cells[key]![engine.name] = { outcome: 'unsupported', status: 0, detail: 'no such column type on this engine' };
         continue;
+      }
+      // A probe that names a column this engine could not create says why:
+      // the reason is the finding, and the alternative is a PGRST204 that
+      // reads like a schema-cache bug rather than the missing type it is.
+      if (needsType && pb.table) {
+        const written = typeof probe.request.path === 'string' ? probe.request.path : probe.request.path(pb);
+        const absentColumn = Object.keys(pb.absent ?? {}).find((column) => new RegExp(`[=?&(,.]${column}\\b`).test(written));
+        if (absentColumn !== undefined) {
+          matrix.cells[key]![engine.name] = { outcome: 'unsupported', status: 0, detail: pb.absent![absentColumn]! };
+          continue;
+        }
       }
       const unhostable = probe.unhostable?.(pb);
       if (unhostable !== undefined) {
