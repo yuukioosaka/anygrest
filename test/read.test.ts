@@ -13,7 +13,7 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { parseFilters, parseSelect } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
-import { executeRead } from '../src/sql/read.ts';
+import { computedEmbed, executeRead } from '../src/sql/read.ts';
 import { connectDatabase } from '../src/db/knex.ts';
 import { resolvePlaceholder } from '../src/query/parser.ts';
 import {
@@ -534,5 +534,66 @@ describe('embeds that select nothing', () => {
     // Control: without `!inner` the same filter keeps every user.
     const control = await request('/users?select=id,posts()&posts.title=eq.On%20Computable%20Numbers');
     assert.deepEqual(control.body, [{ id: 1 }, { id: 2 }, { id: 3 }]);
+  });
+});
+
+/**
+ * A computed relationship is read as a whole `ReadPlan` of the function result
+ * type (`QueryBuilder.hs` `getJoin` -> `readPlanToQuery`), so the result table
+ * data representations apply to what it renders (`ComputedRelsSpec.hs`,
+ * "applies data representations to response").
+ */
+describe('computed relationships render the result table data representations', () => {
+  const resultTable = {
+    name: 'designers',
+    schema: 'test',
+    columns: [
+      { name: 'id', dataType: 'int4', nullable: false, hasDefault: false },
+      { name: 'name', dataType: 'text', nullable: true, hasDefault: false },
+    ],
+    primaryKey: ['id'],
+    relations: [],
+  } as unknown as TableMeta;
+  const parentTable = {
+    name: 'videogames',
+    schema: 'test',
+    columns: [{ name: 'id', dataType: 'int4', nullable: false, hasDefault: false }],
+    primaryKey: ['id'],
+    relations: [],
+  } as unknown as TableMeta;
+  const relation = {
+    kind: 'relation',
+    table: 'computed_designers',
+    alias: 'designer',
+    children: [],
+    joinType: 'left',
+    orders: [],
+  } as unknown as Parameters<typeof computedEmbed>[2];
+  const fakeSchema = (formatter: string | null) =>
+    ({
+      dialect: 'postgres',
+      schema: 'test',
+      table: (name: string) => (name === 'designers' ? resultTable : undefined),
+      functions: new Map(),
+      computedRelations: () => [
+        { function: 'test.computed_designers', functionSchema: 'test', sourceTable: 'videogames', targetTable: 'designers', single: true },
+      ],
+      outputFormatter: (column: { dataType: string }) => (column.dataType === 'text' ? formatter : null),
+    }) as unknown as Parameters<typeof computedEmbed>[0];
+
+  it('wraps a formatted column in the presentation function', () => {
+    const join = computedEmbed(fakeSchema('title_case'), parentTable, relation);
+    const sql = join?.from('videogames') ?? '';
+    assert.ok(sql.includes('jsonb_build_object('), sql);
+    assert.ok(sql.includes('title_case(anygrest_cr."name")'), sql);
+    // A column without a representation is handed over as it stands.
+    assert.ok(sql.includes('to_jsonb(anygrest_cr."id")'), sql);
+  });
+
+  it('reads every column through to_jsonb when no representation applies', () => {
+    const join = computedEmbed(fakeSchema(null), parentTable, relation);
+    const sql = join?.from('videogames') ?? '';
+    assert.ok(sql.includes('to_jsonb(anygrest_cr."name")'), sql);
+    assert.ok(!sql.includes('to_jsonb(anygrest_cr)'), sql);
   });
 });

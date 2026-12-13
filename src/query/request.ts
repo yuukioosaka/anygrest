@@ -1384,6 +1384,26 @@ function nestedColumnsFilter(
 
 
 /**
+ * The relation a segment's rows have: a table names itself, and a computed
+ * relationship names the row type its function returns (`relForeignTable` of a
+ * `ComputedRelationship`, `SchemaCache.hs:175`) -- `jsbaz` answers rows shaped
+ * like `baz`, so an embed nested under `jsbaz` resolves against `baz`.
+ */
+function resultTableOf(table: string, name: string, schema: SchemaLookup): string {
+  if (schema.table(name) !== undefined || typeof schema.computedRelations !== 'function') return name;
+  const own = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
+  // The relation is looked up under the parent the segment was embedded from,
+  // so a function name is only meaningful there.
+  const parentTable = schema.table(table);
+  const pool = parentTable === undefined ? name : table;
+  for (const relation of schema.computedRelations(pool)) {
+    const functionName = relation.function.slice(relation.function.lastIndexOf('.') + 1);
+    if (functionName === own || relation.targetTable === own) return relation.targetTable;
+  }
+  return name;
+}
+
+/**
  * Validates embeds while `select` is parsed: PostgREST resolves every segment
  * against the previous segment, so `users(posts(...))` nests `posts` under
  * `users`. A name that is a column of the parent segment's entity (or that is
@@ -1399,15 +1419,20 @@ export function relationDepthMatcher(
   return (name, depth) => {
     const path = getPath();
     while (path.length > depth + 1) path.pop();
-    const parent = schema.table(path[path.length - 1] ?? table);
+    // `Plan.hs:559-594` reads the parent segment's `from`: a computed
+    // relationship reads its *result* relation (`relForeignTable`), so
+    // `jsbaz(*,janedoe(*))` resolves `janedoe` against `baz` -- the row type
+    // `jsbaz(fee)` returns -- not against the function's own name, which is no
+    // table at all.
+    const parent = schema.table(resultTableOf(table, path[path.length - 1] ?? table, schema));
 
     const resolution = resolve?.(relationNameOf(name), depth);
     const related = resolution !== undefined || (parent !== undefined && resolvesToTable(parent, name, schema));
     if (related) {
       // The path continues in the table the embed selects: a junction table
       // embed (`users_tasks(...)`) nests from the junction table, not from the
-      // relation name.
-      path.push(resolution?.table ?? name);
+      // relation name. A computed relationship embeds its result relation.
+      path.push(resultTableOf(table, resolution?.table ?? name, schema));
       setPath(path);
       return true;
     }
