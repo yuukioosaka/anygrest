@@ -13,7 +13,7 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { parseFilters, parseSelect } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
-import { computedEmbed, executeRead } from '../src/sql/read.ts';
+import { computedEmbed, estimatedCount, executeRead } from '../src/sql/read.ts';
 import { connectDatabase } from '../src/db/knex.ts';
 import { resolvePlaceholder } from '../src/query/parser.ts';
 import {
@@ -595,5 +595,32 @@ describe('computed relationships render the result table data representations', 
     const sql = join?.from('videogames') ?? '';
     assert.ok(sql.includes('to_jsonb(anygrest_cr."name")'), sql);
     assert.ok(!sql.includes('to_jsonb(anygrest_cr)'), sql);
+  });
+});
+
+/**
+ * `count=estimated` takes the planner's guess once the count exceeds
+ * `db-max-rows`, and `MainTx.hs:270` writes that test over `Maybe`s: `Ord
+ * (Maybe a)` puts every `Just` above `Nothing`, so an uncapped server compares
+ * `Just n > Nothing` -- true for every count -- and reports
+ * `max tableTotal explainTotal` (`RelatedQueriesSpec.hs`, "works with
+ * count=estimated": four rows counted, five reported).
+ */
+describe('estimated count (V)', () => {
+  it('raises the count to the planner guess even with no db-max-rows', () => {
+    assert.equal(estimatedCount(4, undefined, 5), 5);
+  });
+
+  it('keeps the count when the guess is lower', () => {
+    assert.equal(estimatedCount(9, undefined, 5), 9);
+  });
+
+  it('keeps the count below an explicit db-max-rows', () => {
+    assert.equal(estimatedCount(3, 10, 5), 3);
+  });
+
+  it('raises the count above an explicit db-max-rows', () => {
+    assert.equal(estimatedCount(12, 10, 5), 12);
+    assert.equal(estimatedCount(12, 10, 40), 40);
   });
 });

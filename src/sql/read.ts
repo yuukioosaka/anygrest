@@ -1261,8 +1261,15 @@ function unprojectedGroupKeys(select: SelectNode[], grouping: string[]): SelectN
  * were counted. Below the cap the request saw every row and that count is the
  * total, whatever the planner guessed.
  */
-function estimatedCount(tableTotal: number, maxRows: number | undefined, guess: number): number {
-  if (maxRows === undefined || tableTotal <= maxRows) return tableTotal;
+export function estimatedCount(tableTotal: number, maxRows: number | undefined, guess: number): number {
+  // `tableTotal > (fromIntegral <$> configDbMaxRows)` (`MainTx.hs:270`) compares
+  // two `Maybe`s, and `Ord (Maybe a)` puts every `Just` above `Nothing`. An
+  // uncapped server therefore takes this branch for every request -- `Just 4 >
+  // Nothing` is true -- and reports `max tableTotal explainTotal`, which is why
+  // an estimate can exceed the rows the page really held
+  // (`RelatedQueriesSpec.hs`, "works with count=estimated": four rows, total
+  // five, because the planner guessed five).
+  if (maxRows !== undefined && tableTotal <= maxRows) return tableTotal;
   return Math.max(tableTotal, guess);
 }
 

@@ -207,7 +207,7 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 
 ## 9. 上流 spec の適合状況
 
-**2026-12-12 実測。** 「anygrest の失敗数」ではなく、**上流 PostgREST 自身の失敗を
+**2026-12-13 実測。** 「anygrest の失敗数」ではなく、**上流 PostgREST 自身の失敗を
 差し引いた真のギャップ**で示します。anygrest は 4395、上流は 4397 で、同じ DB・
 同じフィクスチャに対して測定しています（測定条件は 9.6）。
 
@@ -346,6 +346,14 @@ text/xml/json/jsonb/bytea）を欠いていた点も直しています。引用�
 
 `/items?id=gt.8` が `Content-Range: 0-6/753` を返したらこれです（正しくは
 `0-6/8`）。`C:\repo\reload.sh` が投入と `VACUUM ANALYZE` をまとめて行います。
+
+**既定のサーバーに `db-max-rows` を設定しないでください。** `baseCfg` は
+`configDbMaxRows = Nothing`（`SpecHelper.hs:161`）です。`count=estimated` は
+「数えた行数が `db-max-rows` を超えたら推定値を採る」判定を `Maybe` どうしで
+行い（`MainTx.hs:270`）、`Ord (Maybe a)` では `Just n > Nothing` が**常に真**に
+なります。上限の無いサーバーでも `max 実数 推定` を返すのが正しい挙動です。
+`RelatedQueriesSpec` の "works with count=estimated" はこれを突いており、4 行
+しか返らないのに総数は 5（プランナの見積り）になります。
 
 ## 10. 測定方法
 
