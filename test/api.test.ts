@@ -558,6 +558,20 @@ describe('GET /:table', () => {
     assert.deepEqual(input.body, [{ sum: 2 }]);
   });
 
+  it('groups by the stored spelling of a plain column', async () => {
+    // The request writes `user_id`, while an engine that compares identifiers
+    // without regard to case reports the column as `USER_ID` (Oracle) or folds
+    // it (SQLite). Grouping by the request's spelling instead of the stored one
+    // leaves the statement without a `GROUP BY` (Oracle's `ORA-00937`) or adds
+    // the column a second time (`ORA-00960`).
+    const result = await request('/posts?select=user_id,id.count()&order=user_id.asc');
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body, [
+      { user_id: 1, count: 2 },
+      { user_id: 2, count: 1 },
+    ]);
+  });
+
   it('treats an aggregate with a spaced cast as an aggregate', async () => {
     const response = await request('/posts?select=total:count():: text');
     assert.equal(response.status, 200);

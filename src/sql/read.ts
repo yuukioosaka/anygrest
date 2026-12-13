@@ -19,6 +19,7 @@ import { jsonPathLastKey } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
 import { applyNullEmbedFilters, hasComputedRelation, relationNameResolution, type SchemaLookup } from '../query/request.js';
 import { applyFilters, columnTypes, filterForEntity, filtersFromParams, tableFilterOptions } from './filters.js';
+import { isCaseInsensitive } from '../db/schema.js';
 "/** A PostgreSQL JSON column type, whose value is read back as the JSON it spells. */"
 const PG_JSON = /^(json|jsonb)$/;
 import { matchesFilter } from './matcher.js';
@@ -1104,13 +1105,20 @@ function computedFilteredRelation(
  * not aggregated (`Query/SqlFragment.hs` `pgFmtGroup`). A key that the select
  * does not project is still projected by PostgREST, so it is added here.
  */
-function groupKeys(table: TableMeta, select: SelectNode[]): string[] {
+function groupKeys(table: TableMeta, select: SelectNode[], caseInsensitive: boolean): string[] {
   const keys: string[] = [];
   for (const node of select) {
     if (node.kind !== 'column' || node.aggregate || node.column === '*' || node.column === '') continue;
-    const column = node.column;
-    if (!table.columns.some((entry) => entry.name === column)) continue;
-    if (!keys.includes(column)) keys.push(column);
+    // The key has to be the column the catalog stores, not the spelling the
+    // request used: Oracle reports `PROJECT_ID` for `project_id`, and grouping
+    // by the request's spelling leaves the statement without a `GROUP BY` at
+    // all (`ORA-00937`).
+    const stored = table.columns.find((entry) => entry.name === node.column)
+      ?? (caseInsensitive
+        ? table.columns.find((entry) => entry.name.toLowerCase() === node.column.toLowerCase())
+        : undefined);
+    if (!stored) continue;
+    if (!keys.includes(stored.name)) keys.push(stored.name);
   }
   return keys;
 }
@@ -1231,12 +1239,16 @@ function nestedSpreadKeys(spread: HoistedSpread): string[] {
 }
 
 /** The `GROUP BY` columns a grouped select does not project itself. */
-function unprojectedGroupKeys(select: SelectNode[], grouping: string[]): SelectNode[] {
+function unprojectedGroupKeys(select: SelectNode[], grouping: string[], caseInsensitive: boolean): SelectNode[] {
+  // The keys are the catalog's spelling, the select the request's, so they are
+  // compared folded: `project_id` is already projected as `PROJECT_ID` on Oracle
+  // and must not be added a second time (`ORA-00960`).
+  const fold = (name: string): string => (caseInsensitive ? name.toLowerCase() : name);
   const projected = new Set(
-    select.flatMap((node) => (node.kind === 'column' && !node.aggregate ? [node.column] : [])),
+    select.flatMap((node) => (node.kind === 'column' && !node.aggregate ? [fold(node.column)] : [])),
   );
   return grouping
-    .filter((name) => !projected.has(name))
+    .filter((name) => !projected.has(fold(name)))
     .map((name) => ({ kind: 'column' as const, column: name, alias: name }));
 }
 
@@ -1463,7 +1475,7 @@ async function readEntity(
   const grouping = aggregatesSelected
     ? [
         ...new Set([
-          ...groupKeys(table, select),
+          ...groupKeys(table, select, isCaseInsensitive(database.dialect)),
           ...required.filter((name) => columns.has(name) && !spreadJoinKeys.has(name)),
         ]),
       ]
@@ -1499,7 +1511,7 @@ async function readEntity(
     qb.select(buildSelectList(spread.child, spread.relation.children, knex, undefined, [], false, columnFormatter(schema), database.dialect, spread.child, `${spread.related}.`));
   }
   if (hoistedKeys.length > 0) {
-    const extra = unprojectedGroupKeys(select, hoistedKeys.filter((key) => !key.includes('.')));
+    const extra = unprojectedGroupKeys(select, hoistedKeys.filter((key) => !key.includes('.')), isCaseInsensitive(database.dialect));
     if (extra.length > 0) {
       qb.select(buildSelectList(table, extra, knex, hoisted.length > 0 ? table.name : undefined, hoisted.length > 0 ? [] : required, false, columnFormatter(schema), database.dialect));
     }

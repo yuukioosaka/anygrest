@@ -5,6 +5,8 @@ drop table if exists organizations;
 drop table if exists projects;
 drop table if exists items;
 drop table if exists authors_only;
+drop table if exists entities;
+drop table if exists project_invoices;
 
 create table items (id int primary key);
 insert into items (id) values (1), (2), (3), (4), (5);
@@ -52,3 +54,20 @@ grant select, insert, update, delete on items to 'web_user'@'%';
 grant select, insert, update, delete on organizations to 'web_user'@'%';
 grant select on projects to 'web_user'@'%';
 grant select, insert, update, delete on authors_only to 'web_user'@'%';
+grant select on entities to 'web_user'@'%';
+grant select on project_invoices to 'web_user'@'%';
+
+-- AggregateFunctionsSpec: `entities` and `project_invoices`.
+create table entities (id int primary key, name varchar(100));
+insert into entities (id, name) values (1, 'entity 1'), (2, 'entity 2'), (3, 'entity 3'), (4, null);
+
+create table project_invoices (
+  id            int primary key,
+  -- `numeric` with no scale, like PostgreSQL: a fixed scale makes the driver
+  -- return a string sum() (`"8800.0000"`) where upstream asserts a number.
+  invoice_total numeric,
+  project_id    int
+);
+insert into project_invoices (id, invoice_total, project_id) values
+  (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
+  (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);

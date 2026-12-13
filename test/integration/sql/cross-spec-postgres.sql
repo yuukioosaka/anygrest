@@ -76,3 +76,22 @@ create or replace function spec.get_projects_below(id integer) returns setof spe
   select * from spec.projects where projects.id < $1 order by id
 $$ language sql stable;
 grant execute on function spec.get_projects_below(integer) to public;
+
+-- ---------------------------------------------------------------- aggregates
+-- AggregateFunctionsSpec addresses `entities` and `project_invoices`. Both are
+-- scalar-only, so every engine can host them; the numeric columns are the ones
+-- upstream sums, and `count()` only needs a row set.
+
+create table spec.entities (id integer primary key, name text);
+insert into spec.entities (id, name) values (1, 'entity 1'), (2, 'entity 2'), (3, 'entity 3'), (4, null);
+
+create table spec.project_invoices (
+  id            integer primary key,
+  invoice_total numeric,
+  project_id    integer
+);
+insert into spec.project_invoices (id, invoice_total, project_id) values
+  (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
+  (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
+
+grant select on spec.entities, spec.project_invoices to public;

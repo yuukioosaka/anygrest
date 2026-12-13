@@ -3,6 +3,8 @@
 
 drop table if exists organizations cascade;
 drop table if exists projects cascade;
+drop table if exists entities cascade;
+drop table if exists project_invoices cascade;
 drop table if exists items cascade;
 drop table if exists authors_only cascade;
 
@@ -45,7 +47,22 @@ create table authors_only (
   secret string not null
 );
 
+-- AggregateFunctionsSpec: `entities` and `project_invoices`.
+create table public.entities (id integer primary key, name text);
+insert into public.entities (id, name) values (1, 'entity 1'), (2, 'entity 2'), (3, 'entity 3'), (4, null);
+
+create table public.project_invoices (
+  id            integer primary key,
+  invoice_total numeric,
+  project_id    integer
+);
+insert into public.project_invoices (id, invoice_total, project_id) values
+  (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
+  (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
+
 grant select, insert, update, delete on items to anon;
 grant select, insert, update, delete on organizations to anon;
 grant select on projects to anon;
+grant select on entities to anon;
+grant select on project_invoices to anon;
 grant execute on function public.get_projects_below(int) to anon;

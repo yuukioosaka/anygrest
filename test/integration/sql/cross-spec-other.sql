@@ -10,6 +10,8 @@ if object_id('dbo.organizations', 'U') is not null drop table dbo.organizations;
 if object_id('dbo.projects', 'U') is not null drop table dbo.projects;
 if object_id('dbo.items', 'U') is not null drop table dbo.items;
 if object_id('dbo.authors_only', 'U') is not null drop table dbo.authors_only;
+if object_id('dbo.entities', 'U') is not null drop table dbo.entities;
+if object_id('dbo.project_invoices', 'U') is not null drop table dbo.project_invoices;
 
 create table dbo.items (id int not null primary key);
 insert into dbo.items (id) values (1), (2), (3), (4), (5);
@@ -52,11 +54,26 @@ create or alter function dbo.get_projects_below(@id int) returns table as return
   select id, name, client_id from dbo.projects where id < @id
 );
 
+
+-- AggregateFunctionsSpec: `entities` and `project_invoices`.
+create table dbo.entities (id int primary key, name nvarchar(100));
+insert into dbo.entities (id, name) values (1, N'entity 1'), (2, N'entity 2'), (3, N'entity 3'), (4, NULL);
+
+create table dbo.project_invoices (
+  id            int primary key,
+  -- `numeric` with no scale, like PostgreSQL: a fixed scale makes the cast to
+  -- text keep it (`"4100.0000"`) where upstream asserts `"4100"`.
+  invoice_total numeric,
+  project_id    int
+);
+insert into dbo.project_invoices (id, invoice_total, project_id) values
+  (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
+  (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
 -- ==== oracle
 -- Every statement ends with `/` on its own line, which is how the runner splits
 -- this block: a PL/SQL body carries its own `;`.
 begin
-  for t in (select table_name from user_tables where table_name in ('ORGANIZATIONS', 'PROJECTS', 'ITEMS', 'AUTHORS_ONLY')) loop
+  for t in (select table_name from user_tables where table_name in ('ORGANIZATIONS', 'PROJECTS', 'ITEMS', 'AUTHORS_ONLY', 'ENTITIES', 'PROJECT_INVOICES')) loop
     execute immediate 'drop table "' || t.table_name || '" cascade constraints';
   end loop;
 end;
@@ -152,6 +169,46 @@ grant insert, update, delete on organizations to web_user, anon
 grant select on projects to web_user, anon
 /
 grant execute on get_projects_below to web_user, anon
+/
+
+-- AggregateFunctionsSpec: `entities` and `project_invoices`.
+create table entities (id number primary key, name varchar2(100))
+/
+insert into entities (id, name) values (1, 'entity 1')
+/
+insert into entities (id, name) values (2, 'entity 2')
+/
+insert into entities (id, name) values (3, 'entity 3')
+/
+insert into entities (id, name) values (4, null)
+/
+
+create table project_invoices (
+  id            number primary key,
+  invoice_total number(19,4),
+  project_id    number
+)
+/
+insert into project_invoices (id, invoice_total, project_id) values (1, 100, 1)
+/
+insert into project_invoices (id, invoice_total, project_id) values (2, 200, 1)
+/
+insert into project_invoices (id, invoice_total, project_id) values (3, 500, 2)
+/
+insert into project_invoices (id, invoice_total, project_id) values (4, 700, 2)
+/
+insert into project_invoices (id, invoice_total, project_id) values (5, 1200, 3)
+/
+insert into project_invoices (id, invoice_total, project_id) values (6, 2000, 3)
+/
+insert into project_invoices (id, invoice_total, project_id) values (7, 100, 4)
+/
+insert into project_invoices (id, invoice_total, project_id) values (8, 4000, 4)
+/
+
+grant select on entities to web_user, anon
+/
+grant select on project_invoices to web_user, anon
 /
 commit
 /
