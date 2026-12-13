@@ -251,23 +251,23 @@ anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**で�
 | 1 | `RpcSpec` | 306 | 2 | 10 | **−8**※ | （上流のみ環境依存で失敗） |
 | 2 | `ComputedRelsSpec` | 28 | 2 | 2 | **0** | 計算リレーション |
 | 3 | `CustomMediaSpec` | 84 | 8 | 6 | **2** | カスタムメディアタイプ |
-| 4 | `SingularSpec` | 56 | 2 | 0 | **2** | 単数応答 |
+| 4 | `SingularSpec` | 56 | 4 | 10 | **−6** | （上流のみ環境依存で失敗） |
 | 5 | `PlanSpec` | 88 | 84 | 82 | **2** | `vnd.pgrst.plan`（⛔ 対象外） |
 | | **合計** | | | | **4** | |
 
 `PlanSpec` は PostgreSQL の実行計画をそのまま返す機能で、anygrest では
 **対象外**（§1 の ⛔）です。除外すると **2 件**です。
 
-※ `RpcSpec` は anygrest 6 件・上流 10 件で、**anygrest の方が少なく**なって
-います。ただしこれは上流側が環境依存で 6 件落ちているためです（`HTTP request
+※ `RpcSpec` は anygrest 2 件・上流 5 件で、**anygrest の方が少なく**なって
+います。ただし上流側が環境依存で落ちているためです（`HTTP request
 env vars` 2 件・`executes the proc exactly once per request`・`proc return
 types, cannot return composite type in hidden schema`）。両者に共通する失敗は
 `temp_file_limit` の 1 件だけになりました。**実質的なギャップは 0 件**です。
 件数だけを比べると過小評価になるので、必ず `comm` でケース名を突き合わせて
 ください。
 
-`RpcSpec` は 14 → 6 → **4 件**です（上流は 10 件ですが、うち 6 件は環境依存）。
-内訳は 3 段階の修正でした。
+`RpcSpec` は 14 → 6 → 4 → **2 件**です（上流は 5 件ですが、うち 3 件は環境依存）。
+内訳は 4 段階の修正でした。
 
 **3. `varied_arguments`（可変長引数）**: 2 つの独立した原因がありました。
 ひとつは引数の型検証で、`format_type()` が `pg_catalog` 外の型を

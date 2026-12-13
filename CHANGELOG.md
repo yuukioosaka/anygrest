@@ -3,7 +3,13 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
-## Unreleased
+## 0.6.0
+
+No public API change. The work is PostgREST v17 conformance, measured against
+upstream's own Haskell spec suite (`PGRST_TEST_REMOTE` against a local server on
+the suite's fixtures, reloaded before each spec).
+
+### Settings
 
 Four PostgREST v17 settings that had no equivalent are now supported.
 
@@ -24,6 +30,80 @@ Four PostgREST v17 settings that had no equivalent are now supported.
   header from an untrusted peer lets a client forge its own address.
 - **`Prefer: params=single-object`** passes a JSON body as the single argument
   of a routine that declares exactly one parameter, instead of naming the keys.
+
+### Relationship model
+
+A relationship is now modelled as the two rows PostgREST keeps
+(`f4c07d6`, `2ef70dd`), replacing a single merged row. Nearly every embed bug
+below followed from that one change.
+
+- **Self references** name their two directions the way `findRel` does: the
+  many-to-one row after the key column, the one-to-many row after the table.
+  Which row an embed means is read off the written name, not off list order or
+  an alias.
+- **Many-to-many** pairs get a row of their own on every table they reach, and
+  render as *many* whichever end they are read from.
+- **Composite keys** keep every column in their identity, and a view row is
+  derived from the base key.
+- **Views** are no longer included in the table they were derived from.
+- **A junction hint** matches on the junction alone.
+
+### PostgREST conformance
+
+| Spec | Examples | 0.5.0 | Now | Upstream |
+| :--- | ---: | ---: | ---: | ---: |
+| `RpcSpec` | 306 | 66 | **2** | 5 |
+| `InsertSpec` | 148 | 46 | **2** | 43 |
+| `AndOrParamsSpec` | 82 | 17 | **2** | 15 |
+| `RangeSpec` | 86 | 2 | **2** | 6 |
+| `ComputedRelsSpec` | 28 | — | **2** | 8 |
+| `QueryLimitedSpec` | — | — | **2** | 4 |
+| `DeleteSpec` | — | — | **0** | — |
+
+`RpcSpec`'s two remaining failures are `temp_file_limit`, which fails on
+upstream PostgREST too on the same host (PostgreSQL 16.4 does not quote
+`temp_file_limit`). The two `RpcSpec` cases anygrest still fails are therefore a
+subset of upstream's five, so its **substantive gap is 0**.
+
+Measured failure sets are compared by case name with `comm`, never by failure
+count. A lower count can hide a real gap behind the suite's own
+environment-dependent failures, and a higher count can be a measurement
+mistake: `QueryLimitedSpec` reports 18 failures against a server without
+`db-max-rows`, which is the wrong server for that spec, not a defect.
+
+### Fixes
+
+- a `RETURNS TABLE` routine's columns were not read (`1fe6333`)
+- a quoted parameter (`"fullName"`) was folded to lower case in the column, the
+  call and the result keys, so a JSON body reached it empty
+- `Perhaps you meant …` used a longest-common-substring ratio instead of
+  `Data.FuzzySet`'s bigram/trigram cosine similarity plus Levenshtein, so
+  hints went missing; `noRpcError` also ignored the candidate set it was given
+- `SchemaCache.hs`'s `callable` test was missing
+- enum, domain and composite arguments were refused, because `format_type()`
+  qualifies every type outside `pg_catalog` (`test.enum_menagerie_type`)
+- a positional call cast only its array argument (`?::text[]`) instead of
+  binding every argument as an `unknown` literal the routine's signature types
+- a single composite result was cast to `::text`, collapsing it to one column:
+  `GET /rpc/single_article` answered `{"t":"(2,…)"}` and an embed over it failed
+  with `42703`. `funcTableName` answers the table name for
+  `Single (Composite …)` as it does for `SetOf`
+- a routine's own argument (`?id=2`) leaked into the result's read plan as a
+  column filter
+- `stripStatement` looked for a command word anywhere in a prefix, truncating a
+  reason that merely contained `select` or `set`
+- a nested computed relationship read its data representations from the wrong
+  query (`9e1958d`)
+- `db-max-rows` capped writes as well as reads, and `count=estimated` compared
+  its cap test over `Maybe` (`15b4895`, `795ffec`)
+- PATCH, spread, `!inner` narrowing, `Content-Location` and custom media
+  handler fixes carried in during the relation work
+
+### Known gaps
+
+`CustomMediaSpec` remains 2 cases ahead of upstream (8 against 6).
+`PlanSpec` (`vnd.pgrst.plan`) is deliberately out of scope. `SingularSpec` is
+not a gap: anygrest fails 4 of its cases against upstream's 10. See
 
 ## 0.5.0
 
