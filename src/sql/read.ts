@@ -1,5 +1,5 @@
 import type { Knex as KnexInstance } from 'knex';
-import { caseInsensitiveKeys, defineSafeProperty, dialectCapabilities, type DbHandle as DatabaseClient } from '../db/knex.js';
+import { caseInsensitiveKeys, defineSafeProperty, dialectCapabilities, type DbHandle as DatabaseClient, type Dialect } from '../db/knex.js';
 import type { ComputedRelationMeta, LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type { MediaType } from '../http/response.js';
@@ -4658,7 +4658,7 @@ function applyOrders(
     // it is PostgreSQL's default for the direction: `NULLS LAST` for `ASC` and
     // `NULLS FIRST` for `DESC`. Knex writes the bare direction, which is that
     // default, so only an explicit modifier becomes SQL.
-    applyOrderTerms(qb, [order], qualifier ? `${qualifier}.${column}` : column);
+    applyOrderTerms(qb, [order], qualifier ? `${qualifier}.${column}` : column, database.dialect);
   }
 }
 
@@ -4675,11 +4675,26 @@ export function applyOrderTerms(
   qb: import('knex').Knex.QueryBuilder,
   terms: readonly { ascending: boolean; nulls?: string | null }[],
   name: string,
+  dialect?: Dialect,
 ): void {
+  // MySQL, MariaDB, SQL Server and SQLite have no `NULLS FIRST|LAST`: they sort
+  // NULL as the smallest value, so the order the request asked for is written as
+  // a leading `x IS NULL` term that pins the NULL rows above or below the rest.
+  // `NULLS LAST` is then `<name> IS NULL asc` and `NULLS FIRST` is
+  // `<name> IS NULL desc`; the direction of the value term is unaffected.
+  const native = dialect === undefined || dialectCapabilities(dialect).nullsOrdering;
   for (const term of terms) {
     const direction = term.ascending ? 'asc' : 'desc';
-    if (term.nulls) qb.orderByRaw(`?? ${direction} nulls ${term.nulls}`, [name]);
-    else qb.orderByRaw(`?? ${direction}`, [name]);
+    if (!term.nulls) {
+      qb.orderByRaw(`?? ${direction}`, [name]);
+      continue;
+    }
+    if (native) {
+      qb.orderByRaw(`?? ${direction} nulls ${term.nulls}`, [name]);
+      continue;
+    }
+    qb.orderByRaw(`?? is null ${term.nulls === 'first' ? 'desc' : 'asc'}`, [name]);
+    qb.orderByRaw(`?? ${direction}`, [name]);
   }
 }
 

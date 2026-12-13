@@ -515,6 +515,13 @@ export interface DialectCapabilities {
    * JSON` option, and every other engine has neither.
    */
   explainJson: boolean;
+  /**
+   * `ORDER BY x NULLS FIRST|LAST` is part of the grammar. Only the PostgreSQL
+   * family and Oracle have it; MySQL, MariaDB, SQL Server and SQLite sort NULLs
+   * as the smallest value, so an explicit nulls order has to be written as a
+   * leading `x IS NULL` term instead.
+   */
+  nullsOrdering: boolean;
 }
 
 export function dialectCapabilities(dialect: DialectInfo): DialectCapabilities {
@@ -526,6 +533,7 @@ export function dialectCapabilities(dialect: DialectInfo): DialectCapabilities {
     booleanLiterals: postgres,
     upsert: name !== 'mssql' && name !== 'oracle',
     explainJson: name === 'postgres',
+    nullsOrdering: postgres || name === 'oracle',
   };
 }
 

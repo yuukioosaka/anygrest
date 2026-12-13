@@ -5,6 +5,7 @@ import { dialectCapabilities, dialectFamily, isCockroach, normalizeDialect, type
 import { sessionFor, supportsSessionContext } from '../src/db/session.ts';
 import { parseFilters } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
+import { applyOrderTerms } from '../src/sql/read.ts';
 import { castExpression, jsonExpression } from '../src/sql/select.ts';
 import type { JsonPath } from '../src/query/ast.ts';
 
@@ -75,6 +76,7 @@ describe('dialect normalization', () => {
       booleanLiterals: true,
       upsert: true,
       explainJson: true,
+      nullsOrdering: true,
     });
     assert.equal(dialectCapabilities('mysql').insertReturning, false);
     // CockroachDB has EXPLAIN but refuses `FORMAT JSON`, and a refused
@@ -85,6 +87,27 @@ describe('dialect normalization', () => {
     assert.equal(dialectCapabilities('mssql').nativeIlike, false);
     assert.equal(dialectCapabilities('oracle').upsert, false);
     assert.equal(dialectCapabilities('sqlite').insertReturning, true);
+    assert.equal(dialectCapabilities('oracle').nullsOrdering, true);
+    assert.equal(dialectCapabilities('mysql').nullsOrdering, false);
+    assert.equal(dialectCapabilities('mssql').nullsOrdering, false);
+  });
+
+  it('writes an explicit nulls order as an `is null` term where the engine has none', () => {
+    // MySQL, MariaDB, SQL Server and SQLite have no `NULLS FIRST|LAST`: they
+    // sort NULL as the smallest value, so `nullslast` ascending and
+    // `nullsfirst` descending need no extra term, and the other two do.
+    const orderSql = (dialect: Dialect, nulls: string | null, ascending: boolean): string => {
+      const instance = knex({ client: 'mysql2' });
+      const qb = instance('projects').select('id');
+      applyOrderTerms(qb, [{ ascending, nulls }], 'client_id', dialect);
+      return qb.toSQL().toNative().sql;
+    };
+    assert.match(orderSql('mysql', 'last', true), /is null asc, `client_id` asc$/);
+    assert.match(orderSql('mysql', 'first', false), /is null desc, `client_id` desc$/);
+    // Oracle spells the clause itself, and the bare direction stays bare.
+    assert.match(orderSql('oracle', 'last', true), /nulls last/);
+    assert.doesNotMatch(orderSql('oracle', null, true), /nulls/);
+    assert.doesNotMatch(orderSql('mysql', null, true), /null/);
   });
 });
 

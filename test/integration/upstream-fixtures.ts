@@ -105,6 +105,24 @@ function isPostgres(target: Target): boolean {
 export function skipReason(target: Target, text: string): string | undefined {
   if (isPostgres(target)) return undefined;
   const head = text.replace(/^--[^\n]*\n/gm, '').trim().toLowerCase();
+  // A view over a function the target has no equivalent for cannot be created:
+  // `encode(?, 'base64')`, `json_agg`, `array_agg`, `unnest`, ... A view that
+  // fails aborts the whole load, so it is skipped rather than attempted. The
+  // tables it reads still exist, so queries against them keep working.
+  if (/^create\s+(?:or\s+replace\s+)?view\b/.test(head) && POSTGRES_ONLY_FUNCTION.test(text)) {
+    return 'view function';
+  }
+  // `create view v as table t` is PostgreSQL's shorthand for `select * from t`,
+  // which no target reads. Rewriting it also covers the recursive view
+  // (`create or replace view v as table v`), which cannot exist anywhere.
+  if (/^create\s+(?:or\s+replace\s+)?view\s+[\w."`\[\]]+\s+as\s+table\s+/i.test(head)) {
+    return 'view as table';
+  }
+  // A view defined as `select * from some_function(...)` needs the function,
+  // and every `create function` is skipped: the view would fail outright.
+  if (/^create\s+(?:or\s+replace\s+)?view\b/.test(head) && /\bfrom\s+[\w.]+\s*\(/i.test(head)) {
+    return 'view over function';
+  }
   if (head === '') return 'empty';
   // A non-ASCII identifier is one engine's spelling of a name the others quote
   // differently; it is not worth transliterating for a single table.
@@ -147,17 +165,81 @@ export function skipReason(target: Target, text: string): string | undefined {
   if (head.startsWith('alter table') && /set data type .*\[\]|add column .*\[\]/.test(head)) {
     return 'array column';
   }
+  // `create server` / `create foreign table` are PostgreSQL's foreign data
+  // wrapper: there is no counterpart, and the pair aborts the load.
+  // A schema whose name needs quoting (`create table "SPECIAL x".t`) cannot be
+  // unqualified safely: the quoted prefix and the quoted table are
+  // indistinguishable once the quotes are rewritten.
+  if (/^create\s+(?:table|view)\s+(?:"[^"]*[^\w\s"][^"]*"|`[^`]*[^\w\s`][^`]*`)\s*\./i.test(head)) {
+    return 'quoted schema';
+  }
+  // `create procedure` is a PostgreSQL 11 routine; MySQL and MariaDB have one
+  // only inside `delimiter` blocks, which the fixture does not use.
+  if (/^create\s+(?:or\s+replace\s+)?procedure\b/i.test(head)) {
+    return 'procedure';
+  }
+  if (/^create\s+(?:server|foreign\s+table)\b/i.test(head)) {
+    return 'foreign table';
+  }
+  // PostgreSQL-only object families. The targets have no counterpart for any of
+  // them, and each is a statement that aborts the load.
+  if (/^(?:create|alter|drop|comment\s+on)\s+(?:aggregate|extension|cast|rule|policy|publication|subscription|collation|operator|operator\s+class|operator\s+family|access\s+method|language|statistics|text\s+search)\b/i.test(head)) {
+    return 'postgres only ddl';
+  }
+  // `drop … if exists` for an object an earlier postgres-only statement created.
+  // `alter view ? alter column ? set default` is PostgreSQL's view-column
+  // default, which only PostgreSQL has.
+  if (/^alter\s+view\b/i.test(head)) {
+    return 'alter view';
+  }
+  if (/^(?:drop|create|alter)\s+(?:or\s+replace\s+)?(?:aggregate|domain|type)\b/i.test(head)) {
+    return 'postgres only ddl';
+  }
+  // A functional index on a `->>` expression returns TEXT, which MySQL and
+  // MariaDB refuse to index (3757). The index only speeds a spec up; nothing
+  // asserts that it exists.
+  if (/^create\s+(?:unique\s+)?index\b/i.test(head) && /->>/.test(text)) {
+    return 'functional index';
+  }
+  // `create constraint trigger` is PostgreSQL's deferrable constraint trigger;
+  // no target has it, and MySQL/MariaDB read `constraint` as a syntax error.
+  if (/^create\s+(?:or\s+replace\s+)?constraint\s+trigger\b/i.test(head)) {
+    return 'trigger';
+  }
   // `create table ? partition of parent for values ?` is PostgreSQL's
   // declarative partitioning. The targets partition differently (if at all),
   // and the parent table already carries the rows the specs read.
   if (/^create\s+table\b/.test(head) && /\bpartition\s+of\b/.test(head)) {
     return 'partition';
   }
-  // `alter table ? rename` is PostgreSQL syntax neither SQL Server nor Oracle
-  // has (both spell it `sp_rename` / `alter table ? rename column` with a
-  // different arity); MySQL and MariaDB accept it as written.
-  if (target !== 'mysql' && target !== 'mariadb' && head.startsWith('alter table') && /\brename\b/.test(head)) {
+  // `alter table ? rename` is PostgreSQL syntax no target has. SQL Server and
+  // Oracle spell it `sp_rename` / `alter table ? rename column` with a
+  // different arity, and MySQL/MariaDB have no constraint renaming at all
+  // (`rename constraint` is a syntax error there). The constraint is still
+  // created, just under its pg_dump name, so nothing that embeds is lost.
+  if (head.startsWith('alter table') && /\brename\b/.test(head)) {
     return 'rename';
+  }
+  // A statement that writes a PostgreSQL catalog (`update pg_proc set oid = ?`)
+  // is the fixture reaching into the server itself; there is no counterpart.
+  if (/\b(?:pg_[a-z_]+|information_schema\.[a-z_]+)\b/.test(head) && /^(?:update|insert|delete|alter)\b/.test(head)) {
+    return 'catalog write';
+  }
+  // `create or replace view v as select * from v` is the recursive view the
+  // fixture uses to provoke a stack overflow; no target creates it.
+  const selfView = /^create\s+(?:or\s+replace\s+)?view\s+([\w."`\[\]]+)\s+as[\s\S]*?\bfrom\s+([\w."`\[\]]+)/i.exec(head);
+  // Both sides are compared by their last dotted part: the fixture spells the
+  // view `test.infinite_recursion` and reads `test.infinite_recursion`.
+  const tail = (name: string): string => name.replace(/["`[\]]/g, '').split('.').pop() ?? '';
+  if (selfView !== null && tail(selfView[1] ?? '') === tail(selfView[2] ?? '')) {
+    return 'recursive view';
+  }
+  // `create table ? as select ...` is PostgreSQL's CTAS. The targets either
+  // lack it (MySQL) or invent their own column types for it, and the specs
+  // only read such a table's existence far less than they read the tables the
+  // fixture declares explicitly.
+  if (/^create\s+table\b/.test(head) && /\bas\s+(?:select|values)\b/.test(head)) {
+    return 'create table as select';
   }
   return undefined;
 }
@@ -166,13 +248,40 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
   postgres: {},
   cockroachdb: {},
   mysql: {
+    // Every type the target already spells the same way is listed even when
+    // the mapping is the identity: a type missing from this table falls
+    // through to `UNKNOWN_TYPE`, which is meant only for the fixture's own
+    // declared types (enums, domains, composites). Without these entries every
+    // integer column silently became a string.
+    integer: 'int',
+    int: 'int',
+    bigint: 'bigint',
+    smallint: 'smallint',
+    numeric: 'numeric',
+    real: 'double',
+    bit: 'tinyint(1)',
+    date: 'date',
+    time: 'time',
+    timestamp: 'datetime',
+    char: 'char(1)',
+    json: 'json',
     'timestamp without time zone': 'datetime',
     'timestamp with time zone': 'datetime',
     interval: 'varchar(64)',
     serial: 'int auto_increment',
     bigserial: 'bigint auto_increment',
-    text: 'varchar(255)',
-    'character varying': 'varchar(255)',
+    // `text` is unbounded in PostgreSQL, so no width is faithful. MySQL's own
+    // `text` keeps that, but it cannot lead an index -- and the fixture has
+    // composite primary keys over several text columns (`touched_files`, four
+    // of them, is 4080 bytes as `varchar(255)` against a 3072-byte limit).
+    // Bounding it is what makes those keys creatable.
+    // `text` is unbounded in PostgreSQL; MySQL's own `text` cannot lead an
+    // index, and the fixture keys several text columns together
+    // (`touched_files` has four in one primary key), so the width has to be
+    // bounded well under 3072 utf8mb4 bytes. 128 keeps every such key
+    // creatable and is far more than the fixtures store.
+    text: 'varchar(128)',
+    'character varying': 'varchar(128)',
     // `double precision` is this engine's `double`; the multi-word alias wins
     // over the single-word one, which is only here for a column *named*
     // `double` (the fixture has one, and its declared type is the phrase).
@@ -191,8 +300,24 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     timetz: 'time',
     tsrange: 'varchar(64)',
     titlecasetext: 'varchar(255)',
+    // PostGIS types: no target has them, and the generic fallback drops the
+    // `(POINT, 4326)` modifier the geometry type carries.
+    geometry: 'varchar(255)',
+    geography: 'varchar(255)',
   },
   mariadb: {
+    integer: 'int',
+    int: 'int',
+    bigint: 'bigint',
+    smallint: 'smallint',
+    numeric: 'numeric',
+    real: 'double',
+    bit: 'tinyint(1)',
+    date: 'date',
+    time: 'time',
+    timestamp: 'datetime',
+    char: 'char(1)',
+    json: 'json',
     'timestamp without time zone': 'datetime',
     'timestamp with time zone': 'datetime',
     interval: 'varchar(64)',
@@ -279,7 +404,18 @@ export function unqualify(target: Target, text: string): string {
   if (isPostgres(target)) return text;
   // `references test.users` and `references private.articles` alike: any
   // `schema.` before an identifier is a catalogue the target does not have.
-  return text.replace(/\b(?:test|public|private|v1|v2)\.(?=[A-Za-z_"`])/gi, '');
+  // `extensions.isbn` is a type installed by an extension: the schema prefix
+  // has to go too, or the type name is read as a database qualifier.
+  // Every target but PostgreSQL has one namespace per database, so a schema
+  // qualifier is a database qualifier to them (`Unknown database 'private'`).
+  // Named schemas and any *quoted* schema lose the prefix -- the fixture has a
+  // deliberately awkward `` `SPECIAL "@/\#~_-`. `` one. An unquoted `a.b` is
+  // left alone: inside a view body it is a table alias, which a join needs.
+  return text
+    .replace(/\b(?:test|public|private|v1|v2|extensions|pg_catalog|information_schema)\.(?=[A-Za-z_"`])/gi, '')
+    // A doubled quote is an escaped quote inside the name (`"SPECIAL ""@/\\"`),
+    // so the body allows `""`.
+    .replace(/(?:`[^`]*`|"(?:[^"]|"")+")\.(?=[A-Za-z_"`])/g, '');
 }
 
 /**
@@ -293,16 +429,50 @@ export function unqualify(target: Target, text: string): string {
  * be created (or queried) unless the name is quoted.
  */
 const RESERVED: Record<string, readonly string[]> = {
-  mysql: ['json_table'],
-  mariadb: ['json_table'],
+  mysql: ['accessible', 'add', 'all', 'alter', 'analyze', 'and', 'as', 'asc', 'asensitive', 'before', 'between', 'bigint', 'binary', 'blob', 'both', 'by', 'call', 'cascade', 'case', 'change', 'char', 'character', 'check', 'collate', 'column', 'condition', 'constraint', 'continue', 'convert', 'create', 'cross', 'cube', 'cume_dist', 'current_date', 'current_time', 'current_timestamp', 'current_user', 'cursor', 'database', 'databases', 'day_hour', 'day_microsecond', 'day_minute', 'day_second', 'dec', 'decimal', 'declare', 'default', 'delayed', 'delete', 'dense_rank', 'desc', 'describe', 'deterministic', 'distinct', 'distinctrow', 'div', 'double', 'drop', 'dual', 'each', 'else', 'elseif', 'empty', 'enclosed', 'escaped', 'except', 'exists', 'exit', 'explain', 'false', 'fetch', 'first_value', 'float', 'float4', 'float8', 'for', 'force', 'foreign', 'from', 'fulltext', 'function', 'generated', 'get', 'grant', 'group', 'grouping', 'groups', 'having', 'high_priority', 'hour_microsecond', 'hour_minute', 'hour_second', 'if', 'ignore', 'in', 'index', 'infile', 'inner', 'inout', 'insensitive', 'insert', 'int', 'int1', 'int2', 'int3', 'int4', 'int8', 'integer', 'intersect', 'interval', 'into', 'io_after_gtids', 'io_before_gtids', 'is', 'iterate', 'join', 'json_table', 'key', 'keys', 'kill', 'lag', 'last_value', 'lateral', 'lead', 'leading', 'leave', 'left', 'like', 'limit', 'linear', 'lines', 'load', 'localtime', 'localtimestamp', 'lock', 'long', 'longblob', 'longtext', 'loop', 'low_priority', 'match', 'maxvalue', 'mediumblob', 'mediumint', 'mediumtext', 'middleint', 'minute_microsecond', 'minute_second', 'mod', 'modifies', 'natural', 'no_write_to_binlog', 'not', 'nth_value', 'ntile', 'null', 'numeric', 'of', 'on', 'optimize', 'optimizer_costs', 'option', 'optionally', 'or', 'order', 'out', 'outer', 'outfile', 'over', 'partition', 'percent_rank', 'precision', 'primary', 'procedure', 'purge', 'qualify', 'range', 'rank', 'read', 'read_write', 'reads', 'real', 'recursive', 'references', 'regexp', 'release', 'rename', 'repeat', 'replace', 'require', 'resignal', 'restrict', 'return', 'revoke', 'right', 'rlike', 'row', 'row_number', 'rows', 'schema', 'schemas', 'second_microsecond', 'select', 'sensitive', 'separator', 'set', 'show', 'signal', 'smallint', 'spatial', 'specific', 'sql', 'sql_big_result', 'sql_calc_found_rows', 'sql_small_result', 'sqlexception', 'sqlstate', 'sqlwarning', 'ssl', 'starting', 'stored', 'straight_join', 'system', 'table', 'tablesample', 'terminated', 'then', 'tinyblob', 'tinyint', 'tinytext', 'to', 'trailing', 'trigger', 'true', 'undo', 'union', 'unique', 'unlock', 'unsigned', 'update', 'usage', 'use', 'using', 'utc_date', 'utc_time', 'utc_timestamp', 'values', 'varbinary', 'varchar', 'varcharacter', 'varying', 'virtual', 'when', 'where', 'while', 'window', 'with', 'write', 'xor', 'year_month', 'zerofill'],
+  mariadb: ['accessible', 'add', 'all', 'alter', 'analyze', 'and', 'as', 'asc', 'asensitive', 'before', 'between', 'bigint', 'binary', 'blob', 'both', 'by', 'call', 'cascade', 'case', 'change', 'char', 'character', 'check', 'collate', 'column', 'condition', 'constraint', 'continue', 'convert', 'create', 'cross', 'cube', 'cume_dist', 'current_date', 'current_time', 'current_timestamp', 'current_user', 'cursor', 'database', 'databases', 'day_hour', 'day_microsecond', 'day_minute', 'day_second', 'dec', 'decimal', 'declare', 'default', 'delayed', 'delete', 'dense_rank', 'desc', 'describe', 'deterministic', 'distinct', 'distinctrow', 'div', 'double', 'drop', 'dual', 'each', 'else', 'elseif', 'empty', 'enclosed', 'escaped', 'except', 'exists', 'exit', 'explain', 'false', 'fetch', 'first_value', 'float', 'float4', 'float8', 'for', 'force', 'foreign', 'from', 'fulltext', 'function', 'generated', 'get', 'grant', 'group', 'grouping', 'groups', 'having', 'high_priority', 'hour_microsecond', 'hour_minute', 'hour_second', 'if', 'ignore', 'in', 'index', 'infile', 'inner', 'inout', 'insensitive', 'insert', 'int', 'int1', 'int2', 'int3', 'int4', 'int8', 'integer', 'intersect', 'interval', 'into', 'io_after_gtids', 'io_before_gtids', 'is', 'iterate', 'join', 'json_table', 'key', 'keys', 'kill', 'lag', 'last_value', 'lateral', 'lead', 'leading', 'leave', 'left', 'like', 'limit', 'linear', 'lines', 'load', 'localtime', 'localtimestamp', 'lock', 'long', 'longblob', 'longtext', 'loop', 'low_priority', 'match', 'maxvalue', 'mediumblob', 'mediumint', 'mediumtext', 'middleint', 'minute_microsecond', 'minute_second', 'mod', 'modifies', 'natural', 'no_write_to_binlog', 'not', 'nth_value', 'ntile', 'null', 'numeric', 'of', 'on', 'optimize', 'optimizer_costs', 'option', 'optionally', 'or', 'order', 'out', 'outer', 'outfile', 'over', 'partition', 'percent_rank', 'precision', 'primary', 'procedure', 'purge', 'qualify', 'range', 'rank', 'read', 'read_write', 'reads', 'real', 'recursive', 'references', 'regexp', 'release', 'rename', 'repeat', 'replace', 'require', 'resignal', 'restrict', 'return', 'revoke', 'right', 'rlike', 'row', 'row_number', 'rows', 'schema', 'schemas', 'second_microsecond', 'select', 'sensitive', 'separator', 'set', 'show', 'signal', 'smallint', 'spatial', 'specific', 'sql', 'sql_big_result', 'sql_calc_found_rows', 'sql_small_result', 'sqlexception', 'sqlstate', 'sqlwarning', 'ssl', 'starting', 'stored', 'straight_join', 'system', 'table', 'tablesample', 'terminated', 'then', 'tinyblob', 'tinyint', 'tinytext', 'to', 'trailing', 'trigger', 'true', 'undo', 'union', 'unique', 'unlock', 'unsigned', 'update', 'usage', 'use', 'using', 'utc_date', 'utc_time', 'utc_timestamp', 'values', 'varbinary', 'varchar', 'varcharacter', 'varying', 'virtual', 'when', 'where', 'while', 'window', 'with', 'write', 'xor', 'year_month', 'zerofill'],
 };
 
 export function requote(target: Target, text: string): string {
   if (isPostgres(target)) return text;
+  // MySQL and MariaDB refuse an identifier that begins or ends with a space
+  // (`Incorrect column name`), even when it is quoted. The fixture has one
+  // (`  col  w  space  `) precisely to test tricky names; trimming the edges
+  // keeps it queryable while the interior spacing survives.
+  if (target === 'mysql' || target === 'mariadb') {
+    text = text.replace(/"((?:[^"]|"")+)"/g, (_w: string, name: string): string => `"${name.replace(/^\s+|\s+$/g, '')}"`);
+  }
   const reserved = RESERVED[target];
   if (reserved !== undefined && reserved.length > 0) {
-    const pattern = new RegExp(`\\b(${reserved.join('|')})\\b(?!\`)`, 'gi');
-    text = text.replace(pattern, (name: string): string => (target === 'mssql' ? `[${name}]` : '`' + name + '`'));
+    // Quoting is restricted to the *column-definition* position (two-space or
+    // tab indent inside `create table`), so `insert into t values (...)` keeps
+    // its `values` keyword: the same word is a name here and a keyword there.
+    const words = reserved.join('|');
+    const quote = (name: string): string => (target === 'mssql' ? `[${name}]` : '`' + name + '`');
+    // A column name, recognised by its indent inside `create table`. The search
+    // runs table by table: an indented line in a view body or an index is an
+    // expression, and quoting `select` there is a syntax error.
+    text = text.replace(/^create\s+table\b[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (body: string): string => {
+      // A generated column's expression is indented like a column and its
+      // keywords (`case`, `when`, `then`) are reserved words, so the expression
+      // is lifted out before the column pass and put back afterwards.
+      const expressions: string[] = [];
+      const guarded = body.replace(
+        /\bgenerated[\t ]+always[\t ]+as[\t ]*\([\s\S]*?\)[\t ]*(?:stored|virtual)\b/gi,
+        (expression: string): string => `\u0001${expressions.push(expression) - 1}\u0001`,
+      );
+      return guarded
+        .replace(
+          new RegExp(`^([\\t ]{2,})(?!(?:primary|foreign|unique|constraint|check|key|references|on|match|deferrable|initially|generated|stored|virtual)\\b)(${words})(?=[\\t ])`, 'gim'),
+          (_w: string, indent: string, name: string) => `${indent}${quote(name)}`,
+        )
+        .replace(/\u0001(\d+)\u0001/g, (_w: string, i: string): string => expressions[Number(i)] ?? '');
+    });
+    // A relation name, recognised by following `create table` / `create view`.
+    text = text.replace(new RegExp(`(\\bcreate\\s+(?:table|view)\\s+)(${words})\\b(?!\`)`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
+    // The same word after `references`: a quoted name has to match the quoted
+    // relation, or the foreign key points at a table that does not exist.
+    text = text.replace(new RegExp(`(\\breferences\\s+)(${words})(?=[\\s(])`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
   }
   if (target === 'mssql') {
     return text.replace(/"((?:[^"]|"")+)"/g, (_whole: string, name: string) => '[' + name.replace(/""/g, '"') + ']');
@@ -311,20 +481,57 @@ export function requote(target: Target, text: string): string {
   return text.replace(/"((?:[^"]|"")+)"/g, (_whole: string, name: string) => '`' + name.replace(/""/g, '"') + '`');
 }
 
+/** The spelling given to a column whose declared type the target lacks. */
+const UNKNOWN_TYPE: Record<Target, string> = {
+  postgres: '',
+  cockroachdb: '',
+  mysql: 'varchar(255)',
+  mariadb: 'varchar(255)',
+  mssql: 'nvarchar(255)',
+  oracle: 'varchar2(255)',
+};
+
+/**
+ * Functions a `create view` body may call that the non-PostgreSQL targets have
+ * no counterpart for. Matching one means the view cannot be created there.
+ */
+const POSTGRES_ONLY_FUNCTION =
+  /\b(?:encode|decode|json_agg|jsonb_agg|array_agg|unnest|generate_series|string_agg|array_to_json|row_to_json|json_build_object|jsonb_build_object|to_tsvector|to_tsquery|plainto_tsquery|ts_rank|regexp_matches|xmltable|json_table|xmlparse|xmlagg|substring\s*\([^)]*from)\b/i;
+
 /** Rewrites the column types of one `create table` statement. */
 export function retype(target: Target, text: string): string {
   const aliases = TYPE_ALIASES[target];
   // A statement carries the pg_dump comment that precedes it, so the head is
   // not the `create table` itself.
   if (!/^\s*create\s+table\b/im.test(text)) return text;
-  return text.replace(
+  // A named table constraint (`constraint fk_users_tasks foreign key (...)`)
+  // has the exact shape of a column (`constraint` of type `fk_users_tasks`),
+  // and the first two words cannot tell them apart: the line has to be lifted
+  // out before the column rewriter runs, then put back.
+  const constraints: string[] = [];
+  // A constraint is not always on one line (`constraint foreign key(parent_id)`
+  // wraps onto the next), so a match runs until the parenthesis it opens is
+  // closed.
+  const masked = text.replace(
+    /\bgenerated[\t ]+always[\t ]+as[\t ]*\([\s\S]*?\)[\t ]*stored\b/gi,
+    (body: string): string => `  \u0000${constraints.push(body) - 1}\u0000`,
+  ).replace(
+    /^[\t ]*,?[\t ]*(?:constraint\b[\s\S]*?(?:foreign[\t ]+key|primary[\t ]+key|unique[\t ]*\()|(?:foreign[\t ]+key|primary[\t ]+key|unique[\t ]*\()|check[\t ]*\()[\s\S]*?\)[\t ]*(?=\n|,|$)/gim,
+    (line: string): string => `  \u0000${constraints.push(line) - 1}\u0000`,
+  );
+  const restored = masked.replace(
     // The type arm is multi-word so `double precision` is read whole: a
     // single-word arm takes the *column name* `double` and then the bare type
     // `double`, leaving `double precision` in the statement.
     // The type arm names the fixture's multi-word types explicitly and then
     // falls back to a single word, so `id bigserial primary key` yields
     // `bigserial` (a constraint keyword would otherwise be read as the type).
-    /^(\s{2,})(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)(\s+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\([\d, ]+\))?(\[\])?(?=\s|,|$)/gm,
+    // The indent is `\s+`, not `\s{2,}`: part of the fixture indents its
+    // columns with a single tab, which is one character and so never matched a
+    // two-character quantifier.
+    // The fixture also spells some tables with the comma leading the line
+    // (`\n, url text`), so the comma is part of the prefix.
+    /^([\t ]+|,[\t ]*)(?!(?:case|when|then|else|end)\b)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)([\t ]+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\((?:\s*\d+\s*,\s*)*\s*(?:\d+|[A-Z]+)(?:\s*,\s*\d+)?\s*\))?((?:\[\])+)?(?=\s|,|\)|$)/gm,
     (
       whole: string,
       indent: string,
@@ -335,20 +542,46 @@ export function retype(target: Target, text: string): string {
       array: string | undefined,
     ): string => {
       const lower = type.trim().toLowerCase();
-      if (['primary', 'foreign', 'unique', 'constraint', 'check', 'key', 'not', 'null', 'default'].includes(lower)) {
+      // A generated column's expression is indented exactly like a column
+      // definition, so its keywords reach here as if they were type names.
+      if (
+        [
+          'primary', 'foreign', 'unique', 'constraint', 'check', 'key', 'not', 'null', 'default',
+          'case', 'when', 'then', 'else', 'end', 'as',
+          // `on delete cascade` / `on update set null` wrap onto their own
+          // lines, where the first word is a keyword rather than a type.
+          'on', 'delete', 'update', 'cascade', 'set', 'no', 'action', 'restrict', 'match',
+        ].includes(lower)
+      ) {
         return whole;
       }
+      // A table-level constraint may sit on any indent (the fixture has tables
+      // whose columns are indented by two spaces), so it is recognised by the
+      // keywords that follow the first word rather than by its indentation:
+      // `constraint ? foreign key (...)`, `foreign key (...)`, `unique (...)`,
+      // `check (...)`.
       // An array column has no portable spelling on any of the targets: it
       // becomes the element type, and a spec that depends on the array sees the
       // engine reject the value instead of silently getting one column of text.
-      if (array !== undefined) return `${indent}${column}${gap}${aliases[lower] ?? lower}`;
+      // The alias is used whole: `varchar` reached from `varchar[]` has to keep
+      // the width its alias carries, or the column has no length at all.
+      if (array !== undefined) return `${indent}${column}${gap}${aliases[lower] ?? UNKNOWN_TYPE[target]}`;
       const replacement = aliases[lower];
-      if (replacement === undefined) return whole;
-      // A size the alias already carries wins over the declared one.
+      // A type the target has never heard of is one the fixture declared
+      // itself: a `create type ? as enum (...)`, a domain, or a composite. Those
+      // statements are skipped (the target has no counterpart), so the declared
+      // type would otherwise be a syntax error that truncates the whole load.
+      // `varchar` keeps the column addressable; a spec that needs the domain
+      // sees an ordinary text column rather than a missing table.
+      if (replacement === undefined) return `${indent}${column}${gap}${UNKNOWN_TYPE[target]}`;
+      // A size the alias already carries wins over the declared one, and a
+      // modifier the alias cannot express (`geometry(POINT, 4326)`) is dropped
+      // with it.
       const suffix = /\d/.test(replacement) ? '' : (size ?? '');
       return `${indent}${column}${gap}${replacement}${suffix}`;
     },
   );
+  return restored.replace(/\u0000(\d+)\u0000/gu, (_w: string, i: string): string => constraints[Number(i)] ?? '');
 }
 
 /**
@@ -364,22 +597,326 @@ export function unescapeLiteral(target: Target, text: string): string {
   });
 }
 
+/**
+ * PostgreSQL is the only engine that allows a table with no columns, and the
+ * fixture has two of them (`private_table`, `rollen`). Everywhere else
+ * `create table t ()` is a syntax error, and because a client that reads the
+ * file as a script stops at the first error it would truncate the whole load
+ * to whatever preceded it -- which is what made most of the fixture metadata
+ * rows missing. A single nullable column keeps the table (and any view or
+ * foreign key naming it) alive at the cost of one attribute no spec reads.
+ */
+function padEmptyTable(target: Target, text: string): string {
+  if (isPostgres(target)) return text;
+  return text.replace(
+    /(\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?[\w."`\[\]]+\s*)\(\s*\)/gi,
+    (_whole: string, head: string): string => `${head}(${EMPTY_COLUMN[target]})`,
+  );
+}
+
+/** The lone column `padEmptyTable` gives a table that upstream leaves bare. */
+const EMPTY_COLUMN: Record<Target, string> = {
+  postgres: '',
+  cockroachdb: '',
+  mysql: '`empty` tinyint null',
+  mariadb: '`empty` tinyint null',
+  mssql: '[empty] int null',
+  oracle: 'empty number null',
+};
+
+/**
+ * `menagerie` names each of its columns after that column's own type
+ * (`double double NOT NULL`, `date date NOT NULL`). An identifier repeated
+ * immediately by itself is read as two type words by every target, losing the
+ * column, so the *name* is quoted. Only the exact `word word` shape is touched:
+ * a column named after a type with a different type (`date text`) is legal and
+ * is left alone.
+ */
+function quoteSelfNamedColumns(target: Target, text: string): string {
+  if (isPostgres(target)) return text;
+  const quote = target === 'mssql' ? (n: string): string => `[${n}]` : (n: string): string => '`' + n + '`';
+  return text.replace(
+    /^(\s{2,})([a-z_][\w]*)(\s+)\2(?=\s|,|$)/gim,
+    (_whole: string, indent: string, name: string, gap: string): string => `${indent}${quote(name)}${gap}${name}`,
+  );
+}
+
+/**
+ * MySQL and MariaDB require the referencing columns to match a key on the
+ * referenced table *in the same order*, where PostgreSQL resolves a foreign key
+ * against any unique key with the same column set. `users_tasks` is keyed
+ * `(task_id, user_id)` but `touched_files` refers to `(user_id, task_id)`, so
+ * the reverse order has to be indexed too or the constraint is refused.
+ */
+export function mirrorForeignKeyKeys(target: Target, text: string): string {
+  if (target !== 'mysql' && target !== 'mariadb') return text;
+  const statements = text.split(';');
+  // Every target but PostgreSQL has a single namespace per database, so
+  // dropping the schema prefixes makes `public.articles` (a view) collide with
+  // `private.articles` (the table it selects from). The view is the one that
+  // has to go: it is a redirection, and the table carries the rows and the
+  // foreign keys that the specs read.
+  const tables = new Set(
+    statements
+      .map((statement) => /create\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement)?.[1])
+      .filter((name): name is string => name !== undefined),
+  );
+  const withoutShadowViews = statements.filter((statement, index, all) => {
+    const view = /create\s+(?:or\s+replace\s+)?view\s+`?([\w]+)`?/i.exec(statement);
+    if (view !== null && tables.has(view[1] ?? '')) return false;
+    // The fixture defines some tables twice, once per schema (`v1.parents` and
+    // `v2.parents`); with the prefixes gone the second definition is a
+    // duplicate. The first one wins, and it is the one the foreign keys that
+    // follow it were written against.
+    const table = /create\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement)?.[1];
+    if (table === undefined) return true;
+    return all.findIndex((other) => /create\s+table\s+`?([\w]+)`?\s*\(/i.exec(other)?.[1] === table) === index;
+  });
+  const keys = new Map<string, string[]>();
+  for (const statement of withoutShadowViews) {
+    const table = /create\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement);
+    if (table === null) continue;
+    const key = /\bprimary\s+key\s*\(([^)]*)\)/i.exec(statement);
+    if (key !== null) {
+      keys.set(table[1] ?? '', (key[1] ?? '').split(',').map((c) => c.trim().replace(/`/g, '')));
+    }
+  }
+  // Columns each table is referred to by, and whether the reference is in an
+  // order its own primary key does not already index.
+  const mirrors = new Map<string, string[]>();
+  for (const statement of withoutShadowViews) {
+    for (const ref of statement.matchAll(/\breferences\s+`?([\w]+)`?\s*\(([^)]*)\)/gi)) {
+      const table = ref[1] ?? '';
+      const columns = (ref[2] ?? '').split(',').map((c) => c.trim().replace(/`/g, ''));
+      const key = keys.get(table);
+      if (key === undefined || key.length !== columns.length) continue;
+      if (columns.every((c, i) => c === key[i])) continue;
+      if (!columns.every((c, i) => c === [...key].reverse()[i])) continue;
+      mirrors.set(table, columns);
+    }
+  }
+  if (mirrors.size === 0) return text;
+  // The index has to land immediately after the table it indexes: later, and
+  // the referencing `create table` has already been refused.
+  const mirrored = withoutShadowViews
+    .map((statement, index): string => {
+      const table = /create\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement)?.[1] ?? '';
+      const columns = mirrors.get(table);
+      if (columns === undefined) return statement;
+      // `unique` is required: MySQL resolves a foreign key against a *unique*
+      // key only, and a plain index is refused with 6125.
+      const index2 = `create unique index ${table}_${columns.join('_')} on ${table} (${columns.join(', ')});`;
+      // `statements` is a `;` split, so the separator belongs to the space at
+      // the start of the next entry; the index is appended after this one.
+      return `${statement};${index2}`;
+    })
+    .join(';');
+  return dedupeConstraintNames(mirrored);
+}
+
+/**
+ * MySQL and MariaDB keep foreign key names in the *schema* namespace, where
+ * PostgreSQL scopes them to their table. The fixture has several tables with a
+ * `user` constraint, so the second `add constraint user` is refused with 1826.
+ * A duplicate is renamed, which keeps the constraint and its embedding intact:
+ * the name is metadata the specs do not read.
+ */
+function dedupeConstraintNames(text: string): string {
+  const seen = new Map<string, number>();
+  return text.replace(/\bconstraint\s+`([^`]+)`/gi, (whole: string, name: string): string => {
+    const count = seen.get(name) ?? 0;
+    seen.set(name, count + 1);
+    return count === 0 ? whole : `constraint \`${name}_${count}\``;
+  });
+}
+
+/**
+ * PostgreSQL lets `references t` omit the referenced columns, resolving them
+ * from `t`'s primary key. MySQL, MariaDB, SQL Server and Oracle all require the
+ * column list, so it is spelled out from the table's own primary key.
+ */
+function fillOmittedReferenceColumns(target: Target, text: string): string {
+  if (isPostgres(target)) return text;
+  const keys = new Map<string, string[]>();
+  for (const statement of text.split(';')) {
+    const table = /create\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement);
+    const key = /\bprimary\s+key\s*\(([^)]*)\)/i.exec(statement);
+    if (table !== null && key !== null) {
+      keys.set(table[1] ?? '', (key[1] ?? '').split(',').map((c) => c.trim().replace(/`/g, '')));
+    }
+  }
+  if (keys.size === 0) return text;
+  return text.replace(/\breferences\s+`?([\w]+)`?(?!\s*\()/gi, (whole: string, name: string): string => {
+    const key = keys.get(name);
+    return key === undefined ? whole : `${whole} (${key.join(', ')})`;
+  });
+}
+
+/**
+ * MySQL and MariaDB read `col int references t(c) not null` as a syntax error:
+ * where PostgreSQL allows the constraint in any order, they want the null
+ * constraint first. The two are swapped so the column keeps both.
+ */
+function orderColumnConstraints(target: Target, text: string): string {
+  if (target !== 'mysql' && target !== 'mariadb') return text;
+  return text.replace(
+    /(\breferences\s+[\w`"\[\]]+(?:\s*\([^)]*\))?)(\s+)(not\s+null|unique|primary\s+key)\b/gi,
+    (_whole: string, reference: string, gap: string, nullity: string): string => `${nullity}${gap}${reference}`,
+  );
+}
+
+/**
+ * MySQL and MariaDB *parse and silently discard* a column-level
+ * `references t(c)`: the table is created without the foreign key, and every
+ * embedded resource that depends on it answers "Could not find a relationship".
+ * The clause is therefore lifted out of the column definition and re-added as a
+ * table-level constraint, which both engines honour.
+ *
+ *   client_id int references clients(id)
+ *     -> client_id int,
+ *        constraint projects_client_id_fkey foreign key (client_id) references clients(id)
+ *
+ * `on delete ...` / `on update ...` stay with the clause. A constraint name is
+ * kept when the column definition carries one: pg_dump gives every foreign key
+ * a name, and the specs embed by that name.
+ */
+function liftInlineReferences(target: Target, text: string): string {
+  if (target !== 'mysql' && target !== 'mariadb') return text;
+  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, liftOne);
+}
+
+function liftOne(statement: string): string {
+  const added: string[] = [];
+  const body = statement.replace(
+    // A column definition runs from its indent to the comma that ends it; the
+    // reference clause, its target and its actions are the tail of that run.
+    /^([\t ]+)(`[^`]+`|"[^"]+"|[\w]+)([\t ]+(?:\w+(?:\([^)]*\))?[\t ]+)*?)(?:constraint\s+(`[^`]+`|"[^"]+"|[\w]+)\s+)?references\s+((?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w.]+))(?:\s*\(([^)]*)\))?([^,\n]*)(,?)[\t ]*$/gim,
+    (
+      _whole: string,
+      indent: string,
+      column: string,
+      before: string,
+      name: string | undefined,
+      relation: string,
+      columns: string | undefined,
+      after: string,
+      comma: string,
+    ): string => {
+      // MySQL needs the referenced columns spelled out; a fixture reference
+      // without them names the target's key, which `id` is for every table
+      // that a this shorthand is used against.
+      // The referenced columns are spelled the way the target table spells
+      // them: an already-quoted name keeps its quotes, a bare one is quoted
+      // because the fixture's own identifiers are case-sensitive.
+      const referenced = (columns ?? 'id')
+        .split(',')
+        .map((part: string) => part.trim())
+        .map((part: string) => (/^[`"[].*[`"\]]$/.test(part) ? part : `\`${part}\``))
+        .join(', ');
+      // Only `on delete ...` / `on update ...` belong to the reference clause;
+      // `unique` / `not null` that followed it are column modifiers and go back
+      // where they belong.
+      const actions = after.trim().replace(/\b(?:unique|primary\s+key)\b/gi, '').trim();
+      const modifiers = after.trim().replace(/\bon\s+(?:delete|update)\b[\s\S]*/i, '').replace(/\s+/g, ' ').trim();
+      const named = name === undefined ? '' : `${name} `;
+      added.push(
+        `${indent}constraint ${named}foreign key (${column}) references ${relation} (${referenced})` +
+          (actions === '' ? '' : ` ${actions}`),
+      );
+      const tail = modifiers === '' ? '' : ` ${modifiers}`;
+      return `${indent}${column}${before.replace(/[\t ]+$/, '')}${tail}${comma}`;
+    },
+  );
+  if (added.length === 0) return statement;
+  // The constraints join the table's own, just before the closing parenthesis.
+  return body.replace(/\n(\)[\t ]*(?:;|$))/, (_whole: string, tail: string): string => {
+    return added.map((clause) => `,\n${clause}`).join('') + `\n${tail}`;
+  });
+}
+
+/**
+ * `[not] deferrable [initially (deferred|immediate)]` is PostgreSQL's
+ * deferrable constraint: no target has it, and MySQL reads the words as a
+ * syntax error. Dropping them keeps the constraint, which becomes immediate --
+ * the behaviour every other engine has anyway.
+ */
+function dropDeferrable(target: Target, text: string): string {
+  if (isPostgres(target)) return text;
+  return text
+    // A word boundary in front, so the name `deferrable_unique_constraint`
+    // keeps its name: only the standalone keyword goes.
+    .replace(/(?<![\w])(?:\s+(?:not\s+)?|(?<=\s))deferrable\b(?:\s+initially\s+(?:deferred|immediate))?/gi, '')
+    // `partition by list (year)` on the parent leaves MySQL demanding the
+    // partitions the skipped `partition of` statements would have declared.
+    // Without the clause the parent is an ordinary table holding the rows.
+    .replace(/\s+partition\s+by\s+(?:range|list|hash)\s*\([^)]*\)/gi, '')
+    // A `json` column cannot carry a default in MySQL 8.0 (1101); `text` can,
+    // and a spec that reads the column still gets its JSON body back.
+    // MySQL 8.0 refuses a default on a `json` column (1101), so the default
+    // goes rather than the type: a spec that reads the column still gets the
+    // JSON body, and only a row inserted without the column loses it.
+    .replace(/^(?=.*\bjson\b)[^\n]*\bdefault\b[^,\n]*/gim, (line: string): string => line.replace(/\s+default\b[^,\n]*/i, ''))
+    // `generated by default as identity` (PostgreSQL 10+) is MySQL's
+    // `auto_increment`, which has to come after the type.
+    // A `primary key` may sit between the type and the clause, so everything up
+    // to `generated` is kept and `auto_increment` is appended where the clause
+    // started.
+    .replace(/(\b(?:bigint|int|integer|smallint))((?:[\t ]+(?:not[\t ]+null|primary[\t ]+key|unique|default[\t ]+\S+))*)[\t ]+generated[\t ]+(?:(?:by[\t ]+default|always)[\t ]+)?as[\t ]+identity\b/gi, '$1$2 auto_increment')
+    // MySQL and MariaDB cannot name a constraint that sits inside a column
+    // definition (`parent_id int constraint parent_test references t(id)`); the
+    // constraint itself is fine, only the name has to go.
+    .replace(/(\b[a-z_][\w]*[\t ]+[\w()\[\], .]+?)\s+constraint\s+[\w`"\[\]]+(?=\s+references\b)/gi, '$1');
+}
+
 /** Every rewrite a statement needs, in order. */
 export function convert(target: Target, text: string): string {
-  const base = unescapeLiteral(target, uncast(target, retype(target, requote(target, unqualify(target, text)))));
+  const base = padEmptyTable(
+    target,
+    quoteSelfNamedColumns(
+      target,
+      unescapeLiteral(target, uncast(target, retype(target, requote(target, unqualify(target, text))))),
+    ),
+  );
   // `truncate … cascade` is PostgreSQL's spelling; every other engine truncates
   // the one table and has no `cascade` arm.
   if (isPostgres(target)) return base;
   const truncated = base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'truncate table $1');
   // `alter table only t` is PostgreSQL's inheritance syntax; every other
   // engine has no inheritance and reads `only` as a syntax error.
-  return truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table');
+  const altered = truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table');
+  return dropDeferrable(
+    target,
+    viewBody(target, orderColumnConstraints(target, liftInlineReferences(target, fillOmittedReferenceColumns(target, altered)))),
+  );
+}
+
+/**
+ * `create view v as ( select ... )` keeps the parentheses in PostgreSQL; MySQL,
+ * MariaDB and SQL Server refuse a parenthesised view body. `encode(?, 'base64')`
+ * is PostgreSQL's base64 encoder, which MySQL and MariaDB spell `to_base64`.
+ */
+function viewBody(target: Target, text: string): string {
+  // `random()` is MySQL's `rand()`; PostgreSQL's spelling is not resolvable.
+  if (target === 'mysql' || target === 'mariadb') {
+    text = text.replace(/\brandom\s*\(\s*\)/gi, 'rand()');
+  }
+  const view = /^(\s*(?:--[^\n]*\n\s*)*)create\s+(?:or\s+replace\s+)?view\s+([\w."`\[\]]+)\s+as\s*\(([\s\S]*)\)\s*$/i.exec(text);
+  const base = view === null ? text : `${view[1]}create view ${view[2]} as${view[3]}`;
+  if (target === 'mysql' || target === 'mariadb') {
+    return base.replace(/\bencode\(([^,]+),\s*'base64'\)/gi, 'to_base64($1)');
+  }
+  return base;
 }
 
 export function filterFor(target: Target, list: string[]): { kept: string[]; skipped: Skipped[] } {
   const kept: string[] = [];
   const skipped: Skipped[] = [];
-  for (const text of list) {
+  for (const original of list) {
+    // A statement list carries each entry's leading `--` comments, and a
+    // skipped statement would leave its comment behind as a bare line. MySQL
+    // reads `---` as an operator rather than a comment, so the dashes are
+    // normalised to the one form every target accepts.
+    const text = isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--');
     const reason = skipReason(target, text);
     if (reason === undefined) kept.push(text);
     else skipped.push({ reason, text });
@@ -450,7 +987,7 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // its own batch (pg_dump emits views after the tables that fill them).
     const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
     const convertedList = kept.map((text) => convert(target, text));
-    const converted = convertedList.join(sep) + ';';
+    const converted = mirrorForeignKeyKeys(target, fillOmittedReferenceColumns(target, convertedList.join(sep) + ';'));
     // SQL Server refuses an explicit value for an `identity` column unless
     // `IDENTITY_INSERT` is on *for that one table*, and only one table may
     // have it on at a time. The fixture's rows carry their ids, so every
