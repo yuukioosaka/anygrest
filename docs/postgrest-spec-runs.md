@@ -104,6 +104,65 @@ has no counterpart there.
 | Oracle | 2688 | 2318 | 72 |
 | MySQL | 2688 | 2256 | 223 |
 
+### QuerySpec on MySQL
+
+`QuerySpec` alone, 426 examples (every example runs twice, so there are 213
+distinct cases). The table records the three measurements that followed the
+fixture work described below.
+
+| Revision | Failures | Tables | Foreign keys |
+| --- | --- | --- | --- |
+| converter aborted at the first error | 337 | 18 | 20 |
+| every statement loads | 292 | 279 | 33 |
+| column-level `references` lifted | 244 | 279 | 113 |
+| `nullsfirst` / `nullslast` written as `is null` | 234 | 279 | 113 |
+
+The remaining 234 split into four causes, in order of size:
+
+| Cause | Examples | What it is |
+| --- | --- | --- |
+| Operator not supported | 60 | 40 are full-text (`fts`, `plfts`, `phfts`, `wfts`), which has no MySQL counterpart at all; 4 are `cs`/`cd` (array contains), 4 are `any`/`all` over a scalar list, 4 are `match` |
+| Missing relationship | 54 | every one is a **view** (`projects_view`, `player_view`, `being`): a view column that selects a foreign key column has no relation of its own, and MySQL does not record one |
+| Missing table | 20 | tables the fixture only creates through `create table ? as select`, or whose DDL uses a PostgreSQL-only type |
+| Everything else | 100 | individual gaps: computed columns, RPC 404s, one PostgreSQL error-code test (`42P17`) that no other engine can reproduce |
+
+### The two defects that cost the most
+
+**`docker exec -i mysql < file` stops at the first error.** MySQL has no
+`--force` for a redirected script, so a single bad statement truncates
+everything after it. `CREATE TABLE private_table ()` -- legal on PostgreSQL and
+nowhere else -- silently dropped 205 of the fixture's 223 tables. The loader
+must therefore drop the database, regenerate, load, and then *assert the object
+count*: a load that "succeeded" with 18 tables is indistinguishable from a
+converter bug otherwise.
+
+**MySQL parses a column-level `references` and silently discards it.** No error,
+no warning, no foreign key:
+
+```sql
+create table fk_probe (id int primary key, client_id int REFERENCES clients(id));
+-- fk_probe is created; information_schema.key_column_usage has no row for it
+```
+
+The fixture declares most of its relationships inline, so 80 foreign keys were
+missing. `projects` had no key to `clients` and `tasks` none to `projects`, so
+every embedded resource in the specs answered `PGRST200 Could not find a
+relationship`. The converter now lifts each inline clause into a table-level
+`constraint ... foreign key ...`, which both MySQL and MariaDB honour.
+
+### `nullsfirst` / `nullslast` has no MySQL spelling
+
+PostgREST writes `ORDER BY x DESC NULLS LAST`; MySQL, MariaDB, SQL Server and
+SQLite have no `NULLS FIRST|LAST` and sort NULL as the smallest value, so the
+clause was a syntax error and the request answered 500. `applyOrderTerms` now
+reads `dialectCapabilities(dialect).nullsOrdering` and, where the clause does
+not exist, writes the order it asks for as a leading `x IS NULL` term:
+
+```sql
+-- order=client_id.desc.nullslast
+order by `client_id` is null asc, `client_id` desc
+```
+
 PostgreSQL is the only engine where the suite is meaningful, and it is already
 at 567. Everything else is a reachability record: the number of tables the
 fixture yields on that engine tracks how much of the suite can even be asked.

@@ -53,7 +53,9 @@ describe('converting a quoted identifier for another engine', () => {
   it('skips what the target has no equivalent for', () => {
     assert.equal(skipReason('mysql', 'create function test.f() returns int as $$ select 1; $$ language sql'), 'function');
     assert.equal(skipReason('mssql', 'alter table x rename to y'), 'rename');
-    assert.equal(skipReason('mysql', 'alter table x rename to y'), undefined);
+    // MySQL and MariaDB have no `rename constraint` at all, and `alter table ?
+    // rename to ?` is not their spelling either.
+    assert.equal(skipReason('mysql', 'alter table x rename to y'), 'rename');
   });
 });
 
@@ -65,7 +67,9 @@ describe('statements the fixture produces but psql never does', () => {
 
   it('keeps the column-name/type split when the column is named after its type', () => {
     const converted = convert('mysql', 'CREATE TABLE m (\n    double double precision not null\n);');
-    assert.match(converted, /double double not null/);
+    // `double` is a reserved word in MySQL, so the name is quoted and the type
+    // keeps its own spelling.
+    assert.match(converted, /`double` double not null/);
   });
 
   it('drops `alter table only`, which is PostgreSQL inheritance syntax', () => {
@@ -80,5 +84,54 @@ describe('statements the fixture produces but psql never does', () => {
 
   it('skips declarative partitioning, which the targets spell differently', () => {
     assert.equal(skipReason('mysql', 'create table car_models_2021 partition of car_models for values in (2021)'), 'partition');
+  });
+
+  it('lifts a column-level reference into a table constraint, which MySQL honours', () => {
+    // MySQL parses a column-level `references` and silently discards it, so the
+    // table is created without the foreign key and every embed over it fails.
+    const converted = convert(
+      'mysql',
+      'CREATE TABLE projects (\n    id integer primary key,\n    client_id integer REFERENCES clients(id)\n)',
+    );
+    assert.match(converted, /client_id int,\n.*constraint .*foreign key \(client_id\) references clients \(`id`\)/s);
+    assert.doesNotMatch(converted, /client_id int references/i);
+  });
+
+  it('keeps a named reference and its `on delete` action on the lifted constraint', () => {
+    const converted = convert(
+      'mysql',
+      'CREATE TABLE c (\n  id int primary key,\n  p int constraint c_p_fkey references p(id) on delete cascade\n)',
+    );
+    assert.match(converted, /constraint c_p_fkey foreign key \(p\) references p \(`id`\) on delete cascade/i);
+  });
+
+  it('leaves a table-level foreign key alone', () => {
+    const statement =
+      'CREATE TABLE personnages (\n  film_id int not null,\n  constraint p_film_fkey foreign key (film_id) references films(id)\n)';
+    const converted = convert('mysql', statement);
+    // Its own constraint is already table-level, so nothing is lifted: the one
+    // `foreign key` that was there is still the only one.
+    assert.equal(converted.match(/foreign key/gi)?.length, 1);
+    assert.match(converted, /constraint p_film_fkey foreign key \(film_id\) references films\(id\)/i);
+  });
+
+  it('does not quote the keywords of a generated column expression', () => {
+    // The expression is indented like a column, and `case` / `when` / `then` are
+    // reserved words: quoting them would be a syntax error.
+    const converted = convert(
+      'mysql',
+      "CREATE TABLE foo (\n  a varchar(1),\n  b varchar(16) generated always as (\n      case when a = 'x' then 'y' else 'z' end) stored\n)",
+    );
+    assert.match(converted, /case when a = 'x' then 'y' else 'z' end/);
+  });
+
+  it('skips the statements only PostgreSQL can run', () => {
+    assert.equal(
+      skipReason('mysql', 'create or replace view test.r as\nselect * from test.r'),
+      'recursive view',
+    );
+    assert.equal(skipReason('mysql', "create table empty_string as select 1 as id, ''::text as s"), 'create table as select');
+    assert.equal(skipReason('mysql', "update pg_proc set oid = 'x' where oid = 'y'"), 'catalog write');
+    assert.equal(skipReason('mysql', "create index b on bets ((data_json ->>'contractId'))"), 'functional index');
   });
 });

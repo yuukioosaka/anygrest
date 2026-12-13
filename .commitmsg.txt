@@ -1,0 +1,28 @@
+fix(fixtures): load the whole schema on MySQL and honour explicit nulls order
+
+Two defects were keeping QuerySpec from being answerable on MySQL at all, and a
+third was a real dialect bug.
+
+The fixture converter now produces a schema that loads to completion: 279
+tables and 113 foreign keys, up from 18 tables and 20 foreign keys. The largest
+single cause was `docker exec -i mysql < file`, which stops at the first error
+and so truncated the load at `CREATE TABLE private_table ()` -- legal on
+PostgreSQL and nowhere else. A generated-column expression was also being
+rewritten as if its keywords were column names, and a functional index over
+`->>` was refused (3757).
+
+MySQL parses a column-level `references` and silently discards it, so 80 of the
+fixture's foreign keys never existed: `projects` had no key to `clients` and
+`tasks` none to `projects`, and every embedded resource answered `PGRST200`.
+`liftInlineReferences` moves each clause to a table-level constraint, keeping
+the pg_dump name and any `on delete` / `on update` action.
+
+`nullsfirst` / `nullslast` had no MySQL spelling at all: the clause was written
+verbatim, MySQL refused it, and the request answered 500. `dialectCapabilities`
+grows a `nullsOrdering` flag, and `applyOrderTerms` writes an explicit nulls
+order as a leading `x IS NULL` term where the engine has no such clause. Order
+and direction are unchanged on the engines that do have it.
+
+QuerySpec on MySQL, 426 examples: 337 failures -> 234.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
