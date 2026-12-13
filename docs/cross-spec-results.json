@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-13T06:39:32.549Z",
+  "generatedAt": "2026-12-13T07:37:11.786Z",
   "cases": [
     {
       "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",

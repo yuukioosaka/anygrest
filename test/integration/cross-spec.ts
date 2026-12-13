@@ -578,7 +578,7 @@ async function main(): Promise<void> {
         // it: ErrorSpec's "works with Jwt error" expects 401 PGRST301 for a
         // malformed token even though a `db-anon-role` is configured.
         jwt: { secret: JWT_SECRET, roleClaimKey: '$.role', anonymousRole: engine.anonymousRole },
-        context: (engine.useContext === false ? {} : engine.schema ? { schema: engine.schema } : {}) as never,
+        context: (engine.schema ? { schema: engine.schema } : {}) as never,
       },
     );
     await anygrest.reload();
@@ -601,12 +601,12 @@ async function main(): Promise<void> {
   writeFileSync(out, `${JSON.stringify({ generatedAt: new Date().toISOString(), cases: cases.map((c) => ({ id: c.id, spec: c.spec })), results }, null, 2)}\n`);
   console.error(`wrote ${out}`);
 
-  const total = list.reduce(
+  const total = list.reduce<Record<Outcome, number>>(
     (acc, engine) => {
       const counts = summarize(results[engine.name]!);
       return { pass: acc.pass + counts.pass, fail: acc.fail + counts.fail, unavailable: acc.unavailable + counts.unavailable };
     },
-    { pass: 0, fail: 0, unavailability: 0, unavailable: 0 },
+    { pass: 0, fail: 0, unavailable: 0 },
   );
   console.error(`  TOTAL: ${total.pass} pass, ${total.fail} fail, ${total.unavailable} unavailable`);
   if (total.fail > 0) process.exitCode = 1;

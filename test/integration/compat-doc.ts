@@ -148,6 +148,15 @@ lines.push(
   '  Its opposite is a 500, which this page never records as a limitation.',
 );
 
+/**
+ * A value safe inside a GFM table cell. The backslash has to be escaped first:
+ * escaping only the pipe turns an existing `\|` into a literal backslash
+ * followed by a live column separator.
+ */
+function cellText(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
 // --- upstream spec replay --------------------------------------------------
 // `npm run spec:cross` replays the engine-independent subset of the upstream
 // PostgREST spec. Portability is the whole point, so a failure here is a
@@ -181,7 +190,7 @@ if (existsSync(resultsPath)) {
   const failures = engines.flatMap((engine) =>
     (cross.results[engine] ?? [])
       .filter((r) => r.outcome === 'fail')
-      .map((r) => `| ${engine} | ${r.id} | \`${(r.detail ?? '').replace(/\|/g, '\\|').slice(0, 120)}\` |`),
+      .map((r) => `| ${engine} | ${cellText(r.id)} | \`${cellText(r.detail ?? '').slice(0, 120)}\` |`),
   );
   if (failures.length > 0) {
     lines.push('| engine | case | detail |', '| --- | --- | --- |', ...failures);
