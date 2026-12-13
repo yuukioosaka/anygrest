@@ -24,8 +24,16 @@ function resolveDatabase(): ReturnType<typeof connectDatabase> {
     const config: DatabaseConfig = { client: 'cockroachdb', connection: databaseUrl };
     return connectDatabase(config);
   }
+  if (databaseUrl.startsWith('sqlserver') || databaseUrl.startsWith('mssql')) {
+    const config: DatabaseConfig = { client: 'mssql', connection: databaseUrl };
+    return connectDatabase(config);
+  }
+  if (databaseUrl.startsWith('oracle')) {
+    const config: DatabaseConfig = { client: 'oracle', connection: databaseUrl };
+    return connectDatabase(config);
+  }
   throw new Error(
-    `Unsupported DATABASE_URL '${databaseUrl}'. Use sqlite:./file.db, postgres://..., cockroachdb://..., mysql://... or mariadb://...`,
+    `Unsupported DATABASE_URL '${databaseUrl}'. Use sqlite:./file.db, postgres://..., cockroachdb://..., mysql://..., mariadb://..., sqlserver://... or oracle://...`,
   );
 }
 
@@ -39,6 +47,10 @@ if (isMemorySqlite) {
 const anygrest = await createAnygrest(database, {
   debug: true,
   maxRows: Number(process.env.MAX_ROWS ?? 1000),
+  // PostgREST's `db-schemas`: the schema `/` addresses and the transaction's
+  // `search_path`. `ANYGREST_SCHEMA` matches `examples/postgrest-spec`, which
+  // is what points a run at a fixture schema other than `public`.
+  ...(process.env.ANYGREST_SCHEMA ? { context: { schema: process.env.ANYGREST_SCHEMA } } : {}),
 });
 
 serve({ fetch: anygrest.fetch, port }, (info) => {

@@ -367,6 +367,7 @@ function neutralizeVersionCheck(instance: Knex): void {
  * URL into the options the driver wants.
  */
 function normalizeConnection(dialect: Dialect, connection: Knex.Config['connection']): Knex.Config['connection'] {
+  if (dialect === 'mssql') return mssqlConnection(connection);
   if (dialect !== 'mysql' && dialect !== 'mariadb') return connection;
 
   // `mysql2` hands `DECIMAL`/`NUMERIC` back as a string unless this is set.
@@ -395,6 +396,34 @@ function normalizeConnection(dialect: Dialect, connection: Knex.Config['connecti
     ...(ssl === 'true' || ssl === 'required' ? { ssl: { rejectUnauthorized: false } } : {}),
     ...decimal,
   };
+}
+
+/**
+ * `tedious` wants `{ server, options: { port, database } }` and rejects a URL
+ * string outright ("config.options.port property must be of type number"), so
+ * a `sqlserver://` URL is parsed into that shape. `!` in a password is legal in
+ * a URL path but not unencoded, so the parts are always percent-decoded.
+ */
+function mssqlConnection(connection: Knex.Config['connection']): Knex.Config['connection'] {
+  const url = connectionStringOf(connection);
+  if (url === undefined) {
+    return typeof connection === 'object' && connection !== null ? connection : connection;
+  }
+  const parsed = new URL(url);
+  const database = parsed.pathname.replace(/^\//, '');
+  // `Knex.Config['connection']` is typed as the string form; `tedious` takes
+  // this object shape, so the cast is the same one the MySQL branch makes.
+  return {
+    server: parsed.hostname || 'localhost',
+    user: decodeURIComponent(parsed.username) || undefined,
+    password: decodeURIComponent(parsed.password) || undefined,
+    options: {
+      port: Number(parsed.port || 1433),
+      ...(database ? { database } : {}),
+      encrypt: parsed.searchParams.get('encrypt') !== 'false',
+      trustServerCertificate: parsed.searchParams.get('trustServerCertificate') !== 'false',
+    },
+  } as unknown as Knex.Config['connection'];
 }
 
 /**
