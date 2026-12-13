@@ -8,7 +8,7 @@
  * a cell the probe measured. Keeping the prose in a template here, next to the
  * data it describes, is what stops the two drifting apart.
  */
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -147,6 +147,47 @@ lines.push(
   '  before a statement is built, so the answer names what the engine cannot express.',
   '  Its opposite is a 500, which this page never records as a limitation.',
 );
+
+// --- upstream spec replay --------------------------------------------------
+// `npm run spec:cross` replays the engine-independent subset of the upstream
+// PostgREST spec. Portability is the whole point, so a failure here is a
+// conformance bug rather than an engine limitation.
+const resultsPath = join(docs, 'cross-spec-results.json');
+if (existsSync(resultsPath)) {
+  const cross = JSON.parse(readFileSync(resultsPath, 'utf8')) as {
+    generatedAt: string;
+    cases: Array<{ id: string; spec: string }>;
+    results: Record<string, Array<{ id: string; outcome: 'pass' | 'fail' | 'unavailable'; detail?: string }>>;
+  };
+  const engines = Object.keys(cross.results);
+  const tally = engines.map((engine) => {
+    const list = cross.results[engine] ?? [];
+    const count = (o: string) => list.filter((r) => r.outcome === o).length;
+    return `| ${engine} | ${count('pass')} | ${count('fail')} | ${count('unavailable')} |`;
+  });
+  lines.push('## Upstream spec replay');
+  flush();
+  lines.push(
+    'The matrix above answers "can this engine do it". The table below answers a',
+    'different question: does the response *match PostgREST* on that engine. It replays',
+    'the engine-independent subset of the upstream spec suite',
+    `(${cross.cases.length} cases, measured ${cross.generatedAt.slice(0, 10)}).`,
+    '',
+    '| engine | pass | fail | not applicable |',
+    '| --- | ---: | ---: | ---: |',
+    ...tally,
+  );
+  flush();
+  const failures = engines.flatMap((engine) =>
+    (cross.results[engine] ?? [])
+      .filter((r) => r.outcome === 'fail')
+      .map((r) => `| ${engine} | ${r.id} | \`${(r.detail ?? '').replace(/\|/g, '\\|').slice(0, 120)}\` |`),
+  );
+  if (failures.length > 0) {
+    lines.push('| engine | case | detail |', '| --- | --- | --- |', ...failures);
+    flush();
+  }
+}
 
 const out = join(docs, 'compatibility.md');
 writeFileSync(out, `${lines.join('\n')}\n`);

@@ -1,0 +1,667 @@
+{
+  "generatedAt": "2026-12-13T06:39:32.549Z",
+  "cases": [
+    {
+      "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+      "spec": "Feature.Query.NullsStripSpec"
+    },
+    {
+      "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+      "spec": "Feature.Query.NullsStripSpec"
+    },
+    {
+      "id": "NullsStripSpec — does not strip nulls without the media type",
+      "spec": "Feature.Query.NullsStripSpec"
+    },
+    {
+      "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+      "spec": "Feature.Query.RawOutputTypesSpec"
+    },
+    {
+      "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+      "spec": "Feature.Query.RawOutputTypesSpec"
+    },
+    {
+      "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+      "spec": "Feature.Query.RawOutputTypesSpec"
+    },
+    {
+      "id": "CorsSpec — replies naively and permissively to preflight request",
+      "spec": "Feature.CorsSpec"
+    },
+    {
+      "id": "CorsSpec — exposes necessary response headers to regular request",
+      "spec": "Feature.CorsSpec"
+    },
+    {
+      "id": "ErrorSpec — works with ApiRequest error",
+      "spec": "Feature.Query.ErrorSpec"
+    },
+    {
+      "id": "ErrorSpec — works with SchemaCache error",
+      "spec": "Feature.Query.ErrorSpec"
+    },
+    {
+      "id": "ErrorSpec — works with Jwt error",
+      "spec": "Feature.Query.ErrorSpec"
+    },
+    {
+      "id": "ErrorSpec — when partial token is provided",
+      "spec": "Feature.Query.ErrorSpec"
+    },
+    {
+      "id": "ErrorSpec — when token is complete but random characters",
+      "spec": "Feature.Query.ErrorSpec"
+    },
+    {
+      "id": "ErrorSpec — when token with algorithm none is used",
+      "spec": "Feature.Query.ErrorSpec"
+    },
+    {
+      "id": "QuerySpec — limits and offsets on a plain read",
+      "spec": "Feature.Query.QuerySpec"
+    },
+    {
+      "id": "QuerySpec — Range header beyond the page answers 416",
+      "spec": "Feature.Query.RangeSpec"
+    },
+    {
+      "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+      "spec": "Feature.Query.QuerySpec"
+    },
+    {
+      "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+      "spec": "Feature.Query.QuerySpec"
+    },
+    {
+      "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+      "spec": "Feature.Query.QuerySpec"
+    }
+  ],
+  "results": {
+    "PostgreSQL": [
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — does not strip nulls without the media type",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — replies naively and permissively to preflight request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — exposes necessary response headers to regular request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with ApiRequest error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with SchemaCache error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with Jwt error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when partial token is provided",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token is complete but random characters",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token with algorithm none is used",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — limits and offsets on a plain read",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — Range header beyond the page answers 416",
+        "spec": "Feature.Query.RangeSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      }
+    ],
+    "CockroachDB": [
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — does not strip nulls without the media type",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — replies naively and permissively to preflight request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — exposes necessary response headers to regular request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with ApiRequest error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with SchemaCache error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with Jwt error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when partial token is provided",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token is complete but random characters",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token with algorithm none is used",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — limits and offsets on a plain read",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — Range header beyond the page answers 416",
+        "spec": "Feature.Query.RangeSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      }
+    ],
+    "MySQL": [
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — does not strip nulls without the media type",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "unavailable",
+        "detail": "the engine has no routine that returns a result set"
+      },
+      {
+        "id": "CorsSpec — replies naively and permissively to preflight request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — exposes necessary response headers to regular request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with ApiRequest error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with SchemaCache error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with Jwt error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when partial token is provided",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token is complete but random characters",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token with algorithm none is used",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — limits and offsets on a plain read",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — Range header beyond the page answers 416",
+        "spec": "Feature.Query.RangeSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      }
+    ],
+    "MariaDB": [
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — does not strip nulls without the media type",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "unavailable",
+        "detail": "the engine has no routine that returns a result set"
+      },
+      {
+        "id": "CorsSpec — replies naively and permissively to preflight request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — exposes necessary response headers to regular request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with ApiRequest error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with SchemaCache error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with Jwt error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when partial token is provided",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token is complete but random characters",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token with algorithm none is used",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — limits and offsets on a plain read",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — Range header beyond the page answers 416",
+        "spec": "Feature.Query.RangeSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      }
+    ],
+    "MSSQL": [
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — does not strip nulls without the media type",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — replies naively and permissively to preflight request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — exposes necessary response headers to regular request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with ApiRequest error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with SchemaCache error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with Jwt error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when partial token is provided",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token is complete but random characters",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token with algorithm none is used",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — limits and offsets on a plain read",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — Range header beyond the page answers 416",
+        "spec": "Feature.Query.RangeSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      }
+    ],
+    "Oracle": [
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "NullsStripSpec — does not strip nulls without the media type",
+        "spec": "Feature.Query.NullsStripSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET with Chrome Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers",
+        "spec": "Feature.Query.RawOutputTypesSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — replies naively and permissively to preflight request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "CorsSpec — exposes necessary response headers to regular request",
+        "spec": "Feature.CorsSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with ApiRequest error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with SchemaCache error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — works with Jwt error",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when partial token is provided",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token is complete but random characters",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "ErrorSpec — when token with algorithm none is used",
+        "spec": "Feature.Query.ErrorSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — limits and offsets on a plain read",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — Range header beyond the page answers 416",
+        "spec": "Feature.Query.RangeSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — single object with Accept: application/vnd.pgrst.object+json",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — supplying more than one object for a single-object response is 406",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "QuerySpec — a horizontal filter (a path with three segments) is PGRST108",
+        "spec": "Feature.Query.QuerySpec",
+        "outcome": "pass"
+      }
+    ]
+  }
+}

@@ -80,3 +80,19 @@ where the reason says otherwise.
 - ``refused by name (PGRST100)`` is a deliberate refusal: the operator is rejected
   before a statement is built, so the answer names what the engine cannot express.
   Its opposite is a 500, which this page never records as a limitation.
+## Upstream spec replay
+
+The matrix above answers "can this engine do it". The table below answers a
+different question: does the response *match PostgREST* on that engine. It replays
+the engine-independent subset of the upstream spec suite
+(19 cases, measured 2026-12-13).
+
+| engine | pass | fail | not applicable |
+| --- | ---: | ---: | ---: |
+| PostgreSQL | 19 | 0 | 0 |
+| CockroachDB | 19 | 0 | 0 |
+| MySQL | 18 | 0 | 1 |
+| MariaDB | 18 | 0 | 1 |
+| MSSQL | 19 | 0 | 0 |
+| Oracle | 19 | 0 | 0 |
+
