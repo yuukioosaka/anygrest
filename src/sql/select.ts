@@ -561,7 +561,14 @@ export function jsonExpression(
   // `Plan.hs:352-357`: every column whose type is not `json`/`jsonb` is
   // wrapped, a composite and an array included, because the arrows have no
   // operator for those types.
-  const base = toJson && !isSqlite(knex) ? `to_jsonb(${source})` : source;
+  //
+  // `to_jsonb` itself is PostgreSQL's (CockroachDB carries it too). The other
+  // engines read a text column holding JSON directly, and each one's reader
+  // (`json_extract`, `JSON_VALUE` / `JSON_QUERY`) parses it on its own;
+  // wrapping would emit a function they do not have. MariaDB makes this
+  // reachable rather than theoretical: its `json` is an alias for `longtext`,
+  // so a column declared `json` still reports `longtext` and takes this branch.
+  const base = toJson && postgresFamily(dialect) ? `to_jsonb(${source})` : source;
   let expression = base;
   path.operations.forEach((operation, index) => {
     const last = index === path.operations.length - 1;
@@ -666,6 +673,11 @@ function jsonPathOf(operand: string): string {
 function isSqlite(knex: KnexInstance): boolean {
   const dialect = (knex.client as unknown as { dialect?: string }).dialect ?? '';
   return dialect.startsWith('sqlite');
+}
+
+/** True for the engines that carry PostgreSQL's `to_jsonb` and arrows. */
+function postgresFamily(dialect: string): boolean {
+  return dialect === 'postgres' || dialect === 'cockroachdb';
 }
 
 /** The engine family `knex` is connected to, as `DatabaseClient.dialect` names it. */

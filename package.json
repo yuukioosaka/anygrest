@@ -38,6 +38,7 @@
     "test:integration": "node --import tsx test/integration/setup.ts",
     "test:live": "node --import tsx --test test/integration/live.test.ts",
     "compat:probe": "tsx test/integration/compat-probe.ts",
+    "compat:doc": "tsx test/integration/compat-doc.ts",
     "test:examples": "bash examples/run-example-tests.sh",
     "test:all": "npm test && npm run test:examples",
     "dev:postgres": "tsx examples/postgres/server.ts",

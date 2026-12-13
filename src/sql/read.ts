@@ -1,5 +1,5 @@
 import type { Knex as KnexInstance } from 'knex';
-import { caseInsensitiveKeys, defineSafeProperty, type DbHandle as DatabaseClient } from '../db/knex.js';
+import { caseInsensitiveKeys, defineSafeProperty, dialectCapabilities, type DbHandle as DatabaseClient } from '../db/knex.js';
 import type { ComputedRelationMeta, LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type { MediaType } from '../http/response.js';
@@ -1244,9 +1244,16 @@ function unprojectedGroupKeys(select: SelectNode[], grouping: string[]): SelectN
  * The planner's own row estimate for a count query, i.e. what
  * `Prefer: count=planned` answers with (`shouldExplainCount`, `Query.hs:63`
  * builds `readPlanToCountQuery`, `MainTx.hs:263-264` runs it through
- * `explain`). Only PostgreSQL and CockroachDB have an `EXPLAIN (FORMAT JSON)`
- * anygrest can read, so everywhere else the exact count stands in for the
- * estimate: the header still reports a total, only a less informed one.
+ * `explain`). Only PostgreSQL has the `EXPLAIN (FORMAT JSON)` anygrest can
+ * read, so everywhere else the exact count stands in for the estimate: the
+ * header still reports a total, only a less informed one.
+ *
+ * CockroachDB is worth calling out because it used to reach the `catch`
+ * below and still fail: it refuses the `FORMAT JSON` option, and a refused
+ * statement *aborts the transaction* (`25P02`). The `exact()` fallback then
+ * ran inside that aborted transaction and died too, and the session retry
+ * only re-ran the same unsupported statement. The capability is therefore
+ * checked before the statement is emitted, not after it fails.
  *
  * The statement is traced with `toString()` rather than bound, because Knex
  * does not recognise `EXPLAIN (…)` as a statement it can place `?` for and
@@ -1278,7 +1285,7 @@ async function plannedCount(
   countQuery: { toString(): string },
   exact: () => Promise<number>,
 ): Promise<number> {
-  if (database.dialect !== 'postgres' && database.dialect !== 'cockroachdb') return exact();
+  if (!dialectCapabilities(database.dialect).explainJson) return exact();
   try {
     const explained = await database.knex.raw(`EXPLAIN (FORMAT JSON) ${countQuery.toString()}`);
     const result = explained as unknown as { rows?: unknown[] };
