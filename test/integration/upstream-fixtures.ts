@@ -61,7 +61,21 @@ export function statements(sql: string): string[] {
       }
       continue;
     }
-    if (sql[index] === '$') {
+    // A quoted *identifier* is not a string: `"Escap3e;"` carries a `;` and a
+    // `--`, neither of which ends the statement. An embedded `"` is written
+    // `""`, exactly as in the string case above.
+    if (sql[index] === '"') {
+      index += 1;
+      while (index < sql.length) {
+        if (sql[index] === '"' && sql[index + 1] === '"') index += 2;
+        else if (sql[index] === '"') { index += 1; break; }
+        else index += 1;
+      }
+      continue;
+    }
+    // A `$tag$` opener is a word of its own: `do$llar$s` is a table name, and
+    // its inner `$l`/`$s` must not be read as the start of a dollar quote.
+    if (sql[index] === '$' && (index === 0 || !/[A-Za-z0-9_$]/.test(sql.charAt(index - 1)))) {
       const match = /^\$[A-Za-z_]*\$/.exec(sql.slice(index));
       if (match) {
         dollar = match[0];
@@ -133,6 +147,12 @@ export function skipReason(target: Target, text: string): string | undefined {
   if (head.startsWith('alter table') && /set data type .*\[\]|add column .*\[\]/.test(head)) {
     return 'array column';
   }
+  // `create table ? partition of parent for values ?` is PostgreSQL's
+  // declarative partitioning. The targets partition differently (if at all),
+  // and the parent table already carries the rows the specs read.
+  if (/^create\s+table\b/.test(head) && /\bpartition\s+of\b/.test(head)) {
+    return 'partition';
+  }
   // `alter table ? rename` is PostgreSQL syntax neither SQL Server nor Oracle
   // has (both spell it `sp_rename` / `alter table ? rename column` with a
   // different arity); MySQL and MariaDB accept it as written.
@@ -153,6 +173,11 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     bigserial: 'bigint auto_increment',
     text: 'varchar(255)',
     'character varying': 'varchar(255)',
+    // `double precision` is this engine's `double`; the multi-word alias wins
+    // over the single-word one, which is only here for a column *named*
+    // `double` (the fixture has one, and its declared type is the phrase).
+    'double precision': 'double',
+    double: 'double',
     character: 'char(60)',
     jsonb: 'json',
     uuid: 'char(36)',
@@ -163,6 +188,9 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     name: 'varchar(64)',
     money: 'numeric(19,2)',
     tsvector: 'varchar(4000)',
+    timetz: 'time',
+    tsrange: 'varchar(64)',
+    titlecasetext: 'varchar(255)',
   },
   mariadb: {
     'timestamp without time zone': 'datetime',
@@ -249,7 +277,9 @@ export function uncast(target: Target, text: string): string {
  */
 export function unqualify(target: Target, text: string): string {
   if (isPostgres(target)) return text;
-  return text.replace(/\b(?:test|public)\.(?=[A-Za-z_"])/g, '');
+  // `references test.users` and `references private.articles` alike: any
+  // `schema.` before an identifier is a catalogue the target does not have.
+  return text.replace(/\b(?:test|public|private|v1|v2)\.(?=[A-Za-z_"`])/gi, '');
 }
 
 /**
@@ -257,8 +287,23 @@ export function unqualify(target: Target, text: string): string {
  * quotes with `\"`; MySQL and MariaDB use a backtick. SQL Server and Oracle keep
  * `\"` (it is their delimited identifier too).
  */
+/**
+ * A bare relation name that the target reads as a keyword. The fixture has
+ * `json_table`, which MySQL 8.0 turned into a reserved word: the table cannot
+ * be created (or queried) unless the name is quoted.
+ */
+const RESERVED: Record<string, readonly string[]> = {
+  mysql: ['json_table'],
+  mariadb: ['json_table'],
+};
+
 export function requote(target: Target, text: string): string {
   if (isPostgres(target)) return text;
+  const reserved = RESERVED[target];
+  if (reserved !== undefined && reserved.length > 0) {
+    const pattern = new RegExp(`\\b(${reserved.join('|')})\\b(?!\`)`, 'gi');
+    text = text.replace(pattern, (name: string): string => (target === 'mssql' ? `[${name}]` : '`' + name + '`'));
+  }
   if (target === 'mssql') {
     return text.replace(/"((?:[^"]|"")+)"/g, (_whole: string, name: string) => '[' + name.replace(/""/g, '"') + ']');
   }
@@ -273,7 +318,13 @@ export function retype(target: Target, text: string): string {
   // not the `create table` itself.
   if (!/^\s*create\s+table\b/im.test(text)) return text;
   return text.replace(
-    /^(\s{2,})([A-Za-z_][\w]*)(\s+)(timestamp without time zone|timestamp with time zone|character varying|double precision|[A-Za-z_][\w]*)(\([\d, ]+\))?(\[\])?(?=\s|,|$)/gm,
+    // The type arm is multi-word so `double precision` is read whole: a
+    // single-word arm takes the *column name* `double` and then the bare type
+    // `double`, leaving `double precision` in the statement.
+    // The type arm names the fixture's multi-word types explicitly and then
+    // falls back to a single word, so `id bigserial primary key` yields
+    // `bigserial` (a constraint keyword would otherwise be read as the type).
+    /^(\s{2,})(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)(\s+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\([\d, ]+\))?(\[\])?(?=\s|,|$)/gm,
     (
       whole: string,
       indent: string,
@@ -319,7 +370,10 @@ export function convert(target: Target, text: string): string {
   // `truncate … cascade` is PostgreSQL's spelling; every other engine truncates
   // the one table and has no `cascade` arm.
   if (isPostgres(target)) return base;
-  return base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'truncate table $1');
+  const truncated = base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'truncate table $1');
+  // `alter table only t` is PostgreSQL's inheritance syntax; every other
+  // engine has no inheritance and reads `only` as a syntax error.
+  return truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table');
 }
 
 export function filterFor(target: Target, list: string[]): { kept: string[]; skipped: Skipped[] } {
@@ -340,6 +394,45 @@ export function report(target: Target, skipped: Skipped[]): string {
   return `${target}: ${rows.map(([reason, count]) => `${count} ${reason}`).join(', ')}`;
 }
 
+/**
+ * Brackets every insert into an `identity` table with `IDENTITY_INSERT`, and
+ * gives each one an explicit column list (SQL Server also requires that before
+ * it accepts the value). Table names come from the same statement list, so the
+ * two never disagree.
+ */
+function identityWrap(kept: string[], converted: string): string {
+  const identity = new Set<string>();
+  const columns = new Map<string, string[]>();
+  for (const text of kept) {
+    const table = /create\s+table\s+([^\s(]+)/i.exec(text);
+    if (table === null) continue;
+    const name = table[1]!.replace(/^["`[]|["`\]]$/g, '');
+    if (/identity\s*\(\s*1\s*,\s*1\s*\)/i.test(text)) identity.add(name);
+    const names = text
+      .split('\n')
+      .map((line) => /^\s{2,}(\[[^\]]+\]|"[^"]+"|[A-Za-z_][\w$#]*)\s+/.exec(line))
+      .flatMap((match) => (match === null ? [] : [match[1]!.replace(/^\[|\]$/g, '')]))
+      .filter((column) => !/^(CONSTRAINT|PRIMARY|FOREIGN|UNIQUE|CHECK|KEY)$/i.test(column));
+    if (names.length > 0) columns.set(name, names);
+  }
+  return converted
+    .split('GO\n')
+    .filter((batch) => batch.trim() !== '')
+    .map((batch) => {
+      const insert = /INSERT INTO (\[?\w+\]?) VALUES/.exec(batch);
+      if (insert === null) return batch;
+      const name = insert[1]!.replace(/^\[|\]$/g, '');
+      if (!identity.has(name)) return batch;
+      const names = columns.get(name) ?? [];
+      const listed =
+        names.length > 0
+          ? batch.replace(/INSERT INTO \[?\w+\]? VALUES/, `INSERT INTO ${insert[1]} (${names.join(', ')}) VALUES`)
+          : batch;
+      return `SET IDENTITY_INSERT ${insert[1]} ON;\nGO\n${listed}GO\nSET IDENTITY_INSERT ${insert[1]} OFF;\nGO\n`;
+    })
+    .join('GO\n');
+}
+
 if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
   const target = process.argv[2] as Target | undefined;
   const write = process.argv.includes('--write');
@@ -356,9 +449,20 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // `create view` must lead its batch on SQL Server, so every statement is
     // its own batch (pg_dump emits views after the tables that fill them).
     const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
-    const converted = kept.map((text) => convert(target, text)).join(sep) + ';';
+    const convertedList = kept.map((text) => convert(target, text));
+    const converted = convertedList.join(sep) + ';';
+    // SQL Server refuses an explicit value for an `identity` column unless
+    // `IDENTITY_INSERT` is on *for that one table*, and only one table may
+    // have it on at a time. The fixture's rows carry their ids, so every
+    // insert into an identity table is bracketed individually.
+    // The schema statements are the *converted* ones: `identity(1,1)` only
+    // exists after `serial` was retyped, and the data file is a separate read.
+    const schema = file === 'data.sql' && target === 'mssql'
+      ? statements(read('schema.sql')).flatMap((text) => filterFor(target, [text]).kept).map((text) => convert(target, text))
+      : [];
+    const body = file === 'data.sql' && target === 'mssql' ? identityWrap(schema, converted) : converted;
     const out = `${process.env.TEMP ?? '/tmp'}/upstream-${target}-${file}`;
-    writeFileSync(out, `${converted}\n`, 'utf8');
+    writeFileSync(out, `${body}\n`, 'utf8');
     console.log(`  wrote ${out}`);
   }
 }
