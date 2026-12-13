@@ -41,6 +41,11 @@ describe('dialect compilation', () => {
     assert.match(build('mysql', 'title=match.^a'), /REGEXP_LIKE\(`title`, \?, 'c'\)/i);
     assert.match(build('mysql', 'title=imatch.^a'), /REGEXP_LIKE\(`title`, \?, 'i'\)/i);
     assert.match(build('postgres', 'id=isdistinct.1'), /"id" IS DISTINCT FROM \$1/i);
+    // MySQL, MariaDB and Oracle have no `IS DISTINCT FROM`; each spells the
+    // null-safe comparison its own way instead of failing with a 500.
+    assert.match(build('mysql', 'id=isdistinct.1'), /NOT \(`id` <=> \?\)/i);
+    assert.match(build('mariadb', 'id=isdistinct.1'), /NOT \(`id` <=> \?\)/i);
+    assert.match(build('oracle', 'id=isdistinct.1'), /DECODE\([`"]id[`"], \?, 0, 1\) = 1/i);
     assert.match(build('postgres', 'id=not.eq.1'), /not \("id" = \$1\)/i);
     assert.throws(() => build('sqlite', 'title=match.^a'), /not supported by sqlite/);
   });
