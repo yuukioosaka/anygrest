@@ -63,6 +63,16 @@ export interface RpcQuery {
   /** Filter-looking parameters kept as arguments because a text search needs them. */
   ftsArgs: Set<string>;
   select: SelectNode[];
+  /**
+   * The `select` as the request wrote it.
+   *
+   * A call's select is parsed before the type of its result is known
+   * (`parseRpcSelect` takes no schema), so a relation name in it is not
+   * resolved there. The text is what lets the result read parse the select
+   * against the relation the call is read as -- the relation whose keys the
+   * embeds follow (`readCallEmbeds`).
+   */
+  selectText?: string;
   selectExplicit: boolean;
   filters: FilterNode | null;
   orders: OrderNode[];
@@ -131,6 +141,7 @@ export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, 
     keys,
     ftsArgs,
     select: parseRpcSelect(selectParam),
+    ...(selectParam === null ? {} : { selectText: selectParam }),
     selectExplicit,
     filters: parseRpcFilters(filterParams),
     orders: parseRpcOrders(search.get('order')),
@@ -1652,14 +1663,13 @@ export function buildCall(
           `${engineLabel(database.dialect)} has no named arguments, so only a trailing parameter with a default can be omitted`,
         );
       }
-      // A positional call is untyped (PostgREST binds `unknown` literals); only
-      // PostgreSQL needs the array literal's type, and its `::` syntax is not
-      // shared by the other engines.
-      const type = family === 'postgres' ? arrayType(param.type) : null;
-      args.push(`?${type === null ? '' : `::${type}`}`);
-      bindings.push(
-        type === null ? argumentBinding(match.named.get(param.name!)) : arrayValue(match.named.get(param.name!)),
-      );
+      // A positional call binds `unknown` literals, like every other argument
+      // PostgREST writes (`QueryBuilder.hs:231-237`): the routine's own
+      // signature is what gives them a type. An array literal needs none —
+      // PostgreSQL reads its `{...}` text against the declared parameter, and
+      // a cast only restates a type `format_type()` cannot spell safely.
+      args.push('?');
+      bindings.push(argumentBinding(match.named.get(param.name!)));
     }
     return { sql: call(args.join(', ')), bindings };
   }

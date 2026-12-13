@@ -434,7 +434,16 @@ export async function callFunction(
     // `fromAlias` for the call (`Plan.hs` `readPlan`, `<>) r {from = newFrom,
     // fromAlias = newAlias}`), so every embed, filter, order and paging the
     // request writes is resolved by the table read (`readCallEmbeds`).
-    const embedded = await readCallEmbeds(database, schema, call, table, controls, page, options, singleRow);
+    const embedded = await readCallEmbeds(
+      database,
+      schema,
+      call,
+      table,
+      { ...controls, ...(args.query.selectText === undefined ? {} : { selectText: args.query.selectText }) },
+      page,
+      options,
+      singleRow,
+    );
     if (embedded !== undefined) return embedded;
     const result = await readCall(
       database,
@@ -820,6 +829,8 @@ async function readCallEmbeds(
     orders: OrderNode[];
     /** The read plan's own parameters, present on `GET`/`HEAD` (see `RpcQuery`). */
     readSearch?: URLSearchParams;
+    /** The `select` as the request wrote it (`RpcQuery.selectText`). */
+    selectText?: string;
   },
   page: { limit?: number; offset?: number },
   options: RpcOptions,
@@ -847,9 +858,10 @@ async function readCallEmbeds(
   // `fromAlias`): `clients.id=eq.1` becomes a filter of the `clients` embed
   // instead of a column of the derived table. The routine's own arguments are
   // not part of that plan (`rpcReadSearch`).
-  const planned = controls.readSearch === undefined
-    ? undefined
-    : parseReadQuery(rowType.name, controls.readSearch, undefined, schema);
+  const planned =
+    controls.readSearch === undefined
+      ? undefined
+      : parseReadQuery(rowType.name, callReadSearch(controls), undefined, schema);
   const filters = filterForEntity(planned === undefined ? controls.filters : planned.filters, columns);
   const result = await executeRead(
     database,
@@ -884,6 +896,25 @@ async function readCallEmbeds(
     negotiation: { relation: rowType.name, defaultSelect: false },
     total: result.count ?? result.rows.length,
   };
+}
+
+/**
+ * The parameters of the result's own read plan, for a call.
+ *
+ * `readSearch` is the request minus the routine's arguments (`rpcReadSearch`)
+ * and it already carries the `select` the request wrote. That one is replaced
+ * rather than shadowed: a query string may hold a parameter twice and `get`
+ * reads the first, so an appended `select` would be the one the parse ignores.
+ */
+function callReadSearch(controls: { readSearch?: URLSearchParams; selectText?: string }): URLSearchParams {
+  const read = controls.readSearch ?? new URLSearchParams();
+  if (controls.selectText === undefined) return read;
+  const search = new URLSearchParams();
+  for (const [key, value] of read.entries()) {
+    if (key !== 'select') search.append(key, value);
+  }
+  search.append('select', controls.selectText);
+  return search;
 }
 
 /** The PostgreSQL type of every argument, for the OpenAPI document. */
