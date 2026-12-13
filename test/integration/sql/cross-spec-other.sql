@@ -1,0 +1,157 @@
+-- Cross-engine PostgREST-spec fixture: SQL Server / Oracle spelling.
+-- See cross-spec-postgres.sql for what the tables model.
+--
+-- The runner splits this on the `-- ==== engine` markers: SQL Server takes the
+-- first block, Oracle the second. Both are plain DDL, so no procedural body is
+-- needed.
+
+-- ==== mssql
+if object_id('dbo.organizations', 'U') is not null drop table dbo.organizations;
+if object_id('dbo.projects', 'U') is not null drop table dbo.projects;
+if object_id('dbo.items', 'U') is not null drop table dbo.items;
+if object_id('dbo.authors_only', 'U') is not null drop table dbo.authors_only;
+
+create table dbo.items (id int not null primary key);
+insert into dbo.items (id) values (1), (2), (3), (4), (5);
+
+create table dbo.organizations (
+  id         int not null primary key,
+  name       nvarchar(100) not null,
+  referee    int null,
+  auditor    int null,
+  manager_id int not null
+);
+insert into dbo.organizations (id, name, referee, auditor, manager_id) values
+  (1, N'Referee Org', null, null, 1),
+  (2, N'Auditor Org', null, null, 2),
+  (3, N'Acme', 1, 2, 3),
+  (4, N'Umbrella', 1, 2, 4),
+  (5, N'Cyberdyne', 3, 4, 5),
+  (6, N'Oscorp', 3, 4, 6);
+
+create table dbo.authors_only (
+  owner  nvarchar(100) not null,
+  secret nvarchar(100) not null
+);
+
+create table dbo.projects (
+  id        int not null primary key,
+  name      nvarchar(100) not null,
+  client_id int not null
+);
+insert into dbo.projects (id, name, client_id) values
+  (1, N'Windows 7', 1),
+  (2, N'Windows 10', 1),
+  (3, N'IOS', 1),
+  (4, N'OSX', 2);
+
+-- A table-valued function is SQL Server's set-returning routine (the same
+-- shape anygrest's probe already covers). `get_projects_below` is what
+-- RawOutputTypesSpec calls.
+create or alter function dbo.get_projects_below(@id int) returns table as return (
+  select id, name, client_id from dbo.projects where id < @id
+);
+
+-- ==== oracle
+-- Every statement ends with `/` on its own line, which is how the runner splits
+-- this block: a PL/SQL body carries its own `;`.
+begin
+  for t in (select table_name from user_tables where table_name in ('ORGANIZATIONS', 'PROJECTS', 'ITEMS', 'AUTHORS_ONLY')) loop
+    execute immediate 'drop table "' || t.table_name || '" cascade constraints';
+  end loop;
+end;
+/
+
+begin execute immediate 'drop type project_table force'; exception when others then null; end;
+/
+begin execute immediate 'drop type project_row force'; exception when others then null; end;
+/
+
+create table authors_only (
+  owner  varchar2(100) not null,
+  secret varchar2(100) not null
+)
+/
+create table items (id number(10) not null primary key)
+/
+insert into items (id) values (1)
+/
+insert into items (id) values (2)
+/
+insert into items (id) values (3)
+/
+insert into items (id) values (4)
+/
+insert into items (id) values (5)
+/
+
+create table organizations (
+  id         number(10) not null primary key,
+  name       varchar2(100) not null,
+  referee    number(10) null,
+  auditor    number(10) null,
+  manager_id number(10) not null
+)
+/
+insert into organizations (id, name, referee, auditor, manager_id) values (1, 'Referee Org', null, null, 1)
+/
+insert into organizations (id, name, referee, auditor, manager_id) values (2, 'Auditor Org', null, null, 2)
+/
+insert into organizations (id, name, referee, auditor, manager_id) values (3, 'Acme', 1, 2, 3)
+/
+insert into organizations (id, name, referee, auditor, manager_id) values (4, 'Umbrella', 1, 2, 4)
+/
+insert into organizations (id, name, referee, auditor, manager_id) values (5, 'Cyberdyne', 3, 4, 5)
+/
+insert into organizations (id, name, referee, auditor, manager_id) values (6, 'Oscorp', 3, 4, 6)
+/
+
+create table projects (
+  id        number(10) not null primary key,
+  name      varchar2(100) not null,
+  client_id number(10) not null
+)
+/
+insert into projects (id, name, client_id) values (1, 'Windows 7', 1)
+/
+insert into projects (id, name, client_id) values (2, 'Windows 10', 1)
+/
+insert into projects (id, name, client_id) values (3, 'IOS', 1)
+/
+insert into projects (id, name, client_id) values (4, 'OSX', 2)
+/
+
+create or replace type project_row as object (id number, name varchar2(100), client_id number)
+/
+create or replace type project_table as table of project_row
+/
+-- `EXECUTE` on the types is what puts them in the *login's* `all_types`,
+-- `all_coll_types` and `all_type_attrs`: without it the pipelined function is
+-- visible but its row columns are not, and the routine reads as unresolvable.
+grant execute on project_row to web_user, anon
+/
+grant execute on project_table to web_user, anon
+/
+
+create or replace function get_projects_below(id number) return project_table pipelined is
+begin
+  for r in (select id, name, client_id from projects where id < get_projects_below.id) loop
+    pipe row (project_row(r.id, r.name, r.client_id));
+  end loop;
+  return;
+end;
+/
+grant select on items to web_user, anon
+/
+grant insert, update, delete on items to web_user, anon
+/
+grant select on organizations to web_user, anon
+/
+grant insert, update, delete on organizations to web_user, anon
+/
+grant select on projects to web_user, anon
+/
+grant execute on get_projects_below to web_user, anon
+/
+commit
+/

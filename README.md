@@ -456,6 +456,7 @@ npm run test:examples  # end-to-end checks against the example servers
 npm run test:all       # both of the above
 npm run test:integration # live databases from test/integration/docker-compose.yml
 npm run dev:postgrest-spec # the server the upstream PostgREST spec suite runs against
+npm run spec:cross     # replay the engine-independent upstream spec subset on all six engines
 ```
 
 `npm run dev` also honours `DATABASE_URL` with `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…` or `mariadb://…`. For MSSQL and Oracle, call `connectDatabase({ client: 'mssql' | 'oracle', connection: {…} })` from your own entry point — their connection objects are richer than a URL.
@@ -508,6 +509,12 @@ Haskell suite, not just `QuerySpec`: `RpcSpec`, `InsertSpec`, `UpdateSpec`,
 all pass to zero failures on a correctly configured database. See
 [test/postgrest-spec/README.md](test/postgrest-spec/README.md) for the database
 the fixtures need.
+
+That suite is PostgreSQL-only by construction, so conformance on the other
+engines is measured separately: `npm run spec:cross` replays the 19 upstream
+cases whose expected answer does not depend on PostgreSQL's type system or
+catalog, and all six engines match. See
+[docs/compatibility.md](docs/compatibility.md) for both measurements per engine.
 
 Everything below is a known difference, not an intended feature. Engine-specific
 gaps are marked **ENGINE**: PostgREST itself would work there because it only
