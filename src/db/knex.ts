@@ -374,7 +374,7 @@ function normalizeConnection(dialect: Dialect, connection: Knex.Config['connecti
   // JSON number (`"sum":8800`, `"invoice_total":100`); a string here would
   // be a conformance difference no other engine has. An object connection
   // keeps whatever the caller chose.
-  const decimal = { decimalNumbers: true } as const;
+  const decimal = { decimalNumbers: true, typeCast: booleanTypeCast } as const;
 
   const url = connectionStringOf(connection);
   if (url === undefined) {
@@ -395,6 +395,22 @@ function normalizeConnection(dialect: Dialect, connection: Knex.Config['connecti
     ...(ssl === 'true' || ssl === 'required' ? { ssl: { rejectUnauthorized: false } } : {}),
     ...decimal,
   };
+}
+
+/**
+ * `mysql2` reports `TINYINT(1)` as a number, so a `boolean` column leaves the
+ * driver as `0`/`1` and the row it fills differs from every other engine's
+ * (`{"done":0}` where PostgREST writes `{"done":false}`). `BOOLEAN` is this
+ * engine's alias for `TINYINT(1)`, so the column name is the only signal the
+ * statement carries. A `boolean` keeps the driver's own `typeCast` (as in
+ * CockroachDB, a boolean compares and renders as a real boolean).
+ */
+export function booleanTypeCast(field: { type: string; length: number }, next: () => unknown): unknown {
+  if (field.type === 'TINY' && field.length === 1) {
+    const value = next();
+    return value === null || value === undefined ? value : value === 1;
+  }
+  return next();
 }
 
 function connectionStringOf(connection: Knex.Config['connection']): string | undefined {

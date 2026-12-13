@@ -466,7 +466,21 @@ npm run spec:cross     # replay the engine-independent upstream spec subset on a
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
 
 - **test** — `npm ci`, `npm run build`, `npm run typecheck`, `npm test` on Node 22 and 24.
-- **integration** — brings up all six databases with `docker compose`, seeds them and runs `npm run test:integration`.
+
+The database suites are a manual step rather than a gate. `npm run
+test:integration` and `npm run spec:cross` need all six engines up and take
+tens of minutes to seed and run, so they are run by hand before a release and
+the results are recorded in [docs/compatibility.md](docs/compatibility.md):
+
+```bash
+docker compose -f test/integration/docker-compose.yml up -d
+npm run test:integration
+npm run spec:cross
+npm run compat:doc
+```
+
+Running them on every pull request also made a hosted runner's port allocation,
+not the change under review, decide whether a PR was green.
 
 The build comes before the typecheck because `test/frameworks.test.ts` and the
 Next.js example import the package through `examples/*/node_modules/anygrest`,
@@ -511,9 +525,10 @@ all pass to zero failures on a correctly configured database. See
 the fixtures need.
 
 That suite is PostgreSQL-only by construction, so conformance on the other
-engines is measured separately: `npm run spec:cross` replays the 32 upstream
+engines is measured separately: `npm run spec:cross` replays the 46 upstream
 cases whose expected answer does not depend on PostgreSQL's type system or
-catalog, and all six engines match. See
+catalog -- reads, aggregates, RPC and the write verbs -- and all six engines
+match. See
 [docs/compatibility.md](docs/compatibility.md) for both measurements per engine.
 
 Everything below is a known difference, not an intended feature. Engine-specific

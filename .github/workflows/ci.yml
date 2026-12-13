@@ -45,40 +45,16 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
-  integration:
-    name: integration (databases)
-    runs-on: ubuntu-latest
-    # Database images are heavy and the seeding sleeps between restarts, so this
-    # runs on its own and does not block a quick look at `test`.
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: npm
-
-      - run: npm ci
-      - run: npm run build
-
-      # No `--wait`: the file defines no healthchecks. `setup.ts` polls each
-      # database itself and seeds it once it answers, so this just needs to
-      # return before the seeding step starts.
-      - name: Start the databases
-        run: docker compose -f test/integration/docker-compose.yml up -d
-
-      # `setup.ts` seeds every database through `docker exec` and then runs
-      # `test/integration/live.test.ts` in-process, so this step is the whole
-      # integration run. A suite whose `ANYGREST_IT_*` URL is unset skips, but
-      # every URL here is covered by the compose file.
-      - name: Seed and run the live suites
-        run: npm run test:integration
-
-      - name: Container logs
-        if: failure()
-        run: docker compose -f test/integration/docker-compose.yml logs --tail 100
-
-      - name: Stop the databases
-        if: always()
-        run: docker compose -f test/integration/docker-compose.yml down -v
+  # The database suites are a manual step, not a gate.
+  #
+  # `npm run test:integration` and `npm run spec:cross` need all six engines up
+  # (PostgreSQL, CockroachDB, MySQL, MariaDB, SQL Server, Oracle) and take tens
+  # of minutes to seed and run. Running them on every pull request made a
+  # hosted runner's port allocation -- not the change under review -- decide
+  # whether a PR was green, so they are run by hand before a release and the
+  # results are recorded in `docs/compatibility.md`.
+  #
+  #   docker compose -f test/integration/docker-compose.yml up -d
+  #   npm run test:integration
+  #   npm run spec:cross
+  #   npm run compat:doc

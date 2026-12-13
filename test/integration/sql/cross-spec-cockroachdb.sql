@@ -5,6 +5,9 @@ drop table if exists organizations cascade;
 drop table if exists projects cascade;
 drop table if exists entities cascade;
 drop table if exists project_invoices cascade;
+drop table if exists crud_items cascade;
+drop table if exists auto_items cascade;
+drop function if exists public.add_them(int, int);
 drop table if exists items cascade;
 drop table if exists authors_only cascade;
 
@@ -60,9 +63,33 @@ insert into public.project_invoices (id, invoice_total, project_id) values
   (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
   (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
 
+-- CRUD fixture, plus the scalar routine RpcSpec calls.
+create table public.crud_items (
+  id   integer primary key,
+  name text not null,
+  done boolean not null default false
+);
+insert into public.crud_items (id, name, done) values
+  (1, 'first', false), (2, 'second', false), (3, 'third', true);
+
+-- An insert that names no key: the engine reports the new one, and the case
+-- checks every row of a multi-row write comes back.
+-- `unique_rowid()` rather than `identity`: an identity column carries a
+-- sequence, and its `USAGE` is a separate grant the role would also need.
+create table public.auto_items (
+  id   bigint primary key default unique_rowid(),
+  name text not null
+);
+
+-- One statement, no inner `;`: the runner splits this fixture on `;`.
+create function public.add_them(a int, b int) returns int as $$ select a + b $$ language sql immutable;
+
 grant select, insert, update, delete on items to anon;
 grant select, insert, update, delete on organizations to anon;
 grant select on projects to anon;
 grant select on entities to anon;
 grant select on project_invoices to anon;
+grant select, insert, update, delete on crud_items to anon;
+grant select, insert on auto_items to anon;
+grant execute on function public.add_them(int, int) to anon;
 grant execute on function public.get_projects_below(int) to anon;
