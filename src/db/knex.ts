@@ -369,8 +369,19 @@ function neutralizeVersionCheck(instance: Knex): void {
 function normalizeConnection(dialect: Dialect, connection: Knex.Config['connection']): Knex.Config['connection'] {
   if (dialect !== 'mysql' && dialect !== 'mariadb') return connection;
 
+  // `mysql2` hands `DECIMAL`/`NUMERIC` back as a string unless this is set.
+  // PostgREST lets the database render the row, so a `numeric` leaves as a
+  // JSON number (`"sum":8800`, `"invoice_total":100`); a string here would
+  // be a conformance difference no other engine has. An object connection
+  // keeps whatever the caller chose.
+  const decimal = { decimalNumbers: true } as const;
+
   const url = connectionStringOf(connection);
-  if (url === undefined) return connection;
+  if (url === undefined) {
+    return typeof connection === 'object' && connection !== null
+      ? { ...(connection as object), ...decimal } as Knex.Config['connection']
+      : connection;
+  }
 
   const parsed = new URL(url);
   const database = parsed.pathname.replace(/^\//, '');
@@ -382,6 +393,7 @@ function normalizeConnection(dialect: Dialect, connection: Knex.Config['connecti
     password: decodeURIComponent(parsed.password) || undefined,
     ...(database ? { database } : {}),
     ...(ssl === 'true' || ssl === 'required' ? { ssl: { rejectUnauthorized: false } } : {}),
+    ...decimal,
   };
 }
 
