@@ -95,21 +95,39 @@ show how much of the suite each engine can reach at all, and every failure in
 the gap is traceable to a fixture or a PostgREST-on-PostgreSQL behaviour that
 has no counterpart there.
 
-| Engine | Examples | Failures | Fixture state |
+| Engine | Examples | Failures | Tables loaded |
 | --- | --- | --- | --- |
-| PostgreSQL | 2688 | **567** | pristine, 470 objects |
-| CockroachDB | 2688 | 2167 | 488/488 statements kept, 104 tables |
-| MariaDB | 2688 | 2224 | 248/488 of the statements (the run used 242, before `rename` was scoped to SQL Server/Oracle) |
-| MSSQL | 2688 | 2233 | 242/488 kept, 82 tables |
-| Oracle | 2688 | 2334 | 242/488 kept, 59 tables (user `upstream`) |
-| MySQL | 2688 | 2470 | 248/488 of the statements (the run used 242, see above) |
+| PostgreSQL | 2688 | **567** | 470 objects, pristine |
+| CockroachDB | 2688 | 2167 | all 488 statements |
+| MariaDB | 2688 | 2158 | 206 |
+| MSSQL | 2688 | 2091 | 174 |
+| Oracle | 2688 | 2318 | 72 |
+| MySQL | 2688 | 2256 | 223 |
 
 PostgreSQL is the only engine where the suite is meaningful, and it is already
-at 567. The ranking of the others follows the size of the fixture each could
-load, which is exactly the PostgreSQL-specific surface the suite leans on:
-CockroachDB takes the whole schema (and everything the PostgreSQL dialect
-generates), while MySQL loses the 135 fixture functions -- and with them
-`RpcSpec` and the computed-column half of `QuerySpec` -- before scoring starts.
+at 567. Everything else is a reachability record: the number of tables the
+fixture yields on that engine tracks how much of the suite can even be asked.
+MySQL and MariaDB now load more tables than SQL Server and Oracle but still
+score worse, because the 135 fixture *functions* cannot exist there -- `RpcSpec`
+and the computed-column half of `QuerySpec` answer 404 for every example
+instead of exercising the engine.
+
+An earlier revision of this page reported 18-174 tables and 2470-2167 failures.
+Six converter defects were behind it, and every one of them silently changed
+the schema rather than failing loudly:
+
+| Defect | Effect |
+| --- | --- |
+| The statement splitter did not know about `"quoted identifiers"` | `"Escap3e;"` ended the statement at the `;` inside its name, mangling that table and everything after it |
+| The splitter read any `$` as a dollar-quote opener | the table `do$llar$s` started a quote that swallowed the rest of the file: 486 statements parsed where there are 736 |
+| `unqualify` stripped only `test.`/`public.` | `references private.articles` pointed at a schema the target reads as a *database*, so `alter table` failed with `1049 Unknown database` |
+| `alter table only` was passed through | MySQL/MariaDB read `ONLY` as a syntax error, dropping every primary and foreign key |
+| The type arm of `retype` matched a single word | the column named `double` consumed its own name, leaving `double precision` (not a MySQL type) in the statement |
+| `create table … partition of` was passed through | PostgreSQL declarative partitioning has no counterpart in the targets |
+
+`json_table` became a reserved word in MySQL 8.0 and is now quoted, and SQL
+Server needs `IDENTITY_INSERT` -- with an explicit column list -- around each
+insert into an `identity` table, which the converter emits.
 
 ### What the converter has to change
 
