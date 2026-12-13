@@ -502,7 +502,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         return;
       }
       case 'isdistinct':
-        qb.whereRaw(`${cast} IS DISTINCT FROM ${comparison}(?)`, [value as string]);
+        qb.whereRaw(distinctFromPredicate(cast, options.dialect, comparison), [value as string]);
         return;
       default:
         break;
@@ -612,7 +612,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       return;
     }
     case 'isdistinct':
-      qb.whereRaw(`${cast} IS DISTINCT FROM ?`, [value as string]);
+      qb.whereRaw(distinctFromPredicate(cast, options.dialect, comparison), [value as string]);
       return;
     case 'eq(any)':
     case 'eq(all)':
@@ -871,6 +871,29 @@ function regexpPredicate(cast: string, placeholder: string, dialect: Dialect, in
     `the '${insensitive ? 'imatch' : 'match'}' operator is not supported by ${dialect}`,
     'Use like / ilike on this engine',
   );
+}
+
+/**
+ * `isdistinct` is PostgreSQL's `IS DISTINCT FROM`, which is *null-safe*: a NULL
+ * row survives `a=isdistinct.2` while a row holding `2` does not. MySQL,
+ * MariaDB and Oracle have no such operator (`IS DISTINCT FROM` is a syntax
+ * error there, which surfaced as a 500), but each has an equivalent:
+ *
+ * - MySQL / MariaDB: `NOT (a <=> ?)` -- `<=>` is the null-safe equality.
+ * - Oracle: `DECODE(a, ?, 0, 1) = 1` -- `DECODE` treats two NULLs as equal.
+ *
+ * SQL Server spells it `IS DISTINCT FROM` since 2022 and CockroachDB follows
+ * PostgreSQL, so both keep the operator.
+ */
+function distinctFromPredicate(cast: string, dialect: Dialect, comparison: string | null): string {
+  // `comparison` is the domain's text parser wrapping the placeholder, or null
+  // when the column has none. Wrapping only when it is present keeps the
+  // PostgreSQL spelling byte-for-byte what it was before this helper existed:
+  // a bare `?` renders as `$1`, whereas `(?)` would render as `($1)`.
+  const right = comparison ? `${comparison}(?)` : '?';
+  if (dialect === 'mysql' || dialect === 'mariadb') return `NOT (${cast} <=> ${right})`;
+  if (dialect === 'oracle') return `DECODE(${cast}, ${right}, 0, 1) = 1`;
+  return `${cast} IS DISTINCT FROM ${right}`;
 }
 
 /**
