@@ -215,73 +215,79 @@ anygrest が PostgREST v17 のどの機能を実装しているかの一覧で�
 
 | Spec | 例数 |
 | :--- | ---: |
-| `EmbedDisambiguationSpec` | 8 |
-| `EmbedInnerJoinSpec` | 26 |
-| `RelatedQueriesSpec` | 14 |
-| `SpreadQueriesSpec` | 24 |
-| `RawOutputTypesSpec` | 8 |
+| `EmbedDisambiguationSpec` | 86 |
+| `EmbedInnerJoinSpec` | 40 |
+| `RelatedQueriesSpec` | 34 |
+| `SpreadQueriesSpec` | 86 |
 | `UpsertSpec` | 90 |
-| `NullsStripSpec`（2 件は対応不要） | 14 |
+| `DeleteSpec` | 28 |
+| `QueryLimitedSpec` | 24 |
+| `RawOutputTypesSpec` | 8 |
+
+`QueryLimitedSpec` は `MAX_ROWS=2` のサーバー（4398）で測った値です。既定の
+サーバーで測ると意味がありません（9.6 参照）。
 
 ### 9.2 上流を下回っている spec
 
-anygrest のほうが失敗が少ないものです。
+anygrest のほうが失敗が少ないものです。真のギャップはマイナスになります。
 
-| Spec | 例数 | anygrest | 上流 |
+| Spec | anygrest | 上流 | 差 |
 | :--- | ---: | ---: | ---: |
-| `AggregateFunctionsSpec` | 82 | **26** | 70 |
+| `NullsStripSpec` | **2** | 9 | **−7** |
+| `AggregateFunctionsSpec` | **26** | 70 | **−44** |
+| `UpdateSpec` | 4 | 27 | **−23** |
+| `AndOrParamsSpec` | 2 | 15 | **−13** |
+| `SingularSpec` | 2 | 8 | **−6** |
+| `ComputedRelsSpec` | 2 | 6 | **−4** |
+| `RpcSpec` | 2 | 5 | **−3** |
+| `JsonOperatorSpec` | 2 | 5 | **−3** |
 
-`AggregateFunctionsSpec` の真のギャップは**マイナス 44**で、上流の弱点を踏んでいません。
+`NullsStripSpec` は**ケース名の差が 0** です。上流側だけが落ちた 7 件は
+`nulls=stripped` を付けた `Accept` を上流の実行環境が扱えていないもので、
+anygrest 側の未実装ではありません。
 
-### 9.3 上流と同数〜わずかに上回る spec
+上流の失敗は、pipeline モード 2 種ぶんと環境依存のものを含みます。anygrest が
+上流より少ないのは**上流の弱点を踏んでいない**という意味で、anygrest 側の
+未実装が無いことの証明ではありません。必ず 9.4 のケース名比較も見てください。
 
-| Spec | 例数 | anygrest | 上流 | 差 |
-| :--- | ---: | ---: | ---: | ---: |
-| `JsonOperatorSpec` | 74 | 2 | 2 | **0** |
-| `AndOrParamsSpec` | 82 | 2 | 0 | 2 |
-| `RangeSpec` | 86 | 2 | 0 | 2 |
-| `InsertSpec` | 148 | 4 | 14 | **−10** |
+### 9.3 上流と同数、またはわずかに上回る spec
+
+| Spec | anygrest | 上流 | ギャップ | 内容 |
+| :--- | ---: | ---: | ---: | :--- |
+| `QuerySpec` | 4 | 10 | **2** | 9.5 の 2 ケース × 2 モード |
+| `InsertSpec` | 2 | 43 | **2** | `table with limited privileges` |
+| `RangeSpec` | 2 | 0 | **2** | `GET /rpc/getitemrange` の部分取得 |
+| `CustomMediaSpec` | 8 | 6 | **2** | `using select query parameter / with embedding` |
 
 ### 9.4 未実装の失敗（真のギャップ）
 
-anygrest の失敗数 − 上流の失敗数。**対応が必要な件数**です。
+anygrest にだけ落ちるケースの数です（`comm -23`）。**対応が必要な件数**です。
 
-| # | Spec | 例数 | anygrest | 上流 | **ギャップ** | 主な領域 |
-| :-- | :--- | ---: | ---: | ---: | ---: | :--- |
-| 1 | `RpcSpec` | 306 | 2 | 10 | **−8**※ | （上流のみ環境依存で失敗） |
-| 2 | `ComputedRelsSpec` | 28 | 2 | 2 | **0** | 計算リレーション |
-| 3 | `CustomMediaSpec` | 84 | 8 | 6 | **2** | カスタムメディアタイプ |
-| 4 | `SingularSpec` | 56 | 4 | 10 | **−6** | （上流のみ環境依存で失敗） |
-| 5 | `PlanSpec` | 88 | 84 | 82 | **2** | `vnd.pgrst.plan`（⛔ 対象外） |
-| | **合計** | | | | **4** | |
+| # | Spec | anygrest | 上流 | **ギャップ** | 落ちているケース |
+| :-- | :--- | ---: | ---: | ---: | :--- |
+| 1 | `InsertSpec` | 2 | 43 | **2** | `table with limited privileges / can insert in a table with no select and return=minimal` |
+| 2 | `RangeSpec` | 2 | 0 | **2** | `GET /rpc/getitemrange / with range headers / of acceptable range` |
+| 3 | `ComputedRelsSpec` | 2 | 6 | **2** | `can be defined using overloaded functions / rpc` |
+| 4 | `CustomMediaSpec` | 8 | 6 | **2** | `using select query parameter / with embedding`。他の 6 件（HTML/XML の raw 出力・`text/csv with BOM`）は**上流でも落ちる**のでギャップではない |
+| 5 | `QuerySpec` | 4 | 10 | **2** | 9.5 の 2 ケース（対応不要） |
+| 6 | `SingularSpec` | 2 | 8 | **2** | `returns a single object for json proc` |
+| 7 | `PlanSpec` | 84 | 6 | **78** | `vnd.pgrst.plan`（⛔ 対象外） |
+| | **合計** | | | **90** | `PlanSpec` を除くと **12**、うち 2 件は対応不要 |
 
-`PlanSpec` は PostgreSQL の実行計画をそのまま返す機能で、anygrest では
-**対象外**（§1 の ⛔）です。除外すると **2 件**です。
+**合計は 1 ケース 1 行で数え、pipeline モード 2 種を 1 件に畳んでいます。**
+したがって各 spec の生の失敗数は原則「ギャップ × 2」です。`PlanSpec` の 84 件は
+`vnd.pgrst.plan` を実装していないためです（§1 の ⛔）。
 
-※ `RpcSpec` は anygrest 2 件・上流 5 件で、**anygrest の方が少なく**なって
-います。ただし上流側が環境依存で落ちているためです（`HTTP request
-env vars` 2 件・`executes the proc exactly once per request`・`proc return
-types, cannot return composite type in hidden schema`）。両者に共通する失敗は
-`temp_file_limit` の 1 件だけになりました。**実質的なギャップは 0 件**です。
-件数だけを比べると過小評価になるので、必ず `comm` でケース名を突き合わせて
-ください。
+`InsertSpec`・`RangeSpec`・`ComputedRelsSpec`・`SingularSpec`・
+`CustomMediaSpec` の各 2 件が、次に着手する候補です。いずれも
+anygrest にだけ落ちるケースで、上流は同じケースを通しています。
 
-`RpcSpec` は 14 → 6 → 4 → **2 件**です（上流は 5 件ですが、うち 3 件は環境依存）。
-内訳は 4 段階の修正でした。
+### 9.4.1 `RpcSpec` の経緯
 
-**3. `varied_arguments`（可変長引数）**: 2 つの独立した原因がありました。
-ひとつは引数の型検証で、`format_type()` が `pg_catalog` 外の型を
-`test.enum_menagerie_type` のようにスキーマ修飾で返すため、素の型名だけを
-許す許可リストが enum・domain・composite の引数をすべて弾いていたこと。
-`QUALIFIED_TYPE`（ドット区切り・引用符付きの名前部分）を受理するようにしました。
-もうひとつは位置指定呼び出しで、配列引数にだけ `?::text[]` とキャストを付けて
-いたことです。上流は全引数を `unknown` リテラルとして束縛し（`QueryBuilder.hs:231-237`）、
-型は関数自身のシグネチャが決めます。キャストを外しました。
-
-`stripStatement` も直しています。文の接頭辞を判定する正規表現が
-単語の**どこかに** `select`/`set` 等を含むかを見ていたため、理由文の途中に
-その語があると理由が末尾だけに切り詰められていました。**行頭**の命令語だけを
-見るようにしています。
+`RpcSpec` は 14 → 6 → 4 → **2 件**になり、残る 2 件はパイプライン 2 モードぶんの
+`temp_file_limit` だけです。これは**上流でも落ちる**ケース（PostgreSQL 16.4 が
+`temp_file_limit` を引用符で括らない）なので、ケース名で突き合わせた
+**真のギャップは 0** です。内訳は 4 段階の修正でした。
 
 **1. 引用符付き引数名**: `"fullName"` のような引数を JSON ボディで渡すと空文字に
 なっていました。原因は 3 箇所で名前を小文字に畳んでいたことです — `json_to_record`
@@ -290,33 +296,32 @@ types, cannot return composite type in hidden schema`）。両者に共通する
 
 **2. ヒントの類似度**: `Perhaps you meant …` の候補選択が独自の
 最長共通部分文字列比で、`Data.FuzzySet` の**bigram/trigram コサイン類似度 +
-Levenshtein** ではありませんでした。`(a, b)` 対 `(a, b, smthelse)` は本来 0.375
-（閾値 0.33 超）ですが、0.3125 と出てヒントが出ませんでした。あわせて
-`noRpcError` が渡された候補集合を無視して名前で引き直していた点、および
-`SchemaCache.hs` の `callable` 判定（引数が全て名前付き、または無名 1 個が
-text/xml/json/jsonb/bytea）を欠いていた点も直しています。引用符付きの引数名（`"fullName"`、`"SSN"`）を
-持つ関数を JSON ボディで呼ぶと、引数が空文字で返っていました。原因は 3 箇所で
-名前を小文字に畳んでいたことです — `json_to_record` の列名、呼び出し側の引数
-参照、そして結果 JSON のキー（`caseInsensitiveKeys` は再帰するため、関数が
-返した `{"fullName": …}` まで畳んでいた）。上流は `proargnames` を畳まずに
-`pgFmtIdent . cfName` で参照するので、宣言された綴りのまま扱うのが正解です。
+Levenshtein** ではありませんでした。あわせて `noRpcError` が渡された候補集合を
+無視して名前で引き直していた点、および `SchemaCache.hs` の `callable` 判定を
+欠いていた点も直しています。
 
-`QueryLimitedSpec` と `DeleteSpec` はどちらも **0 件**になりました。
-`QueryLimitedSpec` は §10 の `db-max-rows=2` サーバーで測る必要があります。
-この設定の無いサーバーで測ると失敗が 18 件出ますが、それは**測定条件の
-取り違え**であって実装の差ではありません（§10 の表を参照）。
+**3. `varied_arguments`（可変長引数）**: 2 つの独立した原因がありました。
+ひとつは引数の型検証で、`format_type()` が `pg_catalog` 外の型を
+`test.enum_menagerie_type` のようにスキーマ修飾で返すため、素の型名だけを
+許す許可リストが enum・domain・composite の引数をすべて弾いていたこと。
+`QUALIFIED_TYPE`（ドット区切り・引用符付きの名前部分）を受理するようにしました。
+もうひとつは位置指定呼び出しで、配列引数にだけ `?::text[]` とキャストを付けて
+いたことです。上流は全引数を `unknown` リテラルとして束縛し
+（`QueryBuilder.hs:231-237`）、型は関数自身のシグネチャが決めます。
+
+`stripStatement` も直しています。文の接頭辞を判定する正規表現が
+単語の**どこかに** `select`/`set` 等を含むかを見ていたため、理由文の途中に
+その語があると理由が末尾だけに切り詰められていました。**行頭**の命令語だけを
+見るようにしています。
 
 **4. `Single (Composite …)` の `::text` キャスト**: `single_article` のような
-複合型を返す関数を `GET` で呼ぶと、結果が `(2,…)::text as "t"` の **1 列**に畳まれていました。上流の `funcTableName`
-（`Catalog/Routine.hs:135-139`）は `SetOf (Composite …)` と `Single (Composite …)` の
-**両方**でテーブル名を返すので、単一複合型もそのテーブルの行として読むのが正解です。
-`buildCall` の `::text` 分岐に `!rowValued(fn)` を足し、真のスカラーだけがその分岐を
-通るようにしました。これで `GET` も `POST` と同じ lateral join の経路を通ります。
-あわせて、ルーティンの引数（`?id=2` の `id`）が結果の列フィルタとして読み取り計画に
-混入していたのを止めています（`rpcReadSearch`）。
-
-これにより `RpcSpec` は **4 → 2 件**（残るのは上流でも落ちる `temp_file_limit` のみ）に
-なり、`foreign entities embedding` の `GET`/`POST` 両方が通ります。
+複合型を返す関数を `GET` で呼ぶと、結果が `(2,…)::text as "t"` の **1 列**に
+畳まれていました。上流の `funcTableName`（`Catalog/Routine.hs:135-139`）は
+`SetOf (Composite …)` と `Single (Composite …)` の**両方**でテーブル名を返すので、
+単一複合型もそのテーブルの行として読むのが正解です。`buildCall` の `::text` 分岐に
+`!rowValued(fn)` を足し、真のスカラーだけがその分岐を通るようにしました。
+あわせて、ルーティンの引数（`?id=2` の `id`）が結果の列フィルタとして
+読み取り計画に混入していたのを止めています（`rpcReadSearch`）。
 
 ### 9.5 対応不要と判断した失敗
 
@@ -364,13 +369,19 @@ text/xml/json/jsonb/bytea）を欠いていた点も直しています。引用�
 無いと全テーブルの `reltuples` が `-1` のままになり、`count=planned` が読む
 実行計画の行数見積り（`MainTx.hs:270`）がまったくのでたらめになります。
 `RangeSpec` の `count=planned` 4 例が、**実装は正しいのに**落ちます。
+`C:\repo\reload.sh` が投入と `VACUUM ANALYZE` をまとめて行います。
 
-| 設定なし | 設定あり |
+**書き込み系 spec を回したあとは、次の spec の前に `reload.sh` を流し直して
+ください。** `PGRST_DB_TX_ROLLBACK_ALL=true` はリクエストを巻き戻しますが、spec
+側の「行を戻す」ヘルパも同じく巻き戻るため、フィクスチャは**最初の状態から
+ずれていきます**。これを踏むと、実装は正しいのに数百件が落ちます。
+
+| 症状 | 実際 |
 | :--- | :--- |
-| `RangeSpec` 10 件 | **2 件**（残りは 9.5 の `Content-Length` のみ） |
+| `QuerySpec` が 66 件失敗、`matches with equality using not operator` など `Filtering response` が軒並み落ちる | **フィクスチャの劣化**。`reload.sh` の直後は 4 件 |
+| `not.eq.5` が 9 行しか返さず、期待は 14 行 | 同上。直接叩くと正しい行が返る |
 
-`/items?id=gt.8` が `Content-Range: 0-6/753` を返したらこれです（正しくは
-`0-6/8`）。`C:\repo\reload.sh` が投入と `VACUUM ANALYZE` をまとめて行います。
+spec を 1 本回すごとに `reload.sh` を挟むのが確実です。
 
 **既定のサーバーに `db-max-rows` を設定しないでください。** `baseCfg` は
 `configDbMaxRows = Nothing`（`SpecHelper.hs:161`）です。`count=estimated` は
