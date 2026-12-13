@@ -124,7 +124,10 @@ const anygrest: Anygrest = await createAnygrest(
     // `url-use-legacy-target-names` (`Plan.hs:1094-1108`): `specLegacyTargetNames`
     // runs the suite with it off.
     urlUseLegacyTargetNames: process.env.PGRST_URL_USE_LEGACY_TARGET_NAMES !== 'false',
-    maxRows: Number(process.env.MAX_ROWS ?? 1000),
+    // `baseCfg` leaves `configDbMaxRows` unset (`SpecHelper.hs:161`), so the
+    // default server is uncapped; `QueryLimitedSpec` is the only entry that
+    // caps it, and `spec.sh` gives that one its own server.
+    maxRows: process.env.MAX_ROWS === undefined ? undefined : Number(process.env.MAX_ROWS),
     // `AggregateFunctionsSpec` runs with `db-aggregates-enabled` on; only its
     // "disallowed" half asserts the default, so the flag defaults to on here.
     dbAggregates: process.env.DB_AGGREGATES_ENABLED !== 'false',
