@@ -3,7 +3,7 @@ import { describe, it } from 'node:test';
 import knex, { type Knex } from 'knex';
 import { applyFilters } from '../src/sql/filters.ts';
 import { parseFilters } from '../src/query/parser.ts';
-import type { Dialect } from '../src/db/knex.ts';
+import { booleanTypeCast, type Dialect } from '../src/db/knex.ts';
 
 // The `mssql` case asserts the grouping `applyFilters` builds, not the client's
 // own quoting/binding, so it compiles through the `?`-formatting client.
@@ -228,5 +228,29 @@ describe('text search on a domain column', () => {
     // engine's own `to_tsvector` resolution.
     assert.equal(render({ dataType: 'public.title', baseType: 'text' }), render({ dataType: 'text' }));
     assert.match(render({ dataType: 'public.title', baseType: 'text' }), /to_tsvector\("payload"\) @@/i);
+  });
+});
+
+describe('boolean columns on an engine with no boolean type', () => {
+  // `mysql2` reports `TINYINT(1)` as a number, so a `boolean` column would fill
+  // the row with `0`/`1` where every other engine writes `false`/`true`
+  // (InsertSpec, "returns the inserted row on return=representation").
+  const cast = (type: string, length: number, value: unknown): unknown =>
+    booleanTypeCast({ type, length }, () => value);
+
+  it('renders a TINYINT(1) as the boolean it stands for', () => {
+    assert.equal(cast('TINY', 1, 0), false);
+    assert.equal(cast('TINY', 1, 1), true);
+  });
+
+  it('keeps a NULL a NULL rather than folding it to false', () => {
+    assert.equal(cast('TINY', 1, null), null);
+    assert.equal(cast('TINY', 1, undefined), undefined);
+  });
+
+  it('leaves a wider integer alone: only TINYINT(1) is this engine\'s boolean', () => {
+    assert.equal(cast('TINY', 4, 7), 7);
+    assert.equal(cast('LONG', 11, 0), 0);
+    assert.equal(cast('INT', 1, 5), 5);
   });
 });

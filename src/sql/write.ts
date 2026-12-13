@@ -303,11 +303,25 @@ export async function insertRows(
       writtenCount = rows.length;
     } else {
       const result = await insertStatements(database, table, prepared);
-      insertedKeys = extractKeys(result, primaryKeys(table));
+      const keys = primaryKeys(table);
+      // An explicitly keyed row leaves the engine nothing to report: MySQL
+      // answers `insertId` 0 for an id the statement named, and a `0` is not a
+      // key any row has. The payload carries the key there, so it is what
+      // identifies the row to read back (`Key` is taken from the input for an
+      // insert that names it).
+      const reported = extractKeys(result, keys);
+      insertedKeys = written.flatMap((row, index) => {
+        const fromPayload = keys.length === 1 ? row[keys[0]!] : undefined;
+        const engineKey = reported[index];
+        // `0` only counts as unset when the payload named a key of its own;
+        // an auto-increment insert never names one, so its `insertId` stands.
+        const reportedUnset = engineKey === 0 && typeof fromPayload === 'number';
+        const value = reportedUnset ? fromPayload : (engineKey ?? fromPayload);
+        return typeof value === 'string' || typeof value === 'number' ? [value] : [];
+      });
       writtenCount = insertedKeys.length;
       // Engines without `RETURNING` (MySQL/MariaDB, SQL Server, Oracle) report
       // the key as a scalar per row; the representation is read back by it.
-      const keys = primaryKeys(table);
       if (keys.length === 1) {
         insertedTuples = insertedKeys.map((key) => [key]);
       }
@@ -2217,9 +2231,23 @@ function primaryKeys(table: TableMeta): string[] {
 function extractKeys(result: unknown, keys: string[]): Array<string | number> {
   // knex 3 wraps `db.raw()` (and multi-row `insert`) results in `[[rows], fields]`
   // and driver-specific shapes; normalise to the row list first.
-  const rows = Array.isArray(result) && Array.isArray(result[0]) ? (result[0] as unknown[]) : result;
+  // A multi-row write without `RETURNING` is one statement per row
+  // (`insertStatements`), so the result is a list of driver results that each
+  // still have to be unwrapped: MySQL reports `insertId`, and reading only the
+  // first element loses every key but the first row's.
+  // One statement per row makes the result a list of per-row answers, and each
+  // of those is itself a list (`[[1], [2]]` for two `insertId`s). A single
+  // statement's `[[rows], fields]` is the same shape, so the two are told apart
+  // by whether every element is a scalar-free list: only the per-row form has
+  // more than one element to flatten.
+  const perRow = Array.isArray(result) && result.length > 1 && result.every((item) => Array.isArray(item));
+  const rows = Array.isArray(result) && !perRow && Array.isArray(result[0]) ? (result[0] as unknown[]) : result;
   const list = Array.isArray(rows)
-    ? rows
+    ? rows.flatMap((item) => {
+      const wrapped = (item as { rows?: unknown })?.rows;
+      if (Array.isArray(wrapped)) return wrapped;
+      return Array.isArray(item) ? (item as unknown[]) : [item];
+    })
     : Array.isArray((rows as { rows?: unknown })?.rows)
       ? ((rows as { rows: unknown[] }).rows)
       : [];

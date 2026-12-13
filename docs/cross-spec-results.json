@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-13T08:08:41.720Z",
+  "generatedAt": "2026-12-13T09:07:44.653Z",
   "cases": [
     {
       "id": "NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped",
@@ -128,6 +128,62 @@
     {
       "id": "SingularSpec — raises an error for multiple rows",
       "spec": "Feature.Query.SingularSpec"
+    },
+    {
+      "id": "InsertSpec — returns the inserted row on return=representation",
+      "spec": "Feature.Query.InsertSpec"
+    },
+    {
+      "id": "InsertSpec — answers 201 with no body on return=minimal",
+      "spec": "Feature.Query.InsertSpec"
+    },
+    {
+      "id": "InsertSpec — accepts an array of rows",
+      "spec": "Feature.Query.InsertSpec"
+    },
+    {
+      "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+      "spec": "Feature.Query.InsertSpec"
+    },
+    {
+      "id": "UpdateSpec — can update a single item",
+      "spec": "Feature.Query.UpdateSpec"
+    },
+    {
+      "id": "UpdateSpec — returns updated object as array when return=rep",
+      "spec": "Feature.Query.UpdateSpec"
+    },
+    {
+      "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+      "spec": "Feature.Query.UpdateSpec"
+    },
+    {
+      "id": "UpdateSpec — returns status code 204 when no rows updated",
+      "spec": "Feature.Query.UpdateSpec"
+    },
+    {
+      "id": "DeleteSpec — deletes a row and returns nothing",
+      "spec": "Feature.Query.DeleteSpec"
+    },
+    {
+      "id": "DeleteSpec — returns the deleted row on return=representation",
+      "spec": "Feature.Query.DeleteSpec"
+    },
+    {
+      "id": "DeleteSpec — deletes every row with a filter that matches all",
+      "spec": "Feature.Query.DeleteSpec"
+    },
+    {
+      "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+      "spec": "Feature.Query.RpcSpec"
+    },
+    {
+      "id": "RpcSpec — calls a scalar routine with a json body",
+      "spec": "Feature.Query.RpcSpec"
+    },
+    {
+      "id": "RpcSpec — returns 404 for an unknown argument name",
+      "spec": "Feature.Query.RpcSpec"
     }
   ],
   "results": {
@@ -291,6 +347,76 @@
         "id": "SingularSpec — raises an error for multiple rows",
         "spec": "Feature.Query.SingularSpec",
         "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — returns the inserted row on return=representation",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — answers 201 with no body on return=minimal",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — accepts an array of rows",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — can update a single item",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns updated object as array when return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns status code 204 when no rows updated",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes a row and returns nothing",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — returns the deleted row on return=representation",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes every row with a filter that matches all",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — calls a scalar routine with a json body",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — returns 404 for an unknown argument name",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
       }
     ],
     "CockroachDB": [
@@ -452,6 +578,76 @@
       {
         "id": "SingularSpec — raises an error for multiple rows",
         "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — returns the inserted row on return=representation",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — answers 201 with no body on return=minimal",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — accepts an array of rows",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — can update a single item",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns updated object as array when return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns status code 204 when no rows updated",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes a row and returns nothing",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — returns the deleted row on return=representation",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes every row with a filter that matches all",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — calls a scalar routine with a json body",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — returns 404 for an unknown argument name",
+        "spec": "Feature.Query.RpcSpec",
         "outcome": "pass"
       }
     ],
@@ -616,6 +812,76 @@
         "id": "SingularSpec — raises an error for multiple rows",
         "spec": "Feature.Query.SingularSpec",
         "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — returns the inserted row on return=representation",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — answers 201 with no body on return=minimal",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — accepts an array of rows",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — can update a single item",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns updated object as array when return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns status code 204 when no rows updated",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes a row and returns nothing",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — returns the deleted row on return=representation",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes every row with a filter that matches all",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — calls a scalar routine with a json body",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — returns 404 for an unknown argument name",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
       }
     ],
     "MariaDB": [
@@ -779,6 +1045,76 @@
         "id": "SingularSpec — raises an error for multiple rows",
         "spec": "Feature.Query.SingularSpec",
         "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — returns the inserted row on return=representation",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — answers 201 with no body on return=minimal",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — accepts an array of rows",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — can update a single item",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns updated object as array when return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns status code 204 when no rows updated",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes a row and returns nothing",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — returns the deleted row on return=representation",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes every row with a filter that matches all",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — calls a scalar routine with a json body",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — returns 404 for an unknown argument name",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
       }
     ],
     "MSSQL": [
@@ -941,6 +1277,76 @@
         "id": "SingularSpec — raises an error for multiple rows",
         "spec": "Feature.Query.SingularSpec",
         "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — returns the inserted row on return=representation",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — answers 201 with no body on return=minimal",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — accepts an array of rows",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — can update a single item",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns updated object as array when return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns status code 204 when no rows updated",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes a row and returns nothing",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — returns the deleted row on return=representation",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes every row with a filter that matches all",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — calls a scalar routine with a json body",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — returns 404 for an unknown argument name",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
       }
     ],
     "Oracle": [
@@ -1102,6 +1508,76 @@
       {
         "id": "SingularSpec — raises an error for multiple rows",
         "spec": "Feature.Query.SingularSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — returns the inserted row on return=representation",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — answers 201 with no body on return=minimal",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — accepts an array of rows",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "InsertSpec — an unkeyed multi-row insert returns every generated key",
+        "spec": "Feature.Query.InsertSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — can update a single item",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns updated object as array when return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns empty array when no rows updated and return=rep",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "UpdateSpec — returns status code 204 when no rows updated",
+        "spec": "Feature.Query.UpdateSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes a row and returns nothing",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — returns the deleted row on return=representation",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "DeleteSpec — deletes every row with a filter that matches all",
+        "spec": "Feature.Query.DeleteSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — includes exact count of 1 for a function returning a single scalar",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — calls a scalar routine with a json body",
+        "spec": "Feature.Query.RpcSpec",
+        "outcome": "pass"
+      },
+      {
+        "id": "RpcSpec — returns 404 for an unknown argument name",
+        "spec": "Feature.Query.RpcSpec",
         "outcome": "pass"
       }
     ]

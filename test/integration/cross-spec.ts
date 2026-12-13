@@ -46,18 +46,35 @@ function sign(claims: Record<string, unknown>): string {
 }
 
 /** One replayable example. */
-interface Case {
-  /** Upstream `module — "example name"`, for reporting. */
-  id: string;
-  /** The corpus this case comes from, so the summary can group by spec. */
-  spec: string;
-  request: { path: string; init?: RequestInit & { anonymous?: boolean }; method?: string };
+interface Step {
+  path: string;
+  init?: RequestInit & { anonymous?: boolean };
+  method?: string;
   /** Status the upstream example asserts. */
   status: number;
   /** Body the upstream example asserts, compared structurally. */
   body?: unknown;
+  /**
+   * Asserts the body where an expected value cannot be written down: an
+   * engine-generated key is only required to be *a* key, and the shape around
+   * it is what the case is about. Takes precedence over `body`.
+   */
+  bodyMatch?: (body: unknown) => boolean;
   /** Headers the upstream example asserts, by lower-case name. */
   headers?: Record<string, string>;
+}
+
+interface Case extends Step {
+  /** Upstream `module — "example name"`, for reporting. */
+  id: string;
+  /** The corpus this case comes from, so the summary can group by spec. */
+  spec: string;
+  /**
+   * Requests to issue in order before the asserted one. A write spec chains
+   * them: post a row, then read it back (`InsertSpec` "accepts disparate json
+   * types" and every `UpdateSpec` example).
+   */
+  steps?: Step[];
   /** Set by the runner when the engine cannot host the case. */
   unavailable?: 'set-returning-routine';
 }
@@ -76,14 +93,14 @@ const cases: Case[] = [
   {
     id: 'NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array+json;nulls=stripped',
     spec: 'Feature.Query.NullsStripSpec',
-    request: { path: '/organizations?select=*', init: { headers: { accept: 'application/vnd.pgrst.array+json;nulls=stripped' } } },
+    path: '/organizations?select=*', init: { headers: { accept: 'application/vnd.pgrst.array+json;nulls=stripped' } },
     status: 200,
     body: ORGS,
   },
   {
     id: 'NullsStripSpec — strips nulls when Accept: application/vnd.pgrst.array;nulls=stripped',
     spec: 'Feature.Query.NullsStripSpec',
-    request: { path: '/organizations?select=*', init: { headers: { accept: 'application/vnd.pgrst.array;nulls=stripped' } } },
+    path: '/organizations?select=*', init: { headers: { accept: 'application/vnd.pgrst.array;nulls=stripped' } },
     status: 200,
     body: ORGS,
   },
@@ -92,7 +109,7 @@ const cases: Case[] = [
     // without the media type must keep the nulls.
     id: 'NullsStripSpec — does not strip nulls without the media type',
     spec: 'Feature.Query.NullsStripSpec',
-    request: { path: '/organizations?select=id,referee,auditor&id=eq.1' },
+    path: '/organizations?select=id,referee,auditor&id=eq.1',
     status: 200,
     body: [{ id: 1, referee: null, auditor: null }],
   },
@@ -101,10 +118,8 @@ const cases: Case[] = [
   {
     id: 'RawOutputTypesSpec — responds json to a GET with Firefox Accept headers',
     spec: 'Feature.Query.RawOutputTypesSpec',
-    request: {
-      path: '/items?id=eq.1',
-      init: { headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } },
-    },
+    path: '/items?id=eq.1',
+    init: { headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } },
     status: 200,
     body: [{ id: 1 }],
     headers: { 'content-type': 'application/json; charset=utf-8' },
@@ -112,13 +127,11 @@ const cases: Case[] = [
   {
     id: 'RawOutputTypesSpec — responds json to a GET with Chrome Accept headers',
     spec: 'Feature.Query.RawOutputTypesSpec',
-    request: {
-      path: '/items?id=eq.1',
-      init: {
-        headers: {
-          accept:
-            'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3',
-        },
+    path: '/items?id=eq.1',
+    init: {
+      headers: {
+        accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3',
       },
     },
     status: 200,
@@ -128,10 +141,8 @@ const cases: Case[] = [
   {
     id: 'RawOutputTypesSpec — responds json to a GET to RPC with Firefox Accept headers',
     spec: 'Feature.Query.RawOutputTypesSpec',
-    request: {
-      path: '/rpc/get_projects_below?id=3',
-      init: { headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } },
-    },
+    path: '/rpc/get_projects_below?id=3',
+    init: { headers: { accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8' } },
     status: 200,
     body: [
       { id: 1, name: 'Windows 7', client_id: 1 },
@@ -145,16 +156,14 @@ const cases: Case[] = [
   {
     id: 'CorsSpec — replies naively and permissively to preflight request',
     spec: 'Feature.CorsSpec',
-    request: {
-      path: '/',
-      method: 'OPTIONS',
-      init: {
-        headers: {
-          accept: '*/*',
-          origin: 'http://example.com',
-          'access-control-request-method': 'POST',
-          'access-control-request-headers': 'Foo,Bar',
-        },
+    path: '/',
+    method: 'OPTIONS',
+    init: {
+      headers: {
+        accept: '*/*',
+        origin: 'http://example.com',
+        'access-control-request-method': 'POST',
+        'access-control-request-headers': 'Foo,Bar',
       },
     },
     status: 200,
@@ -168,7 +177,7 @@ const cases: Case[] = [
   {
     id: 'CorsSpec — exposes necessary response headers to regular request',
     spec: 'Feature.CorsSpec',
-    request: { path: '/items', init: { headers: { origin: 'http://example.com' } } },
+    path: '/items', init: { headers: { origin: 'http://example.com' } },
     status: 200,
     headers: {
       'access-control-expose-headers':
@@ -180,7 +189,7 @@ const cases: Case[] = [
   {
     id: 'ErrorSpec — works with ApiRequest error',
     spec: 'Feature.Query.ErrorSpec',
-    request: { path: '/invalid/nested/paths' },
+    path: '/invalid/nested/paths',
     status: 404,
     body: { code: 'PGRST125', details: null, hint: null, message: 'Invalid path specified in request URL' },
     headers: { 'proxy-status': 'PostgREST; error=PGRST125' },
@@ -188,7 +197,7 @@ const cases: Case[] = [
   {
     id: 'ErrorSpec — works with SchemaCache error',
     spec: 'Feature.Query.ErrorSpec',
-    request: { path: '/non_existent_table' },
+    path: '/non_existent_table',
     status: 404,
     // The message names the schema the server exposes, which is not the same
     // on every engine (`spec` on PostgreSQL, `public` on CockroachDB, none
@@ -201,12 +210,10 @@ const cases: Case[] = [
     spec: 'Feature.Query.ErrorSpec',
     // The malformed token replaces the fixture JWT rather than joining it,
     // which is what the upstream example sends.
-    request: {
-      path: '/authors_only',
-      init: {
-        anonymous: true,
-        headers: { authorization: 'Bearer ey9zdGdyZXN0X3Rlc3RfYXV0aG9yIiwiaWQiOiJqZG9lIn0.y4vZuu1dDdwAl0-S00MCRWRYMlJ5YAMSir6Es6WtWx0' },
-      },
+    path: '/authors_only',
+    init: {
+      anonymous: true,
+      headers: { authorization: 'Bearer ey9zdGdyZXN0X3Rlc3RfYXV0aG9yIiwiaWQiOiJqZG9lIn0.y4vZuu1dDdwAl0-S00MCRWRYMlJ5YAMSir6Es6WtWx0' },
     },
     status: 401,
     body: { message: 'Expected 3 parts in JWT; got 2', code: 'PGRST301', hint: null, details: null },
@@ -215,32 +222,26 @@ const cases: Case[] = [
   {
     id: 'ErrorSpec — when partial token is provided',
     spec: 'Feature.Query.ErrorSpec',
-    request: {
-      path: '/authors_only',
-      init: { anonymous: true, headers: { authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.bm90IGFuIG9iamVjdA' } },
-    },
+    path: '/authors_only',
+    init: { anonymous: true, headers: { authorization: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.bm90IGFuIG9iamVjdA' } },
     status: 401,
     body: { code: 'PGRST301', details: null, hint: null, message: 'Expected 3 parts in JWT; got 2' },
   },
   {
     id: 'ErrorSpec — when token is complete but random characters',
     spec: 'Feature.Query.ErrorSpec',
-    request: {
-      path: '/authors_only',
-      init: { anonymous: true, headers: { authorization: 'Bearer quifquirndsjagnrgniur.fonvoienqhhdj.iuqvnvhojah' } },
-    },
+    path: '/authors_only',
+    init: { anonymous: true, headers: { authorization: 'Bearer quifquirndsjagnrgniur.fonvoienqhhdj.iuqvnvhojah' } },
     status: 401,
     body: { code: 'PGRST301', details: null, hint: null, message: 'JWT cryptographic operation failed' },
   },
   {
     id: 'ErrorSpec — when token with algorithm none is used',
     spec: 'Feature.Query.ErrorSpec',
-    request: {
-      path: '/authors_only',
-      init: {
-        anonymous: true,
-        headers: { authorization: 'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.e30.yOBhlOIqn56T-4NvyEXCjfi3UmyQZ-BzXtePMO2NgRI' },
-      },
+    path: '/authors_only',
+    init: {
+      anonymous: true,
+      headers: { authorization: 'Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.e30.yOBhlOIqn56T-4NvyEXCjfi3UmyQZ-BzXtePMO2NgRI' },
     },
     status: 401,
     body: {
@@ -254,7 +255,7 @@ const cases: Case[] = [
     // The pagination and range contract, which no engine changes.
     id: 'QuerySpec — limits and offsets on a plain read',
     spec: 'Feature.Query.QuerySpec',
-    request: { path: '/organizations?select=id&order=id&limit=2&offset=1' },
+    path: '/organizations?select=id&order=id&limit=2&offset=1',
     status: 200,
     body: [{ id: 2 }, { id: 3 }],
   },
@@ -263,10 +264,8 @@ const cases: Case[] = [
     spec: 'Feature.Query.RangeSpec',
     // Upstream needs `count=exact`: without a count the server has no total
     // to report and answers an empty 200 instead.
-    request: {
-      path: '/projects?select=id&order=id',
-      init: { headers: { range: '99-100', prefer: 'count=exact' } },
-    },
+    path: '/projects?select=id&order=id',
+    init: { headers: { range: '99-100', prefer: 'count=exact' } },
     status: 416,
     body: {
       code: 'PGRST103',
@@ -279,20 +278,20 @@ const cases: Case[] = [
   {
     id: 'QuerySpec — single object with Accept: application/vnd.pgrst.object+json',
     spec: 'Feature.Query.QuerySpec',
-    request: { path: '/organizations?id=eq.1&select=id', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    path: '/organizations?id=eq.1&select=id', init: { headers: { accept: 'application/vnd.pgrst.object+json' } },
     status: 200,
     body: { id: 1 },
   },
   {
     id: 'QuerySpec — supplying more than one object for a single-object response is 406',
     spec: 'Feature.Query.QuerySpec',
-    request: { path: '/organizations?select=id&limit=2', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    path: '/organizations?select=id&limit=2', init: { headers: { accept: 'application/vnd.pgrst.object+json' } },
     status: 406,
   },
   {
     id: 'QuerySpec — a horizontal filter (a path with three segments) is PGRST108',
     spec: 'Feature.Query.QuerySpec',
-    request: { path: '/organizations?referee.name=eq.x' },
+    path: '/organizations?referee.name=eq.x',
     status: 400,
     body: {
       code: 'PGRST108',
@@ -310,56 +309,56 @@ const cases: Case[] = [
   {
     id: 'AggregateFunctionsSpec — returns the count of all rows when no other fields are selected',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/entities?select=count()' },
+    path: '/entities?select=count()',
     status: 200,
     body: [{ count: 4 }],
   },
   {
     id: 'AggregateFunctionsSpec — allows you to specify an alias for the count',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/entities?select=cnt:count()' },
+    path: '/entities?select=cnt:count()',
     status: 200,
     body: [{ cnt: 4 }],
   },
   {
     id: 'AggregateFunctionsSpec — returns the count of all rows (backwards compat)',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/entities?select=count' },
+    path: '/entities?select=count',
     status: 200,
     body: [{ count: 4 }],
   },
   {
     id: 'AggregateFunctionsSpec — supports sum()',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=invoice_total.sum()' },
+    path: '/project_invoices?select=invoice_total.sum()',
     status: 200,
     body: [{ sum: 8800 }],
   },
   {
     id: 'AggregateFunctionsSpec — supports min()',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=invoice_total.min()' },
+    path: '/project_invoices?select=invoice_total.min()',
     status: 200,
     body: [{ min: 100 }],
   },
   {
     id: 'AggregateFunctionsSpec — supports max()',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=invoice_total.max()' },
+    path: '/project_invoices?select=invoice_total.max()',
     status: 200,
     body: [{ max: 4000 }],
   },
   {
     id: 'AggregateFunctionsSpec — supports count() on a field',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=invoice_total.count()' },
+    path: '/project_invoices?select=invoice_total.count()',
     status: 200,
     body: [{ count: 8 }],
   },
   {
     id: 'AggregateFunctionsSpec — groups by any fields selected that do not have an aggregate applied',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=invoice_total.sum(),invoice_total.max(),invoice_total.min(),project_id&order=project_id.desc' },
+    path: '/project_invoices?select=invoice_total.sum(),invoice_total.max(),invoice_total.min(),project_id&order=project_id.desc',
     status: 200,
     body: [
       { sum: 4100, max: 4000, min: 100, project_id: 4 },
@@ -371,7 +370,7 @@ const cases: Case[] = [
   {
     id: 'AggregateFunctionsSpec — allows you to specify an alias for the aggregate',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=total_charged:invoice_total.sum(),project_id&order=project_id.desc' },
+    path: '/project_invoices?select=total_charged:invoice_total.sum(),project_id&order=project_id.desc',
     status: 200,
     body: [
       { total_charged: 4100, project_id: 4 },
@@ -383,7 +382,7 @@ const cases: Case[] = [
   {
     id: 'AggregateFunctionsSpec — allows you to cast the result of the aggregate',
     spec: 'Feature.Query.AggregateFunctionsSpec',
-    request: { path: '/project_invoices?select=total_charged:invoice_total.sum()::text,project_id&order=project_id.desc' },
+    path: '/project_invoices?select=total_charged:invoice_total.sum()::text,project_id&order=project_id.desc',
     status: 200,
     body: [
       { total_charged: '4100', project_id: 4 },
@@ -398,20 +397,20 @@ const cases: Case[] = [
   {
     id: 'SingularSpec — will select an existing object',
     spec: 'Feature.Query.SingularSpec',
-    request: { path: '/items?id=eq.5', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    path: '/items?id=eq.5', init: { headers: { accept: 'application/vnd.pgrst.object+json' } },
     status: 200,
     body: { id: 5 },
   },
   {
     id: 'SingularSpec — fails for zero rows',
     spec: 'Feature.Query.SingularSpec',
-    request: { path: '/items?id=gt.0&id=lt.0', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    path: '/items?id=gt.0&id=lt.0', init: { headers: { accept: 'application/vnd.pgrst.object+json' } },
     status: 406,
   },
   {
     id: 'SingularSpec — raises an error for multiple rows',
     spec: 'Feature.Query.SingularSpec',
-    request: { path: '/items?id=lt.3', init: { headers: { accept: 'application/vnd.pgrst.object+json' } } },
+    path: '/items?id=lt.3', init: { headers: { accept: 'application/vnd.pgrst.object+json' } },
     status: 406,
     body: {
       code: 'PGRST116',
@@ -420,6 +419,170 @@ const cases: Case[] = [
       message: 'Cannot coerce the result to a single JSON object',
     },
   },
+  // --- InsertSpec -------------------------------------------------------------
+  {
+    id: 'InsertSpec — returns the inserted row on return=representation',
+    spec: 'Feature.Query.InsertSpec',
+    path: '/crud_items?select=id,name,done',
+    method: 'POST',
+    init: {
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: '[{"id":10,"name":"posted","done":false}]',
+    },
+    status: 201,
+    body: [{ id: 10, name: 'posted', done: false }],
+  },
+  {
+    id: 'InsertSpec — answers 201 with no body on return=minimal',
+    spec: 'Feature.Query.InsertSpec',
+    path: '/crud_items',
+    method: 'POST',
+    init: {
+      headers: { 'content-type': 'application/json', prefer: 'return=minimal' },
+      body: '[{"id":11,"name":"posted"}]',
+    },
+    status: 201,
+  },
+  {
+    id: 'InsertSpec — accepts an array of rows',
+    spec: 'Feature.Query.InsertSpec',
+    path: '/crud_items?select=id,done&order=id.asc',
+    method: 'POST',
+    init: {
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: '[{"id":12,"name":"a","done":false},{"id":13,"name":"b","done":false}]',
+    },
+    status: 201,
+    body: [{ id: 12, done: false }, { id: 13, done: false }],
+  },
+
+  {
+    id: 'InsertSpec — an unkeyed multi-row insert returns every generated key',
+    spec: 'Feature.Query.InsertSpec',
+    // No `id` in the payload: the engine reports it, and outside PostgreSQL and
+    // CockroachDB a multi-row write is one statement per row, so every result
+    // has to contribute its key. A `[[1], [2]]`-shaped result read as one
+    // statement answers a single row.
+    path: '/auto_items?select=id,name',
+    method: 'POST',
+    init: {
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: '[{"name":"first"},{"name":"second"}]',
+    },
+    status: 201,
+    // The key is the engine's to choose, so only its presence is asserted: what
+    // the case is about is that *both* rows come back with one.
+    bodyMatch: (body: unknown) => Array.isArray(body)
+      && body.length === 2
+      // A 64-bit key leaves as a string where it exceeds the precision of a JS
+      // number (CockroachDB's `unique_rowid()`), so both spellings are a key.
+      && body.every((row: unknown) => ['number', 'string'].includes(typeof (row as { id?: unknown })?.id))
+      && new Set(body.map((row: unknown) => (row as { name: string }).name)).size === 2
+      && body.map((row: unknown) => (row as { name: string }).name).sort().join(',') === 'first,second',
+  },
+
+  // --- UpdateSpec -------------------------------------------------------------
+  {
+    id: 'UpdateSpec — can update a single item',
+    spec: 'Feature.Query.UpdateSpec',
+    path: '/crud_items?id=eq.2',
+    method: 'PATCH',
+    init: { headers: { 'content-type': 'application/json' }, body: '{"name":"changed"}' },
+    status: 204,
+  },
+  {
+    id: 'UpdateSpec — returns updated object as array when return=rep',
+    spec: 'Feature.Query.UpdateSpec',
+    path: '/crud_items?id=eq.2&select=id,name',
+    method: 'PATCH',
+    init: {
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: '{"name":"changed"}',
+    },
+    status: 200,
+    body: [{ id: 2, name: 'changed' }],
+  },
+  {
+    id: 'UpdateSpec — returns empty array when no rows updated and return=rep',
+    spec: 'Feature.Query.UpdateSpec',
+    path: '/crud_items?id=eq.999999&select=id',
+    method: 'PATCH',
+    init: {
+      headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+      body: '{"name":"nobody"}',
+    },
+    status: 200,
+    body: [],
+  },
+  {
+    id: 'UpdateSpec — returns status code 204 when no rows updated',
+    spec: 'Feature.Query.UpdateSpec',
+    path: '/crud_items?id=eq.99999999',
+    method: 'PATCH',
+    init: { headers: { 'content-type': 'application/json' }, body: '{"name":"nobody"}' },
+    status: 204,
+  },
+
+  // --- DeleteSpec -------------------------------------------------------------
+  {
+    id: 'DeleteSpec — deletes a row and returns nothing',
+    spec: 'Feature.Query.DeleteSpec',
+    path: '/crud_items?id=eq.3',
+    method: 'DELETE',
+    status: 204,
+  },
+  {
+    id: 'DeleteSpec — returns the deleted row on return=representation',
+    spec: 'Feature.Query.DeleteSpec',
+    path: '/crud_items?id=eq.3&select=id,name',
+    method: 'DELETE',
+    init: { headers: { prefer: 'return=representation' } },
+    status: 200,
+    body: [{ id: 3, name: 'third' }],
+  },
+  {
+    id: 'DeleteSpec — deletes every row with a filter that matches all',
+    spec: 'Feature.Query.DeleteSpec',
+    path: '/crud_items?id=gte.0&select=id&order=id.asc',
+    method: 'DELETE',
+    init: { headers: { prefer: 'return=representation' } },
+    status: 200,
+    body: [{ id: 1 }, { id: 2 }, { id: 3 }],
+  },
+
+  // --- RpcSpec ----------------------------------------------------------------
+  {
+    id: 'RpcSpec — includes exact count of 1 for a function returning a single scalar',
+    spec: 'Feature.Query.RpcSpec',
+    path: '/rpc/add_them?a=3&b=4',
+    init: { headers: { prefer: 'count=exact' } },
+    status: 200,
+    body: 7,
+    // `Prefer: count=exact` makes the total real, so the range is `0-0/1`.
+    headers: { 'content-range': '0-0/1' },
+  },
+  {
+    id: 'RpcSpec — calls a scalar routine with a json body',
+    spec: 'Feature.Query.RpcSpec',
+    path: '/rpc/add_them',
+    method: 'POST',
+    init: { headers: { 'content-type': 'application/json' }, body: '{"a":1,"b":2}' },
+    status: 200,
+    body: 3,
+  },
+  {
+    id: 'RpcSpec — returns 404 for an unknown argument name',
+    spec: 'Feature.Query.RpcSpec',
+    path: '/rpc/add_them?a=1&b=2&smthelse=blabla',
+    status: 404,
+    body: {
+      code: 'PGRST202',
+      details: 'Searched for the function {schema}.add_them with parameters a, b, smthelse, but no matches were found in the schema cache.',
+      hint: 'Perhaps you meant to call the function {schema}.add_them(a, b)',
+      message: 'Could not find the function {schema}.add_them(a, b, smthelse) in the schema cache',
+    },
+  },
+
 ]
 
 type Outcome = 'pass' | 'fail' | 'unavailable';
@@ -635,38 +798,56 @@ async function runCase(app: Anygrest, headers: Record<string, string>, testCase:
     return { ...base, outcome: 'unavailable', detail: 'the engine has no routine that returns a result set' };
   }
 
-  const response = await app.app.fetch(
-    new Request(`http://localhost${testCase.request.path}`, {
-      method: testCase.request.method ?? testCase.request.init?.method ?? 'GET',
-      ...testCase.request.init,
-      headers: {
-        ...(testCase.request.init?.anonymous === true ? {} : headers),
-        ...((testCase.request.init?.headers as Record<string, string>) ?? {}),
-      },
-    }),
-  );
-  const text = await response.text();
+  const steps = [...(testCase.steps ?? []), testCase];
+  for (const [index, step] of steps.entries()) {
+    const response = await app.app.fetch(
+      new Request(`http://localhost${step.path}`, {
+        method: step.method ?? step.init?.method ?? 'GET',
+        ...step.init,
+        headers: {
+          ...(step.init?.anonymous === true ? {} : headers),
+          ...((step.init?.headers as Record<string, string>) ?? {}),
+        },
+      }),
+    );
+    const text = await response.text();
+    // A step that is only setup still has to succeed; the asserted step is the
+    // last one, so its own mismatches are reported against the case.
+    const where = index === steps.length - 1 ? '' : `step ${index + 1} (${step.path}): `;
 
-  if (response.status !== testCase.status) {
-    return { ...base, outcome: 'fail', detail: `status ${response.status} (expected ${testCase.status}): ${text.slice(0, 120)}` };
-  }
-  for (const [name, wanted] of Object.entries(testCase.headers ?? {})) {
-    const got = response.headers.get(name);
-    if (got !== wanted) {
-      return { ...base, outcome: 'fail', detail: `${name}: ${JSON.stringify(got)} (expected ${JSON.stringify(wanted)})` };
+    if (response.status !== step.status) {
+      return { ...base, outcome: 'fail', detail: `${where}status ${response.status} (expected ${step.status}): ${text.slice(0, 120)}` };
     }
-  }
-  if (testCase.body !== undefined) {
-    const schema = engine.schema === undefined ? '' : engine.upperCaseSchema === true ? engine.schema.toUpperCase() : engine.schema;
-    const expected = JSON.parse(JSON.stringify(testCase.body).replace(/\{schema\}/g, schema));
-    let parsed: unknown;
-    try {
-      parsed = text === '' ? null : JSON.parse(text);
-    } catch {
-      return { ...base, outcome: 'fail', detail: `unparseable body: ${text.slice(0, 120)}` };
+    for (const [name, wanted] of Object.entries(step.headers ?? {})) {
+      const got = response.headers.get(name);
+      if (got !== wanted) {
+        return { ...base, outcome: 'fail', detail: `${where}${name}: ${JSON.stringify(got)} (expected ${JSON.stringify(wanted)})` };
+      }
     }
-    if (!sameJson(parsed, expected)) {
-      return { ...base, outcome: 'fail', detail: `body: ${text.slice(0, 160)}` };
+    if (step.bodyMatch !== undefined) {
+      let parsed: unknown;
+      try {
+        parsed = text === '' ? null : JSON.parse(text);
+      } catch {
+        return { ...base, outcome: 'fail', detail: `${where}unparseable body: ${text.slice(0, 120)}` };
+      }
+      if (!step.bodyMatch(parsed)) {
+        return { ...base, outcome: 'fail', detail: `${where}body does not match: ${text.slice(0, 160)}` };
+      }
+      continue;
+    }
+    if (step.body !== undefined) {
+      const schema = engine.schema === undefined ? '' : engine.upperCaseSchema === true ? engine.schema.toUpperCase() : engine.schema;
+      const expected = JSON.parse(JSON.stringify(step.body).replace(/\{schema\}/g, schema));
+      let parsed: unknown;
+      try {
+        parsed = text === '' ? null : JSON.parse(text);
+      } catch {
+        return { ...base, outcome: 'fail', detail: `${where}unparseable body: ${text.slice(0, 120)}` };
+      }
+      if (!sameJson(parsed, expected)) {
+        return { ...base, outcome: 'fail', detail: `${where}body: ${text.slice(0, 160)}` };
+      }
     }
   }
   return { ...base, outcome: 'pass' };
@@ -697,6 +878,10 @@ async function main(): Promise<void> {
         jwt: { secret: JWT_SECRET, roleClaimKey: '$.role', anonymousRole: engine.anonymousRole },
         // AggregateFunctionsSpec runs under `dbAggregates = True`.
         dbAggregates: true,
+        // Write cases mutate the fixture; PostgREST runs its own suite with
+        // `db-tx-rollback-all` (`test/spec/Main.hs`), so each request is undone
+        // and the next case sees the rows the fixture loaded.
+        txRollbackAll: true,
         context: (engine.schema ? { schema: engine.schema } : {}) as never,
       },
     );

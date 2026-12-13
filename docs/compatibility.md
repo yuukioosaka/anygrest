@@ -85,14 +85,14 @@ where the reason says otherwise.
 The matrix above answers "can this engine do it". The table below answers a
 different question: does the response *match PostgREST* on that engine. It replays
 the engine-independent subset of the upstream spec suite
-(32 cases, measured 2026-12-13).
+(46 cases, measured 2026-12-13).
 
 | engine | pass | fail | not applicable |
 | --- | ---: | ---: | ---: |
-| PostgreSQL | 32 | 0 | 0 |
-| CockroachDB | 32 | 0 | 0 |
-| MySQL | 31 | 0 | 1 |
-| MariaDB | 31 | 0 | 1 |
-| MSSQL | 32 | 0 | 0 |
-| Oracle | 32 | 0 | 0 |
+| PostgreSQL | 46 | 0 | 0 |
+| CockroachDB | 46 | 0 | 0 |
+| MySQL | 45 | 0 | 1 |
+| MariaDB | 45 | 0 | 1 |
+| MSSQL | 46 | 0 | 0 |
+| Oracle | 46 | 0 | 0 |
 

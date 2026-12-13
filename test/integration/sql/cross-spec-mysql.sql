@@ -7,6 +7,8 @@ drop table if exists items;
 drop table if exists authors_only;
 drop table if exists entities;
 drop table if exists project_invoices;
+drop table if exists crud_items;
+drop table if exists auto_items;
 
 create table items (id int primary key);
 insert into items (id) values (1), (2), (3), (4), (5);
@@ -71,3 +73,28 @@ create table project_invoices (
 insert into project_invoices (id, invoice_total, project_id) values
   (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
   (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
+
+-- CRUD fixture: the same shape as `crud_items` in the PostgreSQL file.
+create table crud_items (
+  id   int primary key,
+  name varchar(100) not null,
+  done boolean not null default false
+);
+insert into crud_items (id, name, done) values
+  (1, 'first', false), (2, 'second', false), (3, 'third', true);
+
+-- An insert that names no key. MySQL reports one `insertId` per statement, and
+-- a multi-row write is one statement per row, so every result has to be read
+-- (`InsertSpec` "accepts an array of rows").
+create table auto_items (
+  id   int auto_increment primary key,
+  name varchar(100) not null
+);
+
+-- RpcSpec: a scalar function, the only callable object both engines have.
+drop function if exists add_them;
+create function add_them(a int, b int) returns int deterministic return a + b;
+
+grant select, insert, update, delete on crud_items to 'web_user'@'%';
+grant select, insert, update, delete on auto_items to 'web_user'@'%';
+grant execute on function add_them to 'web_user'@'%';

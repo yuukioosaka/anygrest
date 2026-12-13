@@ -212,28 +212,31 @@ spec 再実行」（エンジン非依存なサブセットを 6 エンジンで
 
 上の表は「そのエンジンで機能が動くか」を示します。それとは別に、**応答が PostgREST と
 一致するか**をエンジンごとに測る必要があります。上流 spec は PostgreSQL 専用なので、
-**期待値が PostgreSQL の型システムやカタログに依存しないケース**（32 件）を選び、
+**期待値が PostgreSQL の型システムやカタログに依存しないケース**（46 件）を選び、
 全エンジンで再生します（`npm run spec:cross`）。
 
 | エンジン | 一致 | 不一致 | 対象外 |
 | :--- | ---: | ---: | ---: |
-| PostgreSQL | 32 | 0 | 0 |
-| CockroachDB | 32 | 0 | 0 |
-| MySQL | 31 | 0 | 1 |
-| MariaDB | 31 | 0 | 1 |
-| MSSQL | 32 | 0 | 0 |
-| Oracle | 32 | 0 | 0 |
+| PostgreSQL | 46 | 0 | 0 |
+| CockroachDB | 46 | 0 | 0 |
+| MySQL | 45 | 0 | 1 |
+| MariaDB | 45 | 0 | 1 |
+| MSSQL | 46 | 0 | 0 |
+| Oracle | 46 | 0 | 0 |
 
 対象外の 1 件は MySQL / MariaDB に結果セットを返すルーチンが無いためです（RPC の
 ケース）。再生対象は `NullsStripSpec`・`RawOutputTypesSpec`・`CorsSpec`・`ErrorSpec`・
-`QuerySpec`/`RangeSpec`・`AggregateFunctionsSpec`・`SingularSpec` で、いずれも**エンジンが変わっても期待値が変わらない**ものです。
+`QuerySpec`/`RangeSpec`・`AggregateFunctionsSpec`・`SingularSpec` に加え、書き込み系の
+`InsertSpec`・`UpdateSpec`・`DeleteSpec`（CRUD）と `RpcSpec` です。いずれも**エンジンが変わっても期待値が変わらない**ものです。
 **不一致 0 は「6 エンジンすべてで PostgREST と同じ応答」を意味します。**
 `avg()` は意図的に外しています: PostgreSQL は固定スケールの `numeric` を返し
 （`1100.0000000000000000`）、他エンジンでは再現できないためです。
 
-この 32 件は §9 の 4395 件のごく一部です。§9 の全ケースを他エンジンで回すことは
+書き込み系のケースは、上流と同じく `db-tx-rollback-all` でリクエストごとに巻き戻すため、ケース同士は干渉しません。
+
+この 46 件は §9 の 4395 件のごく一部です。§9 の全ケースを他エンジンで回すことは
 できません（フィクスチャが PostgreSQL の型・カタログ・`setof` に依存するため）。
-したがって「他エンジンでも上流と同等」と言えるのは、この 19 件の範囲に限られます。
+したがって「他エンジンでも上流と同等」と言えるのは、この 46 件の範囲に限られます。
 
 ## 9. 上流 spec の適合状況
 
