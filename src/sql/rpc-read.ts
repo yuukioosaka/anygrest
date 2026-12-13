@@ -145,7 +145,7 @@ export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, 
     selectExplicit,
     filters: parseRpcFilters(filterParams),
     orders: parseRpcOrders(search.get('order')),
-    ...(isRpcRead ? { readSearch: rpcReadSearch(search, filterParams) } : {}),
+    ...(isRpcRead ? { readSearch: rpcReadSearch(search, filterParams, new Set(args.keys())) } : {}),
     ...(numberParam(search.get('limit'), 'limit') !== undefined ? { limit: numberParam(search.get('limit'), 'limit')! } : {}),
     ...(numberParam(search.get('offset'), 'offset') !== undefined ? { offset: numberParam(search.get('offset'), 'offset')! } : {}),
   };
@@ -159,7 +159,7 @@ export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, 
  * routine argument and never reaches the read, so an argument name is not read
  * as a column.
  */
-function rpcReadSearch(search: URLSearchParams, filterParams: URLSearchParams): URLSearchParams {
+function rpcReadSearch(search: URLSearchParams, filterParams: URLSearchParams, argumentNames: Set<string>): URLSearchParams {
   const read = new URLSearchParams();
   const select = search.get('select');
   if (select !== null) read.set('select', select);
@@ -169,6 +169,11 @@ function rpcReadSearch(search: URLSearchParams, filterParams: URLSearchParams): 
     filters.add(key);
   }
   for (const [key, value] of search.entries()) {
+    // A key the request kept as an argument is not a column of the result and
+    // is not a control either: `?id=2` for a routine taking `id` used to reach
+    // the read as a filter of `id`, asking a routine that returns `articles`
+    // for an `id` column (`42703`).
+    if (argumentNames.has(key.toLowerCase())) continue;
     if (!key.includes('.') || filters.has(key)) continue;
     read.append(key, value);
   }
@@ -1527,9 +1532,17 @@ export function buildCall(
     // aggregates (`asJsonSingleF`, `Query/SqlFragment.hs:228-234`).
     if (fn.outParam === true && family === 'postgres')
       return `select to_jsonb(${from}) as ${from} from ${name}(${props}) as ${from}`;
-    // A `Single (Composite …)` is that value spelled out as its JSON text: the
-    // driver would fold the keys of a `jsonb` column.
-    if (!fn.setReturning && !isJsonType(fn.returnType) && family === 'postgres')
+    // A genuine scalar (`Single (Scalar …)`) is its own value; only a `json`
+    // one needs no cast, the driver reading its text form.
+    //
+    // A `Single (Composite …)` is NOT spelled out here: `funcTableName`
+    // (`Catalog/Routine.hs:135-139`) answers the table name for
+    // `Single (Composite qi _)` exactly as for `SetOf`, so the call is read as
+    // that table's rows and falls through to the derived table below. Casting
+    // it to `::text` made one `t` column out of the composite, so a read of the
+    // relation's own columns failed (`42703`) and the object only survived as
+    // its text form `{"t":"(2,\"…\",postgres)"}`.
+    if (!fn.setReturning && !isJsonType(fn.returnType) && !rowValued(fn) && family === 'postgres')
       return `select (${name}(${props}))::text as ${from}`;
     // A `RETURNS TABLE(...)` routine declares its columns as parameters in
     // `t` mode, and a derived table keeps those names: `select * from f()`
