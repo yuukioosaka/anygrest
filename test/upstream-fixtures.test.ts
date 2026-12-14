@@ -82,8 +82,12 @@ describe('statements the fixture produces but psql never does', () => {
     assert.doesNotMatch(converted, /private\./);
   });
 
-  it('skips declarative partitioning, which the targets spell differently', () => {
-    assert.equal(skipReason('mysql', 'create table car_models_2021 partition of car_models for values in (2021)'), 'partition');
+  it('copies a partition child into a table of its own, since no target has declarative partitioning', () => {
+    const child = 'create table car_models_2021 partition of car_models for values in (2021)';
+    assert.equal(skipReason('mysql', child), undefined);
+    // The child itself is left for `withPartitionTables`, which needs the
+    // parent's column list; it becomes a copy of the parent's rows.
+    assert.equal(convert('mysql', child), child);
   });
 
   it('lifts a column-level reference into a table constraint, which MySQL honours', () => {
@@ -189,7 +193,7 @@ describe('statements the fixture produces but psql never does', () => {
       skipReason('mysql', 'create or replace view test.r as\nselect * from test.r'),
       'recursive view',
     );
-    assert.equal(skipReason('mysql', "create table empty_string as select 1 as id, ''::text as s"), 'create table as select');
+    assert.equal(skipReason('mysql', 'create table t as select other.answer as answer'), 'create table as select');
     assert.equal(skipReason('mysql', "update pg_proc set oid = 'x' where oid = 'y'"), 'catalog write');
     assert.equal(skipReason('mysql', "create index b on bets ((data_json ->>'contractId'))"), 'functional index');
   });
@@ -250,5 +254,36 @@ describe('replaying the upstream data on the other engines', () => {
       "insert into private.player\nselect 'player ' || i as name\nfrom generate_series(1, 3) as i;",
     );
     assert.match(converted, /values \('player 1'\), \('player 2'\), \('player 3'\)/);
+  });
+});
+
+/**
+ * `create table t as select ...` cannot run on any target, so the fixture's one
+ * CTAS (`empty_string`) becomes a table plus the insert that fills it. Getting
+ * this wrong leaves a table the specs read missing outright.
+ */
+describe('replaying a create table as select', () => {
+  const text = "create table empty_string as select 1 as id, ''::text as string";
+
+  it('declares the table from the select own columns', () => {
+    const out = convert('mysql', text);
+    assert.match(out, /create table empty_string \(\s*id int,\s*string varchar\(\d+\)/i);
+  });
+
+  it('keeps the row by selecting it into the new table', () => {
+    const out = convert('mysql', text);
+    assert.match(out, /insert into empty_string select 1 as id, ''$/i);
+    assert.equal(skipReason('mysql', text), undefined);
+  });
+
+  it('reads the statement through its comment lines', () => {
+    const commented = ['-- an empty string is a value, not a null', text].join('\n');
+    assert.equal(skipReason('mysql', commented), undefined);
+    assert.match(convert('oracle', commented), /create table empty_string/i);
+  });
+
+  it('still skips a select it cannot type', () => {
+    const untyped = 'create table t as select other.answer as answer';
+    assert.equal(skipReason('mysql', untyped), 'create table as select');
   });
 });
