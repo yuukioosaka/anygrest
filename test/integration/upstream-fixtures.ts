@@ -48,8 +48,19 @@ export function statements(sql: string): string[] {
       continue;
     }
     if (sql[index] === '-' && sql[index + 1] === '-') {
+      // A comment is not part of the statement it precedes, so the slice starts
+      // after it whenever nothing but whitespace came before. Without this every
+      // statement in a pg_dump file begins with its `-- Name: ?; Type: ...`
+      // banner, and every prefix test in `skipReason` misses it.
       const end = sql.indexOf('\n', index);
-      index = end < 0 ? sql.length : end + 1;
+      if (/^[\t\r\n ]*$/.test(sql.slice(start, index))) {
+        start = end < 0 ? sql.length : end + 1;
+        index = start;
+      } else {
+        // The comment sits inside the statement (a `--` after a line break);
+        // only the scan moves past it, never the slice.
+        index = end < 0 ? sql.length : end + 1;
+      }
       continue;
     }
     if (sql[index] === "'") {
@@ -149,6 +160,11 @@ export function skipReason(target: Target, text: string): string | undefined {
     ['alter sequence', 'sequence'],
     ['set ', 'session setting'],
     ['select set_config', 'session setting'],
+    // pg_dump spells a sequence prime schema-qualified
+    // (`select pg_catalog.setval(...)`); the target's identity column is
+    // already where the row data leaves it.
+    ['select setval', 'sequence setting'],
+    ['select pg_catalog.setval', 'sequence setting'],
     ['alter default privileges', 'privilege'],
     ['grant ', 'privilege'],
     ['revoke ', 'privilege'],
@@ -323,8 +339,11 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     interval: 'varchar(64)',
     serial: 'int auto_increment',
     bigserial: 'bigint auto_increment',
-    text: 'varchar(4000)',
-    'character varying': 'varchar(4000)',
+    // 128, not 4000: MariaDB's utf8mb4 index limit is 3072 bytes, so a
+    // `text` column that leads a key (`compound_pk`) makes the table
+    // uncreatable with `1071 Specified key was too long`.
+    text: 'varchar(128)',
+    'character varying': 'varchar(128)',
     character: 'char(60)',
     jsonb: 'json',
     uuid: 'char(36)',
@@ -430,6 +449,7 @@ export function unqualify(target: Target, text: string): string {
  */
 const RESERVED: Record<string, readonly string[]> = {
   mysql: ['accessible', 'add', 'all', 'alter', 'analyze', 'and', 'as', 'asc', 'asensitive', 'before', 'between', 'bigint', 'binary', 'blob', 'both', 'by', 'call', 'cascade', 'case', 'change', 'char', 'character', 'check', 'collate', 'column', 'condition', 'constraint', 'continue', 'convert', 'create', 'cross', 'cube', 'cume_dist', 'current_date', 'current_time', 'current_timestamp', 'current_user', 'cursor', 'database', 'databases', 'day_hour', 'day_microsecond', 'day_minute', 'day_second', 'dec', 'decimal', 'declare', 'default', 'delayed', 'delete', 'dense_rank', 'desc', 'describe', 'deterministic', 'distinct', 'distinctrow', 'div', 'double', 'drop', 'dual', 'each', 'else', 'elseif', 'empty', 'enclosed', 'escaped', 'except', 'exists', 'exit', 'explain', 'false', 'fetch', 'first_value', 'float', 'float4', 'float8', 'for', 'force', 'foreign', 'from', 'fulltext', 'function', 'generated', 'get', 'grant', 'group', 'grouping', 'groups', 'having', 'high_priority', 'hour_microsecond', 'hour_minute', 'hour_second', 'if', 'ignore', 'in', 'index', 'infile', 'inner', 'inout', 'insensitive', 'insert', 'int', 'int1', 'int2', 'int3', 'int4', 'int8', 'integer', 'intersect', 'interval', 'into', 'io_after_gtids', 'io_before_gtids', 'is', 'iterate', 'join', 'json_table', 'key', 'keys', 'kill', 'lag', 'last_value', 'lateral', 'lead', 'leading', 'leave', 'left', 'like', 'limit', 'linear', 'lines', 'load', 'localtime', 'localtimestamp', 'lock', 'long', 'longblob', 'longtext', 'loop', 'low_priority', 'match', 'maxvalue', 'mediumblob', 'mediumint', 'mediumtext', 'middleint', 'minute_microsecond', 'minute_second', 'mod', 'modifies', 'natural', 'no_write_to_binlog', 'not', 'nth_value', 'ntile', 'null', 'numeric', 'of', 'on', 'optimize', 'optimizer_costs', 'option', 'optionally', 'or', 'order', 'out', 'outer', 'outfile', 'over', 'partition', 'percent_rank', 'precision', 'primary', 'procedure', 'purge', 'qualify', 'range', 'rank', 'read', 'read_write', 'reads', 'real', 'recursive', 'references', 'regexp', 'release', 'rename', 'repeat', 'replace', 'require', 'resignal', 'restrict', 'return', 'revoke', 'right', 'rlike', 'row', 'row_number', 'rows', 'schema', 'schemas', 'second_microsecond', 'select', 'sensitive', 'separator', 'set', 'show', 'signal', 'smallint', 'spatial', 'specific', 'sql', 'sql_big_result', 'sql_calc_found_rows', 'sql_small_result', 'sqlexception', 'sqlstate', 'sqlwarning', 'ssl', 'starting', 'stored', 'straight_join', 'system', 'table', 'tablesample', 'terminated', 'then', 'tinyblob', 'tinyint', 'tinytext', 'to', 'trailing', 'trigger', 'true', 'undo', 'union', 'unique', 'unlock', 'unsigned', 'update', 'usage', 'use', 'using', 'utc_date', 'utc_time', 'utc_timestamp', 'values', 'varbinary', 'varchar', 'varcharacter', 'varying', 'virtual', 'when', 'where', 'while', 'window', 'with', 'write', 'xor', 'year_month', 'zerofill'],
+  oracle: ['access', 'add', 'all', 'alter', 'and', 'any', 'array', 'as', 'asc', 'case', 'char', 'check', 'column', 'comment', 'compress', 'connect', 'create', 'current', 'date', 'dec', 'decimal', 'default', 'delete', 'desc', 'distinct', 'drop', 'else', 'end', 'exclusive', 'exists', 'float', 'for', 'from', 'grant', 'group', 'having', 'identified', 'immediate', 'in', 'increment', 'index', 'initial', 'insert', 'integer', 'intersect', 'into', 'is', 'level', 'like', 'lock', 'long', 'maxextents', 'minus', 'mode', 'modify', 'noaudit', 'nocompress', 'not', 'nowait', 'null', 'number', 'of', 'offline', 'on', 'online', 'option', 'or', 'order', 'pctfree', 'prior', 'privileges', 'public', 'raw', 'rename', 'resource', 'revoke', 'row', 'rowid', 'rows', 'select', 'session', 'set', 'share', 'size', 'smallint', 'start', 'successful', 'synonym', 'sysdate', 'table', 'then', 'to', 'trigger', 'uid', 'union', 'unique', 'update', 'user', 'validate', 'values', 'varchar', 'varchar2', 'view', 'whenever', 'where', 'with'],
   mariadb: ['accessible', 'add', 'all', 'alter', 'analyze', 'and', 'as', 'asc', 'asensitive', 'before', 'between', 'bigint', 'binary', 'blob', 'both', 'by', 'call', 'cascade', 'case', 'change', 'char', 'character', 'check', 'collate', 'column', 'condition', 'constraint', 'continue', 'convert', 'create', 'cross', 'cube', 'cume_dist', 'current_date', 'current_time', 'current_timestamp', 'current_user', 'cursor', 'database', 'databases', 'day_hour', 'day_microsecond', 'day_minute', 'day_second', 'dec', 'decimal', 'declare', 'default', 'delayed', 'delete', 'dense_rank', 'desc', 'describe', 'deterministic', 'distinct', 'distinctrow', 'div', 'double', 'drop', 'dual', 'each', 'else', 'elseif', 'empty', 'enclosed', 'escaped', 'except', 'exists', 'exit', 'explain', 'false', 'fetch', 'first_value', 'float', 'float4', 'float8', 'for', 'force', 'foreign', 'from', 'fulltext', 'function', 'generated', 'get', 'grant', 'group', 'grouping', 'groups', 'having', 'high_priority', 'hour_microsecond', 'hour_minute', 'hour_second', 'if', 'ignore', 'in', 'index', 'infile', 'inner', 'inout', 'insensitive', 'insert', 'int', 'int1', 'int2', 'int3', 'int4', 'int8', 'integer', 'intersect', 'interval', 'into', 'io_after_gtids', 'io_before_gtids', 'is', 'iterate', 'join', 'json_table', 'key', 'keys', 'kill', 'lag', 'last_value', 'lateral', 'lead', 'leading', 'leave', 'left', 'like', 'limit', 'linear', 'lines', 'load', 'localtime', 'localtimestamp', 'lock', 'long', 'longblob', 'longtext', 'loop', 'low_priority', 'match', 'maxvalue', 'mediumblob', 'mediumint', 'mediumtext', 'middleint', 'minute_microsecond', 'minute_second', 'mod', 'modifies', 'natural', 'no_write_to_binlog', 'not', 'nth_value', 'ntile', 'null', 'numeric', 'of', 'on', 'optimize', 'optimizer_costs', 'option', 'optionally', 'or', 'order', 'out', 'outer', 'outfile', 'over', 'partition', 'percent_rank', 'precision', 'primary', 'procedure', 'purge', 'qualify', 'range', 'rank', 'read', 'read_write', 'reads', 'real', 'recursive', 'references', 'regexp', 'release', 'rename', 'repeat', 'replace', 'require', 'resignal', 'restrict', 'return', 'revoke', 'right', 'rlike', 'row', 'row_number', 'rows', 'schema', 'schemas', 'second_microsecond', 'select', 'sensitive', 'separator', 'set', 'show', 'signal', 'smallint', 'spatial', 'specific', 'sql', 'sql_big_result', 'sql_calc_found_rows', 'sql_small_result', 'sqlexception', 'sqlstate', 'sqlwarning', 'ssl', 'starting', 'stored', 'straight_join', 'system', 'table', 'tablesample', 'terminated', 'then', 'tinyblob', 'tinyint', 'tinytext', 'to', 'trailing', 'trigger', 'true', 'undo', 'union', 'unique', 'unlock', 'unsigned', 'update', 'usage', 'use', 'using', 'utc_date', 'utc_time', 'utc_timestamp', 'values', 'varbinary', 'varchar', 'varcharacter', 'varying', 'virtual', 'when', 'where', 'while', 'window', 'with', 'write', 'xor', 'year_month', 'zerofill'],
 };
 
@@ -448,7 +468,15 @@ export function requote(target: Target, text: string): string {
     // tab indent inside `create table`), so `insert into t values (...)` keeps
     // its `values` keyword: the same word is a name here and a keyword there.
     const words = reserved.join('|');
-    const quote = (name: string): string => (target === 'mssql' ? `[${name}]` : '`' + name + '`');
+    // Oracle folds an *unquoted* identifier to upper case, so a quoted one has
+    // to be upper case as well or every unquoted reference to it stops
+    // resolving (`select number from ...` looks for `NUMBER`).
+    const quote = (name: string): string =>
+      target === 'mssql'
+        ? `[${name}]`
+        : target === 'oracle'
+          ? `"${name.toUpperCase()}"`
+          : '`' + name + '`';
     // A column name, recognised by its indent inside `create table`. The search
     // runs table by table: an indented line in a view body or an index is an
     // expression, and quoting `select` there is a syntax error.
@@ -504,6 +532,13 @@ export function retype(target: Target, text: string): string {
   // A statement carries the pg_dump comment that precedes it, so the head is
   // not the `create table` itself.
   if (!/^\s*create\s+table\b/im.test(text)) return text;
+  // A whole definition on one line (`create table t ( name text )`) hides every
+  // column from the line-based rewriter below, so it is split first.
+  text = text.replace(/^([\t ]*create\s+table\s+[\w."`]+[\t ]*\()[\t ]*([\s\S]*?)[\t ]*(\)[\t ]*;?)[\t ]*$/gim,
+    (_whole: string, head: string, body: string, tail: string): string => {
+      if (body.includes('\n') || body === '') return _whole;
+      return `${head}\n  ${body.replace(/,[\t ]*/g, ',\n  ')}\n${tail}`;
+    });
   // A named table constraint (`constraint fk_users_tasks foreign key (...)`)
   // has the exact shape of a column (`constraint` of type `fk_users_tasks`),
   // and the first two words cannot tell them apart: the line has to be lifted
@@ -634,7 +669,14 @@ const EMPTY_COLUMN: Record<Target, string> = {
  */
 function quoteSelfNamedColumns(target: Target, text: string): string {
   if (isPostgres(target)) return text;
-  const quote = target === 'mssql' ? (n: string): string => `[${n}]` : (n: string): string => '`' + n + '`';
+  // Oracle has no backticks, and folds an unquoted identifier to upper case,
+  // so the quoted name has to be upper case to keep resolving.
+  const quote =
+    target === 'mssql'
+      ? (n: string): string => `[${n}]`
+      : target === 'oracle'
+        ? (n: string): string => `"${n.toUpperCase()}"`
+        : (n: string): string => '`' + n + '`';
   return text.replace(
     /^(\s{2,})([a-z_][\w]*)(\s+)\2(?=\s|,|$)/gim,
     (_whole: string, indent: string, name: string, gap: string): string => `${indent}${quote(name)}${gap}${name}`,
@@ -715,6 +757,64 @@ export function mirrorForeignKeyKeys(target: Target, text: string): string {
 }
 
 /**
+ * PostgreSQL does not require a foreign key column and the key it points at to
+ * share a type (`message.sender bigint references person(id)` where `person.id`
+ * is `integer`), and it compares them by value. MySQL and MariaDB refuse the
+ * table outright with `errno 150 "Foreign key constraint is incorrectly
+ * formed"`, so each such column is retyped to the type its key declares.
+ *
+ * Runs over the whole statement list and *after* `convert`, which is what turns
+ * an inline `references` into the table-level constraint this reads.
+ */
+export function alignForeignKeyTypes(target: Target, list: string[]): string[] {
+  // Oracle enforces the same rule (`ORA-02267 column type incompatible with
+  // referenced column type`).
+  if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle') return list;
+  const tableOf = (statement: string): string | undefined =>
+    /create\s+table\s+[`"]?([\w]+)[`"]?\s*\(/i.exec(statement)?.[1];
+  // The declared type of every column of every table, by table then column.
+  const types = new Map<string, Map<string, string>>();
+  for (const statement of list) {
+    const table = tableOf(statement);
+    if (table === undefined) continue;
+    const columns = new Map<string, string>();
+    for (const line of statement.split('\n')) {
+      const column = /^[\t ]*[`"]?([\w]+)[`"]?[\t ]+([a-z][\w]*(?:\s*\([^)]*\))?)/i.exec(line);
+      if (column === null) continue;
+      columns.set((column[1] ?? '').toLowerCase(), (column[2] ?? '').trim().toLowerCase());
+    }
+    types.set(table, columns);
+  }
+  return list.map((statement) => {
+    const table = tableOf(statement);
+    if (table === undefined) return statement;
+    const columns = types.get(table);
+    if (columns === undefined) return statement;
+    for (const key of statement.matchAll(
+      /foreign\s+key\s*\(\s*[`"]?([\w]+)[`"]?\s*\)\s*references\s+[`"]?([\w]+)[`"]?\s*\(\s*[`"[]?([\w]+)[`"\]]?\s*\)/gi,
+    )) {
+      // Oracle folds an unquoted identifier to upper case, so the referenced
+      // column arrives as `ID` while the table map holds `id`.
+      const column = (key[1] ?? '').toLowerCase();
+      const referenced = types.get(key[2] ?? '')?.get((key[3] ?? '').toLowerCase());
+      const declared = columns.get(column);
+      if (referenced === undefined || declared === undefined || declared === referenced) continue;
+      // Only the type token is replaced: the column keeps its nullability and
+      // every other modifier.
+      // No word boundary after the type: a `varchar2(255)` ends in `)`, so a
+      // `\\b` there matches nothing at all.
+      const escaped = declared.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      statement = statement.replace(
+        new RegExp('^([\\t ]*[`"]?' + column + '[`"]?[\\t ]+)' + escaped + '(?![\\w(])', 'im'),
+        `$1${referenced}`,
+      );
+      columns.set(column, referenced);
+    }
+    return statement;
+  });
+}
+
+/**
  * MySQL and MariaDB keep foreign key names in the *schema* namespace, where
  * PostgreSQL scopes them to their table. The fixture has several tables with a
  * `user` constraint, so the second `add constraint user` is refused with 1826.
@@ -781,11 +881,18 @@ function orderColumnConstraints(target: Target, text: string): string {
  * a name, and the specs embed by that name.
  */
 function liftInlineReferences(target: Target, text: string): string {
-  if (target !== 'mysql' && target !== 'mariadb') return text;
-  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, liftOne);
+  // Oracle parses a column-level `references` and creates the key, but the value
+  // checks it applies differ (and a named one is simply refused), so it is
+  // lifted the same way: one table-level form works everywhere.
+  if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle') return text;
+  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string =>
+    liftOne(target, statement));
 }
 
-function liftOne(statement: string): string {
+function liftOne(target: Target, statement: string): string {
+  // Oracle folds an unquoted identifier to upper case and quotes with `"`.
+  const quoteName = (name: string): string =>
+    target === 'oracle' ? `"${name.toUpperCase()}"` : '`' + name + '`';
   const added: string[] = [];
   const body = statement.replace(
     // A column definition runs from its indent to the comma that ends it; the
@@ -811,7 +918,7 @@ function liftOne(statement: string): string {
       const referenced = (columns ?? 'id')
         .split(',')
         .map((part: string) => part.trim())
-        .map((part: string) => (/^[`"[].*[`"\]]$/.test(part) ? part : `\`${part}\``))
+        .map((part: string) => (/^[`"[].*[`"\]]$/.test(part) ? part : quoteName(part)))
         .join(', ');
       // Only `on delete ...` / `on update ...` belong to the reference clause;
       // `unique` / `not null` that followed it are column modifiers and go back
@@ -831,6 +938,143 @@ function liftOne(statement: string): string {
   // The constraints join the table's own, just before the closing parenthesis.
   return body.replace(/\n(\)[\t ]*(?:;|$))/, (_whole: string, tail: string): string => {
     return added.map((clause) => `,\n${clause}`).join('') + `\n${tail}`;
+  });
+}
+
+/**
+ * PostgreSQL lets a table-level constraint be declared before the columns it
+ * names (`PRIMARY KEY (k1, k2)` on the first line of `compound_pk`), and MySQL
+ * and MariaDB reject it with a `1064` at the `(`. Each such constraint is moved
+ * to the end of the definition, where both engines look for it.
+ */
+function moveLeadingConstraints(target: Target, text: string): string {
+  if (target !== 'mysql' && target !== 'mariadb') return text;
+  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string => {
+    const lines = statement.split('\n');
+    // The scan starts after the `create table ? (` line, which is itself two
+    // words and would otherwise read as a column.
+    const header = lines.findIndex((line: string) => /^\s*create\s+table\b/i.test(line));
+    const body = header < 0 ? 0 : header + 1;
+    const isConstraint = (line: string): boolean =>
+      /^[\t ]*(?:constraint|primary[\t ]+key|foreign[\t ]+key|unique|check)\b/i.test(line) &&
+      !/^[\t ]*--/.test(line);
+    const firstColumn = lines.findIndex(
+      (line: string, index: number) =>
+        index > body && !isConstraint(line) && /^[\t ]*(?:`[^`]+`|"[^"]+"|[\w]+)[\t ]+\S/.test(line),
+    );
+    if (firstColumn < 0) return statement;
+    const leading: string[] = [];
+    const kept: string[] = [];
+    for (const [index, line] of lines.entries()) {
+      if (index < firstColumn && isConstraint(line)) leading.push(line.trim().replace(/,$/, ''));
+      else kept.push(line);
+    }
+    if (leading.length === 0) return statement;
+    // The column before the closing parenthesis loses its comma if it had one:
+    // MySQL rejects `a int,` directly before `)`.
+    return kept
+      .join('\n')
+      .replace(/,?[\t ]*\n\)([\t ]*(?:;|$))/, (_w: string, tail: string): string =>
+        `${leading.map((clause) => `,\n  ${clause}`).join('')}\n)${tail}`,
+      );
+  });
+}
+
+/**
+ * PostgreSQL accepts a column that is both `unique` and listed in the table's
+ * `primary key (...)`: the two constraints are independent, and the second is
+ * redundant. Oracle refuses the table with `ORA-02261 "the unique or primary key
+ * already exists in the table"`, so the redundant `unique` goes. Only a single
+ * column key is handled -- a composite key's `unique` on one of its columns is a
+ * different constraint and stays.
+ */
+function dropRedundantUnique(target: Target, text: string): string {
+  if (target !== 'oracle') return text;
+  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string => {
+    const key = /\bprimary\s+key\s*\(\s*"?([\w]+)"?\s*\)/i.exec(statement);
+    if (key === null) return statement;
+    const column = key[1] ?? '';
+    return statement.replace(
+      new RegExp(`^([\\t ]*"?${column}"?[\\t ]+[^,\\n]*)\\bunique\\b`, 'im'),
+      (_whole: string, before: string): string => before.replace(/[\t ]+$/, ''),
+    );
+  });
+}
+
+/**
+ * Oracle spells the current timestamp `systimestamp`, and refuses a call to any
+ * other function in a `default` (`ORA-04044 "procedure, function, package, or
+ * type is not allowed here"`). It also rejects `add constraint` as an `alter
+ * table` arm when the statement carries PostgreSQL's comma-and-more arms
+ * (`ORA-01735 "invalid ALTER TABLE option"`), and has no `on update` action
+ * (`ORA-03075`). Each statement becomes the form Oracle accepts.
+ */
+function oracleDialect(target: Target, text: string): string {
+  if (target !== 'oracle') return text;
+  return (
+    text
+      .replace(/\bnow\s*\(\s*\)/gi, 'systimestamp')
+      // `on update ...` runs into the next arm; Oracle has no such action, so
+      // it goes along with the action's own arguments.
+      .replace(/\s+on\s+update\s+(?:set\s+null|cascade|restrict|no\s+action)\b/gi, '')
+      // Oracle wants `default` before the null constraint; PostgreSQL writes
+      // `not null default ''`, which it reads as `ORA-03076 unexpected item
+      // DEFAULT in a column definition`.
+      .replace(
+        /\b(not[\t ]+null)([\t ]+)(default[\t ]+)([^,\n]+?)([\t ]*)(?=,|\n|$)/gi,
+        (_whole: string, _nn: string, gap: string, def: string, value: string, tail: string): string =>
+          `${def}${value}${gap}not null${tail}`,
+      )
+      // `alter table t add constraint a ..., add constraint b ...` has no
+      // trailing comma in Oracle either.
+      .replace(/,[\t ]*(\n\s*\n?|\n)?\s*$/, '')
+      // One `alter table` with several comma-led `add` arms is a single
+      // statement in PostgreSQL, but Oracle takes one arm per statement
+      // (`ORA-01735 invalid ALTER TABLE option` on the comma).
+      .replace(/^alter\s+table\b[^;]*/gim, (statement: string): string => {
+        const head = /^alter\s+table\s+[\w."`\[\]]+/i.exec(statement);
+        if (head === null) return statement;
+        return statement.replace(/,([\t ]*[\r\n]+[\t ]*add\b)/gi, `;\n${head[0]}$1`);
+      })
+      // Oracle reads a string being stored into a `timestamp` through
+      // `nls_date_format`, which does not carry fractional seconds, so the
+      // fixture's `'2015-12-08 04:22:57.472738'` is `ORA-01843 an invalid month
+      // was specified`. An explicit `to_timestamp` makes the format literal.
+      .replace(
+        /'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)'/g,
+        (_whole: string, value: string): string => `to_timestamp('${value}', 'YYYY-MM-DD HH24:MI:SS.FF')`,
+      )
+      // Oracle has no `true`/`false` literal and no `limit n`: the fixture's
+      // `select true ... limit 1` becomes a `rownum` test.
+      .replace(/\btrue\b/gi, '1')
+      .replace(/\bfalse\b/gi, '0')
+      .replace(/\blimit[\t ]+(\d+)\s*;/gi, ';')
+      // `a % b` is `mod(a, b)`: `%` is not an operator in Oracle.
+      .replace(/([\w."]+)[\t ]*%[\t ]*([\w."]+)/g, 'mod($1, $2)')
+  );
+}
+
+/**
+ * Oracle refuses an unnamed table constraint: `constraint foreign key (a)
+ * references t (b)` is read as a column called `constraint` and fails with
+ * `ORA-00902 "invalid datatype"`. Every inline constraint that has no name of
+ * its own is given one built from the table and its ordinal.
+ */
+function nameConstraintClause(target: Target, text: string): string {
+  if (target !== 'oracle') return text;
+  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string => {
+    const table = /^\s*create\s+table\s+"?([\w]+)"?/i.exec(statement);
+    if (table === null) return statement;
+    const stem = (table[1] ?? 'constraint').toLowerCase();
+    let ordinal = 0;
+    return statement.replace(
+      /^([\t ]*)constraint(?![\t ]+(?:"[^"]+"|\w+)[\t ]+(?:primary|foreign|unique|check)\b)([\t ]+)(primary\s+key|foreign\s+key|unique|check)\b/gim,
+      (_whole: string, indent: string, gap: string, kind: string): string => {
+        ordinal += 1;
+        const suffix = kind.toLowerCase().replace(/\s+/g, '_');
+        return `${indent}constraint ${stem}_${suffix}_${ordinal}${gap}${kind}`;
+      },
+    );
   });
 }
 
@@ -883,10 +1127,10 @@ export function convert(target: Target, text: string): string {
   const truncated = base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'truncate table $1');
   // `alter table only t` is PostgreSQL's inheritance syntax; every other
   // engine has no inheritance and reads `only` as a syntax error.
-  const altered = truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table');
+  const altered = oracleDialect(target, truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table'));
   return dropDeferrable(
     target,
-    viewBody(target, orderColumnConstraints(target, liftInlineReferences(target, fillOmittedReferenceColumns(target, altered)))),
+    viewBody(target, dropRedundantUnique(target, nameConstraintClause(target, moveLeadingConstraints(target, orderColumnConstraints(target, liftInlineReferences(target, fillOmittedReferenceColumns(target, altered))))))),
   );
 }
 
@@ -986,7 +1230,11 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // `create view` must lead its batch on SQL Server, so every statement is
     // its own batch (pg_dump emits views after the tables that fill them).
     const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
-    const convertedList = kept.map((text) => convert(target, text));
+    // `convert` lifts each inline reference into a table-level constraint, so a
+    // second pass over the converted statements sees every foreign key. It runs
+    // as a group: a key's column type is only knowable against the statement
+    // that declares the key it points at.
+    const convertedList = alignForeignKeyTypes(target, kept.map((text) => convert(target, text)));
     const converted = mirrorForeignKeyKeys(target, fillOmittedReferenceColumns(target, convertedList.join(sep) + ';'));
     // SQL Server refuses an explicit value for an `identity` column unless
     // `IDENTITY_INSERT` is on *for that one table*, and only one table may

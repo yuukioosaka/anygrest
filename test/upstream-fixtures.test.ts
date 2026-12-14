@@ -125,6 +125,48 @@ describe('statements the fixture produces but psql never does', () => {
     assert.match(converted, /case when a = 'x' then 'y' else 'z' end/);
   });
 
+  it('names an unnamed table constraint, which Oracle cannot read at all', () => {
+    // Oracle reads `constraint foreign key (a) references t (b)` as a column
+    // named `constraint` and refuses it with ORA-00902.
+    const converted = convert(
+      'oracle',
+      'create table t (\n  a number not null,\n  constraint foreign key (a) references other ("ID")\n);',
+    );
+    assert.match(converted, /constraint t_foreign_key_1 foreign key \(a\) references other \("ID"\)/);
+    assert.doesNotMatch(converted, /constraint foreign key/);
+  });
+
+  it('upper-cases the quoted name of a column named after its own type', () => {
+    // Oracle folds an unquoted identifier to upper case, so a backtick-quoted
+    // name is both a syntax error and unresolvable.
+    const converted = convert('oracle', 'create table t (\n  blob bytea\n);');
+    assert.match(converted, /"BLOB" blob/);
+    assert.doesNotMatch(converted, /`/);
+  });
+
+  it('spells the current timestamp and orders `default` before `not null`', () => {
+    const converted = convert(
+      'oracle',
+      "create table t (\n  created_at timestamp with time zone default now() not null,\n  body text not null default ''\n);",
+    );
+    assert.match(converted, /default systimestamp not null/i);
+    assert.match(converted, /default '' not null/i);
+  });
+
+  it('splits a multi-arm `alter table` into one statement per arm', () => {
+    const converted = convert(
+      'oracle',
+      'alter table comments\n  add constraint a foreign key (x) references t(id),\n  add constraint b foreign key (y) references t(id);',
+    );
+    // Each arm is its own statement, so the table name is repeated.
+    assert.match(converted, /references t\(id\);\nalter table comments\n  add constraint b/);
+  });
+
+  it('retypes a table written on one line', () => {
+    assert.match(convert('oracle', 'create table t ( name text )'), /varchar2\(4000\)/);
+  });
+
+
   it('skips the statements only PostgreSQL can run', () => {
     assert.equal(
       skipReason('mysql', 'create or replace view test.r as\nselect * from test.r'),

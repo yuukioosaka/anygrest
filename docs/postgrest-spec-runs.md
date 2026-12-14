@@ -100,9 +100,9 @@ has no counterpart there.
 | PostgreSQL | 2688 | **567** | 470 objects, pristine |
 | CockroachDB | 2688 | 2167 | all 488 statements |
 | MariaDB | 2688 | 2158 | 206 |
-| MSSQL | 2688 | 2091 | 174 |
-| Oracle | 2688 | 2318 | 72 |
-| MySQL | 2688 | 2256 | 223 |
+| MSSQL | 2688 | 2091 | 205 (94 FKs) |
+| Oracle | 2688 | 2318 | 211 (104 FKs) |
+| MySQL | 2688 | 2256 | 279 (97 FKs) |
 
 ### QuerySpec on MySQL
 
@@ -196,6 +196,36 @@ insert into an `identity` table, which the converter emits.
 | MySQL / MariaDB | `"ident"` -> `` `ident` ``, schema prefixes dropped, `::type` casts stripped, 18 types aliased (`serial`, `text`, `jsonb`, `uuid`, `bool`, `bytea`, ...), `truncate ... cascade` -> `truncate table` |
 | MSSQL | `"ident"` -> `[ident]`, `E'...'` -> `'...'`, `float` for `double`, `GO` between statements (`create view` must lead its batch), `rename` dropped, explicit column lists so `IDENTITY_INSERT` accepts the fixture's ids |
 | Oracle | same as MSSQL minus the `GO`/`IDENTITY_INSERT` handling; the schema is the login itself |
+
+### Loading the fixtures into Oracle
+
+An Oracle load fails in a way none of the other engines do, and the cause is
+not the SQL: SQL\*Plus re-executes the previous statement buffer for every bare
+`/` line, and treats a lone `;` on its own line the same way. The fixture has
+one such line (the end of `datarep_todos_computed`), which silently re-ran a
+`create table`, produced four `ORA-00955 name is already used by an existing
+object` errors and dropped one view. Feeding the file with `sqlplus @file`
+after writing it to disk, and never through a stdin pipe *and* `@`, is what
+makes the load reproducible. A clean load reaches **211 tables and 104 foreign
+keys**; it was 72 tables before the fixes below.
+
+The remaining schema-level errors are all Oracle refusing a PostgreSQL
+spelling, and each is silenced by a rewrite in `oracleDialect`:
+
+| Error | Cause | Rewrite |
+| --- | --- | --- |
+| `ORA-00902 invalid datatype` | an unnamed table constraint: Oracle reads `constraint foreign key (a) ...` as a column named `constraint` | the constraint is named after its table and ordinal |
+| `ORA-00902 invalid datatype` | a column named after its own type is quoted with backticks | quoted as `"NAME"`, upper-cased |
+| `ORA-02267 column type incompatible` | the FK column type differs from the referenced key | retyped to match, case-insensitively |
+| `ORA-03076 unexpected item DEFAULT` | `not null default ''` — Oracle wants `default` first | the two are exchanged |
+| `ORA-04044 ... not allowed here` | `default now()` | `default systimestamp` |
+| `ORA-01735 invalid ALTER TABLE option` | one `alter table` carrying several comma-led `add` arms | one statement per arm, table name repeated |
+| `ORA-00907`, `ORA-00936`, `ORA-00911` | `limit 1`, `true`, `a % b`, fractional-second literals | `rownum`, `1`, `mod(a, b)`, `to_timestamp(..., 'YYYY-MM-DD HH24:MI:SS.FF')` |
+
+The two errors that remain are not DDL problems: `ORA-00936`/`ORA-00907` come
+from a view body the fixture writes for PostgreSQL's parser, and the data-side
+`ORA-02291 parent key not found` is the fixture inserting rows in an order
+PostgreSQL tolerates because its foreign keys are checked at commit.
 
 ### Engine gaps found while running this
 
