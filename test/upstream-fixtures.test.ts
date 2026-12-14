@@ -167,6 +167,23 @@ describe('statements the fixture produces but psql never does', () => {
   });
 
 
+  it('leaves a PostgreSQL-family type the alias table omits alone', () => {
+    // `postgres` and `cockroachdb` map nothing, and the empty `UNKNOWN_TYPE`
+    // erased `bigserial` from every table when the fallback was unconditional.
+    const sql = 'CREATE TABLE items (\n    id bigserial primary key\n);';
+    assert.match(convert('postgres', sql), /id bigserial primary key/);
+    assert.match(convert('cockroachdb', sql), /id bigserial primary key/);
+  });
+
+  it('retypes the integer family on every target', () => {
+    // `int` missing from an alias table sent the column to `UNKNOWN_TYPE`, so
+    // every id became a string and every foreign key to it was retyped too.
+    const sql = 'CREATE TABLE chores (\n  id int primary key\n, name text\n, done bool\n);';
+    assert.match(convert('mssql', sql), /id int primary key/);
+    assert.match(convert('oracle', sql), /id number primary key/);
+    assert.match(convert('mysql', sql), /id int primary key/);
+  });
+
   it('skips the statements only PostgreSQL can run', () => {
     assert.equal(
       skipReason('mysql', 'create or replace view test.r as\nselect * from test.r'),

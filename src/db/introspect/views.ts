@@ -235,11 +235,22 @@ export const ORACLE_RELATIONS_SQL = `
  * Columns of tables, views and materialised views: `all_tab_cols` already spans
  * all three, so the old `NOT EXISTS all_views` filter (which hid every view
  * column) is gone.
+ *
+ * A `number` column keeps its precision, the way `oracleTypeName` spells an
+ * argument type: Oracle has no boolean type, so a boolean is a `number(1)`, and
+ * that precision is all the serializer has to recognise it by (`sql/serialize.ts`).
  */
 export const ORACLE_OBJECT_COLUMNS_SQL = `
   SELECT c.table_name AS "table",
          c.column_name AS "name",
-         LOWER(c.data_type) AS "dataType",
+         CASE
+           WHEN c.data_type = 'NUMBER' AND c.data_precision IS NOT NULL THEN
+             CASE WHEN NVL(c.data_scale, 0) = 0
+               THEN 'number(' || c.data_precision || ')'
+               ELSE 'number(' || c.data_precision || ',' || c.data_scale || ')'
+             END
+           ELSE LOWER(c.data_type)
+         END AS "dataType",
          CASE c.nullable WHEN 'Y' THEN 1 ELSE 0 END AS "nullable",
          c.data_default AS "defaultValue",
          CASE WHEN ic.column_name IS NOT NULL OR c.virtual_column = 'YES' THEN 1 ELSE 0 END AS "isGenerated",

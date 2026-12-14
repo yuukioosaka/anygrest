@@ -28,6 +28,14 @@ import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
  * `data_type` of its base type for the other decisions (`sql/filters.ts`).
  */
 
+/**
+ * A boolean, spelled the way an engine that has no boolean type declares it:
+ * MySQL and MariaDB's `tinyint(1)`, Oracle's `number(1)`, SQL Server's `bit`
+ * (which the driver already hands back as `true`/`false`), and PostgreSQL's own
+ * `boolean`. Only the numeric spellings need converting.
+ */
+const BOOLEAN_TYPE = /^(bool|boolean|bit|tinyint\(1\)|number\(1\))$/;
+
 /** Integral types, which PostgreSQL writes as JSON numbers. */
 const PG_INTEGRAL = /^(smallint|integer|bigint|oid|int2|int4|int8)$/;
 /** Types whose text is a JSON number (`numeric` and the floats included). */
@@ -80,7 +88,7 @@ const SPELLED_TYPE: Readonly<Record<string, string>> = {
 };
 
 /** How one column's text value becomes the JSON value of the response. */
-type Kind = 'integer' | 'number' | 'temporal' | 'bytea' | 'array' | 'text' | 'json';
+type Kind = 'integer' | 'number' | 'boolean' | 'temporal' | 'bytea' | 'array' | 'text' | 'json';
 
 /** The conversion a column's type calls for, or `null` when the driver's value is already right. */
 function kindOf(dataType: string | undefined): Kind | null {
@@ -99,6 +107,7 @@ function kindOf(dataType: string | undefined): Kind | null {
   // (`id::text`) and a JSON path's text form (`data->>name`) hand over, and it
   // is already the response's text.
   if (base === 'text') return isArray ? 'array' : 'text';
+  if (BOOLEAN_TYPE.test(base)) return isArray ? 'array' : 'boolean';
   if (PG_INTEGRAL.test(base)) return isArray ? 'array' : 'integer';
   if (PG_NUMBER_TEXT.test(base)) return isArray ? 'array' : 'number';
   // An array of temporal or bytea values keeps the elements' own text form
@@ -205,14 +214,58 @@ export function serializerFor(
   };
 }
 
-/** The serializer of a read: the PostgreSQL family converts, the other engines do not. */
+/**
+ * The dialects with no boolean type, which declare one as `number(1)` or
+ * `tinyint(1)`. Their driver hands back `1`/`0` where PostgreSQL's `to_json`
+ * writes `true`/`false`, so a read converts those columns and leaves the rest
+ * of the row alone.
+ */
+function isNumericBoolean(dialect: DialectInfo): boolean {
+  const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
+  return name === 'oracle' || name === 'mysql' || name === 'mariadb';
+}
+
+/** Whether a declared type spells a boolean numerically. */
+function isBooleanSpelling(dataType: string | undefined): boolean {
+  return BOOLEAN_TYPE.test((dataType ?? '').trim().toLowerCase().replace(/\s+/g, ' '));
+}
+
+/**
+ * The serializer of a read. The PostgreSQL family converts everything the
+ * driver hands back; Oracle, MySQL and MariaDB have no boolean type and need
+ * only their `number(1)`/`tinyint(1)` columns turned into `true`/`false`, which
+ * is what PostgreSQL's `to_json` writes; MSSQL's `bit` and every other engine
+ * already return the response's value.
+ */
 export function rowSerializer(
   dialect: DialectInfo,
   table: SerializedTable | undefined,
   projected?: Map<string, string> | null,
   lifted?: Map<string, string> | null,
 ): RowSerializer {
-  return table && isPostgresFamily(dialect) ? serializerFor(table, projected, lifted) : identity;
+  if (!table) return identity;
+  if (isPostgresFamily(dialect)) return serializerFor(table, projected, lifted);
+  if (!isNumericBoolean(dialect)) return identity;
+  return numericBooleanSerializer(table);
+}
+
+/** Converts the columns whose declared type spells a boolean numerically. */
+function numericBooleanSerializer(table: SerializedTable): RowSerializer {
+  const booleans = new Set<string>();
+  for (const column of table.columns) {
+    if (isBooleanSpelling(column.dataType)) booleans.add(column.name.toLowerCase());
+  }
+  for (const computed of table.computedColumns ?? []) {
+    if (isBooleanSpelling(computed.returnType)) booleans.add(computed.name.toLowerCase());
+  }
+  if (booleans.size === 0) return identity;
+  return (row: Record<string, unknown>): void => {
+    for (const [name, value] of Object.entries(row)) {
+      if (!booleans.has(name.toLowerCase()) || isEmbedValue(value)) continue;
+      const converted = convert('boolean', value);
+      if (converted !== value) defineSafeProperty(row, name, converted);
+    }
+  };
 }
 
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */
@@ -259,6 +312,15 @@ function convert(kind: Kind, value: unknown): unknown {
       if (typeof value !== 'string') return value;
       const number = exactNumber(value);
       return number === null ? value : number;
+    }
+    case 'boolean': {
+      // A numeric boolean column holds `1`/`0`; PostgreSQL's `to_json` writes
+      // `true`/`false`, and null stays null. A driver that already produced a
+      // real boolean (SQL Server's `bit`) hands one back and needs nothing.
+      if (typeof value === 'boolean') return value;
+      if (value === 1 || value === '1' || value === 't' || value === 'true') return true;
+      if (value === 0 || value === '0' || value === 'f' || value === 'false') return false;
+      return value;
     }
     case 'temporal':
       // `to_json`'s form, what PostgREST sends: ISO `T` and `+00`/`-07:00`,

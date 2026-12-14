@@ -240,3 +240,75 @@ engine:
   hands it to `tedious`; that driver rejects a URL outright
   (`config.options.port must be of type number`). The URL is now parsed into
   `{ server, user, password, options: { port, database } }`.
+
+### QuerySpec on every engine
+
+`QuerySpec` alone, 426 examples per engine, measured after each engine's
+fixture load had stabilised. The suite is manual: it needs a live server on
+each engine, so it is not part of CI.
+
+| Engine | Tables | Foreign keys | Failures |
+| --- | --- | --- | --- |
+| PostgreSQL | 470 objects | pristine | **30** |
+| CockroachDB | 164 | 62 | 266 |
+| MySQL | 278 | 100 | 306 |
+| MariaDB | 88 | 33 | 370 |
+| MSSQL | 209 | 102 | 332 -> 272 -> **270** |
+| Oracle | 217 | 111 | 292 -> 276 -> **274** |
+
+The MSSQL and Oracle columns show the effect of the two defects below: the
+first arrow is the integer aliases, the second the boolean serialization. No
+fixture changed between the three numbers.
+
+### The two defects that cost the most across the engines
+
+**The integer family was missing from the MSSQL and Oracle type aliases.**
+`TYPE_ALIASES.mssql` and `TYPE_ALIASES.oracle` in the fixture converter had no
+`int`, `integer`, `bigint`, `smallint` or `numeric` entry, so every column
+declared `id int` -- which in the fixture is *every* primary key -- fell through
+to `UNKNOWN_TYPE` and became `nvarchar(255)` / `varchar2(255)`. The damage then
+spread: `alignForeignKeyTypes` retypes an FK column to match the key it points
+at, so it dragged every referencing column to a string as well. Counting
+`"id":"\d+"` occurrences (an id rendered as text) in a QuerySpec run gave
+MSSQL 378 and Oracle 238, against 6 on MySQL and CockroachDB. Adding the aliases
+took MSSQL 332 -> 272 and Oracle 292 -> 276, and the same run now renders each
+primary key as a number.
+
+The PostgreSQL family needed the opposite guard. `UNKNOWN_TYPE` is the empty
+string for those targets, so an unaliased type was silently *deleted*:
+`id bigserial primary key` became `id  primary key`. `retype()` now hands a
+PostgreSQL-family target the type as written whenever the alias table has no
+entry for it.
+
+**A boolean has no type of its own on Oracle, MySQL or MariaDB.** The fixture's
+`bool` becomes `number(1)` on Oracle and `tinyint(1)` on MySQL and MariaDB (MSSQL
+has `bit`); the driver hands all three back as `1` and `0`, where PostgreSQL's
+`to_json` writes `true` and `false`. `/chores` therefore answered
+
+```json
+{"id":1,"name":"take out the garbage","done":1}
+```
+
+on Oracle, MySQL and MariaDB while PostgreSQL answered `"done":true`.
+
+`src/sql/serialize.ts` had no boolean kind at all, so the numeric form could
+never be recognised. There is one now, and the non-PostgreSQL engines that have
+no boolean type get a serializer that converts *only* the columns whose declared
+type spells a boolean numerically (`tinyint(1)`, `number(1)`, `bool`, `bit`).
+Everything else in those rows is already the response's value, so it is left
+alone -- which is why this is a separate path from `serializerFor`, whose whole
+job is converting a PostgreSQL driver's text output.
+
+Oracle reports the type as plain `number` in `all_tab_cols`; the precision lives
+in a separate column. `ORACLE_OBJECT_COLUMNS_SQL` now emits `number(1)` rather
+than `number`, the way `oracleTypeName` already spelled an argument type. MSSQL's
+`bit` already arrives as a real boolean and is not touched.
+
+`/chores` now answers the same thing on all six engines:
+
+```json
+[{"id":1,"name":"take out the garbage","done":true},
+ {"id":2,"name":"do the laundry","done":false},
+ {"id":3,"name":"wash the dishes","done":null}]
+```
+
