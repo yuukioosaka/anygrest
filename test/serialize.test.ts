@@ -11,6 +11,7 @@ import { after, before, describe, it } from 'node:test';
 import type { Knex } from 'knex';
 import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { connectDatabase } from '../src/db/knex.ts';
+import type { DialectInfo } from '../src/db/knex.ts';
 import type { TableMeta } from '../src/db/schema.ts';
 import { pgJsonTemporal, rowSerializer, serializeValue } from '../src/sql/serialize.ts';
 
@@ -290,4 +291,35 @@ if (!SERVER_URL) {
     });
   });
 }
+
+describe('boolean serialization on engines without a boolean type (unit)', () => {
+  // Oracle is a number(1) and MySQL/MariaDB a tinyint(1): the driver hands
+  // back 1 and 0, where PostgreSQL writes true and false.
+  const numeric = (dialect: string, row: Record<string, unknown>): Record<string, unknown> => {
+    rowSerializer(dialect as DialectInfo, tableOf({ id: 'number(5)', done: 'number(1)', n: 'tinyint(1)', big: 'tinyint(4)', name: 'varchar2(50)' }))(row);
+    return row;
+  };
+
+  it('renders a boolean column as true and false', () => {
+    for (const dialect of ['oracle', 'mysql', 'mariadb']) {
+      assert.deepEqual(
+        numeric(dialect, { id: 1, done: 1, n: 0, big: 1, name: 'x' }),
+        { id: 1, done: true, n: false, big: 1, name: 'x' },
+      );
+    }
+  });
+
+  it('leaves a non-boolean number and a null alone', () => {
+    assert.deepEqual(numeric('oracle', { done: null, big: 0 }), { done: null, big: 0 });
+  });
+
+  it('converts nothing on MSSQL, which has a boolean type, or on an engine with no boolean', () => {
+    const plain = tableOf({ done: 'number(1)', n: 'tinyint(1)' });
+    for (const dialect of ['mssql', 'sqlite']) {
+      const row = { done: 1, n: 0 };
+      rowSerializer(dialect as DialectInfo, plain)(row);
+      assert.deepEqual(row, { done: 1, n: 0 });
+    }
+  });
+});
 

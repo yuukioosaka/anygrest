@@ -134,6 +134,11 @@ export function skipReason(target: Target, text: string): string | undefined {
   if (/^create\s+(?:or\s+replace\s+)?view\b/.test(head) && /\bfrom\s+[\w.]+\s*\(/i.test(head)) {
     return 'view over function';
   }
+  // `join lateral (...)` has no MySQL or MariaDB equivalent, and neither engine
+  // reads it inside a view, so the view cannot exist there.
+  if ((target === 'mysql' || target === 'mariadb') && /\bjoin\s+lateral\b/i.test(text)) {
+    return 'lateral join';
+  }
   if (head === '') return 'empty';
   // A non-ASCII identifier is one engine's spelling of a name the others quote
   // differently; it is not worth transliterating for a single table.
@@ -356,6 +361,14 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     tsvector: 'varchar(4000)',
   },
   mssql: {
+    // The integer family spells the same in SQL Server. Leaving it out sent
+    // every `int` column to `UNKNOWN_TYPE`, so every id was `nvarchar(255)`
+    // and every foreign key to it was retyped to a string as well.
+    integer: 'int',
+    int: 'int',
+    bigint: 'bigint',
+    smallint: 'smallint',
+    numeric: 'numeric',
     'timestamp without time zone': 'datetime2',
     'timestamp with time zone': 'datetimeoffset',
     interval: 'nvarchar(64)',
@@ -383,6 +396,13 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     float8: 'float',
   },
   oracle: {
+    // `number` without a precision is Oracle's own spelling of an integer;
+    // its identity columns are declared that way too (`serial` below).
+    integer: 'number',
+    int: 'number',
+    bigint: 'number(19)',
+    smallint: 'number(5)',
+    numeric: 'number',
     'timestamp without time zone': 'timestamp',
     'timestamp with time zone': 'timestamp with time zone',
     interval: 'varchar2(64)',
@@ -532,12 +552,32 @@ export function retype(target: Target, text: string): string {
   // A statement carries the pg_dump comment that precedes it, so the head is
   // not the `create table` itself.
   if (!/^\s*create\s+table\b/im.test(text)) return text;
-  // A whole definition on one line (`create table t ( name text )`) hides every
-  // column from the line-based rewriter below, so it is split first.
-  text = text.replace(/^([\t ]*create\s+table\s+[\w."`]+[\t ]*\()[\t ]*([\s\S]*?)[\t ]*(\)[\t ]*;?)[\t ]*$/gim,
+  // A definition may be written entirely on one line, or the closing
+  // parenthesis may straddle the last column's line
+  // (`recipient bigint ... references person(id));`). Every later pass reads one
+  // column per line and expects the `\n)`, so both shapes are normalised here.
+  // The table's closing parenthesis is the last character of the statement, so
+  // it is taken from there rather than by a lazy match: a lazily matched `)`
+  // stops at the first one, which in `references person(id));` is the
+  // reference's own and not the table's.
+  // The table's closing parenthesis is the statement's last character. A body
+  // that is all on one line is split onto one column per line; a body whose
+  // last line ends in `))` is the straddling form
+  // (`references person(id));`), where the first `)` closes the reference and
+  // the second would have been the table's. Its own `\n)` is written back so
+  // every later pass, all of which anchor on it, sees the usual shape.
+  text = text.replace(/^([\t ]*create\s+table\s+[\w."`]+[\t ]*\(\s*\n?)([\s\S]*)\n?\)([\t ]*;?)[\t ]*$/gim,
     (_whole: string, head: string, body: string, tail: string): string => {
-      if (body.includes('\n') || body === '') return _whole;
-      return `${head}\n  ${body.replace(/,[\t ]*/g, ',\n  ')}\n${tail}`;
+      const split = body.split('\n');
+      if (split.length === 1) {
+        return `${head.replace(/\n$/, '')}\n  ${(split[0] ?? '').replace(/,[\t ]*/g, ',\n  ')}\n)${tail}`;
+      }
+      // The straddling form's last line is a column that ends in a bracket of
+      // its own -- `references person(id)` -- while a normal body's last line is
+      // a bare column definition. The `\n)` goes after that bracket.
+      const joined = split.join('\n');
+      if (!/references[^\n]*\)$/.test(joined)) return _whole;
+      return `${head}${joined}\n)${tail}`;
     });
   // A named table constraint (`constraint fk_users_tasks foreign key (...)`)
   // has the exact shape of a column (`constraint` of type `fk_users_tasks`),
@@ -608,7 +648,12 @@ export function retype(target: Target, text: string): string {
       // type would otherwise be a syntax error that truncates the whole load.
       // `varchar` keeps the column addressable; a spec that needs the domain
       // sees an ordinary text column rather than a missing table.
-      if (replacement === undefined) return `${indent}${column}${gap}${UNKNOWN_TYPE[target]}`;
+      // PostgreSQL and CockroachDB take the fixture as written, so a type their
+      // table does not list is one they already understand: replacing it with
+      // the empty `UNKNOWN_TYPE` erased `bigserial` from every table.
+      if (replacement === undefined) {
+        return isPostgres(target) ? whole : `${indent}${column}${gap}${UNKNOWN_TYPE[target]}`;
+      }
       // A size the alias already carries wins over the declared one, and a
       // modifier the alias cannot express (`geometry(POINT, 4326)`) is dropped
       // with it.
@@ -885,8 +930,13 @@ function liftInlineReferences(target: Target, text: string): string {
   // checks it applies differ (and a named one is simply refused), so it is
   // lifted the same way: one table-level form works everywhere.
   if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle') return text;
-  return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string =>
-    liftOne(target, statement));
+  // The closing parenthesis is not always on its own line: `message` ends
+  // `recipient bigint ... references person(id));` on the last column's line,
+  // and every later pass anchors on `\n)`. The straddling close is split onto
+  // its own line first, which is the shape all of them expect.
+  return text
+    .replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string =>
+      liftOne(target, statement));
 }
 
 function liftOne(target: Target, statement: string): string {
