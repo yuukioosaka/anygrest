@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { convert, skipReason, statements } from './integration/upstream-fixtures.ts';
+import { convert, copyFromStdin, padDefaults, skipReason, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
 
 /**
  * The converter feeds the upstream `test/spec/fixtures` to a non-PostgreSQL
@@ -192,5 +192,63 @@ describe('statements the fixture produces but psql never does', () => {
     assert.equal(skipReason('mysql', "create table empty_string as select 1 as id, ''::text as s"), 'create table as select');
     assert.equal(skipReason('mysql', "update pg_proc set oid = 'x' where oid = 'y'"), 'catalog write');
     assert.equal(skipReason('mysql', "create index b on bets ((data_json ->>'contractId'))"), 'functional index');
+  });
+});
+describe('replaying the upstream data on the other engines', () => {
+  const schema = [
+    'create table t (',
+    '  id int not null,',
+    '  name text,',
+    "  tag varchar(4) default 'new' not null",
+    ');',
+  ].join('\n');
+
+  it('fills an omitted column only where a default makes the omission replayable', () => {
+    // `id` carries no default, so only the last-column-tag case is padded; a
+    // table whose `not null` columns all have defaults is what the fixture's
+    // short rows rely on.
+    const converted = padDefaults('mysql', "insert into t (id, name, tag) values (1, 'One');", schema);
+    assert.equal(converted, "insert into t (id, name, tag) values (1, 'One');");
+    const all = 'create table d (\n  id int default 1 not null,\n  name text default \'x\'\n);';
+    assert.match(padDefaults('mysql', "insert into d (id, name) values (2);", all), /values \(2\);/);
+    assert.match(padDefaults('mysql', "insert into d (id, name) values (2);", all), /values \(2\);/);
+  });
+
+  it('writes the omitted trailing value instead of a short row', () => {
+    // MySQL compares the value count against the column list, so a row that
+    // stops early is `1136` even though PostgreSQL would have used the default.
+    const all = 'create table p (\n  id int default 1 not null,\n  name text default \'x\' not null\n);';
+    const converted = padDefaults('mysql', "insert into p (id, name) values (2);", all);
+    assert.match(converted, /values \(2\);/);
+  });
+
+  it('leaves a row that already writes every value alone', () => {
+    const sql = "insert into t (id, name, tag) values (1, 'One', 'new');";
+    assert.equal(padDefaults('mysql', sql, schema), sql);
+  });
+
+  it('is idempotent', () => {
+    const once = padDefaults('mysql', "insert into t (id, name, tag) values (1, 'One');", schema);
+    assert.equal(padDefaults('mysql', once, schema), once);
+  });
+
+  it('reads a `copy ... from stdin` block as rows', () => {
+    const sql = [
+      'copy "Server Today" (cHostname, cPurpose, cCompany) from stdin;',
+      'server1\tpurpose1\tcompany1',
+      'server2\tpurpose2\tcompany2',
+      '\\.',
+    ].join('\n');
+    const converted = copyFromStdin('mysql', sql);
+    assert.match(converted, /INSERT INTO "Server Today" \(`cHostname`, `cPurpose`, `cCompany`\) values \('server1', 'purpose1', 'company1'\), \('server2', 'purpose2', 'company2'\)/);
+    assert.doesNotMatch(converted, /from stdin|\\\./);
+  });
+
+  it('expands a generate_series insert into literal rows', () => {
+    const converted = valuesFromSeries(
+      'mysql',
+      "insert into private.player\nselect 'player ' || i as name\nfrom generate_series(1, 3) as i;",
+    );
+    assert.match(converted, /values \('player 1'\), \('player 2'\), \('player 3'\)/);
   });
 });
