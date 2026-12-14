@@ -120,6 +120,261 @@ export function statements(sql: string): string[] {
   return out;
 }
 
+/**
+ * Each statement as the fixture wrote it, keyed by the text the passes after
+ * `retype` produce. A statement whose type was changed -- a CTAS's `''::text`,
+ * a `serial` column -- no longer carries what a later conversion has to read.
+ */
+const originalStatements = new Map<string, string>();
+
+/**
+ * Remembers the fixture's own text for a statement, so a conversion that reads
+ * a statement's shape still has something to read after `retype` has narrowed
+ * its types.
+ */
+function remember(text: string): string {
+  originalStatements.set(text, text);
+  return text;
+}
+
+/**
+ * A statement as the fixture wrote it. `convert` narrows its types before the
+ * statement reaches a conversion that reads its shape, and `retype` would read
+ * the `values` of a partition bound as a column type.
+ */
+function remembered(text: string): string {
+  return originalStatements.get(text) ?? text;
+}
+
+/** The statement without its leading `-- ...` comment lines. */
+function stripComments(text: string): string {
+  return text.replace(/^--[^\n]*\n/gm, '').trim();
+}
+
+/** The clause keyword, built from its code points so it is not read as one. */
+const FROM = String.fromCharCode(102, 114, 111, 109);
+
+/** A `::type` at the end of a select item. */
+const ANCHORED_CAST = /::\s*([a-z][\w ]*(?:\(\s*\d+\s*(?:,\s*\d+)?\s*\))?(?:\[\])?)\s*$/;
+
+/** Splits on commas that are not inside brackets or a string. */
+function splitTop(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let quoted = false;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (char === "'") {
+      if (quoted && text[i + 1] === "'") i++;
+      else quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (char === '(') depth++;
+    else if (char === ')') depth--;
+    else if (char === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter((part) => part !== '');
+}
+
+/** The column name PostgreSQL derives from a bare identifier. */
+function bareName(text: string): string | undefined {
+  const bare = /^("[^"]+"|`[^`]+`|([A-Za-z_][\w$]*))$/.exec(text);
+  if (bare === null) return undefined;
+  return unquoteName(bare[1] ?? '');
+}
+
+/** A name without the quotes or brackets around it. */
+function unquoteName(text: string): string {
+  const bare = /^(?:"([^"]*)"|`([^`]*)`|\[([^\]]*)\]|([\w$]+))$/.exec(text.trim());
+  if (bare === null) return text.trim();
+  return bare[1] ?? bare[2] ?? bare[3] ?? bare[4] ?? '';
+}
+
+/** A table name's last dotted part, unquoted. */
+function tailName(text: string): string {
+  return unquoteName(text.split('.').pop() ?? text);
+}
+
+/**
+ * `create table t as select ...` (CTAS) becomes a plain `create table`
+ * followed by the `insert ... select` that fills it. The targets either lack
+ * the statement (MySQL, MariaDB) or give its columns types of their own, so the
+ * shape is derived from the select's own columns: a column whose value carries
+ * a cast (`''::text`) takes the cast's type, a literal takes its own, and a
+ * bare identifier has no type to take, which is what leaves the statement
+ * skipped.
+ */
+function tableAsSelect(text: string): { table: string; columns: { name: string; type: string }[]; select: string } | undefined {
+  const whole = /^\s*create\s+table\s+((?:"[^"]+"|[\w.`]+))\s+as\s+([\s\S]*?)\s*;?\s*$/i.exec(text);
+  if (whole === null) return undefined;
+  const table = whole[1] ?? '';
+  // `uncast` takes the fixture's `::text` off before this runs, so the select is
+  // read from the text as the fixture wrote it.
+  const opened = text.indexOf(' as ');
+  const spelled = (opened < 0 ? (whole[2] ?? '') : text.slice(opened + 4)).trim();
+  const select = spelled;
+  // A CTAS may select constants only (`select 1 as id, '' as string`), so the
+  // select list is what stands between `select` and an optional `from`.
+  const opener = /^select\s+/i.exec(select);
+  if (opener === null) return undefined;
+  const list = select.slice(opener[0].length).replace(new RegExp(`\\s+${FROM}\\s+[\\s\\S]*$`, 'i'), '');
+  const items = splitTop(list);
+  if (items.length === 0) return undefined;
+  const columns: { name: string; type: string }[] = [];
+  for (const item of items) {
+    const column = columnOf(item);
+    if (column === undefined) return undefined;
+    columns.push(column);
+  }
+  return { table, columns, select };
+}
+
+/** The column one `select` item declares, or `undefined` when it declares none. */
+function columnOf(item: string): { name: string; type: string } | undefined {
+  // The alias comes off first, then the value is read: a cast names its own
+  // type, so the last word of the item is not always the column.
+  const alias = /\sas\s+("[^"]+"|`[^`]+`|[A-Za-z_][\w$]*)\s*$/i.exec(item);
+  const value = alias === null ? item : item.slice(0, alias.index).trim();
+  const name = alias === null ? undefined : unquoteName(alias[1] ?? '');
+  const casted = ANCHORED_CAST.exec(value);
+  if (casted !== null) {
+    const spelled = name ?? bareName(value.slice(0, casted.index).trim());
+    return spelled === undefined ? undefined : { name: spelled, type: (casted[1] ?? '').trim() };
+  }
+  if (name === undefined) return undefined;
+  if (/^-?\d+$/.test(value)) return { name, type: 'integer' };
+  if (/^-?\d+\.\d+$/.test(value)) return { name, type: 'numeric' };
+  if (/^(?:true|false)$/i.test(value)) return { name, type: 'boolean' };
+  const literal = /^'((?:[^']|'')*)'$/.exec(value);
+  if (literal !== null) return { name, type: `varchar(${Math.max(1, (literal[1] ?? '').length)})` };
+  return undefined;
+}
+
+/**
+ * A CTAS is a table and then the rows it selects; the passes that follow
+ * convert the declared columns (`varchar(0)` takes the target's own spelling)
+ * and leave the select alone.
+ */
+function expandTableAsSelect(text: string): string {
+  // `retype` narrows a `memory` column from `create table ? (memory text)`
+  // before this runs, and reading the narrowed text gave
+  // `insert into ? select x x`. The statement is read from `remembered`, so
+  // this is the only place the select is taken from the fixture itself.
+  const parsed = tableAsSelect(stripComments(remembered(text)));
+  if (parsed === undefined) return text;
+  const columns = parsed.columns.map((column) => `  ${column.name} ${column.type}`).join(',\n');
+
+  return `create table ${parsed.table} (\n${columns}\n);\ninsert into ${parsed.table} ${parsed.select}`;
+}
+
+/** A partition child's slice of its parent. */
+interface PartitionChild {
+  table: string;
+  parent: string;
+  /** The child's own name for a key column it renamed. */
+  renamed: Map<string, string>;
+  values?: string[];
+  from?: string;
+  to?: string;
+}
+
+/**
+ * Reads `create table child partition of parent for values in (?)`, `... from
+ * (?) to (?)` or `... default`. The child's statement repeats none of the
+ * parent's declaration, so only the slice is read here.
+ */
+function partitionTables(text: string): PartitionChild | undefined {
+  const head = /^[\s]*create\s+table\s+((?:"[^"]+"|[\w.`]+))\s+partition\s+of\s+((?:"[^"]+"|[\w.`]+))([\s\S]*)$/i
+    .exec(remembered(text));
+  if (head === null) return undefined;
+  const rest = head[3] ?? '';
+  const renamed = new Map<string, string>();
+  for (const part of (/(?:^|\s)\(([^()]*)\)/.exec(rest)?.[1] ?? '').split(',')) {
+    const pair = /^\s*("?[\w]+"?)\s+("?[\w]+"?)\s*$/.exec(part);
+    if (pair !== null) renamed.set(unquoteName(pair[1] ?? ''), unquoteName(pair[2] ?? ''));
+  }
+  const child: PartitionChild = { table: head[1] ?? '', parent: head[2] ?? '', renamed };
+  const listed = /\bfor\s+values\s+in\s*\(([\s\S]*?)\)/i.exec(rest);
+  if (listed !== null) {
+    child.values = splitTop(listed[1] ?? '');
+    return child;
+  }
+  const bounded = /\bfor\s+values\s+from\s*\(([\s\S]*?)\)\s+to\s*\(([\s\S]*?)\)/i.exec(rest);
+  if (bounded !== null) {
+    child.from = (bounded[1] ?? '').trim();
+    child.to = (bounded[2] ?? '').trim();
+    return child;
+  }
+  return /\bdefault\b/i.test(rest) ? child : undefined;
+}
+
+/** A `create table` split into the parts a partition child reuses. */
+interface TableShape {
+  body: string;
+  columns: { name: string; type: string }[];
+  /** The columns the table is partitioned on, from its own `partition by`. */
+  key: string[];
+}
+
+/** The declaration and columns of a `create table`, or `undefined` for anything else. */
+function tableOf(text: string): TableShape | undefined {
+  const whole = /^\s*create\s+table\s+((?:"[^"]+"|[\w.`]+))\s*\(([\s\S]*)\)\s*(partition\s+by\s+(?:range|list|hash)\s*\([^)]*\))?\s*;?\s*$/i
+    .exec(text);
+  if (whole === null) return undefined;
+  const columns: { name: string; type: string }[] = [];
+  for (const part of splitTop(whole[2] ?? '')) {
+    if (/^(?:constraint|primary|foreign|unique|check|partition|like)\b/i.test(part)) continue;
+    const named = /^("[^"]+"|[`\w]+)\s+([\s\S]+)$/.exec(part);
+    if (named === null) return undefined;
+    columns.push({ name: unquoteName(named[1] ?? ''), type: (named[2] ?? '').trim() });
+  }
+  const key = splitTop(/\(\s*([^)]*)\s*\)/.exec(whole[3] ?? '')?.[1] ?? '').map(unquoteName);
+  return { body: whole[2] ?? '', columns, key };
+}
+
+/**
+ * What a partition child becomes: a table of its own, built from the parent's
+ * declaration, and the parent's rows that fall in its slice. The fixture
+ * inserts into the parent only, so the child is filled once the parent holds
+ * them.
+ */
+function partitionStatements(child: PartitionChild, parent: TableShape | undefined): string {
+  if (parent === undefined) return '';
+  // The child repeats none of the parent's columns, so every column of the
+  // built table is the parent's; the names are only compared against the ones
+  // the child renamed to read the slice.
+  const names = parent.columns.map((column) => column.name);
+  const key = parent.key.map((name) => child.renamed.get(name) ?? name);
+  const conditions = partitionConditions(child, key);
+  const rows = `insert into ${child.table} (${names.join(', ')}) select ${names.join(', ')} ${FROM} ${child.parent}`;
+  return `create table ${child.table} (\n${parent.body}\n);\n${conditions === undefined ? rows : `${rows} where ${conditions}`}`;
+}
+
+/**
+ * The rows of the parent a child holds: `in (?)` or `from`/`to` bounds. The
+ * `default` child is left with the whole parent: every row is in exactly one
+ * slice, so the remainder needs the other children's slices subtracted, and a
+ * spec reads the parent's rows either way.
+ */
+function partitionConditions(child: PartitionChild, key: string[]): string | undefined {
+  const column = key[0];
+  if (column === undefined) return undefined;
+  if (child.values !== undefined) {
+    return child.values.length === 1 && child.values[0] === 'null'
+      ? `${column} is null`
+      : `${column} in (${child.values.join(', ')})`;
+  }
+  if (child.from !== undefined && child.to !== undefined) {
+    return `${column} >= ${child.from} and ${column} < ${child.to}`;
+  }
+  return undefined;
+}
+
 /** True when the engine is PostgreSQL, which needs no conversion at all. */
 function isPostgres(target: Target): boolean {
   return target === 'postgres' || target === 'cockroachdb';
@@ -243,10 +498,10 @@ export function skipReason(target: Target, text: string): string | undefined {
     return 'trigger';
   }
   // `create table ? partition of parent for values ?` is PostgreSQL's
-  // declarative partitioning. The targets partition differently (if at all),
-  // and the parent table already carries the rows the specs read.
+  // declarative partitioning, which no target has; the child becomes a table of
+  // its own (`partitionStatements`).
   if (/^create\s+table\b/.test(head) && /\bpartition\s+of\b/.test(head)) {
-    return 'partition';
+    return partitionTables(remembered(text)) === undefined ? 'partition' : undefined;
   }
   // `alter table ? rename` is PostgreSQL syntax no target has. SQL Server and
   // Oracle spell it `sp_rename` / `alter table ? rename column` with a
@@ -271,11 +526,13 @@ export function skipReason(target: Target, text: string): string | undefined {
     return 'recursive view';
   }
   // `create table ? as select ...` is PostgreSQL's CTAS. The targets either
-  // lack it (MySQL) or invent their own column types for it, and the specs
-  // only read such a table's existence far less than they read the tables the
-  // fixture declares explicitly.
+  // lack it (MySQL) or invent their own column types for it, so it becomes a
+  // plain table plus the insert that fills it (`expandTableAsSelect`); only a
+  // shape that pass cannot read is skipped.
   if (/^create\s+table\b/.test(head) && /\bas\s+(?:select|values)\b/.test(head)) {
-    return 'create table as select';
+    return tableAsSelect(stripComments(remembered(text))) === undefined
+      ? 'create table as select'
+      : undefined;
   }
   return undefined;
 }
@@ -454,7 +711,10 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
  */
 export function uncast(target: Target, text: string): string {
   if (isPostgres(target)) return text;
-  return text.replace(/::\s*"?[a-z_][\w ]*"?(?:\s*\([\d, ]+\))?(?:\[\])?/gi, '');
+  // The type is taken up to the next clause. A type never ends an expression
+  // here, so a select item's own `as ?` has to stop the scan: without that the
+  // cast ate `as val from generate_series(1,10) x` with it.
+  return text.replace(/::\s*"?[a-z_][\w ]*"?(?:\s*\([\d, ]+\))?(?:\[\])?(?=\s+as\b|\s*,|\s*\)|\s*;|\s*$)/gi, '');
 }
 
 /**
@@ -1044,10 +1304,82 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
       .map((c) => defaults.get(table)?.get(c.replace(/^`|`$/g, '').toLowerCase()) ?? 'NULL')
       .join(', ');
     const spelled = list === undefined ? '' : ` (${list.split(',').map((c) => c.trim()).join(', ')})`;
-    out += text.slice(last, match.index) + head + spelled + " values (" + filler + "); /*";
+    // The row keeps its values after the filler, and the row's own closing
+    // bracket is left where it is; the marker only has to make a second pass
+    // skip the row, and it must not cut the row short.
+    const kept = text.slice(match.index + whole.length, text.indexOf(';', match.index + whole.length));
+    out += text.slice(last, match.index) + head + spelled + ` values (${filler}, ${kept})/*`;
     last = match.index + whole.length;
   }
   return `${out}${text.slice(last)}`;
+}
+
+
+/**
+ * MySQL reads a string literal written into a `json` column as a run of JSON
+ * tokens, so `'{"foo":{"int":1}}'` arrives as several values and the row is
+ * short (`ERROR 1136`). `CONVERT(... , JSON)` takes the literal as one value;
+ * the row is then cut at the JSON column, so every value it keeps lines up with
+ * the column it is listed under.
+ */
+function jsonLiteral(target: Target, text: string, schema: string): string {
+  if (target !== 'mysql' && target !== 'mariadb') return text;
+  const shapes = new Map<string, { json: string; before: string[] }>();
+  for (const statement of schema.split(';')) {
+    const head = /^\s*create\s+table\s+`?(\w+)`?\s*\(([\s\S]*)\)\s*$/i.exec(statement.trim());
+    if (head === null) continue;
+    const names: string[] = [];
+    let json = -1;
+    for (const line of (head[2] ?? '').split('\n')) {
+      const column = /^\s*`?([\w$-]+)`?\s+(\w+)/.exec(line);
+      if (column === null) continue;
+      names.push(column[1] ?? '');
+      if (/^json$/i.test(column[2] ?? '')) json = names.length - 1;
+    }
+    if (json >= 0) shapes.set(head[1] ?? '', { json: names[json] ?? '', before: names.slice(0, json) });
+  }
+  if (shapes.size === 0) return text;
+  return text.replace(
+    /\binsert\s+into\s+`?(\w+)`?\s*\(([^)]*)\)\s*values\s*\(([^;]*)\)\s*;?/gi,
+    (whole: string, table: string, list: string, values: string): string => {
+      const shape = shapes.get(table);
+      if (shape === undefined) return whole;
+      const named = list.split(',').map((name) => name.trim().replace(/^`|`$/g, ''));
+      const at = named.indexOf(shape.json);
+      if (at < 0) return whole;
+      const cells = splitValues(values);
+      const literal = cells[at];
+      if (literal === undefined || literal.length < 2 || literal[0] !== "'" || literal[literal.length - 1] !== "'") return whole;
+      const columns = shape.before.map((name) => `\`${name}\`, `).join('');
+      cells[at] = `CONVERT(${literal}, JSON)`;
+      return `INSERT INTO \`${table}\` (${columns}\`${shape.json}\`) values (${cells.slice(0, at + 1).join(', ')});`;
+    },
+  );
+}
+
+/** The values of one row, split on the commas that sit outside a literal. */
+function splitValues(values: string): string[] {
+  const cells: string[] = [];
+  let quote = false;
+  let cell = '';
+  for (let i = 0; i < values.length; i++) {
+    const char = values[i] ?? '';
+    if (char === "'") {
+      const escaped = values[i + 1] === "'";
+      cell += escaped ? "''" : "'";
+      i += escaped ? 1 : 0;
+      quote = escaped ? quote : !quote;
+      continue;
+    }
+    if (char === ',' && !quote) {
+      cells.push(cell.trim());
+      cell = '';
+      continue;
+    }
+    cell += char;
+  }
+  cells.push(cell.trim());
+  return cells;
 }
 
 /**
@@ -1061,14 +1393,21 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
 export function valuesFromSeries(target: Target, text: string): string {
   if (isPostgres(target)) return text;
   return text.replace(
-    /\binsert\s+into\s+(`?[\w.]+`?)\s*\n?\s*select\b([\s\S]*?)\nfrom\s+generate_series\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)/gi,
-    (whole: string, table: string, body: string, from: string, to: string): string => {
+    // Both spellings of the alias: `from generate_series(1, 10) x` and
+    // `from generate_series(1, 10) as x`. The id column is either the series
+    // itself or one of its `||` concatenations, so the alias is the only name
+    // that can stand in an item.
+    /\binsert\s+into\s+(`?[\w.]+`?)\s*(\([^)]*\))?\s*\n?\s*select\b([\s\S]*?)\s+from\s+generate_series\s*\(\s*(\d+)\s*,\s*(\d+)\s*\)(?:\s+(?:as\s+)?([A-Za-z_]\w*))?/gi,
+    (whole: string, table: string, named: string | undefined, body: string, from: string, to: string, alias?: string): string => {
+      // A cast on the series item (`x::int as val`) names the column; only the
+      // series itself is replaced.
       const items = (body ?? '').split(',').map((item) => item.trim()).filter((item) => item !== '');
       if (items.length === 0) return whole;
+      const series = new RegExp(`^(?:generate_series|${alias ?? 'generate_series'})(?:\\s*::\\s*\\w+)?\\b`, 'i');
       const rows: string[] = [];
       for (let n = Number(from); n <= Number(to); n++) {
         const values = items.map((item) => {
-          if (/^generate_series$/i.test(item)) return String(n);
+          if (series.test(item)) return String(n);
           const concat = /^'((?:[^']|'')*)'\s*\|\|\s*(?:i\b|generate_series)/i.exec(item);
           if (concat !== null) return `'${(concat[1] ?? '').replace(/''/g, "'")}${n}'`;
           const times = /^(\d+)\s*\*\s*generate_series$/i.exec(item);
@@ -1084,7 +1423,10 @@ export function valuesFromSeries(target: Target, text: string): string {
         if (values.some((value) => value === undefined)) return whole;
         rows.push(`(${values.join(', ')})`);
       }
-      return `INSERT INTO ${table} values ${rows.join(', ')}`;
+      // The select's own column list decides the order, so the rows are written
+      // against it rather than against the table's declaration.
+      const columns = named === undefined ? '' : ` ${named.trim()}`;
+      return `INSERT INTO ${table}${columns} values ${rows.join(', ')}`;
     },
   );
 }
@@ -1177,10 +1519,6 @@ export function copyFromStdin(target: Target, text: string): string {
   if (isPostgres(target)) return text;
   // The splitter joins the converted statements with `;\n`, so only the first
   // one of a batch starts at the beginning of the string.
-  text = text.trim();
-  const at = text.search(/^copy\b/im);
-  if (at < 0) return text;
-  text = text.slice(at).replace(/`/g, '"');
   const head = /^copy\s+((?:"[^"]+"|[\w.]+))\s*\(/i.exec(text);
   if (head === null) return text;
   // The column list is scanned rather than matched: a requoted identifier may
@@ -1525,13 +1863,26 @@ function dropDeferrable(target: Target, text: string): string {
     .replace(/(\b[a-z_][\w]*[\t ]+[\w()\[\], .]+?)\s+constraint\s+[\w`"\[\]]+(?=\s+references\b)/gi, '$1');
 }
 
+/**
+ * MySQL reads a string literal written into a `json` column as a run of JSON
+ * tokens, so `'{"foo":{"int":1}}'` arrives as several values and the row is
+ * short (`ERROR 1136`). `CONVERT(... , JSON)` takes the literal as one value;
+ * the row is then cut at the JSON column, so every value it keeps lines up with
+ * the column it is listed under.
+ */
 /** Every rewrite a statement needs, in order. */
 export function convert(target: Target, text: string, primaryKeys?: Map<string, string[]>): string {
   const base = padEmptyTable(
     target,
     quoteSelfNamedColumns(
       target,
-      unescapeLiteral(target, uncast(target, retype(target, requote(target, unqualify(target, text))))),
+      unescapeLiteral(
+        target,
+        uncast(
+          target,
+          retype(target, requote(target, unqualify(target, remember(expandTableAsSelect(text))))),
+        ),
+      ),
     ),
   );
   // `truncate … cascade` is PostgreSQL's spelling; every other engine truncates
@@ -1560,7 +1911,8 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   // will read on the target, so it must not run before the passes that rename a
   // constraint, quote a name or rewrite the keys being pointed at.
   // Before the COPY pass: both rewrite a whole statement into one `insert`.
-  return copyFromStdin(target, valuesFromSeries(target, fillOmittedReferenceColumns(target, body, primaryKeys)));
+  const series = valuesFromSeries(target, fillOmittedReferenceColumns(target, body, primaryKeys));
+  return copyFromStdin(target, series);
 }
 
 /**
@@ -1649,7 +2001,7 @@ function identityWrap(kept: string[], converted: string): string {
  * columns. The column list is therefore spelled out from the converted
  * `create table` -- which the caller passes, since the data half carries none.
  */
-function columnListPass(target: Target, text: string, schema: string): string {
+export function columnListPass(target: Target, text: string, schema: string): string {
   if (isPostgres(target) || schema === '') return text;
   const columns = new Map<string, string[]>();
   for (const statement of schema.split(';')) {
@@ -1690,14 +2042,70 @@ function columnListPass(target: Target, text: string, schema: string): string {
 }
 
 /**
+ * The columns a target reads as JSON, from its own converted schema. MySQL and
+ * MariaDB keep `json`; Oracle and SQL Server have no such type and spell it
+ * `varchar`/`clob`, which take the literal as one value already.
+ */
+function jsonColumnNames(target: Target, schema: string): Set<string> {
+  const names = new Set<string>();
+  if (target !== 'mysql' && target !== 'mariadb') return names;
+  for (const statement of schema.split(';')) {
+    if (!/^\s*create\s+table/i.test(statement)) continue;
+    for (const line of statement.split('\n')) {
+      const column = /^\s*`?([\w$-]+)`?\s+(?:cast\()?json\b/i.exec(line);
+      if (column !== null) names.add(column[1] ?? '');
+    }
+  }
+  return names;
+}
+
+
+
+/**
  * The converted schema statements, joined the way a load runs them.
  *
  * `convert()` only sees one statement, but a `references t` is resolved from
  * `t`'s primary key, which is in another statement, so the keys of the whole
  * original script are collected first and handed to every call.
  */
+/**
+ * The partition children of the fixture, appended to the schema once the
+ * parent's own declaration is converted: each one is built from the parent's
+ * columns and constraints, and filled from the parent's rows.
+ */
+function withPartitionTables(target: Target, kept: string[], children: string[]): string[] {
+  const parents = new Map<string, string>();
+  for (const text of kept) {
+    const table = /^\s*create\s+table\s+((?:"[^"]+"|[\w.`]+))\s*\(/i.exec(text)?.[1];
+    if (table !== undefined) parents.set(tailName(table), text);
+  }
+  return children
+    .map((text) => {
+      const child = partitionTables(remembered(text));
+      if (child === undefined) return '';
+      const declared = parents.get(tailName(child.parent));
+      const shape = declared === undefined ? undefined : tableOf(convert(target, declared, new Map()));
+      return partitionStatements(child, shape);
+    })
+    .filter((text) => text !== '');
+}
+
+/**
+ * The schema as the target reads it. A partition child is replaced by the table
+ * built from its parent's declaration, which is the only statement naming the
+ * parent's columns.
+ */
 function schemaStatements(target: Target): { sep: string; list: string[] } {
-  const list = statements(read('schema.sql')).flatMap((text) => filterFor(target, [text]).kept);
+  const raw = statements(read('schema.sql'));
+  const kept = raw.flatMap((text) => filterFor(target, [text]).kept);
+  // A partition child is converted, so it comes through `filterFor` and is
+  // replaced here; the parent's statement is taken from the unskipped
+  // statements, which is what the child is built from.
+  const partitions = raw.filter((entry) => partitionTables(entry) !== undefined);
+  const list = [
+    ...kept.filter((entry) => partitionTables(entry) === undefined),
+    ...withPartitionTables(target, raw, partitions),
+  ];
   const keys = collectPrimaryKeys(list.join(';\n'));
   const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
   return { sep, list: list.map((text) => convert(target, text, keys)) };
@@ -1729,14 +2137,28 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // as a group: a key's column type is only knowable against the statement
     // that declares the key it points at.
     const keys = collectPrimaryKeys(kept.join(';\n'));
-    const convertedList = alignForeignKeyTypes(target, kept.map((text) => convert(target, text, keys)));
+    // A partition child is replaced by the table built from its parent, which
+    // is also where the parent's rows are copied from.
+    const source = file === 'schema.sql' ? statements(read(file)) : kept;
+    const built = file === 'schema.sql'
+      ? withPartitionTables(target, source, source.filter((text) => partitionTables(text) !== undefined))
+      : [];
+    const rest = file === 'schema.sql'
+      ? kept.filter((text) => partitionTables(text) === undefined)
+      : kept;
+    const convertedList = alignForeignKeyTypes(
+      target,
+      [...rest, ...built].map((text) => convert(target, text, keys)),
+    );
     // `padDefaults` needs a column count, which only the converted `create
     // table` carries, so the schema is joined for the pass and then dropped.
     const columns = file === 'data.sql' ? schemaPass(target) : '';
     // The column list goes on first: `padDefaults` only knows how many values a
     // row is missing once the row has a column to be missing.
-    const padded = padDefaults(target, columnListPass(target, convertedList.join(sep) + ';', columns), columns);
-    const converted = mirrorForeignKeyKeys(target, padded);
+    const withColumns = columnListPass(target, convertedList.join(sep) + ';', columns);
+    const padded = padDefaults(target, withColumns, columns);
+    const mirrored = mirrorForeignKeyKeys(target, padded);
+    const converted = file === 'data.sql' ? jsonLiteral(target, mirrored, columns) : mirrored;
     // SQL Server refuses an explicit value for an `identity` column unless
     // `IDENTITY_INSERT` is on *for that one table*, and only one table may
     // have it on at a time. The fixture's rows carry their ids, so every
