@@ -343,15 +343,15 @@ function tableOf(text: string): TableShape | undefined {
  * inserts into the parent only, so the child is filled once the parent holds
  * them.
  */
-function partitionStatements(target: Target, child: PartitionChild, parent: TableShape | undefined): string {
+function partitionStatements(child: PartitionChild, parent: TableShape | undefined): string {
   if (parent === undefined) return '';
-  const aliases = parent.columns.map((column) => {
-    const local = child.renamed.get(column.name) ?? column.name;
-    return local === column.name ? column.name : `${column.name} as ${quoteName(target, local)}`;
-  });
+  // The child repeats none of the parent's columns, so every column of the
+  // built table is the parent's; the names are only compared against the ones
+  // the child renamed to read the slice.
+  const names = parent.columns.map((column) => column.name);
   const key = parent.key.map((name) => child.renamed.get(name) ?? name);
   const conditions = partitionConditions(child, key);
-  const rows = `insert into ${child.table} (${aliases.join(', ')}) select ${aliases.join(', ')} ${FROM} ${child.parent}`;
+  const rows = `insert into ${child.table} (${names.join(', ')}) select ${names.join(', ')} ${FROM} ${child.parent}`;
   return `create table ${child.table} (\n${parent.body}\n);\n${conditions === undefined ? rows : `${rows} where ${conditions}`}`;
 }
 
@@ -2085,7 +2085,7 @@ function withPartitionTables(target: Target, kept: string[], children: string[])
       if (child === undefined) return '';
       const declared = parents.get(tailName(child.parent));
       const shape = declared === undefined ? undefined : tableOf(convert(target, declared, new Map()));
-      return partitionStatements(target, child, shape);
+      return partitionStatements(child, shape);
     })
     .filter((text) => text !== '');
 }
