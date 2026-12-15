@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { convert, copyFromStdin, padDefaults, skipReason, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
+import { convert, cutAtArrayColumns, copyFromStdin, padDefaults, skipReason, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
 
 /**
  * The converter feeds the upstream `test/spec/fixtures` to a non-PostgreSQL
@@ -262,6 +262,56 @@ describe('replaying the upstream data on the other engines', () => {
  * CTAS (`empty_string`) becomes a table plus the insert that fills it. Getting
  * this wrong leaves a table the specs read missing outright.
  */
+/**
+ * An array column becomes its element type on every non-PostgreSQL target, and
+ * the `'{1,2}'` literal it would receive is one no engine can convert. The cut
+ * keeps the columns before the first array and drops an insert that would put
+ * an array anywhere else, so the table still exists and still holds its rows.
+ */
+describe('cutting rows before an array column', () => {
+  const schema = [
+    'create table complex_items (id bigint, name text, settings json, arr_data integer[], "field-with_sep" integer default 1 not null)',
+    'create table entities (id integer primary key, name text, arr integer[], text_search_vector tsvector)',
+    'create table arrays (id int primary key, numbers int[], numbers_mult int[][])',
+    'create table bitchar_with_length (bit bit(5), char char(5), bit_arr bit(5)[], char_arr char(5)[])',
+  ];
+  for (const statement of schema) convert('oracle', statement);
+
+  it('keeps the columns before the array and drops the rest of the row', () => {
+    const out = cutAtArrayColumns(
+      'insert into complex_items (id, name, settings, arr_data, "field-with_sep") values (3, \'Three\', \'{"foo":1}\', \'{1,2,3}\', 3);',
+    );
+    assert.match(out, /insert into complex_items \(id, name, settings\) values \(3, 'Three', '\{"foo":1\}'\);/);
+  });
+
+  it('cuts a row whose header is the full table, and one already cut', () => {
+    const full = cutAtArrayColumns(
+      "INSERT INTO entities (id, name, arr, text_search_vector) values (1, 'entity 1', '{1}', ''bar'':1');",
+    );
+    assert.match(full, /insert into entities \(id, name\) values \(1, 'entity 1'\)/);
+    const already = cutAtArrayColumns("insert into entities (id, name) values (2, 'entity 2');");
+    assert.equal(already, ';');
+  });
+
+  it('cuts every row of a multi-row values list', () => {
+    const out = cutAtArrayColumns(
+      "INSERT INTO arrays (id, numbers, numbers_mult) values (0, '{1,2,3}', '{{1}}'), (1, '{4}', '{{2}}');",
+    );
+    assert.match(out, /insert into arrays \(id\) values \(0\), \(1\);/);
+  });
+
+  it('keeps only the columns before an array that leads the table', () => {
+    const out = cutAtArrayColumns(
+      "INSERT INTO bitchar_with_length (bit, char, bit_arr, char_arr) values ('00000', 'aaaaa', '{0}', '{a}');",
+    );
+    assert.match(out, /insert into bitchar_with_length \(bit, char\) values \('00000', 'aaaaa'\);/);
+  });
+
+  it('leaves a table with no array column alone', () => {
+    const sql = "insert into plain (id, name) values (1, 'one');";
+    assert.equal(cutAtArrayColumns(sql), sql);
+  });
+});
 describe('replaying a create table as select', () => {
   const text = "create table empty_string as select 1 as id, ''::text as string";
 
