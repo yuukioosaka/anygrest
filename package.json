@@ -72,7 +72,7 @@
     "typescript": "^5.7.2"
   },
   "optionalDependencies": {
-    "mssql": "^11.0.3",
+    "mssql": "^12.8.4",
     "mysql2": "^3.11.5",
     "oracledb": "^6.10.0",
     "pg": "^8.13.1",
