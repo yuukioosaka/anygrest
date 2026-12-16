@@ -328,6 +328,54 @@ The MSSQL and Oracle columns show the effect of the two defects below: the
 first arrow is the integer aliases, the second the boolean serialization. No
 fixture changed between the three numbers.
 
+### Full-suite run, MySQL / MSSQL / Oracle, 16 December 2026
+
+Re-run after the MySQL identifier-case fix and the full fixture replay, with
+the current code. Each engine loads the fixture from scratch: MySQL 288
+tables, MSSQL 209 tables / 102 foreign keys, Oracle 217 tables / 50 views /
+111 foreign keys. `QuerySpec` alone is the same date: MySQL 200, MSSQL 308,
+Oracle 278 (430 examples each).
+
+| Engine | Examples | Failures | Distinct (÷2) | Pending |
+| --- | --- | --- | --- | --- |
+| MySQL | 2688 | **1932** | 966 | 2 |
+| MSSQL | 2688 | **2044** | 1022 | 2 |
+| Oracle | 2688 | **2191** | 1095 | 2 |
+
+Every example runs twice (pipeline mode on/off), so distinct failures are
+about half. The failures are dominated by the families that cannot exist
+outside PostgreSQL — `RpcSpec` (284 on every engine: the 135 fixture routines
+are absent), `PlanSpec` (86), `MultipleSchemaSpec` (62), the three
+`Rollback*Spec` (54 each), `AggregateFunctionsSpec` (74), `CustomMediaSpec`
+(68), `PostGISSpec` (24) — plus `QuerySpec` (268 / 304 / 322), whose own
+breakdown is the section above.
+
+The largest families, counted in both pipeline modes:
+
+| Family | MySQL | MSSQL | Oracle |
+| --- | --- | --- | --- |
+| QuerySpec | 268 | 304 | 322 |
+| RpcSpec | 284 | 284 | 284 |
+| InsertSpec | 104 | 116 | 116 |
+| PlanSpec | 86 | 86 | 86 |
+| EmbedDisambiguationSpec | 63 | 74 | 86 |
+| AggregateFunctionsSpec (allowed) | 74 | 74 | 74 |
+| OpenApiSpec | 70 | 74 | 78 |
+| JsonOperatorSpec | 70 | 70 | 68 |
+| CustomMediaSpec | 68 | 68 | 68 |
+| UpdateSpec | 54 | 66 | 72 |
+| UpsertSpec | 50 | 66 | 74 |
+| RangeSpec | 56 | 64 | 67 |
+| MultipleSchemaSpec | 62 | 62 | 62 |
+| AndOrParamsSpec | 39 | 48 | 78 |
+
+The PGRST codes in the failures are likewise the same three on every engine,
+led by `PGRST202` (458 — the absent fixture routines), then `PGRST200`
+(relationship/view inference, 116-144), `PGRST500` (136-198, dominated by
+`JsonOperatorSpec`'s JSON-path selects and `RelatedQueriesSpec`'s `is` on an
+embed), `PGRST123` (58-72), `PGRST100` (66-76), `PGRST205` (22-110) and
+`PGRST204` (14-45).
+
 ### The two defects that cost the most across the engines
 
 **The integer family was missing from the MSSQL and Oracle type aliases.**
