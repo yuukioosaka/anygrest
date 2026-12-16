@@ -211,11 +211,13 @@ describe('replaying the upstream data on the other engines', () => {
     // `id` carries no default, so only the last-column-tag case is padded; a
     // table whose `not null` columns all have defaults is what the fixture's
     // short rows rely on.
+    // Every defaulted column is written before the columns the row named, so
+    // the row keeps its own values in the columns they belong to.
     const converted = padDefaults('mysql', "insert into t (id, name, tag) values (1, 'One');", schema);
-    assert.equal(converted, "insert into t (id, name, tag) values (1, 'One');");
+    assert.equal(converted, "insert into t (`tag`, `id`, `name`) values ('new', 1, 'One');");
     const all = 'create table d (\n  id int default 1 not null,\n  name text default \'x\'\n);';
-    assert.match(padDefaults('mysql', "insert into d (id, name) values (2);", all), /values \(2\);/);
-    assert.match(padDefaults('mysql', "insert into d (id, name) values (2);", all), /values \(2\);/);
+    assert.match(padDefaults('mysql', "insert into d (id, name) values (2);", all), /values \('x', 2\);/);
+    assert.match(padDefaults('mysql', "insert into d (id, name) values (2);", all), /values \('x', 2\);/);
   });
 
   it('writes the omitted trailing value instead of a short row', () => {
@@ -223,7 +225,7 @@ describe('replaying the upstream data on the other engines', () => {
     // stops early is `1136` even though PostgreSQL would have used the default.
     const all = 'create table p (\n  id int default 1 not null,\n  name text default \'x\' not null\n);';
     const converted = padDefaults('mysql', "insert into p (id, name) values (2);", all);
-    assert.match(converted, /values \(2\);/);
+    assert.match(converted, /values \('x', 2\);/);
   });
 
   it('leaves a row that already writes every value alone', () => {
@@ -304,7 +306,7 @@ describe('cutting rows before an array column', () => {
     const out = cutAtArrayColumns(
       "INSERT INTO bitchar_with_length (bit, char, bit_arr, char_arr) values ('00000', 'aaaaa', '{0}', '{a}');",
     );
-    assert.match(out, /insert into bitchar_with_length \(bit, char\) values \('00000', 'aaaaa'\);/);
+    assert.match(out, /insert into bitchar_with_length \(bit, `char`\) values \('00000', 'aaaaa'\);/);
   });
 
   it('leaves a table with no array column alone', () => {

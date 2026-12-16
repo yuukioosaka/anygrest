@@ -447,6 +447,10 @@ export function skipReason(target: Target, text: string): string | undefined {
     ['grant ', 'privilege'],
     ['revoke ', 'privilege'],
     ['comment on', 'comment'],
+    // `copy (select ...) to '/tmp/...'` writes a server-side file: no other
+    // engine reads it, and the statement is the one thing the COPY pass
+    // leaves alone (`from stdin` is rewritten to inserts there).
+    ['copy (', 'copy to file'],
   ];
   for (const [prefix, reason] of prefixes) {
     if (head.startsWith(prefix)) return reason;
@@ -474,6 +478,19 @@ export function skipReason(target: Target, text: string): string | undefined {
   }
   if (/^create\s+(?:server|foreign\s+table)\b/i.test(head)) {
     return 'foreign table';
+  }
+  // PostGIS: no target has `ST_*` functions, and a row that calls one fails
+  // the whole load (`FUNCTION upstream.st_geomfromgeojson does not exist`).
+  if (target !== 'postgres' && target !== 'cockroachdb' && /\bst_\w+\s*\(/i.test(text)) {
+    return 'postgis';
+  }
+  // A data statement that calls a PostgreSQL-only function (`update ... set x =
+  // jsonb_build_object(...)`) cannot run anywhere else; the table stays empty.
+  // `insert ... select ... from generate_series(...)` is rewritten to a plain
+  // `values` list by the series pass, so it is not skipped here.
+  if (/^\s*(?:insert|update|delete|replace)\b/i.test(head) && POSTGRES_ONLY_FUNCTION.test(text)
+    && !/\bfrom\s+generate_series\s*\(/i.test(text)) {
+    return 'data function';
   }
   // PostgreSQL-only object families. The targets have no counterpart for any of
   // them, and each is a statement that aborts the load.
@@ -804,9 +821,17 @@ export function requote(target: Target, text: string): string {
     });
     // A relation name, recognised by following `create table` / `create view`.
     text = text.replace(new RegExp(`(\\bcreate\\s+(?:table|view)\\s+)(${words})\\b(?!\`)`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
+    // The same word as the *inserted-into* table: `create table `lines`` quotes
+    // it, and an unquoted `insert into lines` is a syntax error.
+    text = text.replace(new RegExp(`(\\binsert\\s+into\\s+)(${words})\\b(?!` + String.fromCharCode(96) + `)`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
     // The same word after `references`: a quoted name has to match the quoted
     // relation, or the foreign key points at a table that does not exist.
     text = text.replace(new RegExp(`(\\breferences\\s+)(${words})(?=[\\s(])`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
+    // A column list written by the fixture: `insert into t (character) ...`
+    // names the same word the `create table` quoted, so it needs the quotes.
+    text = text.replace(new RegExp(`(\\binsert\\s+into\\s+[\\w."\`\\[\\]]+\\s+\\()([^)]*)(\\))`, 'gi'),
+      (_w: string, head: string, list: string, tail: string) =>
+        `${head}${list.replace(new RegExp(`(^|,)([\\t ]*)(${words})\\b(?!\\t ]*\\))`, 'gi'), (_m: string, comma: string, gap: string, name: string) => `${comma}${gap}${quote(name)}`)}${tail}`);
   }
   if (target === 'mssql') {
     return text.replace(/"((?:[^"]|"")+)"/g, (_whole: string, name: string) => '[' + name.replace(/""/g, '"') + ']');
@@ -1261,6 +1286,26 @@ function countValues(rest: string): number {
   return count;
 }
 
+/** The length of the first row's value list, from its first character to its closing `)`. */
+function valuesLength(rest: string): number {
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < rest.length; i++) {
+    const char = rest[i];
+    if (char === "'") {
+      if (quoted && rest[i + 1] === "'") i++;
+      else quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (char === '(') depth++;
+    else if (char === ')') {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return rest.length;
+}
+
 /**
  * How many values the row after `values (` writes. The list `columnListPass`
  * wrote is not part of it: it is the column count, not the value count.
@@ -1277,6 +1322,7 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
   const columnNames = new Map<string, string[]>();
   const defaults = new Map<string, Map<string, string>>();
   const padded = new Set<string>();
+  const nullable = new Set<string>();
   for (const statement of `${schema}${text}`.split(';')) {
     const match = /\bcreate\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement);
     if (match === null) continue;
@@ -1303,8 +1349,13 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
         const spelled = /^(?:"?([^"\s]+)"?|`([^`]+)`)/
           .exec(column)?.slice(1).find((n) => n !== undefined) ?? '';
         names.push(spelled);
+        const lower = spelled.replace(/^`|`$/g, '').toLowerCase();
         const value = /\bdefault\s+('(?:[^']|'')*'|[^\s,]+)/i.exec(column);
-        if (value !== null) tableDefaults.set(spelled.replace(/^`|`$/g, '').toLowerCase(), value[1]!);
+        if (value !== null) tableDefaults.set(lower, value[1]!);
+        // An `auto_increment` column is filled by the engine exactly as a
+        // default is, so a row that omits it can be padded with `default`.
+        if (/\bauto_increment\b/i.test(column)) tableDefaults.set(lower, 'default');
+        if (!/\bnot[\t ]+null\b/i.test(column)) nullable.add(`${match[1] ?? ''}.${lower}`);
       }
     }
     const name = match[1] ?? '';
@@ -1326,46 +1377,59 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
   // filler).
   let out = '';
   let last = 0;
-  // The match stops just inside the row (on the `(` where there is one), so
-  // `whole.length - 1` is where the row itself starts. A column list
-  // `columnListPass` wrote sits before that point and is not counted.
+  // The match stops just inside the row (at the `(` where there is one), so the
+  // values start right after it. A column list `columnListPass` wrote sits
+  // before that point and is not counted as a value.
   const pattern = /(insert\s+into\s+`?([\w]+)`?)(?:\s*\(([^)]*)\))?\s+values\s*\(?/gi;
   for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
     const [whole, head, table, list] = [match[0], match[1] ?? '', match[2] ?? '', match[3]];
     if (!columnNames.has(table)) continue;
     if (list === undefined && !padded.has(table)) continue;
     // The pass is idempotent: a row it already rewrote opens its filler with
-    // `values (default, ...); /*`, and counting that filler again would pad a
+    // `values (default, ...)`, and counting that filler again would pad a
     // padded row.
     if (/^\s*default\s*[,)]/i.test(text.slice(match.index + whole.length, match.index + whole.length + 24))) continue;
     // A row the fixture already writes in full needs no filler; only a short
     // row replays PostgreSQL's omitted trailing defaults.
-    const counted = rowValues(text.slice(match.index + whole.length - 1));
-    const missing = (sizes.get(table) ?? 0) - counted;
-    if (missing <= 0) continue;
-    // PostgreSQL pads the row positionally, so the filler is the columns that
-    // follow the ones the row names; anything else is left untouched.
+    const start = match.index + whole.length;
+    const counted = rowValues('(' + text.slice(start));
     const all = columnNames.get(table) ?? [];
-    const named = list === undefined
+    const missing = all.length - counted;
+    if (missing <= 0 || counted === 0) continue;
+    // PostgreSQL pads the row positionally: a column list is read as written
+    // and its first `counted` names are the ones the row filled.
+    const named = (list === undefined
       ? all.slice(0, counted)
-      : list.split(',').map((c) => c.trim().replace(/^`|`$/g, ''));
-    if (named.length + missing !== all.length || counted === 0) continue;
-    // Every engine counts the values against the columns the row names, so the
-    // trailing ones are written out. Only a column with a default is filled:
-    // the rest were never loadable, and `NULL` would load a row PostgreSQL
-    // would have stored a `not null` value in.
-    const omitted = all.slice(named.length);
-    if (!omitted.every((c) => defaults.get(table)?.has(c.replace(/^`|`$/g, '').toLowerCase()) === true)) continue;
-    const filler = omitted
-      .map((c) => defaults.get(table)?.get(c.replace(/^`|`$/g, '').toLowerCase()) ?? 'NULL')
-      .join(', ');
-    const spelled = list === undefined ? '' : ` (${list.split(',').map((c) => c.trim()).join(', ')})`;
-    // The row keeps its values after the filler, and the row's own closing
-    // bracket is left where it is; the marker only has to make a second pass
-    // skip the row, and it must not cut the row short.
-    const kept = text.slice(match.index + whole.length, text.indexOf(';', match.index + whole.length));
-    out += text.slice(last, match.index) + head + spelled + ` values (${filler}, ${kept})/*`;
-    last = match.index + whole.length;
+      : list.split(',').map((c) => c.trim().replace(/^`|`$/g, ''))).slice(0, counted);
+    if (named.length !== counted || named.length === 0) continue;
+    // The columns the row leaves out, in the table's declaration order. A
+    // column with a default takes it, a nullable one without a default takes
+    // NULL -- which is what PostgreSQL pads the row with too. A `not null`
+    // without a default has no value here and is left alone.
+    const namedSet = new Set(named);
+    const omitted = all.filter((c) => !namedSet.has(c));
+    const lowerOf = (c: string): string => c.replace(/^`|`$/g, '').toLowerCase();
+    if (!omitted.every((c) => defaults.get(table)?.has(lowerOf(c)) === true || nullable.has(`${table}.${lowerOf(c)}`))) continue;
+    const filler = omitted.map((c) => defaults.get(table)?.get(lowerOf(c)) ?? 'NULL').join(', ');
+    // The filler goes ahead of the row's values, so the column list carries the
+    // omitted columns first or the values would land in the wrong column.
+    const spelled = ` (${[...omitted, ...named].map((c) => '`' + c.replace(/^`|`$/g, '') + '`').join(', ')})`;
+    // Every row in the `values` list gets the filler, not only the first:
+    // PostgreSQL pads each row positionally.
+    let cursor = start;
+    const first = valuesLength(text.slice(cursor));
+    let rows = `${filler}, ${text.slice(cursor, cursor + first + 1)}`;
+    cursor += first + 1;
+    let next = /^\s*,\s*\(/.exec(text.slice(cursor));
+    while (next !== null) {
+      cursor += next[0].length;
+      const length = valuesLength(text.slice(cursor));
+      rows += `, (${filler}, ${text.slice(cursor, cursor + length + 1)}`;
+      cursor += length + 1;
+      next = /^\s*,\s*\(/.exec(text.slice(cursor));
+    }
+    out += text.slice(last, match.index) + head + spelled + ` values (${rows}`;
+    last = cursor;
   }
   return `${out}${text.slice(last)}`;
 }
@@ -1406,9 +1470,11 @@ function jsonLiteral(target: Target, text: string, schema: string): string {
       const cells = splitValues(values);
       const literal = cells[at];
       if (literal === undefined || literal.length < 2 || literal[0] !== "'" || literal[literal.length - 1] !== "'") return whole;
-      const columns = shape.before.map((name) => `\`${name}\`, `).join('');
+      // The statement's own column list is the one the values line up with;
+      // the table's declaration order is only the columns before it.
+      const columns = named.slice(0, at + 1).map((name) => `\`${name}\``).join(', ');
       cells[at] = `CONVERT(${literal}, JSON)`;
-      return `INSERT INTO \`${table}\` (${columns}\`${shape.json}\`) values (${cells.slice(0, at + 1).join(', ')});`;
+      return `INSERT INTO \`${table}\` (${columns}) values (${cells.slice(0, at + 1).join(', ')});`;
     },
   );
 }
@@ -1450,6 +1516,11 @@ function splitValues(values: string): string[] {
  * table stays queryable -- which is what a spec needs -- and the array column
  * reads as `null`.
  */
+/** Whether MySQL/MariaDB reads `name` as a keyword, so it has to be quoted in a column list. */
+function reservedMysqlName(name: string): boolean {
+  return RESERVED.mysql.includes(name.toLowerCase()) || RESERVED.mariadb.includes(name.toLowerCase());
+}
+
 export function cutAtArrayColumns(text: string): string {
   let out = '';
   let last = 0;
@@ -1494,7 +1565,10 @@ export function cutAtArrayColumns(text: string): string {
     }
     const kept = header.slice(0, at);
     const rows = groups.map((cells) => `(${cells.slice(0, at).join(', ')})`).join(', ');
-    out += `${text.slice(last, match.index)}insert into ${table} (${kept.join(', ')}) values ${rows}`;
+    // A kept column the target reads as a keyword (`char` on MySQL) needs the
+    // quotes the `create table` gave it.
+    const quoted = kept.map((name) => (reservedMysqlName(name) ? '`' + name + '`' : name));
+    out += `${text.slice(last, match.index)}insert into ${table} (${quoted.join(', ')}) values ${rows}`;
     last = match.index + tail;
   }
   return `${out}${text.slice(last)}`;
@@ -1567,15 +1641,17 @@ export function valuesFromSeries(target: Target, text: string): string {
     (whole: string, table: string, named: string | undefined, body: string, from: string, to: string, alias?: string): string => {
       // A cast on the series item (`x::int as val`) names the column; only the
       // series itself is replaced.
-      const items = (body ?? '').split(',').map((item) => item.trim()).filter((item) => item !== '');
+      const items = splitTop(body ?? '').map((item) => item.trim()).filter((item) => item !== '');
       if (items.length === 0) return whole;
       const series = new RegExp(`^(?:generate_series|${alias ?? 'generate_series'})(?:\\s*::\\s*\\w+)?\\b`, 'i');
       const rows: string[] = [];
       for (let n = Number(from); n <= Number(to); n++) {
         const values = items.map((item) => {
           if (series.test(item)) return String(n);
-          const concat = /^'((?:[^']|'')*)'\s*\|\|\s*(?:i\b|generate_series)/i.exec(item);
+          const concat = new RegExp(`^'((?:[^']|'')*)'\\s*\\|\\|\\s*(?:i\\b|generate_series|${alias ?? 'generate_series'})`, 'i').exec(item);
           if (concat !== null) return `'${(concat[1] ?? '').replace(/''/g, "'")}${n}'`;
+          const suffix = new RegExp(`^(?:i\\b|generate_series|${alias ?? 'generate_series'})\\s*\\|\\|\\s*'((?:[^']|'')*)'$`, 'i').exec(item);
+          if (suffix !== null) return `'${n}${(suffix[1] ?? '').replace(/''/g, "'")}'`;
           const times = /^(\d+)\s*\*\s*generate_series$/i.exec(item);
           if (times !== null) return String(Number(times[1]) * n);
           const date = /^'(\d{4}-\d{2}-\d{2})'$/.exec(item);
@@ -1685,7 +1761,7 @@ export function copyFromStdin(target: Target, text: string): string {
   if (isPostgres(target)) return text;
   // The splitter joins the converted statements with `;\n`, so only the first
   // one of a batch starts at the beginning of the string.
-  const head = /^copy\s+((?:"[^"]+"|[\w.]+))\s*\(/i.exec(text);
+  const head = /^copy\s+((?:"[^"]+"|`[^`]+`|[\w.]+))\s*\(/i.exec(text);
   if (head === null) return text;
   // The column list is scanned rather than matched: a requoted identifier may
   // hold a parenthesis (`"(inside,parens)"`), so the close is the first `)` that
@@ -1706,6 +1782,10 @@ export function copyFromStdin(target: Target, text: string): string {
         index += 1;
       }
       columns.push(name);
+    } else if (text[index] === '`') {
+      const close = text.indexOf('`', index + 1);
+      columns.push(close === -1 ? text.slice(index + 1) : text.slice(index + 1, close));
+      index = close === -1 ? text.length : close + 1;
     } else {
       const bare = /^[^,\s)]+/.exec(text.slice(index));
       if (bare === null) { index += 1; continue; }
@@ -2037,6 +2117,17 @@ function dropDeferrable(target: Target, text: string): string {
  * the column it is listed under.
  */
 /** Every rewrite a statement needs, in order. */
+/**
+ * A table name in a `truncate`/`delete` the conversion generated: a name the
+ * target reads as a keyword (`json_table` on MySQL 8.0) needs its quotes back.
+ */
+function deleteTarget(target: Target, name: string): string {
+  const bare = name.replace(/^[`"\[]|[`"\]]$/g, '');
+  const reserved = RESERVED[target];
+  if (reserved === undefined || !reserved.includes(bare.toLowerCase())) return name;
+  return target === 'mssql' ? `[${bare}]` : target === 'oracle' ? `"${bare.toUpperCase()}"` : '`' + bare + '`';
+}
+
 export function convert(target: Target, text: string, primaryKeys?: Map<string, string[]>): string {
   const base = padEmptyTable(
     target,
@@ -2059,9 +2150,10 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   // error, so the fixture's first cascade would drop every row after it. Their
   // loads run with `foreign_key_checks = 0`, so a delete needs no order; the
   // other engines keep the truncate they can do.
+  const truncateName = '((?:`[^`]+`|"[^"]+"|\\[[^\\]]+\\]|[\\w.$]+))';
   const truncated = target === 'mysql' || target === 'mariadb'
-    ? base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'delete from $1')
-    : base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'truncate table $1');
+    ? base.replace(new RegExp(`\\btruncate(?:\\s+table)?\\s+${truncateName}\\s+cascade\\b`, 'gi'), (_m: string, n: string) => `delete from ${deleteTarget(target, n)}`)
+    : base.replace(new RegExp(`\\btruncate(?:\\s+table)?\\s+${truncateName}\\s+cascade\\b`, 'gi'), (_m: string, n: string) => `truncate table ${deleteTarget(target, n)}`);
   // `alter table only t` is PostgreSQL's inheritance syntax; every other
   // engine has no inheritance and reads `only` as a syntax error.
   const altered = widenTimestampOffset(
@@ -2087,6 +2179,12 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
  * is PostgreSQL's base64 encoder, which MySQL and MariaDB spell `to_base64`.
  */
 function viewBody(target: Target, text: string): string {
+  // `insert ... returning *` is PostgreSQL's `insert ... returning`: only the
+  // row count reaches the client, and nothing here reads it, so the clause goes.
+  text = text.replace(/\s+returning\s+[^;]*/gi, '');
+  // `ROW(a, b)` is PostgreSQL's composite value: the column is text on the
+  // other targets, and `(a,b)` is what PostgreSQL writes into it.
+  text = text.replace(/\bROW\s*\(\s*([^()]*?)\s*\)/gi, (_w: string, inner: string) => `'(${inner.replace(/\s*,\s*/g, ',')})'`);
   // `random()` is MySQL's `rand()`; PostgreSQL's spelling is not resolvable.
   if (target === 'mysql' || target === 'mariadb') {
     text = text.replace(/\brandom\s*\(\s*\)/gi, 'rand()');
@@ -2107,7 +2205,10 @@ export function filterFor(target: Target, list: string[]): { kept: string[]; ski
     // skipped statement would leave its comment behind as a bare line. MySQL
     // reads `---` as an operator rather than a comment, so the dashes are
     // normalised to the one form every target accepts.
-    const text = isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--');
+    // `\.` is PostgreSQL's COPY terminator: the splitter leaves it glued to
+    // the statement that follows the COPY, which has already become an `insert`
+    // by the time this runs.
+    const text = isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--').replace(/^\\\.\s*\r?\n?/, '');
     const reason = skipReason(target, text);
     if (reason === undefined) kept.push(text);
     else skipped.push({ reason, text });
@@ -2343,9 +2444,17 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // tables reference each other in both directions. MySQL and MariaDB allow
     // that only with the checks off, and the setting is per connection, so it
     // has to lead the script rather than be typed into the client.
-    const wrapped = file === 'data.sql' && (target === 'mysql' || target === 'mariadb')
-      ? `set foreign_key_checks = 0;\n${body}`
+    // MySQL and MariaDB compare text case-insensitively by default, where
+    // PostgreSQL compares bytes: `'xyyx'` and `'xYYx'` would be the same key,
+    // a `like.xYYx` filter would also match `xyyx`, and the fixture's own
+    // `simple_pk` row pair would collide on the primary key. A binary
+    // collation on every table restores the byte comparison the suite expects.
+    const collation = file === 'schema.sql' && (target === 'mysql' || target === 'mariadb')
+      ? body.replace(/^(create table\b[\s\S]*?\n\))(;?)/gim, (_w: string, head: string, tail: string) => `${head} character set utf8mb4 collate utf8mb4_bin${tail}`)
       : body;
+    const wrapped = file === 'data.sql' && (target === 'mysql' || target === 'mariadb')
+      ? `set foreign_key_checks = 0;\n${collation}`
+      : collation;
     const out = `${process.env.TEMP ?? '/tmp'}/upstream-${target}-${file}`;
     writeFileSync(out, `${wrapped}\n`, 'utf8');
   }
