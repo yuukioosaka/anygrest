@@ -1413,7 +1413,7 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
     const filler = omitted.map((c) => defaults.get(table)?.get(lowerOf(c)) ?? 'NULL').join(', ');
     // The filler goes ahead of the row's values, so the column list carries the
     // omitted columns first or the values would land in the wrong column.
-    const spelled = ` (${[...omitted, ...named].map((c) => '`' + c.replace(/^`|`$/g, '') + '`').join(', ')})`;
+    const spelled = ` (${[...omitted, ...named].map((c) => listedColumn(target, bareColumnName(c))).join(', ')})`;
     // Every row in the `values` list gets the filler, not only the first:
     // PostgreSQL pads each row positionally.
     let cursor = start;
@@ -1521,7 +1521,28 @@ function reservedMysqlName(name: string): boolean {
   return RESERVED.mysql.includes(name.toLowerCase()) || RESERVED.mariadb.includes(name.toLowerCase());
 }
 
-export function cutAtArrayColumns(text: string): string {
+/**
+ * The column name as the target spells it in a list: SQL Server brackets and
+ * Oracle double quotes when the name is not plain upper case (the schema keeps
+ * the source's own `"field-with_sep"` spelling, so the quotes have to match
+ * it), MySQL and MariaDB backticks. A plain name stays bare on Oracle.
+ */
+function listedColumn(target: Target, name: string): string {
+  if (target === 'mssql') return `[${name}]`;
+  if (target === 'oracle') {
+    if (/^[A-Za-z][A-Za-z0-9_$#]*$/.test(name)) return name;
+    return `"${name}"`;
+  }
+  if (target === 'mysql' || target === 'mariadb') return '`' + name + '`';
+  return name;
+}
+
+/** The name without the brackets or backticks a converted schema spells it with. */
+function bareColumnName(name: string): string {
+  return name.replace(/^[`"\[]+|[`"\]]+$/g, '');
+}
+
+export function cutAtArrayColumns(text: string, target?: Target): string {
   let out = '';
   let last = 0;
   // A row may wrap onto the next line (`,\n  (?, ?)`), so the literal spans
@@ -1566,8 +1587,15 @@ export function cutAtArrayColumns(text: string): string {
     const kept = header.slice(0, at);
     const rows = groups.map((cells) => `(${cells.slice(0, at).join(', ')})`).join(', ');
     // A kept column the target reads as a keyword (`char` on MySQL) needs the
-    // quotes the `create table` gave it.
-    const quoted = kept.map((name) => (reservedMysqlName(name) ? '`' + name + '`' : name));
+    // quotes the `create table` gave it, and one with a hyphen only resolves
+    // quoted on Oracle or SQL Server.
+    const quoted = kept.map((name) =>
+      target === 'oracle' || target === 'mssql'
+        ? listedColumn(target, name)
+        : reservedMysqlName(name)
+          ? '`' + name + '`'
+          : name,
+    );
     out += `${text.slice(last, match.index)}insert into ${table} (${quoted.join(', ')}) values ${rows}`;
     last = match.index + tail;
   }
@@ -2439,7 +2467,7 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // array type before it becomes an alias's type.
     if (file === 'data.sql') schemaPass(target);
     const converted = file === 'data.sql'
-      ? cutAtArrayColumns(jsonLiteral(target, mirrored, columns))
+      ? cutAtArrayColumns(jsonLiteral(target, mirrored, columns), target)
       : mirrored;
     // SQL Server refuses an explicit value for an `identity` column unless
     // `IDENTITY_INSERT` is on *for that one table*, and only one table may

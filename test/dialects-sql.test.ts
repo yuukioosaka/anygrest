@@ -92,18 +92,22 @@ describe('dialect normalization', () => {
     assert.equal(dialectCapabilities('mssql').nullsOrdering, false);
   });
 
-  it('writes an explicit nulls order as an `is null` term where the engine has none', () => {
+  it('writes an explicit nulls order as a `case ... is null` term where the engine has none', () => {
     // MySQL, MariaDB, SQL Server and SQLite have no `NULLS FIRST|LAST`: they
     // sort NULL as the smallest value, so `nullslast` ascending and
     // `nullsfirst` descending need no extra term, and the other two do.
     const orderSql = (dialect: Dialect, nulls: string | null, ascending: boolean): string => {
-      const instance = knex({ client: 'mysql2' });
+      const instance = client(dialect);
       const qb = instance('projects').select('id');
       applyOrderTerms(qb, [{ ascending, nulls }], 'client_id', dialect);
       return qb.toSQL().toNative().sql;
     };
-    assert.match(orderSql('mysql', 'last', true), /is null asc, `client_id` asc$/);
-    assert.match(orderSql('mysql', 'first', false), /is null desc, `client_id` desc$/);
+    // The null pin is a CASE expression: a bare `x IS NULL` cannot be an
+    // `order by` term on SQL Server or SQLite.
+    assert.match(orderSql('mysql', 'last', true), /case when `client_id` is null then 1 else 0 end asc, `client_id` asc$/);
+    assert.match(orderSql('mysql', 'first', false), /case when `client_id` is null then 1 else 0 end desc, `client_id` desc$/);
+    assert.match(orderSql('mssql', 'last', true), /case when \[client_id\] is null then 1 else 0 end asc, \[client_id\] asc$/);
+    assert.match(orderSql('sqlite', 'first', true), /case when `client_id` is null then 1 else 0 end desc, `client_id` asc$/);
     // Oracle spells the clause itself, and the bare direction stays bare.
     assert.match(orderSql('oracle', 'last', true), /nulls last/);
     assert.doesNotMatch(orderSql('oracle', null, true), /nulls/);

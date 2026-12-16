@@ -334,6 +334,36 @@ describe('cutting rows before an array column', () => {
     assert.match(out, /insert into bitchar_with_length \(bit, `char`\) values \('00000', 'aaaaa'\);/);
   });
 
+  it('quotes a hyphenated column the way each target spells it', () => {
+    // Oracle resolves `"field-with_sep"` only quoted (unquoted it folds to
+    // `FIELD-WITH-SEP`, which the schema never created), SQL Server only
+    // bracketed; a plain name stays bare on Oracle.
+    const oracle = cutAtArrayColumns(
+      'insert into complex_items (id, name, settings, arr_data, "field-with_sep") values (3, \'Three\', \'{"foo":1}\', \'{1,2,3}\', 3);',
+      'oracle',
+    );
+    assert.match(oracle, /insert into complex_items \(id, name, settings\) values/);
+    const oraclePadded = cutAtArrayColumns(
+      'insert into complex_items (`field-with_sep`, `id`, `name`, `settings`, `arr_data`) values (1, 1, \'One\', \'{"foo":1}\', \'{1}\');',
+      'oracle',
+    );
+    assert.match(oraclePadded, /insert into complex_items \("field-with_sep", id, name, settings\) values/);
+    const mssql = cutAtArrayColumns(
+      'insert into complex_items ([field-with_sep], id, name, settings, arr_data) values (1, 1, \'One\', \'{"foo":1}\', \'{1}\');',
+      'mssql',
+    );
+    assert.match(mssql, /insert into complex_items \(\[field-with_sep\], \[id\], \[name\], \[settings\]\) values/);
+  });
+
+  it('pads a default against the target quoting, not MySQL backticks', () => {
+    const oracle = padDefaults(
+      'oracle',
+      'insert into t (id, name) values (1, \'One\');',
+      'create table t (\n  id number default 1 not null,\n  name varchar2(10),\n  "field-with_sep" number default 1 not null\n);',
+    );
+    assert.equal(oracle, 'insert into t ("field-with_sep", id, name) values (1, 1, \'One\');');
+  });
+
   it('leaves a table with no array column alone', () => {
     const sql = "insert into plain (id, name) values (1, 'one');";
     assert.equal(cutAtArrayColumns(sql), sql);

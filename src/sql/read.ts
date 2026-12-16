@@ -2964,7 +2964,7 @@ async function embedRelation(
   // each `order by` term is an identifier (direction and nulls order are SQL).
   const rank = knex.raw('row_number() over (partition by ?? order by ??) as ??', [
     childKey,
-    windowTerms(knex, childOrders, childKey),
+    windowTerms(knex, childOrders, childKey, database.dialect),
     WINDOW_RANK,
   ] as unknown as string[]);
   const fetchLimit = resolveLimit(relation.limit, constraints.maxRows);
@@ -4608,7 +4608,13 @@ function applyOrders(
       const expression = order.jsonPath
         ? jsonExpression(database.knex, qualified, order.jsonPath, database.dialect, jsonColumnToJson(column))
         : qualified;
-      qb.orderByRaw(`(${relatedOrderSubquery(source, expression)}) ${direction}${nulls}`);
+      const subquery = `(${relatedOrderSubquery(source, expression)})`;
+      if (order.nulls && !nativeNullsOrdering(database.dialect)) {
+        qb.orderByRaw(`case when ${subquery} is null then 1 else 0 end ${order.nulls === 'first' ? 'desc' : 'asc'}`);
+        qb.orderByRaw(`${subquery} ${direction}`);
+      } else {
+        qb.orderByRaw(`${subquery} ${direction}${nulls}`);
+      }
       continue;
     }
     const dedupe = order.jsonPath ? `${order.column}${JSON.stringify(order.jsonPath)}` : order.column;
@@ -4636,7 +4642,13 @@ function applyOrders(
         jsonColumnToJson(column),
       );
       const direction = order.ascending ? 'asc' : 'desc';
-      qb.orderByRaw(`(${expression}) ${direction}${order.nulls ? ` nulls ${order.nulls}` : ''}`);
+      const qualifiedExpression = `(${expression})`;
+      if (order.nulls && !nativeNullsOrdering(database.dialect)) {
+        qb.orderByRaw(`case when ${qualifiedExpression} is null then 1 else 0 end ${order.nulls === 'first' ? 'desc' : 'asc'}`);
+        qb.orderByRaw(`${qualifiedExpression} ${direction}`);
+      } else {
+        qb.orderByRaw(`${qualifiedExpression} ${direction}${order.nulls ? ` nulls ${order.nulls}` : ''}`);
+      }
       continue;
     }
     const target = options.qualified?.get(order.column) ?? qualifier;
@@ -4662,6 +4674,11 @@ function applyOrders(
   }
 }
 
+/** Whether the engine spells `NULLS FIRST|LAST` itself (PostgreSQL and Oracle). */
+function nativeNullsOrdering(dialect: Dialect | undefined): boolean {
+  return dialect === undefined || dialectCapabilities(dialect).nullsOrdering;
+}
+
 /**
  * Writes `order by` terms for one column each (`pgFmtOrderTerm`,
  * `SqlFragment.hs:387-403`). The `ASC`/`DESC` keyword is always written: a bare
@@ -4679,10 +4696,13 @@ export function applyOrderTerms(
 ): void {
   // MySQL, MariaDB, SQL Server and SQLite have no `NULLS FIRST|LAST`: they sort
   // NULL as the smallest value, so the order the request asked for is written as
-  // a leading `x IS NULL` term that pins the NULL rows above or below the rest.
-  // `NULLS LAST` is then `<name> IS NULL asc` and `NULLS FIRST` is
-  // `<name> IS NULL desc`; the direction of the value term is unaffected.
-  const native = dialect === undefined || dialectCapabilities(dialect).nullsOrdering;
+  // a leading `CASE WHEN x IS NULL THEN 1 ELSE 0 END` term that pins the NULL
+  // rows above or below the rest. `NULLS LAST` is then `desc`, `NULLS FIRST`
+  // is `asc`; the direction of the value term is unaffected. A bare predicate
+  // (`x IS NULL`) cannot be an `order by` term on SQL Server (`Incorrect syntax
+  // near the keyword 'is'`) or SQLite, but the CASE is a scalar expression there
+  // and on MySQL too.
+  const native = nativeNullsOrdering(dialect);
   for (const term of terms) {
     const direction = term.ascending ? 'asc' : 'desc';
     if (!term.nulls) {
@@ -4693,7 +4713,7 @@ export function applyOrderTerms(
       qb.orderByRaw(`?? ${direction} nulls ${term.nulls}`, [name]);
       continue;
     }
-    qb.orderByRaw(`?? is null ${term.nulls === 'first' ? 'desc' : 'asc'}`, [name]);
+    qb.orderByRaw(`case when ?? is null then 1 else 0 end ${term.nulls === 'first' ? 'desc' : 'asc'}`, [name]);
     qb.orderByRaw(`?? ${direction}`, [name]);
   }
 }
@@ -4716,6 +4736,7 @@ function windowTerms(
   knex: KnexInstance,
   orders: OrderNode[],
   fallback: string,
+  dialect?: Dialect,
 ): Array<string | RawSql> {
   const terms: Array<string | RawSql> = [];
   for (const order of orders) {
@@ -4723,6 +4744,11 @@ function windowTerms(
     assertIdentifier(order.column);
     // The direction / nulls order are fixed keywords, never request input.
     const suffix = order.ascending ? 'asc' : 'desc';
+    if (order.nulls && !nativeNullsOrdering(dialect)) {
+      terms.push(knex.raw(`case when ?? is null then 1 else 0 end ${order.nulls === 'first' ? 'desc' : 'asc'}`, [order.column]));
+      terms.push(knex.raw(`?? ${suffix}`, [order.column]));
+      continue;
+    }
     const nulls = order.nulls ? ` nulls ${order.nulls}` : '';
     terms.push(knex.raw(`?? ${suffix}${nulls}`, [order.column]));
   }
