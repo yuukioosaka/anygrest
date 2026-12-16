@@ -151,6 +151,25 @@ fixture work described below.
 | every statement loads | 292 | 279 | 33 |
 | column-level `references` lifted | 244 | 279 | 113 |
 | `nullsfirst` / `nullslast` written as `is null` | 234 | 279 | 113 |
+| binary collation, full dataset load (430 examples) | 328 | 288 | 113 |
+| case-sensitive `like`, in-place `*` expansion, dotted-name quoting, fixture replay | **200** | 288 | 113 |
+
+The 200 are the figure below; the 328 was the first run after the fixture
+finally loaded in full.
+
+### Identifier case and dotted names on MySQL
+
+The schema cache folded every MySQL/MariaDB name to lower case, on the
+assumption that the engine is case-insensitive. A server running with
+`lower_case_table_names = 0` (the Linux default, and what the image uses)
+keeps the spelling, so `/Escap3e;` and `/Server Today` produced SQL for
+`escap3e;` and answered 500. Introspection now reads
+`@@lower_case_table_names` and skips the fold when it is `0`.
+
+`oneIdentifier` built a knex query compiler to quote a column name that holds
+a dot; the MySQL compiler reads `this.single` from the builder it is handed,
+so a column such as `:arr->ow::cast` threw a `TypeError` and answered 500. It
+now uses the client's own `wrapIdentifierImpl`.
 
 The remaining 234 split into four causes, in order of size:
 
