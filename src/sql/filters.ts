@@ -535,6 +535,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       else qb.where(column, '<=', value as string);
       return;
     case 'like':
+      // MySQL/MariaDB default to a case-insensitive collation, where `a LIKE
+      // 'xYYx'` would also match `xyyx` (QuerySpec: "matches with like" expects
+      // the case-sensitive match only). `BINARY` forces a byte comparison, as
+      // `REGEXP BINARY` already does for `match`.
+      if (options.dialect === 'mysql' || options.dialect === 'mariadb') {
+        qb.whereRaw(`${cast} LIKE BINARY ?`, [value as string]);
+        return;
+      }
       qb.whereRaw(`${cast} LIKE ?`, [value as string]);
       return;
     case 'ilike':
