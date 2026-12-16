@@ -247,21 +247,26 @@ engine:
 fixture load had stabilised. The suite is manual: it needs a live server on
 each engine, so it is not part of CI.
 
-| Engine | Tables | Foreign keys | Failures |
-| --- | --- | --- | --- |
-| PostgreSQL | 470 objects | pristine | **30** |
-| CockroachDB | 164 | 62 | 266 |
-| MySQL | 288 | 128 | 234 -> 296 |
-| MariaDB | 88 | 36 | 370 -> 420 |
+### Full-suite run, every engine, December 2026
 
-The MySQL/MariaDB arrows show the effect of the array-column cut described
-below: MySQL 288 tables and 128 foreign keys against 278/100 before, and the
-number moved from 306 to 296 there and from 370 to 420 on MariaDB. The drop is
-real on MySQL; the MariaDB figure rose because the MariaDB fixture load is only
-88 tables and the 430 examples now reach further into it before failing. Both
-are full-suite numbers for QuerySpec run with the server pointed at the
-`upstream` schema, which postdates the older 234 on MySQL (`search_path` was
-later set to the fixture schema without re-measuring).
+All six engines, every spec file (2688 examples each), after the array-column
+fixture cut and the QuerySpec rerun. Object counts are from the live database
+at the time of the run.
+
+| Engine | Tables | Foreign keys | Failures | vs QuerySpec-only |
+| --- | --- | --- | --- | --- |
+| PostgreSQL | 470 objects | pristine | **569** | 30 |
+| CockroachDB | 78 | 62 | **2211** | 266 |
+| MSSQL | 209 | 102 | **2047** | 332 -> 272 -> 270 |
+| MySQL | 288 | 128 | **2172** | 234 -> 296 |
+| Oracle | 224 | 106 | **2178** | 292 -> 276 -> 274 |
+| MariaDB | 88 | 36 | **2349** | 370 -> 420 |
+
+The two columns on the right are the earlier QuerySpec-only numbers, recorded
+before and after the array-column fixture cut. The full-suite totals are
+dominated by the PostgreSQL-only families (`RpcSpec`, `PlanSpec`, `Explain`,
+`Ltree`, `PostGIS`, `Transaction`, ...) and are a reachability record, not a
+conformance claim.
 | MSSQL | 209 | 102 | 332 -> 272 -> **270** |
 | Oracle | 217 | 111 | 292 -> 276 -> **274** |
 
