@@ -257,9 +257,9 @@ at the time of the run.
 | --- | --- | --- | --- | --- |
 | PostgreSQL | 470 objects | pristine | **569** | 30 |
 | CockroachDB | 78 | 62 | **2211** | 266 |
-| MSSQL | 209 | 102 | **2047** | 332 -> 272 -> 270 |
-| MySQL | 288 | 128 | **2172** | 234 -> 296 |
-| Oracle | 224 | 106 | **2178** | 292 -> 276 -> 274 |
+| MSSQL | 209 | 102 | **2030** | 332 -> 272 -> 270 |
+| MySQL | 288 | 128 | **2200** | 234 -> 296 |
+| Oracle | 224 | 106 | **2176** | 292 -> 276 -> 274 |
 | MariaDB | 88 | 36 | **2349** | 370 -> 420 |
 
 The two columns on the right are the earlier QuerySpec-only numbers, recorded
