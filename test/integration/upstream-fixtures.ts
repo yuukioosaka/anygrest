@@ -195,6 +195,9 @@ function unquoteName(text: string): string {
   return bare[1] ?? bare[2] ?? bare[3] ?? bare[4] ?? '';
 }
 
+/** A name as it is written in a statement. */
+const NAME = '`[^`]+`|"[^"]+"|\\[[^\\]]+\\]|[\\w$]+';
+
 /** A table name's last dotted part, unquoted. */
 function tailName(text: string): string {
   return unquoteName(text.split('.').pop() ?? text);
@@ -833,6 +836,28 @@ const POSTGRES_ONLY_FUNCTION =
   /\b(?:encode|decode|json_agg|jsonb_agg|array_agg|unnest|generate_series|string_agg|array_to_json|row_to_json|json_build_object|jsonb_build_object|to_tsvector|to_tsquery|plainto_tsquery|ts_rank|regexp_matches|xmltable|json_table|xmlparse|xmlagg|substring\s*\([^)]*from)\b/i;
 
 /** Rewrites the column types of one `create table` statement. */
+/**
+ * The array-typed columns of one table, in declaration order, and the table's
+ * columns as far as the first array -- the ones a cut row still carries.
+ */
+const ARRAY_COLUMNS = new Map<string, { columns: string[]; kept: string[] }>();
+
+/**
+ * Remembers a table's array-typed columns and the ones the rows before the
+ * first array carry. The declaration line is read before the column rewriter
+ * narrows its type: the type it writes is the alias that stands in for an
+ * array, spelled like an ordinary column's, so the bracket is gone by then.
+ */
+function noteArrayColumns(statement: string, columns: string[], kept: string[]): void {
+  const head = new RegExp(`^\\s*create\\s+table\\s+(${NAME})`, 'i').exec(statement);
+  if (head === null) return;
+  const table = tailName(head[1] ?? '').toLowerCase();
+  const shape = ARRAY_COLUMNS.get(table) ?? { columns: [], kept: [] };
+  for (const name of columns) if (!shape.columns.includes(name)) shape.columns.push(name);
+  if (shape.kept.length === 0) shape.kept = kept;
+  ARRAY_COLUMNS.set(table, shape);
+}
+
 export function retype(target: Target, text: string): string {
   const aliases = TYPE_ALIASES[target];
   // A statement carries the pg_dump comment that precedes it, so the head is
@@ -956,6 +981,37 @@ export function retype(target: Target, text: string): string {
       return `${indent}${column}${gap}${kept}${suffix}`;
     },
   );
+  if (/^\s*create\s+table\b/im.test(text)) {
+    const names: string[] = [];
+    const arrays: string[] = [];
+    const columns: string[] = [];
+    // The declaration is read before the rewriter: its rewrite turns an array
+    // type into the alias that stands in for it, so the bracket is gone.
+    const opened = masked.split('\n').slice(1);
+    for (const line of opened) {
+      if (/^[\t ]*[,)]/.test(line)) continue;
+      const column = /^[\t ]*,?[\t ]*("?[\w$-]+"?|`[^`]+`|\[[^\]]+\])([\t ]+)([\s\S]*)$/i.exec(line);
+      if (column === null) continue;
+      const name = unquoteName(column[1] ?? '');
+      const rest = (column[3] ?? '').trim();
+      const word = /^("?[\w$-]+"?|`[^`]+`|\[[^\]]+\])/.exec(rest)?.[1] ?? '';
+      if (
+        rest === '' ||
+        /^(?:primary|foreign|unique|constraint|check|key|not|null|default|case|when|then|else|end|on|delete|update|cascade|set|no|action|restrict|match|references)$/i.test(unquoteName(word)) ||
+        unquoteName(word) === name
+      ) {
+        continue;
+      }
+      if (names.includes(name)) continue;
+      names.push(name);
+      columns.push(name);
+      // The type is written `integer[]`, so the bracket follows the type
+      // rather than the name: the name is the one the line opens with.
+      if (/(?:\[\])+\s*(?:,|\)|$)/.test(line)) arrays.push(name);
+    }
+    const first = arrays.length === 0 ? columns.length : Math.min(...arrays.map((name) => names.indexOf(name)));
+    if (arrays.length > 0) noteArrayColumns(text, arrays, columns.slice(0, first));
+  }
   return restored.replace(/\u0000(\d+)\u0000/gu, (_w: string, i: string): string => constraints[Number(i)] ?? '');
 }
 
@@ -1380,6 +1436,116 @@ function splitValues(values: string): string[] {
   }
   cells.push(cell.trim());
   return cells;
+}
+
+/**
+ * An array column takes its element type on every target but PostgreSQL, so the
+ * literal PostgreSQL writes for it (`'{1,2}'`) is a value no engine can convert
+ * (`ORA-01722`, `ERROR 1366`). SQL Server and Oracle cannot reach the column
+ * without the ones after it either: neither has a way to fill one column of a
+ * `values` list by default (`default` is the whole row on Oracle), and MySQL's
+ * `default` is refused under `strict` mode. So the load is cut before the first
+ * array column: the columns that precede it keep their values, and an `insert`
+ * that would carry an array anywhere else is dropped rather than failed. Every
+ * table stays queryable -- which is what a spec needs -- and the array column
+ * reads as `null`.
+ */
+export function cutAtArrayColumns(text: string): string {
+  let out = '';
+  let last = 0;
+  // A row may wrap onto the next line (`,\n  (?, ?)`), so the literal spans
+  // newlines. The text is read, not replaced: a statement here may hold several
+  // rows (`values (...), (...)`), and a replacement that cut the first would
+  // move the second row's values onto it.
+  const pattern = new RegExp(
+    `\\binsert\\s+into\\s+(${NAME})\\s*(?:\\(([^()]*)\\)\\s*|\\s+)values\\s+((?:\\([^()]*\\)(?:\\s*,\\s*|(?=\\s*;)))+)`,
+    'gi',
+  );
+  for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
+    const [whole, table, list, row] = [match[0], match[1] ?? '', match[2], match[3] ?? ''];
+    const tail = whole.length;
+    const shape = ARRAY_COLUMNS.get(tailName(table).toLowerCase());
+    if (shape === undefined) continue;
+    const columns = shape.columns.map((name) => name.toLowerCase());
+    // A row whose header already stops before the array is the cut shape: the
+    // columns it names are the ones the statement keeps.
+    const stated = splitTop(list ?? '').map((cell) => unquoteName(cell));
+    const named = stated.length === 0 ? shape.kept : stated;
+    // Every row of a multi-row statement is read against the one header, so
+    // each is cut where the header names an array.
+    const groups = splitRows(row);
+    const sizes = groups.map((cells) => cells.length);
+    if (sizes.some((size) => size !== named.length && !(list === undefined && size < named.length))) continue;
+    // The row is read against the header of its own width: a cut row carries
+    // the columns before the array, not the table's.
+    const cells0 = groups[0] ?? [];
+    const header = cells0.length === named.length ? named : shape.kept;
+    if (header.length !== cells0.length && groups.some((cells) => cells.length !== header.length)) continue;
+    // The array may be the first column, which leaves no column to keep.
+    const at = header.findIndex((name) => columns.includes(name.toLowerCase()));
+    // The statement is cut only where the row is longer than the columns
+    // before the array: the whole row, or a row shorter than the columns it
+    // would keep, would reach the engine with values in the wrong columns.
+    if (at < 0 || groups.some((cells) => cells.length !== header.length)) {
+      const gap = text.slice(last, match.index);
+      out += gap.trim() === '' && gap.includes(';') ? gap : gap.replace(/\s*$/, '');
+      last = match.index + tail;
+      continue;
+    }
+    const kept = header.slice(0, at);
+    const rows = groups.map((cells) => `(${cells.slice(0, at).join(', ')})`).join(', ');
+    out += `${text.slice(last, match.index)}insert into ${table} (${kept.join(', ')}) values ${rows}`;
+    last = match.index + tail;
+  }
+  return `${out}${text.slice(last)}`;
+}
+
+/**
+ * The rows of a `values` list: the cells of a list with no parenthesis are one
+ * row, and anything else is bracketed row by row, split where a `)` is followed
+ * by a `,` outside a literal.
+ */
+function splitRows(values: string): string[][] {
+  const cells = splitTop(values);
+  // A bracketed list is rows; a bare list is one row. Both can end in `)`
+  // (`(1,'x'), (2,'y')` and `(1,'x')`), so the rows are only trusted when the
+  // split produced more than one of them.
+  if (values.trim() === '()') return [cells];
+  // A bracketed list of rows is what nests: a `values` list is written as
+  // `(row), (row)`, while one row's cells are a single bracketed group.
+  if (!/^\s*\(.*\)\s*$/.test(values)) return [cells];
+  const rows: string[][] = [];
+  let row = '';
+  let quoted = false;
+  let depth = 0;
+  let opened = 0;
+  for (let i = 0; i < values.length; i++) {
+    const char = values[i] ?? '';
+    if (char === "'") {
+      if (quoted && values[i + 1] === "'") { row += "''"; i++; continue; }
+      quoted = !quoted;
+    } else if (!quoted && char === '(') {
+      depth++;
+      if (depth === 1) { opened++; continue; }
+    } else if (!quoted && char === ')') {
+      depth--;
+      if (depth === 0) continue;
+    } else if (!quoted && char === ',' && depth === 0) {
+      rows.push(splitTop(row));
+      row = '';
+      continue;
+    }
+    row += char;
+  }
+  rows.push(splitTop(row));
+  // A `values` list of one row is one bracketed group; a list of several is
+  // one group per row, so the count of opening brackets is what tells them
+  // apart (`(1,'x')` vs `(1,'x'), (2,'y')`).
+  if (opened > 1) return rows;
+  // A row that was cut at its first bracket is the row's cells, not the
+  // bracketed group's.
+  const inner = /^\(([\s\S]*)\)$/.exec(values.trim());
+  return cells.length > 1 ? [cells] : [splitTop(inner?.[1] ?? values)];
 }
 
 /**
@@ -2126,8 +2292,6 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
   for (const file of ['schema.sql', 'data.sql']) {
     const list = statements(read(file));
     const { kept, skipped } = filterFor(target, list);
-    console.log(`${file}: ${list.length} statements, keeping ${kept.length}, skipping ${skipped.length}`);
-    console.log(`  ${report(target, skipped)}`);
     if (!write) continue;
     // `create view` must lead its batch on SQL Server, so every statement is
     // its own batch (pg_dump emits views after the tables that fill them).
@@ -2158,7 +2322,13 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     const withColumns = columnListPass(target, convertedList.join(sep) + ';', columns);
     const padded = padDefaults(target, withColumns, columns);
     const mirrored = mirrorForeignKeyKeys(target, padded);
-    const converted = file === 'data.sql' ? jsonLiteral(target, mirrored, columns) : mirrored;
+    // The array shapes live in the table declarations, so the data pass reads
+    // them from the schema's own conversion: this is the pass that sees an
+    // array type before it becomes an alias's type.
+    if (file === 'data.sql') schemaPass(target);
+    const converted = file === 'data.sql'
+      ? cutAtArrayColumns(jsonLiteral(target, mirrored, columns))
+      : mirrored;
     // SQL Server refuses an explicit value for an `identity` column unless
     // `IDENTITY_INSERT` is on *for that one table*, and only one table may
     // have it on at a time. The fixture's rows carry their ids, so every
@@ -2178,6 +2348,5 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
       : body;
     const out = `${process.env.TEMP ?? '/tmp'}/upstream-${target}-${file}`;
     writeFileSync(out, `${wrapped}\n`, 'utf8');
-    console.log(`  wrote ${out}`);
   }
 }
