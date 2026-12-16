@@ -415,12 +415,15 @@ function oneIdentifier(knex: KnexInstance, name: string): string {
   if (!bare.includes('.')) return wrapIdentifier(knex, bare);
   const client = knex.client as unknown as {
     wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
-    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+    wrapIdentifierImpl?: (value: string) => string;
   };
-  const compiler = client.queryCompiler?.({} as never);
-  const quote = (part: string): string => (compiler && typeof compiler.wrapString === 'function'
-    ? compiler.wrapString(part)
-    : `"${part.replace(/"/g, '""')}"`);
+  // `wrapIdentifierImpl` quotes one identifier the way the client always does
+  // (`"x"`, `` `x` ``, `[x]`), without a query builder; building one here is
+  // what broke a name holding `:arr->ow::cast` on MySQL, whose compiler reads
+  // the builder's `single` on construction.
+  const quote = typeof client.wrapIdentifierImpl === 'function'
+    ? (part: string): string => client.wrapIdentifierImpl!(part)
+    : (part: string): string => `"${part.replace(/"/g, '""')}"`;
   // One part, so the dots stay inside one name.
   return client.wrapIdentifier(bare.replace(/"/g, '""'), quote);
 }
