@@ -36,6 +36,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# `pwsh -File ... -Engines mysql,mssql,oracle` passes the list as one string.
+$Engines = @($Engines | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+
 # The port each engine's anygrest server listens on (`examples/postgrest-spec`
 # and the engines' own examples use 4300-4305).
 $Ports = @{

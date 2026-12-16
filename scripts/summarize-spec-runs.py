@@ -16,7 +16,9 @@ import re
 import sys
 from pathlib import Path
 
-HEADER = re.compile(r'^\s*\d+\)\s+(?:pipeline mode = \w+,\s*)?(Feature\.[\w.]+)?(.*)$')
+HEADER = re.compile(
+    r'^(?:pipeline mode = \w+,\s*)?(Feature\.[\w.]+)\s*,\s*(.*)$'
+)
 RESULT = re.compile(r'(\d+) examples,\s+(\d+) failures(?:,\s+(\d+) pending)?')
 
 
@@ -28,19 +30,17 @@ def parse(path: Path):
     families = collections.Counter()
     describes = collections.Counter()
     for block in blocks[1:]:
-        first, _, rest = block.partition('\n')
-        if 'pipeline mode' not in first and 'Feature.' not in first:
-            continue
-        m = HEADER.match(first)
+        first = block.split('\n', 1)[0]
+        m = HEADER.match(first.strip())
         if not m:
             continue
-        fam = m.group(1) or 'unknown'
+        fam = m.group(1)
         families[fam] += 1
-        # For a QuerySpec failure the second field is the describe path:
+        # The fields after the feature are the describe path, comma-separated:
         # `QuerySpec, Shaping response with select parameter, <example...>`.
-        parts = [p.strip() for p in tuple([fam] + [x for x in m.group(2).split(',') if x.strip()])]
-        if 'QuerySpec' in fam and len(parts) > 1:
-            describes[parts[1]] += 1
+        fields = [p.strip() for p in m.group(2).split(',') if p.strip()]
+        if 'QuerySpec' in fam and fields:
+            describes[fields[0]] += 1
     return result, families, describes
 
 

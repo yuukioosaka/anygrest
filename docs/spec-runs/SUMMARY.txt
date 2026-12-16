@@ -1,0 +1,3 @@
+mysql: 430 examples, 276 failures, 0 pending (36s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-QuerySpec-2026-12-16.log
+mssql: 430 examples, 308 failures, 0 pending (36s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-QuerySpec-2026-12-16.log
+oracle: 430 examples, 326 failures, 0 pending (35s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-QuerySpec-2026-12-16.log
