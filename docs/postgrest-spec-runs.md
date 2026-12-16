@@ -88,10 +88,23 @@ that no other engine raises, so the status and body can never match.
 | Text parser | 1 | `22007` `invalid input syntax for type timestamp with time zone` |
 | `ilike` on a data-rep column | 1 | `42883` `operator does not exist: public.color ~~* unknown` |
 
-Ten examples in all. The rest of the 328 are engine gaps that have a real
-answer (PGRST100 unsupported operators x28, PGRST200 missing relations x22,
-PGRST205 missing tables x6, fragment-order and header-shape mismatches in the
-remaining ~250).
+Ten examples in all. The rest of the 328 split as follows:
+
+| Cause | Examples | Compats as YES | Can be served |
+| --- | --- | --- | --- |
+| PGRST100 unsupported operator (`fts`/`plfts`/`phfts`/`wfts`, `cs`/`cd`, `any`/`all`) | 30 | no (table says no) | no, by design |
+| PGRST200 missing relationship (views, partitioned tables) | 22 | embed = yes | **yes** (the fixture/lexicon gap) |
+| PGRST205 missing table (`authors_w_entities`, `projects_dump`, partition children) | 6 | read = yes | **partly** (converter gap) |
+| PGRST204/PGRST202 computed column/function | 5 | n/a | yes once computed columns port |
+| Header mismatch (Content-Length/Content-Range/Content-Location order) | 15 | yes | **yes** |
+| `matches with equality` series returning `503 PGRST000` | 5 | yes | server health, not a spec gap |
+| Body mismatch: ordering, nulls, jsonb operator formatting, cast rendering | 68 | yes | **yes**, in the query compiler |
+| Remaining status/body mismatches | ~177 | yes | individual gaps |
+
+The `503 PGRST000` rows in the table above (the `Filtering response` equality
+series) are a container that stopped mid-run; the healthy re-run of the same
+file gives 328 not 331. They are not a code defect and are recorded so the
+next measurement does not chase them.
 
 ## Other engines
 
