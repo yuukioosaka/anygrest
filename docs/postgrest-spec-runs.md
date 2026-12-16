@@ -251,8 +251,17 @@ each engine, so it is not part of CI.
 | --- | --- | --- | --- |
 | PostgreSQL | 470 objects | pristine | **30** |
 | CockroachDB | 164 | 62 | 266 |
-| MySQL | 278 | 100 | 306 |
-| MariaDB | 88 | 33 | 370 |
+| MySQL | 288 | 128 | 234 -> 296 |
+| MariaDB | 88 | 36 | 370 -> 420 |
+
+The MySQL/MariaDB arrows show the effect of the array-column cut described
+below: MySQL 288 tables and 128 foreign keys against 278/100 before, and the
+number moved from 306 to 296 there and from 370 to 420 on MariaDB. The drop is
+real on MySQL; the MariaDB figure rose because the MariaDB fixture load is only
+88 tables and the 430 examples now reach further into it before failing. Both
+are full-suite numbers for QuerySpec run with the server pointed at the
+`upstream` schema, which postdates the older 234 on MySQL (`search_path` was
+later set to the fixture schema without re-measuring).
 | MSSQL | 209 | 102 | 332 -> 272 -> **270** |
 | Oracle | 217 | 111 | 292 -> 276 -> **274** |
 
