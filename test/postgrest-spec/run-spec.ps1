@@ -20,7 +20,12 @@ appended to `docs/spec-runs/SUMMARY.txt`. Pass `-Engines mysql,mssql,oracle`
 to run a subset, and `-Match` to run one spec family (e.g. QuerySpec).
 
 Each engine's server must be up (and its fixture loaded) before the run; this
-script does not start anygrest.
+script does not start anygrest. `-Restart` does: for every engine it reloads
+the fixture from scratch and restarts the spec server (`serve-spec.ps1
+-Reload`), so the run starts from a known fixture with `db-tx-rollback-all`
+on. Without it, a server started without that setting commits the write specs
+and the next run reads drifted rows (QuerySpec on MySQL 200 -> 276, Oracle
+278 -> 326).
 
 .EXAMPLE
 pwsh -NoProfile -File .\test\postgrest-spec\run-spec.ps1
@@ -32,7 +37,8 @@ param(
   [string]$PostgrestDir = $(if ($env:POSTGREST_DIR) { $env:POSTGREST_DIR } else { 'C:\repo\postgrest' }),
   [string]$LogDir = (Join-Path $PSScriptRoot '..\..\docs\spec-runs'),
   [int]$TimeoutSeconds = 7200,
-  [switch]$Sequential
+  [switch]$Sequential,
+  [switch]$Restart
 )
 $ErrorActionPreference = 'Stop'
 
@@ -66,6 +72,21 @@ function ConvertTo-WslPath([string]$path) {
 }
 $specUnix = ConvertTo-WslPath $spec
 $matchArg = if ($Match) { "--match `"$Match`"" } else { '' }
+
+# `-Restart` reloads the fixture and restarts the engine's spec server first.
+# Only the engines `reload-fixtures.ps1` knows have a reload path here;
+# PostgreSQL reloads with `load-fixtures.ps1` and needs its own call.
+$reloadable = @('mysql', 'mariadb', 'mssql', 'oracle')
+if ($Restart) {
+  foreach ($engine in $Engines) {
+    if ($reloadable -notcontains $engine) {
+      Write-Host "$engine`: no reload path in -Restart, the fixture is left as it is"
+      continue
+    }
+    & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'serve-spec.ps1') -Engine $engine -Reload
+    if ($LASTEXITCODE -ne 0) { throw "Could not reload and restart the $engine spec server." }
+  }
+}
 
 $jobs = @()
 foreach ($engine in $Engines) {

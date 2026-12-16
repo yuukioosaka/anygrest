@@ -1999,6 +1999,15 @@ function dropRedundantUnique(target: Target, text: string): string {
 }
 
 /**
+ * SQL Server has no `now()` (`'now' is not a recognized built-in function
+ * name`); the current timestamp is `getdate()`.
+ */
+function mssqlDialect(target: Target, text: string): string {
+  if (target !== 'mssql') return text;
+  return text.replace(/\bnow\s*\(\s*\)/gi, 'getdate()');
+}
+
+/**
  * Oracle spells the current timestamp `systimestamp`, and refuses a call to any
  * other function in a `default` (`ORA-04044 "procedure, function, package, or
  * type is not allowed here"`). It also rejects `add constraint` as an `alter
@@ -2158,7 +2167,7 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   // engine has no inheritance and reads `only` as a syntax error.
   const altered = widenTimestampOffset(
     target,
-    oracleDialect(target, truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table')),
+    oracleDialect(target, mssqlDialect(target, truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table'))),
   );
   const widened = widenPartitionColumns(target, [altered])[0] ?? altered;
   const body = dropDeferrable(
@@ -2229,7 +2238,7 @@ export function report(target: Target, skipped: Skipped[]): string {
  * it accepts the value). Table names come from the same statement list, so the
  * two never disagree.
  */
-function identityWrap(kept: string[], converted: string): string {
+export function identityWrap(kept: string[], converted: string): string {
   const identity = new Set<string>();
   const columns = new Map<string, string[]>();
   for (const text of kept) {
@@ -2248,15 +2257,17 @@ function identityWrap(kept: string[], converted: string): string {
     .split('GO\n')
     .filter((batch) => batch.trim() !== '')
     .map((batch) => {
-      const insert = /INSERT INTO (\[?\w+\]?) VALUES/.exec(batch);
+      const insert = /INSERT INTO (\[?\w+\]?)(\s*\([^)]*\))?\s+VALUES/i.exec(batch);
       if (insert === null) return batch;
       const name = insert[1]!.replace(/^\[|\]$/g, '');
       if (!identity.has(name)) return batch;
       const names = columns.get(name) ?? [];
+      // `columnListPass` has usually written the list already; only an insert
+      // that still lacks one is given it here.
       const listed =
-        names.length > 0
-          ? batch.replace(/INSERT INTO \[?\w+\]? VALUES/, `INSERT INTO ${insert[1]} (${names.join(', ')}) VALUES`)
-          : batch;
+        insert[2] !== undefined || names.length === 0
+          ? batch
+          : batch.replace(/INSERT INTO \[?\w+\]?\s+VALUES/i, `INSERT INTO ${insert[1]} (${names.join(', ')}) VALUES`);
       return `SET IDENTITY_INSERT ${insert[1]} ON;\nGO\n${listed}GO\nSET IDENTITY_INSERT ${insert[1]} OFF;\nGO\n`;
     })
     .join('GO\n');

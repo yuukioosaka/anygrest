@@ -1,6 +1,6 @@
 import { serve } from '@hono/node-server';
 import { createAnygrest } from './app.js';
-import { connectDatabase, type DatabaseConfig } from './db/knex.js';
+import { clientFromUrl, connectDatabase, type DatabaseConfig } from './db/knex.js';
 import { createSqliteKnex } from './db/sqlite.js';
 import { seedDemo } from './demo.js';
 
@@ -12,24 +12,9 @@ function resolveDatabase(): ReturnType<typeof connectDatabase> {
     const filename = databaseUrl?.replace(/^sqlite:(\/\/)?/, '') || process.env.SQLITE_FILE || ':memory:';
     return { knex: createSqliteKnex(filename), dialect: 'sqlite' };
   }
-  if (databaseUrl.startsWith('postgres') || databaseUrl.startsWith('postgresql')) {
-    const config: DatabaseConfig = { client: 'postgres', connection: databaseUrl };
-    return connectDatabase(config);
-  }
-  if (databaseUrl.startsWith('mysql') || databaseUrl.startsWith('mariadb')) {
-    const config: DatabaseConfig = { client: 'mysql', connection: databaseUrl };
-    return connectDatabase(config);
-  }
-  if (databaseUrl.startsWith('cockroach')) {
-    const config: DatabaseConfig = { client: 'cockroachdb', connection: databaseUrl };
-    return connectDatabase(config);
-  }
-  if (databaseUrl.startsWith('sqlserver') || databaseUrl.startsWith('mssql')) {
-    const config: DatabaseConfig = { client: 'mssql', connection: databaseUrl };
-    return connectDatabase(config);
-  }
-  if (databaseUrl.startsWith('oracle')) {
-    const config: DatabaseConfig = { client: 'oracle', connection: databaseUrl };
+  const client = clientFromUrl(databaseUrl);
+  if (client !== undefined) {
+    const config: DatabaseConfig = { client, connection: databaseUrl };
     return connectDatabase(config);
   }
   throw new Error(
@@ -51,6 +36,14 @@ const anygrest = await createAnygrest(database, {
   // `search_path`. `ANYGREST_SCHEMA` matches `examples/postgrest-spec`, which
   // is what points a run at a fixture schema other than `public`.
   ...(process.env.ANYGREST_SCHEMA ? { context: { schema: process.env.ANYGREST_SCHEMA } } : {}),
+  // PostgREST's `db-tx-rollback-all`: every request's transaction is rolled back
+  // unless it asked to commit (`MainTx.hs` `rollbackRequested`). The upstream
+  // spec suite needs it: without a rollback a write spec commits and every
+  // later read asserts against drifted rows.
+  ...(process.env.PGRST_DB_TX_ROLLBACK_ALL === 'true' ? { txRollbackAll: true } : {}),
+  // `db-tx-allow-override`: off, `Prefer: tx=` is ignored (`Preferences.hs`
+  // `fromHeaders`), which `RollbackDisallowedSpec` and `RollbackForcedSpec` test.
+  ...(process.env.PGRST_DB_TX_ALLOW_OVERRIDE === 'false' ? { txAllowOverride: false } : {}),
 });
 
 serve({ fetch: anygrest.fetch, port }, (info) => {

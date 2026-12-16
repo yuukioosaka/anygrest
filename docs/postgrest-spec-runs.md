@@ -428,3 +428,81 @@ than `number`, the way `oracleTypeName` already spelled an argument type. MSSQL'
  {"id":3,"name":"wash the dishes","done":null}]
 ```
 
+## Re-running from a known fixture (16 December 2026)
+
+The QuerySpec numbers on MySQL and Oracle moved between identical commands
+(MySQL 200 -> 276, Oracle 278 -> 326). That was not noise in the results: the
+fixture itself had changed. The spec suite writes to its fixture
+(`safe_update_items`, `authors`, `items`), so the only reason a run leaves the
+database as it found it is `db-tx-rollback-all`, which the server reads as
+`PGRST_DB_TX_ROLLBACK_ALL`. `src/server.ts` -- the launcher the non-PostgreSQL
+engines are served with -- never read it (only `examples/postgrest-spec`
+did), so every write spec committed. The next run then asserted against rows a
+previous run had rewritten, and which write specs happened to run first
+decided what the run saw.
+
+Three things make a re-run reproduce the last one:
+
+1. **`PGRST_DB_TX_ROLLBACK_ALL` reaches the server.**
+   `src/server.ts` now passes `PGRST_DB_TX_ROLLBACK_ALL=true` and
+   `PGRST_DB_TX_ALLOW_OVERRIDE=false` through as `txRollbackAll` /
+   `txAllowOverride`, as `examples/postgrest-spec/server.ts` already did.
+   `examples/postgrest-spec/server.ts` itself now takes its engine from the
+   `DATABASE_URL` scheme (`clientFromUrl` in `src/db/knex.ts`), so every engine
+   runs the *same* spec configuration rather than a reduced copy of it.
+2. **The fixture is reloaded from scratch.** `test/postgrest-spec/reload-fixtures.ps1`
+   regenerates `upstream-<engine>-{schema,data}.sql`
+   (`test/integration/upstream-fixtures.ts <engine> --write`) and reloads the
+   container (`reload-fixtures.sh`): MySQL/MariaDB drop and recreate the
+   database, MSSQL drops and recreates it, Oracle drops the login's objects.
+   The reload also creates the spec suite's anonymous role
+   (`postgrest_test_anonymous`, `SpecHelper.hs` `baseCfg`'s `configDbAnonRole`):
+   PostgreSQL's fixture ships it, the converted fixture has no roles, and
+   `SET ROLE` (Oracle) / `EXECUTE AS USER` (MSSQL) fails without it. Grants:
+   `db_datareader`/`db_datawriter` + `EXECUTE` on MSSQL; all fixture tables,
+   views and routines on Oracle.
+3. **One command does both.** `test/postgrest-spec/serve-spec.ps1` starts (or
+   stops) the spec server for an engine with the spec settings and
+   `db-tx-rollback-all` on; `run-spec.ps1 -Restart` calls it with `-Reload` for
+   each selected engine before running:
+
+```powershell
+pwsh -NoProfile -File .\test\postgrest-spec\run-spec.ps1 -Engines mysql,mssql,oracle -Match Feature.Query.QuerySpec -Restart
+```
+
+Two generator defects surfaced once the fixture was reloaded cleanly and the
+reloaders were made to assert on row counts:
+
+- `identityWrap` (MSSQL `IDENTITY_INSERT`) matched only `INSERT INTO t VALUES`;
+  `columnListPass` writes the column list first, so no `SET IDENTITY_INSERT`
+  was emitted and `items` loaded empty (0 rows). It now accepts the list.
+- `now()` stayed `now()` on MSSQL (`'now' is not a recognized built-in function
+  name`); `mssqlDialect` spells it `getdate()` the way `oracleDialect` spells
+  `systimestamp`.
+
+### Result: the same run twice
+
+With the fixture reloaded and `db-tx-rollback-all` on, QuerySpec (430
+examples) gives the same numbers twice in a row, and the failure lists match
+line for line (`Compare-Object`: 0 differences):
+
+| Engine | Run 1 | Run 2 | Run 3 (after `-Restart`) |
+| --- | --- | --- | --- |
+| MySQL | 196 | 196 | 196 |
+| MSSQL | 266 | 266 | 266 |
+| Oracle | 276 | 276 | 276 |
+
+The earlier figures (200 / 308 / 278 before the drift, 276 / 308 / 326 after
+it) are superseded by these. They are lower because the fixture now loads
+whole: MSSQL `items` is its 15 rows (identity inserts fixed), the anonymous
+role is real on MSSQL and Oracle, and the server configuration is the example
+server's rather than a reduced set of settings.
+
+| Engine | Tables | Views | FKs | `items` / `authors` rows |
+| --- | --- | --- | --- | --- |
+| MySQL | 288 | - | - | 15 / 10 |
+| MSSQL | 221 | - | 109 | 15 / 10 |
+| Oracle | 220 | 51 | 111 | 15 / 10 |
+
+After the three runs the row counts are still 15 / 10 on each engine: the
+fixture is unchanged by a run.

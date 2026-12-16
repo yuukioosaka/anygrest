@@ -111,6 +111,27 @@ export function normalizeDialect(name: string): Dialect | undefined {
   return DIALECT_ALIASES[name.toLowerCase()];
 }
 
+/**
+ * The Knex client a `DATABASE_URL` scheme names, for the engines that are
+ * reached over the network. `sqlite:` has no server and is handled by the
+ * caller. `undefined` is a scheme no engine reads.
+ */
+export function clientFromUrl(url: string): Dialect | undefined {
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase();
+  if (scheme === undefined) return undefined;
+  return {
+    postgres: 'postgres',
+    postgresql: 'postgres',
+    mysql: 'mysql',
+    mariadb: 'mariadb',
+    cockroachdb: 'cockroachdb',
+    cockroach: 'cockroachdb',
+    sqlserver: 'mssql',
+    mssql: 'mssql',
+    oracle: 'oracle',
+  }[scheme] as Dialect | undefined;
+}
+
 export function dialectFamily(dialect: Dialect): DialectFamily {
   switch (dialect) {
     case 'sqlite':

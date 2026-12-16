@@ -123,6 +123,25 @@ $env:ANYGREST_PRE_REQUEST='test.load_safeupdate'
 npm run dev:postgrest-spec
 ```
 
+The other engines run the same server: the `DATABASE_URL` scheme picks the
+engine (`clientFromUrl`, `src/db/knex.ts`) and `ANYGREST_SCHEMA` names the
+schema the converted fixture fills (`upstream` on MySQL/MariaDB, `dbo` on
+MSSQL, `UPSTREAM` on Oracle). `serve-spec.ps1` starts that server per engine on
+the port the spec runner expects, with `PGRST_DB_TX_ROLLBACK_ALL=true`, and
+`reload-fixtures.ps1` rebuilds the engine's fixture from scratch so a re-run
+starts from the same rows:
+
+```powershell
+pwsh -NoProfile -File .\test\postgrest-spec\serve-spec.ps1 -Engine mysql -Reload
+pwsh -NoProfile -File .\test\postgrest-spec\run-spec.ps1 -Engines mysql -Match Feature.Query.QuerySpec
+pwsh -NoProfile -File .\test\postgrest-spec\serve-spec.ps1 -Engine mysql -Stop
+```
+
+The fixture has to hold the anonymous role the suite uses
+(`postgrest_test_anonymous`); `reload-fixtures.ps1` creates it on MSSQL and
+Oracle. Without it every anonymous request is a 500 (`SET ROLE` / `EXECUTE AS
+USER` on a role that does not exist).
+
 Statements must not quote the schema into the relation name: the request runs
 as the anonymous role through the transaction's `search_path`, and
 `"test"."authors"` would resolve as the connection role instead and fail with

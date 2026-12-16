@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { convert, cutAtArrayColumns, copyFromStdin, padDefaults, skipReason, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
+import { convert, cutAtArrayColumns, copyFromStdin, identityWrap, padDefaults, skipReason, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
 
 /**
  * The converter feeds the upstream `test/spec/fixtures` to a non-PostgreSQL
@@ -157,6 +157,12 @@ describe('statements the fixture produces but psql never does', () => {
     assert.match(converted, /default '' not null/i);
   });
 
+  it('spells the current timestamp `getdate()` for SQL Server', () => {
+    const converted = convert('mssql', 'create table t (\n  created_at datetimeoffset default now() not null\n);');
+    assert.match(converted, /default getdate\(\)/i);
+    assert.doesNotMatch(converted, /\bnow\s*\(/i);
+  });
+
   it('splits a multi-arm `alter table` into one statement per arm', () => {
     const converted = convert(
       'oracle',
@@ -236,6 +242,25 @@ describe('replaying the upstream data on the other engines', () => {
   it('is idempotent', () => {
     const once = padDefaults('mysql', "insert into t (id, name, tag) values (1, 'One');", schema);
     assert.equal(padDefaults('mysql', once, schema), once);
+  });
+
+  it('brackets an identity insert that already carries a column list', () => {
+    // `columnListPass` writes the list first, and SQL Server still refuses an
+    // explicit identity value until `IDENTITY_INSERT` is on for that table.
+    const schema = ['create table items (\n  id bigint identity(1,1) primary key\n)'];
+    const wrapped = identityWrap(schema, 'INSERT INTO items (id) values (1);\nGO\n');
+    assert.match(wrapped, /SET IDENTITY_INSERT items ON;\nGO\nINSERT INTO items \(id\) values \(1\);\nGO\nSET IDENTITY_INSERT items OFF;/);
+  });
+
+  it('gives the column list to an identity insert that has none', () => {
+    const schema = ['create table items (\n  id bigint identity(1,1) primary key\n  name text\n)'];
+    const wrapped = identityWrap(schema, 'INSERT INTO items VALUES (1, \'x\');\nGO\n');
+    assert.match(wrapped, /INSERT INTO items \(id, name\) VALUES/);
+  });
+
+  it('leaves an insert into a table without an identity column alone', () => {
+    const schema = ['create table authors (\n  id bigint primary key\n)'];
+    assert.equal(identityWrap(schema, 'INSERT INTO authors (id) values (1);\nGO\n'), 'INSERT INTO authors (id) values (1);\n');
   });
 
   it('reads a `copy ... from stdin` block as rows', () => {
