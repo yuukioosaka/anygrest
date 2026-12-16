@@ -71,6 +71,28 @@ first/last, computed columns, partitioned tables, views, empty embeds.
    resolves the target name anyway. Runs only with
    `url-use-legacy-target-names=false`.
 
+## QuerySpec: failures that are PostgreSQL-only
+
+`QuerySpec` alone, re-run on MySQL (430 examples, 328 failures). After
+removing the operators no other engine has (`fts`/`plfts`/`phfts`/`wfts`,
+`cs`/`cd`, `any`/`all`) the failures that remain are of two kinds. The second
+is the PostgreSQL-only set: the expected *error code* is a PostgreSQL SQLSTATE
+that no other engine raises, so the status and body can never match.
+
+| PostgreSQL-only cause | Examples | Expected error |
+| --- | --- | --- |
+| Infinite recursion | 1 | `42P17` from `infinite recursion detected in rules for relation` |
+| Bad cast | 2 | `42704` (`type "fakecolumntype" does not exist`, `type "_int4" does not exist`) |
+| Computed columns | 4 | `42703` `column items.always_true does not exist` (x2); `PGRST202` for the RPC `search(id)` (x2) |
+| Empty `in` value | 1 | `22P02` `invalid input syntax for type integer: ""` |
+| Text parser | 1 | `22007` `invalid input syntax for type timestamp with time zone` |
+| `ilike` on a data-rep column | 1 | `42883` `operator does not exist: public.color ~~* unknown` |
+
+Ten examples in all. The rest of the 328 are engine gaps that have a real
+answer (PGRST100 unsupported operators x28, PGRST200 missing relations x22,
+PGRST205 missing tables x6, fragment-order and header-shape mismatches in the
+remaining ~250).
+
 ## Other engines
 
 The suite is PostgreSQL-only by construction: its fixtures declare 118
