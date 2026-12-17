@@ -1121,8 +1121,6 @@ export interface ProjectionItem {
    * the derived table's row (`"always_true"("anygrest_rpc")`).
    */
   computed?: ComputedColumnMeta;
-  /** The primary key column of the returned relation, the scalar row identity for non-PG engines. */
-  computedPrimaryKey?: readonly string[];
   /**
    * The relation whose row type the computed column's function takes, which
    * the derived row is cast to. An overloaded function is ambiguous without
@@ -1187,7 +1185,6 @@ export function rpcProjection(
         name: string;
         columns: Array<{ name: string; dataType?: string }>;
         computedColumns?: ComputedColumnMeta[];
-        primaryKey?: readonly string[];
         /** The columns have no names of their own (`RETURNS SETOF record`). */
         unnamed?: boolean;
       }
@@ -1265,7 +1262,6 @@ export function rpcProjection(
         scalar: false,
         computed: match,
         computedRowType: `${alias}::${table.name}`,
-        computedPrimaryKey: table.primaryKey,
       });
       continue;
     }
@@ -1814,7 +1810,6 @@ function rpcFilterOptions(
         name: string;
         columns: Array<{ name: string; dataType?: string; baseType?: string }>;
         computedColumns?: ComputedColumnMeta[];
-        primaryKey?: readonly string[];
         singleObject?: boolean;
       }
     | undefined,
@@ -1829,7 +1824,7 @@ function rpcFilterOptions(
   return {
     columns: columnTypes(table.columns.map((column) => ({ ...column, dataType: column.dataType ?? '' }))),
     columnType: columnType(table),
-    table: { name: alias, ...(table.primaryKey !== undefined ? { primaryKey: table.primaryKey } : {}) },
+    table: { name: alias },
     computedColumn: (column: string) => {
       if (table.columns.some((stored) => stored.name === column)) return undefined;
       const match = computed.find((entry) => entry.name === column);
@@ -1846,8 +1841,6 @@ export async function readCall(
   table?: {
     name: string;
     columns: Array<{ name: string; dataType?: string; baseType?: string }>;
-    computedColumns?: ComputedColumnMeta[];
-    primaryKey?: readonly string[];
     setReturning?: boolean;
     /** The call results in a single object (a composite or an OUT/INOUT row). */
     singleObject?: boolean;
@@ -2001,7 +1994,7 @@ function selectionOf(
     // is the column's value and has no stored counterpart.
     // `anygrest_rpc::items` names the row type an overloaded function needs.
     const row = item.computedRowType ?? RPC_TABLE;
-    const expression = computedExpression(knex, undefined, { name: row, ...(item.computedPrimaryKey !== undefined ? { primaryKey: item.computedPrimaryKey } : {}) }, item.computed);
+    const expression = computedExpression(knex, undefined, { name: row }, item.computed);
     return knex.raw('?? as ??', [knex.raw(expression), item.as]);
   }
   const column = item.column;

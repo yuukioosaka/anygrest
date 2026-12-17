@@ -83,7 +83,7 @@ that no other engine raises, so the status and body can never match.
 | --- | --- | --- |
 | Infinite recursion | 1 | `42P17` from `infinite recursion detected in rules for relation` |
 | Bad cast | 2 | `42704` (`type "fakecolumntype" does not exist`, `type "_int4" does not exist`) |
-| Computed columns | 4 | `42703` `column items.always_true does not exist` (x2); `PGRST202` for the RPC `search(id)` (x2). **Since 17 Dec the table-side cases pass on every engine** (`<table>__<column>(pk)` functions, see `docs/features.md`); only the `/rpc/search` pair remains |
+| Computed columns | 4 | `42703` `column items.always_true does not exist` (x2); `PGRST202` for the RPC `search(id)` (x2) |
 | Empty `in` value | 1 | `22P02` `invalid input syntax for type integer: ""` |
 | Text parser | 1 | `22007` `invalid input syntax for type timestamp with time zone` |
 | `ilike` on a data-rep column | 1 | `42883` `operator does not exist: public.color ~~* unknown` |
@@ -95,7 +95,7 @@ Ten examples in all. The rest of the 328 split as follows:
 | PGRST100 unsupported operator (`fts`/`plfts`/`phfts`/`wfts`, `cs`/`cd`, `any`/`all`) | 30 | no (table says no) | no, by design |
 | PGRST200 missing relationship (views, partitioned tables) | 22 | embed = yes | **yes** (the fixture/lexicon gap) |
 | PGRST205 missing table (`authors_w_entities`, `projects_dump`, partition children) | 6 | read = yes | **partly** (converter gap) |
-| PGRST204/PGRST202 computed column/function | 5 | n/a | **yes — ported 17 Dec** for table computed columns; the `/rpc/search` pair needs a set-returning function per engine |
+| PGRST204/PGRST202 computed column/function | 5 | n/a | yes once computed columns port |
 | Header mismatch (Content-Length/Content-Range/Content-Location order) | 15 | yes | **yes** |
 | `matches with equality` series returning `503 PGRST000` | 5 | yes | server health, not a spec gap |
 | Body mismatch: ordering, nulls, jsonb operator formatting, cast rendering | 68 | yes | **yes**, in the query compiler |
