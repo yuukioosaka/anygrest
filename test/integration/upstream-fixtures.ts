@@ -1656,7 +1656,8 @@ function splitValues(values: string): string[] {
  */
 /** Whether MySQL/MariaDB reads `name` as a keyword, so it has to be quoted in a column list. */
 function reservedMysqlName(name: string): boolean {
-  return RESERVED.mysql.includes(name.toLowerCase()) || RESERVED.mariadb.includes(name.toLowerCase());
+  const lower = name.toLowerCase();
+  return (RESERVED.mysql ?? []).includes(lower) || (RESERVED.mariadb ?? []).includes(lower);
 }
 
 /**
@@ -2223,7 +2224,7 @@ function mssqlLimitToTop(text: string): string {
       else if (depth === 0 && /[\s)]/.test(text[index - 1] ?? ' ')) {
         const limit = /^limit[\t ]+(\d+)/i.exec(text.slice(index));
         if (limit !== null) {
-          found = { from: index, to: index + limit[0].length, count: limit[1] };
+          found = { from: index, to: index + limit[0].length, count: limit[1] ?? '' };
           break;
         }
       }
