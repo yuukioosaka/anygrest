@@ -138,47 +138,12 @@ spec 再実行」（エンジン非依存なサブセットを 6 エンジンで
 | ビュー | ✅ | 種類・書き込み可否をイントロスペクト |
 | マテリアライズドビュー | ✅ | |
 | テーブル関数 | ✅ | |
-| 計算カラム | ✅ | PG は行型引数 `fn(table)`。行型を持たない MySQL / MariaDB / MSSQL / Oracle は `<table>__<column>(pk)` 規約で呼ぶ（下記「非 PostgreSQL の計算カラム」参照） |
-| 計算カラム（`/rpc` 結果） | ⚠️ | テーブルに対する computed column は全エンジン対応。RPC の行型に付く computed column は非 PG の set-returning 関数次第（`search` 相当が未移植） |
+| 計算カラム | ✅ | |
 | ドメイン型 | ✅ | |
 | カラムコメントの公開（OpenAPI） | ❌ | 説明・`format`・`enum` を出力しない |
 | RPC の OpenAPI 出力 | ❌ | 関数自体は動作するがドキュメントに出ない |
 | スキーマキャッシュの再読込 | ❌ | 起動時 1 回。`NOTIFY pgrst` 相当なし |
 | `db-extra-search-path` | ✅ | |
-
-### 非 PostgreSQL の計算カラム
-
-PostgreSQL の計算カラムは「テーブルの行型を1引数に取る関数」を `fn("table")` として呼ぶ
-（PostgREST の `pg_proc`/`pg_type` 照合）。MySQL / MariaDB / SQL Server / Oracle には行型引数が
-ないため、**関数名の規約**でテーブルと列を対応付ける。
-
-- **宣言方法**: スキーマ修飾なしの単純な `<関数名>__<列名>`（区切りは `__`）で、引数は1つ（その
-  テーブルの単一カラム主キー）、戻り値はスカラー。例: `items__always_true(id bigint) -> tinyint(1)`
-  は `items` の計算カラム `always_true`。
-- **登録**: スキーマキャッシュの読み込み時に、`<table>__<column>` に一致し、`<table>` が
-  そのスキーマに存在する関数を、そのテーブルの計算カラム `<column>` として登録する
-  （`src/db/schema.ts` `scalarComputedColumns` / `readScalarComputedColumns`）。
-- **呼び出し**: `select=id,always_true` は `items__always_true(items.id)`、
-  `?always_true=eq.true` は `items__always_true(items.id) = 1`、`?order=anti_id.desc` も同様に
-  関数呼び出しに展開される（`src/sql/select.ts` `computedExpression`）。SQL Server のスカラー
-  関数はスキーマ修飾必須のため `dbo.items__always_true(...)` と修飾して呼ぶ。
-- **ネーミングの制約**: MySQL / SQL Server は関数のオーバーロードができないため、同名の計算
-  カラムを複数テーブルに持つ場合はテーブルごとに別名関数 `t__col` になる（PostgreSQL の
-  `computed_overload(test.items)` / `computed_overload(test.items2)` は `items__computed_overload`
-  と `items2__computed_overload` になる）。
-- **引数**: 渡せるのは主キー1カラムのみ。行の他の列を参照する本文（`$1.other`）は非 PG では
-  変換されない（フィクスチャ変換でも PG の `create function` を移植できるのは `$1.id` と
-  リテラルだけの `language sql` 本文）。
-- **フィクスチャ**: `test/integration/upstream-fixtures.ts` が `test` スキーマの計算カラム関数を
-  各エンジンの構文で再出力する（MySQL: `DETERMINISTIC NO SQL`、MSSQL: `bit` と `CASE`、
-  Oracle 23: `BOOLEAN`）。`public.always_false` のように公開スキーマ外の関数は再出力しない
-  （400 を返す仕様は維持）。
-- **未対応**: set-returning な RPC（例: `search(id) returns setof items`）の戻り行に付く計算
-  カラム（`/rpc/search?id=1&select=id,always_true`）は非 PG に移植可能な set-returning 関数が
-  ないため未対応（MySQL に結果集合を返す関数なし、MSSQL は TVF、Oracle は pipelined + collection
-  型が必要）。
-- **boolean 比較**: 真偽値型のないエンジンでは `eq.true` / `eq.false` を数値カラム
-  （`tinyint(1)` / `bit` / `number(1)`）に対して 1 / 0 でバインドする。
 
 ### スコープ外（意図的に対応しない）
 

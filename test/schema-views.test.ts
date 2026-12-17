@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
-import { introspectSchema, scalarComputedColumns, type TableMeta } from '../src/db/schema.ts';
+import { introspectSchema, type TableMeta } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { relationCapabilities, type RelationRow } from '../src/db/introspect/views.ts';
@@ -232,39 +232,5 @@ describe('views (introspectSchema surface)', () => {
     } finally {
       await knex.destroy();
     }
-  });
-});
-
-describe('scalar computed columns (introspectSchema naming)', () => {
-  it('registers `<table>__<column>` functions on the relation they name', async () => {
-    const rows = [
-      { routineName: 'items__always_true', returnType: 'tinyint(1)' },
-      { routineName: 'items__anti_id', returnType: 'bigint' },
-      { routineName: 'items2__computed_overload', returnType: 'bit' },
-      { routineName: 'no_such_table__x', returnType: 'int' },
-      { routineName: 'items__record', returnType: 'record' },
-      { routineName: 'plain', returnType: 'int' },
-    ];
-    const items = scalarComputedColumns('mysql', '', [{ table: 'items' }, { table: 'items2' }], rows);
-    assert.deepEqual(items.get('items'), [
-      { name: 'always_true', functionName: 'items__always_true', returnType: 'tinyint(1)', dataType: 'tinyint(1)' },
-      { name: 'anti_id', functionName: 'items__anti_id', returnType: 'bigint', dataType: 'bigint' },
-    ]);
-    assert.deepEqual(items.get('items2'), [
-      { name: 'computed_overload', functionName: 'items2__computed_overload', returnType: 'bit', dataType: 'bit' },
-    ]);
-  });
-
-  it('folds the catalogue spelling of Oracle and qualifies SQL Server functions', async () => {
-    const oracle = scalarComputedColumns('oracle', 'UPSTREAM', [{ table: 'ITEMS' }], [
-      { routineName: 'ITEMS__ALWAYS_TRUE', returnType: 'boolean' },
-    ]);
-    assert.deepEqual(oracle.get('ITEMS'), [
-      { name: 'always_true', functionName: 'ITEMS__ALWAYS_TRUE', returnType: 'boolean', dataType: 'boolean' },
-    ]);
-    const mssql = scalarComputedColumns('mssql', 'dbo', [{ table: 'items' }], [
-      { routineName: 'items__always_true', returnType: 'bit' },
-    ]);
-    assert.equal(mssql.get('items')?.[0]?.functionName, 'dbo.items__always_true');
   });
 });

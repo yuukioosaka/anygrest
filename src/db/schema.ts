@@ -4176,125 +4176,6 @@ async function readComputedColumns(
   return computed;
 }
 
-/**
- * The separator between a relation's name and the computed column's name in a
- * scalar computed-column function: `items__always_true` is the computed column
- * `always_true` of `items`. Engines without row-typed arguments (MySQL, SQL
- * Server, Oracle) call it with the table's single-column primary key instead of
- * the row (`sql/select.ts` `computedExpression`), so the table is named in the
- * function's own name rather than in the type of its argument.
- */
-const COMPUTED_COLUMN_SEPARATOR = '__';
-
-const MYSQL_SCALAR_FUNCTIONS_SQL = `
-  SELECT r.ROUTINE_NAME AS \`routineName\`,
-         r.DTD_IDENTIFIER AS \`returnType\`
-  FROM information_schema.ROUTINES r
-  WHERE r.ROUTINE_SCHEMA = DATABASE()
-    AND r.ROUTINE_TYPE = 'FUNCTION'
-    AND r.DATA_TYPE NOT IN ('record', 'void')
-  ORDER BY r.ROUTINE_NAME
-`;
-
-const MSSQL_SCALAR_FUNCTIONS_SQL = `
-  SELECT o.name AS "routineName",
-         LOWER(ty.name) AS "returnType"
-  FROM sys.objects o
-  JOIN sys.schemas s ON s.schema_id = o.schema_id
-  JOIN sys.parameters p ON p.object_id = o.object_id AND p.parameter_id = 0
-  JOIN sys.types ty ON ty.user_type_id = p.user_type_id
-  WHERE o.type = 'FN'
-    AND o.is_ms_shipped = 0
-    AND s.name = COALESCE(NULLIF(?, ''), SCHEMA_NAME())
-  ORDER BY o.name
-`;
-
-const ORACLE_SCALAR_FUNCTIONS_SQL = `
-  SELECT a.object_name AS "routineName",
-         CASE
-           WHEN a.data_type = 'NUMBER' AND a.data_precision IS NOT NULL THEN
-             CASE WHEN NVL(a.data_scale, 0) = 0
-               THEN 'number(' || a.data_precision || ')'
-               ELSE 'number(' || a.data_precision || ',' || a.data_scale || ')'
-             END
-           ELSE LOWER(a.data_type)
-         END AS "returnType"
-  FROM all_arguments a
-  WHERE a.owner = ${ORACLE_SCOPE}
-    AND a.position = 0
-    AND a.package_name IS NULL
-    AND a.object_name IN (
-      SELECT p.object_name FROM all_procedures p
-      WHERE p.owner = ${ORACLE_SCOPE} AND p.object_type = 'FUNCTION' AND p.procedure_name IS NULL
-    )
-    AND a.data_type IN ('VARCHAR2', 'CHAR', 'NUMBER', 'DATE', 'TIMESTAMP', 'TIMESTAMP WITH TIME ZONE',
-                        'TIMESTAMP WITH LOCAL TIME ZONE', 'CLOB', 'NCLOB', 'NVARCHAR2', 'NCHAR', 'RAW',
-                        'BINARY_FLOAT', 'BINARY_DOUBLE', 'FLOAT', 'BOOLEAN', 'JSON')
-  ORDER BY a.object_name
-`;
-
-/**
- * The computed columns of each relation for an engine without row types:
- * every scalar function (one parameter, a scalar return) named
- * `<table>__<column>` where `<table>` is a relation `columnRows` lists,
- * registered on that relation as the computed column `<column>` whose call is
- * the function itself (`sql/select.ts` `computedExpression`).
- */
-export function scalarComputedColumns(
-  dialect: 'mysql' | 'mssql' | 'oracle',
-  schema: string,
-  columnRows: ReadonlyArray<{ table: string }>,
-  rows: ReadonlyArray<{ routineName: string; returnType: string | null }>,
-): Map<string, ComputedColumnMeta[]> {
-  const computed = new Map<string, ComputedColumnMeta[]>();
-  // Relations are keyed by name in the catalogue's spelling (Oracle stores them
-  // upper-case), while the function name convention is lower-case: compare
-  // folded and keep the relation's own spelling in the map.
-  const tables = new Map<string, string>();
-  for (const row of columnRows) {
-    const table = String(row.table);
-    if (!tables.has(table.toLowerCase())) tables.set(table.toLowerCase(), table);
-  }
-  if (tables.size === 0) return computed;
-  for (const row of rows) {
-    const functionName = String(row.routineName);
-    const returnType = String(row.returnType ?? '');
-    if (returnType === '' || /^(?:record|void|table)$/i.test(returnType)) continue;
-    const separator = functionName.lastIndexOf(COMPUTED_COLUMN_SEPARATOR);
-    if (separator <= 0) continue;
-    const tableName = tables.get(functionName.slice(0, separator).toLowerCase());
-    const columnName = functionName.slice(separator + COMPUTED_COLUMN_SEPARATOR.length).toLowerCase();
-    if (tableName === undefined || columnName === '') continue;
-    const list = computed.get(tableName) ?? [];
-    // SQL Server resolves a scalar function only when it is schema-qualified
-    // (`[dbo].[items__always_true]([id])`); the query builder quotes each part.
-    const callName = dialect === 'mssql' && schema !== '' && !functionName.includes('.')
-      ? `${schema}.${functionName}`
-      : functionName;
-    list.push({ name: columnName, functionName: callName, returnType, dataType: returnType });
-    computed.set(tableName, list);
-  }
-  return computed;
-}
-
-async function readScalarComputedColumns(
-  db: Knex,
-  dialect: 'mysql' | 'mssql' | 'oracle',
-  schema: string,
-  columnRows: ReadonlyArray<{ table: string }>,
-): Promise<Map<string, ComputedColumnMeta[]>> {
-  if (columnRows.length === 0) return new Map();
-  let rows: Array<{ routineName: string; returnType: string | null }>;
-  if (dialect === 'mysql') {
-    rows = await queryRows(db, MYSQL_SCALAR_FUNCTIONS_SQL);
-  } else if (dialect === 'mssql') {
-    rows = await queryRows(db, MSSQL_SCALAR_FUNCTIONS_SQL, [schema]);
-  } else {
-    rows = await queryRows(db, ORACLE_SCALAR_FUNCTIONS_SQL, [schema, schema]);
-  }
-  return scalarComputedColumns(dialect, schema, columnRows, rows);
-}
-
 // ---------------------------------------------------------------------------
 // MySQL / MariaDB
 // ---------------------------------------------------------------------------
@@ -4455,7 +4336,6 @@ async function readMysqlSchema(db: Knex): Promise<RawSchema> {
   const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_WITH_VIEWS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mysql', '');
-  const computedColumns = await readScalarComputedColumns(db, 'mysql', '', columnRows);
   const foldNames = await mysqlLowerCasesTables(db);
   const dbNameRows = await queryRows<Record<string, unknown>>(db, 'SELECT DATABASE() AS db');
   const viewSchema = String(dbNameRows[0]?.db ?? '');
@@ -4482,7 +4362,7 @@ async function readMysqlSchema(db: Knex): Promise<RawSchema> {
     })),
   }));
   return {
-    ...buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations, undefined, undefined, computedColumns, undefined, undefined, viewKeyDeps),
+    ...buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations, undefined, undefined, undefined, undefined, undefined, viewKeyDeps),
     ...(foldNames ? {} : { caseSensitiveNames: true }),
   };
 }
@@ -4777,7 +4657,6 @@ async function readMssqlSchema(db: Knex, schema = ''): Promise<RawSchema> {
   const fkRows = await queryRows<ForeignKeyRow>(db, MSSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mssql', '');
   const viewSchema = schema === '' ? 'dbo' : schema;
-  const computedColumns = await readScalarComputedColumns(db, 'mssql', viewSchema, columnRows);
   const catalogColumns = new Map<string, Map<string, string>>();
   const catalogTables = new Map<string, string>();
   const tableColumns = new Map<string, string[]>();
@@ -4813,7 +4692,7 @@ async function readMssqlSchema(db: Knex, schema = ''): Promise<RawSchema> {
     relations,
     undefined,
     undefined,
-    computedColumns,
+    undefined,
     undefined,
     undefined,
     viewKeyDeps,
@@ -4949,7 +4828,6 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
   const columnRows = await queryRows<ColumnInfoRow & { targetConstraint?: string }>(db, columnsSql, [scope]);
   const fkRows = await queryRows<ForeignKeyRow & { targetConstraint?: string }>(db, ORACLE_FK_SQL, [scope]);
   const relations = await readCatalogue(db, 'oracle', scope);
-  const computedColumns = await readScalarComputedColumns(db, 'oracle', scope, columnRows);
 
   // The unique index lookup is separate so the main query stays cheap.
   const uniqueRows = await queryRows<{ table: string; name: string }>(
@@ -5006,7 +4884,7 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
     relations,
     undefined,
     undefined,
-    computedColumns,
+    undefined,
     undefined,
     undefined,
     viewKeyDeps,

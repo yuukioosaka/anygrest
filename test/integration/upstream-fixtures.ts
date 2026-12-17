@@ -301,53 +301,9 @@ function isPostgres(target: Target): boolean {
   return target === 'postgres' || target === 'cockroachdb';
 }
 
-/** The schema a fixture statement creates its objects in: its `SET search_path`. */
-function searchPathOf(text: string, current: string): string {
-  const set = /^\s*set\s+search_path\s*=\s*([^;]+);?/i.exec(stripComments(text));
-  if (set !== null) {
-    const first = (set[1] ?? '').split(',')[0]?.trim().replace(/^"|"$/g, '').toLowerCase();
-    if (first) return first;
-  }
-  return current;
-}
-
-/**
- * The active `SET search_path` schema for each statement of `list`, in order.
- * The fixture switches to `public` before `always_false`, so the schema a
- * `create function` lands in is only known from the statements before it.
- */
-export function statementSchemas(list: readonly string[], initial = 'test'): string[] {
-  let current = initial;
-  return list.map((text) => {
-    const schema = searchPathOf(text, current);
-    current = schema;
-    return schema;
-  });
-}
-
-/**
- * The computed-column functions a fixture script defines in the exposed schema,
- * in order. The active search path is tracked across the script, so a function
- * created after `SET search_path = public` (`always_false`) is not one.
- */
-export function exposedComputedFunctions(list: readonly string[]): ComputedFunction[] {
-  const schemas = statementSchemas(list);
-  const functions: ComputedFunction[] = [];
-  for (const [index, text] of list.entries()) {
-    const fn = computedFunction(text, schemas[index]);
-    if (fn !== undefined) functions.push(fn);
-  }
-  return functions;
-}
-
-export function skipReason(target: Target, text: string, searchPath = 'test'): string | undefined {
+export function skipReason(target: Target, text: string): string | undefined {
   if (isPostgres(target)) return undefined;
   const head = text.replace(/^--[^\n]*\n/gm, '').trim().toLowerCase();
-  // A computed-column function of the exposed schema becomes a scalar function
-  // named `<table>__<column>` (see `computedFunctionStatements`); one outside it
-  // (`public.always_false`) has no counterpart, so it is skipped like any other
-  // function.
-  if (computedFunction(text, searchPath) !== undefined) return undefined;
   // A view over a function the target has no equivalent for cannot be created:
   // `encode(?, 'base64')`, `json_agg`, `array_agg`, `unnest`, ... A view that
   // fails aborts the whole load, so it is skipped rather than attempted. The
@@ -2525,164 +2481,6 @@ function deleteTarget(target: Target, name: string): string {
   return target === 'mssql' ? `[${bare}]` : target === 'oracle' ? `"${bare.toUpperCase()}"` : '`' + bare + '`';
 }
 
-/** One computed-column function of the fixture (`create function always_true(test.items) returns boolean`). */
-export interface ComputedFunction {
-  schema: string;
-  name: string;
-  table: string;
-  returnType: string;
-  /** The body with the row variable `$1` replaced by the key column's parameter name. */
-  body: string;
-}
-
-/**
- * The schemas the PostgreSQL fixture exposes to the REST API besides `test`
- * (`public` is where `always_false(test.items)` lives: a computed column
- * outside the exposed schema is refused with 400, and no target creates it).
- */
-const UNEXPOSED_SCHEMAS = new Set(['public', 'private', 'postgrest', 'v1', 'v2', 'extensions', 'test']);
-
-/**
- * Splits a computed-column function's `create function` statement, or returns
- * `undefined` for any other statement. A computed column of the PostgreSQL
- * fixture is a function in `test` whose single argument is a table's row type
- * (`test.items`) and whose result is a scalar.
- *
- * `searchPath` is the schema an unqualified function name is created in (the
- * fixture's active `SET search_path`). It defaults to `test`, the exposed
- * schema; `always_false` is created after `SET search_path = public`, so it is
- * in `public` and not a computed column any target creates.
- */
-export function computedFunction(text: string, searchPath = 'test'): ComputedFunction | undefined {
-  const plain = stripComments(remembered(text));
-  const head = /^\s*create\s+(?:or\s+replace\s+)?function\s+([\w."]+)\s*\(\s*([\w.\s"]+?)\s*\)\s*returns\s+([\w.]+)\b/i.exec(plain);
-  if (head === null) return undefined;
-  const argument = (head[2] ?? '').replace(/"/g, '');
-  // The argument is a table's row type, written `schema.table` — a name with a
-  // dot that is no column. A bare identifier is a scalar argument (or a row
-  // type the search path resolves, which the fixture never has).
-  const argumentDot = argument.lastIndexOf('.');
-  if (argumentDot <= 0) return undefined;
-  // The row type's schema is the exposed one (`test`); `public.items` is another
-  // relation that the single-namespace targets cannot tell apart from `items`.
-  const tableSchema = argument.slice(0, argumentDot).toLowerCase();
-  if (tableSchema !== 'test') return undefined;
-  const table = argument.slice(argumentDot + 1).toLowerCase();
-  if (table === '' || UNEXPOSED_SCHEMAS.has(table)) return undefined;
-  const qualified = (head[1] ?? '').replace(/"/g, '');
-  const dot = qualified.lastIndexOf('.');
-  // An unqualified function is created in the active search path: `test` for
-  // the exposed computed columns, `public` for `always_false` (after
-  // `SET search_path = public, pg_catalog`), which no target creates.
-  const schema = dot < 0 ? searchPath.toLowerCase() : qualified.slice(0, dot).toLowerCase();
-  if (schema !== 'test') return undefined;
-  const name = (dot < 0 ? qualified : qualified.slice(dot + 1)).toLowerCase();
-  if (name === table) return undefined;
-  const returnType = (head[3] ?? '').toLowerCase();
-  if (/^(?:setof|table|trigger|void|record|event_trigger)$/.test(returnType)) return undefined;
-  // Only a `language sql` body is translated: a plpgsql body has statements of
-  // its own. The body is a single `select <expression>` (no `from`), written
-  // before or after the `language` clause.
-  if (!/\blanguage\s+sql\b/i.test(plain)) return undefined;
-  const body = /^select\s+([\s\S]+?)\s*;?\s*$/i.exec(/\bas\s+\$[a-z_]*\$\s*([\s\S]*?)\s*\$[a-z_]*\$/i.exec(plain)?.[1] ?? '');
-  if (body === null) return undefined;
-  const expression = (body[1] ?? '').trim();
-  if (expression === '' || /\bfrom\b/i.test(expression)) return undefined;
-  // Only the row variable and a boolean literal are translated. A body naming
-  // another column of the row (`p_arg.path`) or calling a PostgreSQL function
-  // (`to_tsvector`) would not resolve against a scalar key on the target, so it
-  // is left to the ordinary function skip.
-  // The parameter is the scalar primary key itself, so `$1.id` becomes the
-  // bare parameter and no other field of the row can be read.
-  const translated = expression.replace(/\$1\s*\.\s*/g, 'p_arg.');
-  if (/p_arg\s*\.\s*(?!id\b)\w+/.test(translated)) return undefined;
-  const scalarBody = translated.replace(/\bp_arg\s*\.\s*id\b/g, 'p_arg');
-  if (/\b(?:to_tsvector|to_tsquery|plainto_tsquery|phraseto_tsquery|websearch_to_tsquery|ts_rank|ts_headline)\s*\(/i.test(expression)) return undefined;
-  const sql = scalarBody.replace(/\btrue\b/gi, 'TRUE').replace(/\bfalse\b/gi, 'FALSE');
-  return { schema, name, table, returnType, body: sql };
-}
-
-/**
- * A boolean computed column's body on SQL Server and Oracle, where `RETURN 1`
- * is not a boolean expression: a comparison is wrapped in a `CASE` yielding
- * 1/0, and a `TRUE`/`FALSE` literal is simply 1/0. `p_arg = 1` is NULL for a
- * NULL key, which the `CASE` turns into 0 — a computed column's comparison is
- * never null unless the PostgreSQL body is.
- */
-function booleanBody(body: string): string {
-  if (body.trim().toUpperCase() === '1' || body.trim().toUpperCase() === 'TRUE') return '1';
-  if (body.trim().toUpperCase() === '0' || body.trim().toUpperCase() === 'FALSE') return '0';
-  return `case when ${body} then 1 else 0 end`;
-}
-
-/** The target's primitives for a computed-column function body. */
-function computedFunctionPieces(
-  target: Target,
-  fn: ComputedFunction,
-): { type: string; parameter: string; scalar: (expression: string) => string; booleanResult: (expression: string) => string } {
-  if (target === 'mssql') {
-    const type = fn.returnType === 'boolean' ? 'bit' : fn.returnType === 'bigint' ? 'bigint' : 'nvarchar(4000)';
-    return {
-      type,
-      parameter: '@p_arg',
-      scalar: (expression: string): string => expression.replace(/\bp_arg\b/g, '@p_arg').replace(/\bTRUE\b/g, '1').replace(/\bFALSE\b/g, '0'),
-      booleanResult: booleanBody,
-    };
-  }
-  if (target === 'oracle') {
-    // Oracle 23 has a real SQL `BOOLEAN` type: a boolean computed column
-    // returns it (`RETURN p_arg = 1`, `RETURN TRUE`) so the response renders
-    // `true`/`false` like PostgreSQL's `to_json`; a `number` result stays a
-    // number (`anti_id`).
-    const type = fn.returnType === 'boolean' ? 'boolean' : 'number';
-    return {
-      type,
-      parameter: 'p_arg',
-      scalar: (expression: string): string => expression,
-      booleanResult: (body: string): string => body,
-    };
-  }
-  const type = fn.returnType === 'boolean' ? 'tinyint(1)' : fn.returnType === 'bigint' ? 'bigint' : 'varchar(255)';
-  // MySQL accepts a boolean expression as the RETURN value of a `tinyint(1)`
-  // function directly (`RETURN p_arg = 1`), so no `CASE` is needed.
-  return { type, parameter: 'p_arg', scalar: (expression: string): string => expression, booleanResult: (body: string): string => body };
-}
-
-/**
- * The computed-column functions of the fixture for an engine without row
- * types. Each is named `<table>__<column>` (`items__always_true`) and takes the
- * table's single-column primary key (`items.id`, a `bigint`) as `p_arg`; the
- * schema reader registers it on the table as the computed column `<column>` and
- * `computedExpression` calls it with the primary key column (`sql/select.ts`).
- */
-export function computedFunctionStatements(target: Target, functions: readonly ComputedFunction[]): string[] {
-  if (isPostgres(target)) return [];
-  const statements: string[] = [];
-  for (const fn of functions) {
-    const sqlName = `${fn.table}__${fn.name}`;
-    const { type, parameter, scalar, booleanResult } = computedFunctionPieces(target, fn);
-    const expression = scalar(fn.body);
-    const result = fn.returnType === 'boolean' ? booleanResult(expression) : expression;
-    if (target === 'mssql') {
-      // `RETURN 1` is not a boolean expression for a `bit` function, so the
-      // body is a `CASE` returning bits (`1`/`0`) on SQL Server.
-      statements.push(`CREATE FUNCTION [dbo].[${sqlName}] (${parameter} bigint) RETURNS ${type} AS BEGIN RETURN ${result}; END`);
-    } else if (target === 'oracle') {
-      // SQL*Plus runs a PL/SQL block on a line of its own `/`, not on the `;`
-      // that ends the block. The writer joins the statements with `;`, so the
-      // separating `;` is left on a comment line after the `/`.
-      statements.push(
-        `CREATE OR REPLACE FUNCTION ${sqlName} (${parameter} number) RETURN ${type} DETERMINISTIC IS BEGIN RETURN ${result}; END;\n/\n--`,
-      );
-    } else if (target === 'mysql' || target === 'mariadb') {
-      statements.push(
-        `CREATE FUNCTION \`${sqlName}\`(${parameter} bigint) RETURNS ${type} DETERMINISTIC NO SQL RETURN ${expression}`,
-      );
-    }
-  }
-  return statements;
-}
-
 export function convert(target: Target, text: string, primaryKeys?: Map<string, string[]>): string {
   const base = padEmptyTable(
     target,
@@ -2761,8 +2559,7 @@ function viewBody(target: Target, text: string): string {
 export function filterFor(target: Target, list: string[]): { kept: string[]; skipped: Skipped[] } {
   const kept: string[] = [];
   const skipped: Skipped[] = [];
-  const schemas = statementSchemas(list);
-  for (const [index, original] of list.entries()) {
+  for (const original of list) {
     // A statement list carries each entry's leading `--` comments, and a
     // skipped statement would leave its comment behind as a bare line. MySQL
     // reads `---` as an operator rather than a comment, so the dashes are
@@ -2771,28 +2568,11 @@ export function filterFor(target: Target, list: string[]): { kept: string[]; ski
     // the statement that follows the COPY, which has already become an `insert`
     // by the time this runs.
     const text = isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--').replace(/^\\\.\s*\r?\n?/, '');
-    const reason = skipReason(target, text, schemas[index]);
+    const reason = skipReason(target, text);
     if (reason === undefined) kept.push(text);
     else skipped.push({ reason, text });
   }
   return { kept, skipped };
-}
-
-/**
- * The statements `filterFor` keeps, paired with the `SET search_path` schema
- * active where each one stood. A computed-column function is only a computed
- * column of the exposed schema: `always_false` is created in `public` after the
- * fixture switches the search path, so it is not re-emitted for another target.
- */
-function keptStatements(target: Target, list: string[]): string[] {
-  const { kept } = filterFor(target, list);
-  const schemas = statementSchemas(list);
-  const normalized = list.map((original) =>
-    isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--').replace(/^\\\.\s*\r?\n?/, ''));
-  return kept.filter((text) => {
-    const index = normalized.indexOf(text);
-    return index < 0 || computedFunction(text, schemas[index]) === undefined;
-  });
 }
 
 export function report(target: Target, skipped: Skipped[]): string {
@@ -2938,7 +2718,7 @@ function jsonColumnNames(target: Target, schema: string): Set<string> {
  */
 function schemaStatements(target: Target): { sep: string; list: string[] } {
   const raw = statements(read('schema.sql'));
-  const kept = keptStatements(target, raw);
+  const kept = raw.flatMap((text) => filterFor(target, [text]).kept);
   const keys = collectPrimaryKeys(kept.join(';\n'));
   const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
   return { sep, list: kept.map((text) => convert(target, text, keys)) };
@@ -2961,15 +2741,7 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
   }
   for (const file of ['schema.sql', 'data.sql']) {
     const list = statements(read(file));
-    // Computed-column functions of the fixture are re-emitted in the target's
-    // own syntax after the tables (`computedFunctionStatements`); the original
-    // PostgreSQL definitions are never converted into the output.
-    const filtered = filterFor(target, list);
-    // The exposed schema's computed-column functions are re-emitted below in
-    // the target's syntax; `always_false` (created in `public`) stays skipped
-    // as the ordinary `create function` it is.
-    const kept = keptStatements(target, list);
-    const skipped = filtered.skipped;
+    const { kept, skipped } = filterFor(target, list);
     if (!write) continue;
     // `create view` must lead its batch on SQL Server, so every statement is
     // its own batch (pg_dump emits views after the tables that fill them).
@@ -2979,15 +2751,7 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // as a group: a key's column type is only knowable against the statement
     // that declares the key it points at.
     const keys = collectPrimaryKeys(kept.join(';\n'));
-    const source = file === 'schema.sql' ? statements(read(file)) : kept;
     const convertedList = alignForeignKeyTypes(target, kept.map((text) => convert(target, text, keys)));
-    // The computed-column functions are appended after the tables (they read the
-    // primary key, which their declaration names), as statements the later
-    // passes leave alone: the functions already carry the target's own syntax.
-    if (file === 'schema.sql') {
-      const functions = exposedComputedFunctions(source);
-      convertedList.push(...computedFunctionStatements(target, functions));
-    }
     // `padDefaults` needs a column count, which only the converted `create
     // table` carries, so the schema is joined for the pass and then dropped.
     const columns = file === 'data.sql' ? schemaPass(target) : '';
