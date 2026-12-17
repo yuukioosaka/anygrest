@@ -275,53 +275,10 @@ function expandTableAsSelect(text: string): string {
   return `create table ${parsed.table} (\n${columns}\n);\ninsert into ${parsed.table} ${parsed.select}`;
 }
 
-/** A partition child's slice of its parent. */
-interface PartitionChild {
-  table: string;
-  parent: string;
-  /** The child's own name for a key column it renamed. */
-  renamed: Map<string, string>;
-  values?: string[];
-  from?: string;
-  to?: string;
-}
-
-/**
- * Reads `create table child partition of parent for values in (?)`, `... from
- * (?) to (?)` or `... default`. The child's statement repeats none of the
- * parent's declaration, so only the slice is read here.
- */
-function partitionTables(text: string): PartitionChild | undefined {
-  const head = /^[\s]*create\s+table\s+((?:"[^"]+"|[\w.`]+))\s+partition\s+of\s+((?:"[^"]+"|[\w.`]+))([\s\S]*)$/i
-    .exec(remembered(text));
-  if (head === null) return undefined;
-  const rest = head[3] ?? '';
-  const renamed = new Map<string, string>();
-  for (const part of (/(?:^|\s)\(([^()]*)\)/.exec(rest)?.[1] ?? '').split(',')) {
-    const pair = /^\s*("?[\w]+"?)\s+("?[\w]+"?)\s*$/.exec(part);
-    if (pair !== null) renamed.set(unquoteName(pair[1] ?? ''), unquoteName(pair[2] ?? ''));
-  }
-  const child: PartitionChild = { table: head[1] ?? '', parent: head[2] ?? '', renamed };
-  const listed = /\bfor\s+values\s+in\s*\(([\s\S]*?)\)/i.exec(rest);
-  if (listed !== null) {
-    child.values = splitTop(listed[1] ?? '');
-    return child;
-  }
-  const bounded = /\bfor\s+values\s+from\s*\(([\s\S]*?)\)\s+to\s*\(([\s\S]*?)\)/i.exec(rest);
-  if (bounded !== null) {
-    child.from = (bounded[1] ?? '').trim();
-    child.to = (bounded[2] ?? '').trim();
-    return child;
-  }
-  return /\bdefault\b/i.test(rest) ? child : undefined;
-}
-
-/** A `create table` split into the parts a partition child reuses. */
+/** A `create table` split into its declaration and columns. */
 interface TableShape {
   body: string;
   columns: { name: string; type: string }[];
-  /** The columns the table is partitioned on, from its own `partition by`. */
-  key: string[];
 }
 
 /** The declaration and columns of a `create table`, or `undefined` for anything else. */
@@ -336,59 +293,7 @@ function tableOf(text: string): TableShape | undefined {
     if (named === null) return undefined;
     columns.push({ name: unquoteName(named[1] ?? ''), type: (named[2] ?? '').trim() });
   }
-  const key = splitTop(/\(\s*([^)]*)\s*\)/.exec(whole[3] ?? '')?.[1] ?? '').map(unquoteName);
-  return { body: whole[2] ?? '', columns, key };
-}
-
-/**
- * What a partition child becomes: a table of its own, built from the parent's
- * declaration, and the parent's rows that fall in its slice. The fixture
- * inserts into the parent only, so the child is filled once the parent holds
- * them.
- */
-function partitionStatements(target: Target, child: PartitionChild, parent: TableShape | undefined): string {
-  if (parent === undefined) return '';
-  // The child repeats none of the parent's columns, so every column of the
-  // built table is the parent's; the names are only compared against the ones
-  // the child renamed to read the slice.
-  const reserved = RESERVED[target] ?? [];
-  const spell = (name: string): string => {
-    if (reserved.includes(name.toLowerCase())) {
-      if (target === 'mssql') return `[${name}]`;
-      if (target === 'oracle') return `"${name.toUpperCase()}"`;
-      return '`' + name + '`';
-    }
-    return listedColumn(target, name);
-  };
-  const names = parent.columns.map((column) => spell(column.name));
-  const key = parent.key.map((name) => child.renamed.get(name) ?? name);
-  const conditions = partitionConditions(child, key, spell);
-  const rows = `insert into ${child.table} (${names.join(', ')}) select ${names.join(', ')} ${FROM} ${child.parent}`;
-  return `create table ${child.table} (\n${parent.body}\n);\n${conditions === undefined ? rows : `${rows} where ${conditions}`}`;
-}
-
-/**
- * The rows of the parent a child holds: `in (?)` or `from`/`to` bounds. The
- * `default` child is left with the whole parent: every row is in exactly one
- * slice, so the remainder needs the other children's slices subtracted, and a
- * spec reads the parent's rows either way.
- */
-function partitionConditions(
-  child: PartitionChild,
-  key: string[],
-  spell: (name: string) => string = (name) => name,
-): string | undefined {
-  const column = key[0] === undefined ? undefined : spell(key[0]);
-  if (column === undefined) return undefined;
-  if (child.values !== undefined) {
-    return child.values.length === 1 && child.values[0] === 'null'
-      ? `${column} is null`
-      : `${column} in (${child.values.join(', ')})`;
-  }
-  if (child.from !== undefined && child.to !== undefined) {
-    return `${column} >= ${child.from} and ${column} < ${child.to}`;
-  }
-  return undefined;
+  return { body: whole[2] ?? '', columns };
 }
 
 /** True when the engine is PostgreSQL, which needs no conversion at all. */
@@ -576,10 +481,11 @@ export function skipReason(target: Target, text: string, searchPath = 'test'): s
     return 'trigger';
   }
   // `create table ? partition of parent for values ?` is PostgreSQL's
-  // declarative partitioning, which no target has; the child becomes a table of
-  // its own (`partitionStatements`).
+  // declarative partitioning, which no target has, and PostgreSQL's PostgREST
+  // leaves a partition out of its schema cache (`relispartition`); the child is
+  // skipped like the other engine-only constructs the read side has no use for.
   if (/^create\s+table\b/.test(head) && /\bpartition\s+of\b/.test(head)) {
-    return partitionTables(remembered(text)) === undefined ? 'partition' : undefined;
+    return 'partition';
   }
   // `alter table ? rename` is PostgreSQL syntax no target has. SQL Server and
   // Oracle spell it `sp_rename` / `alter table ? rename column` with a
@@ -1296,9 +1202,34 @@ export function alignForeignKeyTypes(target: Target, list: string[]): string[] {
     // the column belongs to the table from that point on, and a later foreign
     // key to it has to see the type.
     const alter = /^alter\s+table\s+[`"\[]?([\w]+)[`"\]]?\s+add\s+(?!constraint\b|primary\b|foreign\b|unique\b|check\b)([^\n]+)/i.exec(statement);
-    if (alter !== null) addColumn(alter[1] ?? '', `  ${alter[2] ?? ''}`);
+    // MySQL and MariaDB spell it `add column c type`; the others drop `column`.
+    if (alter !== null) addColumn(alter[1] ?? '', `  ${(alter[2] ?? '').replace(/^column\s+/i, '')}`);
   }
-  return list.map((statement) => {
+  // `alter table t add constraint … foreign key (c) references rt (rc)`
+  // names its column but not its type: the type is on the `alter table t add
+  // c type` statement that declared it, which is retyped to match the column
+  // the key points at.
+  const requireType = (table: string, column: string, referenced: string): void => {
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const declared = types.get(table)?.get(column);
+      if (declared === undefined || declared === referenced) return;
+      const statement = list[index] ?? '';
+      const owner = tableOf(statement) ?? /^alter\s+table\s+[`"\[]?([\w]+)[`"\]]?/i.exec(statement)?.[1];
+      if (owner !== table) continue;
+      const escaped = declared.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const pattern = new RegExp(
+        '(^[\\t ]*(?:alter\\s+table\\s+[`"\\[]?' + table + '[`"\\]]?\\s+add\\s+(?:column\\s+)?)?[`"]?' + column + '[`"]?[\\t ]+)' + escaped + '(?![\\w(])',
+        'im',
+      );
+      if (!pattern.test(statement)) continue;
+      list[index] = statement.replace(pattern, '$1' + referenced);
+      types.get(table)?.set(column, referenced);
+      return;
+    }
+  };
+
+  return list.map((original, index) => {
+    let statement = original;
     const table = tableOf(statement) ?? /^alter\s+table\s+[`"\[]?([\w]+)[`"\]]?/i.exec(statement)?.[1];
     if (table === undefined) return statement;
     const columns = types.get(table);
@@ -1312,6 +1243,8 @@ export function alignForeignKeyTypes(target: Target, list: string[]): string[] {
       const referenced = types.get(key[2] ?? '')?.get((key[3] ?? '').toLowerCase());
       const declared = columns.get(column);
       if (referenced === undefined || declared === undefined || declared === referenced) continue;
+      requireType(table, column, referenced);
+      statement = list[index] ?? statement;
       // Only the type token is replaced: the column keeps its nullability and
       // every other modifier.
       // No word boundary after the type: a `varchar2(255)` ends in `)`, so a
@@ -2129,6 +2062,43 @@ function liftInlineReferences(target: Target, text: string): string {
 }
 
 /**
+ * `alter table t add [column] col type references t2 (c) [on delete …]` is a
+ * column-level reference on an added column. MySQL and MariaDB parse it and
+ * drop it, and SQL Server and Oracle accept it with the same caveats a column
+ * definition has (`liftInlineReferences`), so it is split into the column and
+ * a named table-level constraint, which every target honours:
+ *
+ *   alter table car_models add column car_brand_name varchar(64) references car_brands(name)
+ *     -> alter table car_models add column car_brand_name varchar(64);
+ *        alter table car_models add constraint car_models_car_brand_name_fkey foreign key (car_brand_name) references car_brands (name)
+ */
+function liftAlterReferences(target: Target, text: string): string {
+  if (isPostgres(target)) return text;
+  const token = '(?:`[^`]+`|"[^"]+"|\\[[^\\]]+\\]|[\\w$]+)';
+  const pattern = new RegExp(
+    `^(alter\\s+table\\s+(${token}(?:\\s*\\.\\s*${token})?)\\s+add\\s+(?:column\\s+)?)(${token})\\s+([^;]*?)\\s+references\\s+(${token}(?:\\s*\\.\\s*${token})?)\\s*\\(([^)]*)\\)((?:\\s+on\\s+(?:delete|update)\\s+(?:cascade|restrict|no\\s+action|set\\s+null|set\\s+default))*)\\s*(;?)\\s*$`,
+    'i',
+  );
+  const bare = (name: string): string => name.replace(/[`"\[\]]/g, '').split('.').pop() ?? name;
+  const quoted = (name: string): string => (target === 'mssql' ? `[${name}]` : name);
+  return text
+    .split('\n')
+    .map((line: string): string => {
+      const match = pattern.exec(line);
+      if (match === null) return line;
+      const [, head, table, column, type, relation, columns, actions = '', semicolon = ''] = match;
+      // `add constraint f foreign key (c) references t (d)` is a table-level key
+      // already: the word after `add` is a keyword, not a column.
+      if (/^(?:constraint|foreign|primary|unique|key|check|index)$/i.test(bare(column ?? ''))) return line;
+      const name = quoted(`${bare(table ?? '')}_${bare(column ?? '')}_fkey`);
+      const plain = `${head ?? ''}${column} ${type}`.replace(/\s+/g, ' ').trim();
+      const key = `alter table ${table} add constraint ${name} foreign key (${column}) references ${relation} (${columns})${actions}`;
+      return `${plain};\n${key.replace(/\s+/g, ' ').trim()}${semicolon}`;
+    })
+    .join('\n');
+}
+
+/**
  * Names a table-level foreign key nobody named: PostgreSQL generates
  * `<table>_<column>_fkey` (the columns joined with `_`), and the specs embed
  * by that name (`capital_country_id_fkey`), so the same name is written into a
@@ -2754,7 +2724,7 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   const widened = widenPartitionColumns(target, [altered])[0] ?? altered;
   const body = dropDeferrable(
     target,
-    viewBody(target, dropRedundantUnique(target, nameConstraintClause(target, moveLeadingConstraints(target, orderColumnConstraints(target, nameUnnamedForeignKeys(target, liftInlineReferences(target, widened))))))),
+    viewBody(target, dropRedundantUnique(target, nameConstraintClause(target, moveLeadingConstraints(target, orderColumnConstraints(target, nameUnnamedForeignKeys(target, liftAlterReferences(target, liftInlineReferences(target, widened)))))))),
   );
   // Outermost: the clause is added to `references t` exactly as the statement
   // will read on the target, so it must not run before the passes that rename a
@@ -2959,54 +2929,19 @@ function jsonColumnNames(target: Target, schema: string): Set<string> {
 
 
 /**
- * The converted schema statements, joined the way a load runs them.
- *
- * `convert()` only sees one statement, but a `references t` is resolved from
- * `t`'s primary key, which is in another statement, so the keys of the whole
- * original script are collected first and handed to every call.
- */
-/**
- * The partition children of the fixture, appended to the schema once the
- * parent's own declaration is converted: each one is built from the parent's
- * columns and constraints, and filled from the parent's rows.
- */
-function withPartitionTables(target: Target, kept: string[], children: string[]): string[] {
-  const parents = new Map<string, string>();
-  for (const text of kept) {
-    const table = /^\s*create\s+table\s+((?:"[^"]+"|[\w.`]+))\s*\(/i.exec(text)?.[1];
-    if (table !== undefined) parents.set(tailName(table), text);
-  }
-  return children
-    .map((text) => {
-      const child = partitionTables(remembered(text));
-      if (child === undefined) return '';
-      const declared = parents.get(tailName(child.parent));
-      const shape = declared === undefined ? undefined : tableOf(convert(target, declared, new Map()));
-      // The child's names come from the raw script, which spells the schema
-      // out (`test.car_models_2021`); the parent's half is converted already.
-      return unqualify(target, partitionStatements(target, child, shape));
-    })
-    .filter((text) => text !== '');
-}
-
-/**
- * The schema as the target reads it. A partition child is replaced by the table
- * built from its parent's declaration, which is the only statement naming the
- * parent's columns.
+ * The schema as the target reads it, its statements joined the way a load runs
+ * them. `convert()` only sees one statement, but a `references t` is resolved
+ * from `t`'s primary key, which is in another statement, so the keys of the
+ * whole original script are collected first and handed to every call. A
+ * partition child is skipped by `skipReason`: PostgreSQL's PostgREST leaves
+ * partitions out of its schema cache, so none of the targets expose one.
  */
 function schemaStatements(target: Target): { sep: string; list: string[] } {
   const raw = statements(read('schema.sql'));
   const kept = keptStatements(target, raw);
-  // A partition child is converted, so it comes through `filterFor` and is
-  // replaced here; the parent's statement is taken from the unskipped
-  // statements, which is what the child is built from.
-  const partitions = raw.filter((entry) => partitionTables(entry) !== undefined);
-  const rest = kept.filter((entry) => partitionTables(entry) === undefined);
-  // The children are built from the parent's converted declaration already.
-  const built = withPartitionTables(target, raw, partitions);
-  const keys = collectPrimaryKeys([...rest, ...built].join(';\n'));
+  const keys = collectPrimaryKeys(kept.join(';\n'));
   const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
-  return { sep, list: [...rest.map((text) => convert(target, text, keys)), ...built] };
+  return { sep, list: kept.map((text) => convert(target, text, keys)) };
 }
 
 function schemaPass(target: Target): string {
@@ -3044,22 +2979,8 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // as a group: a key's column type is only knowable against the statement
     // that declares the key it points at.
     const keys = collectPrimaryKeys(kept.join(';\n'));
-    // A partition child is replaced by the table built from its parent, which
-    // is also where the parent's rows are copied from.
     const source = file === 'schema.sql' ? statements(read(file)) : kept;
-    const built = file === 'schema.sql'
-      ? withPartitionTables(target, source, source.filter((text) => partitionTables(text) !== undefined))
-      : [];
-    const rest = file === 'schema.sql'
-      ? kept.filter((text) => partitionTables(text) === undefined)
-      : kept;
-    const convertedList = alignForeignKeyTypes(
-      target,
-      // The partition children are built from the parent's *converted*
-      // declaration, so a second conversion would retype Oracle's own
-      // `number` as an unknown type (`varchar2(255)`).
-      [...rest.map((text) => convert(target, text, keys)), ...built],
-    );
+    const convertedList = alignForeignKeyTypes(target, kept.map((text) => convert(target, text, keys)));
     // The computed-column functions are appended after the tables (they read the
     // primary key, which their declaration names), as statements the later
     // passes leave alone: the functions already carry the target's own syntax.
