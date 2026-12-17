@@ -82,12 +82,31 @@ describe('statements the fixture produces but psql never does', () => {
     assert.doesNotMatch(converted, /private\./);
   });
 
-  it('copies a partition child into a table of its own, since no target has declarative partitioning', () => {
+  it('skips a partition child, which PostgreSQL\'s PostgREST leaves out of its schema cache too', () => {
     const child = 'create table car_models_2021 partition of car_models for values in (2021)';
-    assert.equal(skipReason('mysql', child), undefined);
-    // The child itself is left for `withPartitionTables`, which needs the
-    // parent's column list; it becomes a copy of the parent's rows.
-    assert.equal(convert('mysql', child), child);
+    assert.equal(skipReason('mysql', child), 'partition');
+  });
+
+  it('lifts a reference on an added column into a table constraint, which MySQL honours', () => {
+    const mysql = convert(
+      'mysql',
+      'alter table test.car_models add column car_brand_name varchar(64) references test.car_brands(name);',
+    );
+    assert.equal(
+      mysql,
+      'alter table car_models add column car_brand_name varchar(64);\nalter table car_models add constraint car_models_car_brand_name_fkey foreign key (car_brand_name) references car_brands (name);',
+    );
+    const mssql = convert(
+      'mssql',
+      'alter table test.car_models add column car_brand_name varchar(64) references test.car_brands(name) on delete cascade;',
+    );
+    assert.match(mssql, /alter table car_models add car_brand_name varchar\(64\);\n/);
+    assert.match(mssql, /alter table car_models add constraint \[car_models_car_brand_name_fkey\] foreign key \(car_brand_name\) references car_brands \(name\) on delete cascade/);
+    const oracle = convert(
+      'oracle',
+      'alter table test.car_models add car_brand_name varchar2(64) references test.car_brands(name);',
+    );
+    assert.match(oracle, /alter table car_models add constraint car_models_car_brand_name_fkey foreign key \(car_brand_name\) references car_brands \(name\);/);
   });
 
   it('lifts a column-level reference into a table constraint, which MySQL honours', () => {

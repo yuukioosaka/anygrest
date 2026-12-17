@@ -106,13 +106,13 @@ pipeline mode = off
         overloaded computed columns on both tables [✔]
         overloaded computed column on rpc [✘]
       partitioned tables embedding
-        can request a table as parent from a partitioned table [✘]
-        can request partitioned tables as children from a table [✘]
+        can request a table as parent from a partitioned table [✔]
+        can request partitioned tables as children from a table [✔]
         can request tables as children from a partitioned table [✔]
         can request a partitioned table as parent from a table [✔]
         can request partitioned tables as children from a partitioned table [✔]
         can request a partitioned table as parent from a partitioned table [✔]
-        can request many to many relationships between partitioned tables ignoring the intermediate table partitions [✘]
+        can request many to many relationships between partitioned tables ignoring the intermediate table partitions [✔]
         cannot request partitions as children from a partitioned table [✘]
         table not found error if first table does not exist [✘]
         cannot request a partition as parent from a partitioned table [✘]
@@ -361,13 +361,13 @@ pipeline mode = on
         overloaded computed columns on both tables [✔]
         overloaded computed column on rpc [✘]
       partitioned tables embedding
-        can request a table as parent from a partitioned table [✘]
-        can request partitioned tables as children from a table [✘]
+        can request a table as parent from a partitioned table [✔]
+        can request partitioned tables as children from a table [✔]
         can request tables as children from a partitioned table [✔]
         can request a partitioned table as parent from a table [✔]
         can request partitioned tables as children from a partitioned table [✔]
         can request a partitioned table as parent from a partitioned table [✔]
-        can request many to many relationships between partitioned tables ignoring the intermediate table partitions [✘]
+        can request many to many relationships between partitioned tables ignoring the intermediate table partitions [✔]
         cannot request partitions as children from a partitioned table [✘]
         table not found error if first table does not exist [✘]
         cannot request a partition as parent from a partitioned table [✘]
@@ -520,16 +520,16 @@ Failures:
          content-length: 124
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.014
+         server-timing: jwt;dur=0.021
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:40 GMT
+         Date: Thu, 17 Dec 2026 11:50:10 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.faketable' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.faketable' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Querying a nonexistent table/causes a 404/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Querying a nonexistent table/causes a 404/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:204:13: 
   2) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with to_tsquery
@@ -540,7 +540,7 @@ Failures:
          expected: [{"text_search_vector":"'fun':5 'imposs':9 'kind':3"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:210:13: 
   3) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery
@@ -551,7 +551,7 @@ Failures:
          expected: [{"text_search_vector":"'also':2 'fun':3 'possibl':8"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:226:13: 
   4) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with plainto_tsquery
@@ -562,7 +562,7 @@ Failures:
          expected: [{"text_search_vector":"'ate':3 'cat':2 'fat':1 'rat':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'plfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with plainto_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with plainto_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:232:13: 
   5) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with websearch_to_tsquery
@@ -573,7 +573,7 @@ Failures:
          expected: [{"text_search_vector":"'ate':3 'cat':2 'fat':1 'rat':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:238:13: 
   6) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can use boolean operators(and, or, -) in websearch_to_tsquery
@@ -584,7 +584,7 @@ Failures:
          expected: [{"text_search_vector":"'also':2 'fun':3 'possibl':8"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:255:13: 
   7) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with different dictionaries
@@ -595,7 +595,7 @@ Failures:
          expected: [{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(french)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with different dictionaries/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with different dictionaries/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:270:13: 
   8) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can be negated with not operator
@@ -606,7 +606,7 @@ Failures:
          expected: [{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"},{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:299:15: 
   9) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, finds matches
@@ -617,7 +617,7 @@ Failures:
          expected: [{"text_search_vector":"'ate':3 'cat':2 'fat':1 'rat':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:305:15: 
   10) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, finds matches with different dictionaries
@@ -628,7 +628,7 @@ Failures:
          expected: [{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches with different dictionaries/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches with different dictionaries/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:311:15: 
   11) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, can be negated with not operator
@@ -639,7 +639,7 @@ Failures:
          expected: [{"text_search_vector":"'fun':5 'imposs':9 'kind':3"},{"text_search_vector":"'also':2 'fun':3 'possibl':8"},{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"},{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(english)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:321:15: 
   12) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, can be used with or query param
@@ -650,7 +650,7 @@ Failures:
          expected: [{"text_search_vector":"'fun':5 'imposs':9 'kind':3"},{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"},{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:331:15: 
   13) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works with tsvector computed fields
@@ -661,7 +661,7 @@ Failures:
          expected: [{"text_search_vector":"'do':7 'fun':5 'impossible':9 'it':1 'kind':3 'of':4 's':2 'the':8 'to':6"}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'text_search_vector' column of 'tsearch_to_tsvector' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works with tsvector computed fields/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works with tsvector computed fields/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:339:15: 
   14) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works when the column type is a tsvector domain
@@ -672,7 +672,7 @@ Failures:
          expected: [{"text_search_domain":"'do':7 'fun':5 'impossible':9 'it':1 'kind':3 'of':4 's':2 'the':8 'to':6"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(simple)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a tsvector domain/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a tsvector domain/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:347:15: 
   15) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works when the column type is a recursive tsvector domain
@@ -683,7 +683,7 @@ Failures:
          expected: [{"text_search_rec_domain":"'do':7 'fun':5 'impossible':9 'it':1 'kind':3 'of':4 's':2 'the':8 'to':6"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(simple)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a recursive tsvector domain/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a recursive tsvector domain/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:356:13: 
   16) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with to_tsquery
@@ -694,7 +694,7 @@ Failures:
          expected: [{"text_search":"It's kind of fun to do the impossible"},{"text_search":"C'est un peu amusant de faire l'impossible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:372:13: 
   17) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery
@@ -705,7 +705,7 @@ Failures:
          expected: [{"text_search":"But also fun to do what is possible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:406:13: 
   18) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with plainto_tsquery
@@ -716,7 +716,7 @@ Failures:
          expected: [{"text_search":"Fat cats ate rats"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'plfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with plainto_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with plainto_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:416:13: 
   19) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with websearch_to_tsquery
@@ -727,7 +727,7 @@ Failures:
          expected: [{"text_search":"Fat cats ate rats"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:426:13: 
   20) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can use boolean operators(and, or, -) in websearch_to_tsquery
@@ -738,7 +738,7 @@ Failures:
          expected: [{"text_search":"But also fun to do what is possible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:460:13: 
   21) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with different dictionaries and uses them as configuration for to_tsvector()
@@ -749,7 +749,7 @@ Failures:
          expected: [{"text_search":"C'est un peu amusant de faire l'impossible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(french)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:486:13: 
   22) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can be negated with not operator
@@ -760,7 +760,7 @@ Failures:
          expected: [{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:531:15: 
   23) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, finds matches
@@ -771,7 +771,7 @@ Failures:
          expected: [{"text_search":"Fat cats ate rats"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:541:15: 
   24) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, finds matches with different dictionaries and uses them as configuration for to_tsvector()
@@ -782,7 +782,7 @@ Failures:
          expected: [{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:551:15: 
   25) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, can be negated with not operator
@@ -793,7 +793,7 @@ Failures:
          expected: [{"text_search":"It's kind of fun to do the impossible"},{"text_search":"But also fun to do what is possible"},{"text_search":"C'est un peu amusant de faire l'impossible"},{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(english)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:571:15: 
   26) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, can be used with or query param
@@ -804,7 +804,7 @@ Failures:
          expected: [{"text_search":"It's kind of fun to do the impossible"},{"text_search":"C'est un peu amusant de faire l'impossible"},{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:642:9: 
   27) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, matches with cs operator
@@ -815,7 +815,7 @@ Failures:
          expected: [{"id":2},{"id":3}]
          but got:  {"code":"PGRST100","details":null,"hint":"The contain/overlap/adjacency operators need array or range types (PostgreSQL)","message":"the 'cs' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/matches with cs operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/matches with cs operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:648:9: 
   28) pipeline mode = off, Feature.Query.QuerySpec, Filtering response, matches with cd operator
@@ -826,7 +826,7 @@ Failures:
          expected: [{"id":1},{"id":2}]
          but got:  {"code":"PGRST100","details":null,"hint":"The contain/overlap/adjacency operators need array or range types (PostgreSQL)","message":"the 'cd' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/matches with cd operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Filtering response/matches with cd operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:667:9: 
   29) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, selectStar works in absense of parameter
@@ -834,7 +834,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":3,"id":3,"name":"Three","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":"Three","settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":3}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/selectStar works in absense of parameter/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/selectStar works in absense of parameter/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:705:9: 
   30) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, fails on bad casting (wrong cast type)
@@ -844,16 +844,16 @@ Failures:
          content-length: 214
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42704
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=6.919
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=6.200
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:41 GMT
+         Date: Thu, 17 Dec 2026 11:50:11 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"42704","details":null,"hint":null,"message":"type \"fakecolumntype\" does not exist"}
          but got:  {"code":"42704","details":null,"hint":"MySQL accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time, binary and json cast targets","message":"type \"fakecolumntype\" does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/fails on bad casting (wrong cast type)/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/fails on bad casting (wrong cast type)/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:712:9: 
   31) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, can cast types with underscore and numbers
@@ -864,7 +864,7 @@ Failures:
          expected: [{"id":1,"oid_array_col":[1,2,3,4,5],"oid_col":12345}]
          but got:  {"code":"42704","details":null,"hint":"MySQL accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time, binary and json cast targets","message":"type \"_int4\" does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/can cast types with underscore and numbers/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/can cast types with underscore and numbers/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:720:9: 
   32) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, requesting parents and children
@@ -875,13 +875,13 @@ Failures:
          content-location: /projects?id=eq.1&select=id%2C%20name%2C%20clients(*)%2C%20tasks(id%2C%20name)
          content-range: 0-0/*
          content-type: application/json; charset=utf-8
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.375, response;dur=0.000
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.707, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:41 GMT
+         Date: Thu, 17 Dec 2026 11:50:11 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/requesting parents and children/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/requesting parents and children/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:890:11: 
   33) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, computed columns, computed column on rpc
@@ -892,7 +892,7 @@ Failures:
          expected: [{"always_true":true,"id":1}]
          but got:  {"code":"PGRST202","details":"Searched for the function upstream.search with parameter id, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.search(id) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/computed column on rpc/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/computed column on rpc/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:906:11: 
   34) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, computed columns, overloaded computed column on rpc
@@ -903,113 +903,74 @@ Failures:
          expected: [{"computed_overload":true,"id":1}]
          but got:  {"code":"PGRST202","details":"Searched for the function upstream.search with parameter id, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.search(id) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/overloaded computed column on rpc/" --seed 1744696793
-
-  test/spec/Feature/Query/QuerySpec.hs:913:11: 
-  35) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, can request a table as parent from a partitioned table
-       status mismatch:
-         expected: 200
-         but got:  400
-       body mismatch:
-         expected: [{"car_brands":{"name":"DMC"},"name":"DeLorean","year":1981},{"car_brands":{"name":"Lamborghini"},"name":"Murcielago","year":2001}]
-         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models' and 'car_brands' in the schema 'upstream', but no matches were found.","hint":"Perhaps you meant 'car_racers' instead of 'car_brands'.","message":"Could not find a relationship between 'car_models' and 'car_brands' in the schema cache"}
-
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/can request a table as parent from a partitioned table/" --seed 1744696793
-
-  test/spec/Feature/Query/QuerySpec.hs:921:11: 
-  36) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, can request partitioned tables as children from a table
-       status mismatch:
-         expected: 200
-         but got:  400
-       body mismatch:
-         expected: [{"car_models":[{"name":"DeLorean","year":1981}],"name":"DMC"},{"car_models":[{"name":"F310-B","year":1997}],"name":"Ferrari"},{"car_models":[{"name":"Murcielago","year":2001},{"name":"Veneno","year":2013}],"name":"Lamborghini"}]
-         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_brands' and 'car_models' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'car_brands' and 'car_models' in the schema cache"}
-
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/can request partitioned tables as children from a table/" --seed 1744696793
-
-  test/spec/Feature/Query/QuerySpec.hs:963:11: 
-  37) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, can request many to many relationships between partitioned tables ignoring the intermediate table partitions
-       status mismatch:
-         expected: 200
-         but got:  300
-       body mismatch:
-         expected: [{"car_dealers":[{"city":"Springfield","name":"Springfield Cars S.A."}],"name":"DeLorean","year":1981},{"car_dealers":[],"name":"F310-B","year":1997},{"car_dealers":[{"city":"Franklin","name":"The Best Deals S.A."}],"name":"Murcielago","year":2001},{"car_dealers":[],"name":"Veneno","year":2013}]
-         but got:  {"code":"PGRST201","details":[{"cardinality":"many-to-many","embedding":"car_models with car_dealers","relationship":"car_models_car_dealers using car_models_car_dealers_ibfk_1(car_model_name, car_model_year) and car_models_car_dealers_ibfk_2(car_dealer_name, car_dealer_city)"},{"cardinality":"many-to-many","embedding":"car_models with car_dealers","relationship":"car_models_car_dealers_10to20 using car_models_car_dealers_10to20_ibfk_1(car_model_name, car_model_year) and car_models_car_dealers_10to20_ibfk_2(car_dealer_name, car_dealer_city)"},{"cardinality":"many-to-many","embedding":"car_models with car_dealers","relationship":"car_models_car_dealers_default using car_models_car_dealers_default_ibfk_1(car_model_name, car_model_year) and car_models_car_dealers_default_ibfk_2(car_dealer_name, car_dealer_city)"}],"hint":"Try changing 'car_dealers' to one of the following: 'car_dealers!car_models_car_dealers', 'car_dealers!car_models_car_dealers_10to20', 'car_dealers!car_models_car_dealers_default'. Find the desired relationship in the 'details' key.","message":"Could not embed because more than one relationship was found for 'car_models' and 'car_dealers'"}
-
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/can request many to many relationships between partitioned tables ignoring the intermediate table partitions/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/overloaded computed column on rpc/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:974:11: 
-  38) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request partitions as children from a partitioned table
+  35) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request partitions as children from a partitioned table
        body mismatch:
          expected: {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models' and 'car_model_sales_202101' in the schema 'test', but no matches were found.","hint":"Perhaps you meant 'car_model_sales' instead of 'car_model_sales_202101'.","message":"Could not find a relationship between 'car_models' and 'car_model_sales_202101' in the schema cache"}
-         but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'id' column of 'car_models' in the schema cache"}
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models' and 'car_model_sales_202101' in the schema 'upstream', but no matches were found.","hint":"Perhaps you meant 'car_model_sales' instead of 'car_model_sales_202101'.","message":"Could not find a relationship between 'car_models' and 'car_model_sales_202101' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request partitions as children from a partitioned table/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request partitions as children from a partitioned table/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:987:11: 
-  39) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
-       status mismatch:
-         expected: 404
-         but got:  400
+  36) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.car_model_sales_202101' in the schema cache"}
-         but got:  {"code":"42703","details":null,"hint":null,"message":"column car_model_sales_202101.id does not exist"}
+         but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.car_model_sales_202101' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:994:11: 
-  40) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request a partition as parent from a partitioned table
+  37) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request a partition as parent from a partitioned table
        body mismatch:
          expected: {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_model_sales' and 'car_models_default' in the schema 'test', but no matches were found.","hint":"Perhaps you meant 'car_models' instead of 'car_models_default'.","message":"Could not find a relationship between 'car_model_sales' and 'car_models_default' in the schema cache"}
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_model_sales' and 'car_models_default' in the schema 'upstream', but no matches were found.","hint":"Perhaps you meant 'car_models' instead of 'car_models_default'.","message":"Could not find a relationship between 'car_model_sales' and 'car_models_default' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request a partition as parent from a partitioned table/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request a partition as parent from a partitioned table/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1005:11: 
-  41) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
-       status mismatch:
-         expected: 404
-         but got:  400
+  38) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.car_models_default' in the schema cache"}
-         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models_default' and 'car_model_sales' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'car_models_default' and 'car_model_sales' in the schema cache"}
+         but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.car_models_default' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1015:56: 
-  42) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through materialized views to tables in the public schema
+  39) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through materialized views to tables in the public schema
        status mismatch:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through materialized views to tables in the public schema/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through materialized views to tables in the public schema/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1019:11: 
-  43) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can request two parents
+  40) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can request two parents
        body mismatch:
          expected: [{"article":{"id":1},"createdAt":"2015-12-08T04:22:57.472738","user":{"name":"Angela Martin"}}]
          but got:  [{"createdAt":"2015-12-08 04:22:57.472738","article":{"id":1},"user":{"name":"Angela Martin"}}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can request two parents/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can request two parents/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1058:60: 
-  44) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through multiple views recursively when all views are in api schema
+  41) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through multiple views recursively when all views are in api schema
        status mismatch:
          expected: 200
          but got:  400
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through multiple views recursively when all views are in api schema/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through multiple views recursively when all views are in api schema/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1069:11: 
-  45) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have case subselects
+  42) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have case subselects
        body mismatch:
          expected: [{"books":[{"title":"The Little Prince"}],"has_book_in_fifties":false,"has_book_in_forties":true,"has_book_in_sixties":false,"id":3,"name":"Antoine de Saint-Exupéry"}]
          but got:  [{"id":3,"name":"Antoine de Saint-ExupÃ©ry","has_book_in_forties":1,"has_book_in_fifties":0,"has_book_in_sixties":0,"books":[{"title":"The Little Prince"}]}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have case subselects/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have case subselects/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1076:11: 
-  46) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselect in the FROM clause
+  43) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselect in the FROM clause
        status mismatch:
          expected: 200
          but got:  400
@@ -1017,18 +978,18 @@ Failures:
          expected: [{"author":{"name":"George Orwell"},"first_publisher":"Secker & Warburg","title":"1984"}]
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'forties_and_fifties_books' and 'authors' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'forties_and_fifties_books' and 'authors' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselect in the FROM clause/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselect in the FROM clause/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1082:11: 
-  47) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselects in a function call
+  44) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselects in a function call
        body mismatch:
          expected: [{"books":[{"title":"The Little Prince"}],"has_book_in_fifties":false,"has_book_in_forties":true,"has_book_in_sixties":false,"id":3,"name":"Antoine de Saint-Exupéry"}]
          but got:  [{"id":3,"name":"Antoine de Saint-ExupÃ©ry","has_book_in_forties":1,"has_book_in_fifties":0,"has_book_in_sixties":0,"books":[{"title":"The Little Prince"}]}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselects in a function call/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselects in a function call/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1087:11: 
-  48) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have CTE
+  45) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have CTE
        status mismatch:
          expected: 200
          but got:  400
@@ -1036,18 +997,18 @@ Failures:
          expected: [{"author":{"name":"George Orwell"},"first_publisher":"Secker & Warburg","publication_year":1949,"title":"1984"},{"author":{"name":"Anne Frank"},"first_publisher":"Contact Publishing","publication_year":1947,"title":"The Diary of a Young Girl"},{"author":{"name":"Antoine de Saint-Exupéry"},"first_publisher":"Reynal & Hitchcock","publication_year":1947,"title":"The Little Prince"}]
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'odd_years_publications' and 'authors' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'odd_years_publications' and 'authors' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have CTE/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have CTE/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1132:32: 
-  49) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works when embedding two views that refer to tables with different column ordering
+  46) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works when embedding two views that refer to tables with different column ordering
        status mismatch:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works when embedding two views that refer to tables with different column ordering/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works when embedding two views that refer to tables with different column ordering/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1145:11: 
-  50) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can embed a view that has a subselect containing a select in a where
+  47) pipeline mode = off, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can embed a view that has a subselect containing a select in a where
        status mismatch:
          expected: 200
          but got:  404
@@ -1055,18 +1016,18 @@ Failures:
          expected: [{"books":[{"title":"1984"}],"entities":[3,4],"name":"George Orwell"}]
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.authors_w_entities' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can embed a view that has a subselect containing a select in a where/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can embed a view that has a subselect containing a select in a where/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1470:9: 
-  51) pipeline mode = off, Feature.Query.QuerySpec, weird requests, will select and filter a column that has spaces
+  48) pipeline mode = off, Feature.Query.QuerySpec, weird requests, will select and filter a column that has spaces
        body mismatch:
          expected: [{"Just A Server Model":" IBM,9113-550 (P5-550)"},{"Just A Server Model":" IBM,9113-550 (P5-550)"},{"Just A Server Model":" IBM,9131-52A (P5-52A)"},{"Just A Server Model":" IBM,9133-55A (P5-55A)"}]
          but got:  [{"Just A Server Model":"IBM,9113-550 (P5-550)"},{"Just A Server Model":"IBM,9113-550 (P5-550)"},{"Just A Server Model":"IBM,9131-52A (P5-52A)"},{"Just A Server Model":"IBM,9133-55A (P5-55A)"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/weird requests/will select and filter a column that has spaces/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/weird requests/will select and filter a column that has spaces/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1480:9: 
-  52) pipeline mode = off, Feature.Query.QuerySpec, weird requests, will select and filter a quoted column that has PostgREST reserved characters
+  49) pipeline mode = off, Feature.Query.QuerySpec, weird requests, will select and filter a quoted column that has PostgREST reserved characters
        status mismatch:
          expected: 200
          but got:  400
@@ -1074,10 +1035,10 @@ Failures:
          expected: [{"  col  w  space  ":" space-1","(inside,parens)":" parens-1 ",":arr->ow::cast":" arrow-1 ","a.dotted.column":" dotted-1 "}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column pgrst_reserved_chars.  col  w  space   does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/weird requests/will select and filter a quoted column that has PostgREST reserved characters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/weird requests/will select and filter a quoted column that has PostgREST reserved characters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1600:9: 
-  53) pipeline mode = off, Feature.Query.QuerySpec, IN and NOT IN empty set, only returns an empty result set if the in value is empty
+  50) pipeline mode = off, Feature.Query.QuerySpec, IN and NOT IN empty set, only returns an empty result set if the in value is empty
        status mismatch:
          expected: 400
          but got:  200
@@ -1085,10 +1046,10 @@ Failures:
          expected: {"code":"22P02","details":null,"hint":null,"message":"invalid input syntax for type integer: \"\""}
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/IN and NOT IN empty set/only returns an empty result set if the in value is empty/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/IN and NOT IN empty set/only returns an empty result set if the in value is empty/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1620:9: 
-  54) pipeline mode = off, Feature.Query.QuerySpec, Foreign table, can be queried by using regular filters
+  51) pipeline mode = off, Feature.Query.QuerySpec, Foreign table, can be queried by using regular filters
        status mismatch:
          expected: 200
          but got:  404
@@ -1096,10 +1057,10 @@ Failures:
          expected: [{"client_id":1,"id":1,"name":"Windows 7"},{"client_id":1,"id":2,"name":"Windows 10"},{"client_id":2,"id":3,"name":"IOS"}]
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.projects_dump' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Foreign table/can be queried by using regular filters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Foreign table/can be queried by using regular filters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1625:9: 
-  55) pipeline mode = off, Feature.Query.QuerySpec, Foreign table, can be queried with select, order and limit
+  52) pipeline mode = off, Feature.Query.QuerySpec, Foreign table, can be queried with select, order and limit
        status mismatch:
          expected: 200
          but got:  404
@@ -1107,10 +1068,10 @@ Failures:
          expected: [{"id":5,"name":"Orphan"},{"id":4,"name":"OSX"},{"id":3,"name":"IOS"}]
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.projects_dump' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Foreign table/can be queried with select, order and limit/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Foreign table/can be queried with select, order and limit/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1635:9: 
-  56) pipeline mode = off, Feature.Query.QuerySpec, VIEW that has a source FK based on a UNIQUE key, can be embedded
+  53) pipeline mode = off, Feature.Query.QuerySpec, VIEW that has a source FK based on a UNIQUE key, can be embedded
        status mismatch:
          expected: 200
          but got:  400
@@ -1118,10 +1079,10 @@ Failures:
          expected: [{"link":{"url":"http://postgrest.org/en/v6.0/api.html"},"site":"github.com"},{"link":{"url":"http://postgrest.org/en/v6.0/admin.html"},"site":"hub.docker.com"}]
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'referrals' and 'pages' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'referrals' and 'pages' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/VIEW that has a source FK based on a UNIQUE key/can be embedded/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/VIEW that has a source FK based on a UNIQUE key/can be embedded/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1716:9: 
-  57) pipeline mode = off, Feature.Query.QuerySpec, empty root select, gives all columns
+  54) pipeline mode = off, Feature.Query.QuerySpec, empty root select, gives all columns
        status mismatch:
          expected: 200
          but got:  404
@@ -1129,10 +1090,10 @@ Failures:
          expected: [{"client_id":1,"id":1,"name":"Windows 7"},{"client_id":1,"id":2,"name":"Windows 10"},{"client_id":2,"id":3,"name":"IOS"},{"client_id":2,"id":4,"name":"OSX"},{"client_id":null,"id":5,"name":"Orphan"}]
          but got:  {"code":"PGRST202","details":"Searched for the function upstream.getallprojects without parameters, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.getallprojects without parameters in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/empty root select/gives all columns/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/empty root select/gives all columns/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1728:9: 
-  58) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the eq operator
+  55) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the eq operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1140,10 +1101,10 @@ Failures:
          expected: [{"client_id":2,"id":3,"name":"IOS"},{"client_id":2,"id":4,"name":"OSX"},{"client_id":null,"id":5,"name":"Orphan"}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'eq(any)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the eq operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the eq operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1738:9: 
-  59) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the gt/gte operator
+  56) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the gt/gte operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1151,10 +1112,10 @@ Failures:
          expected: [{"client_id":null,"id":5,"name":"Orphan"}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'gt(all)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the gt/gte operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the gt/gte operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1748:9: 
-  60) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the lt/lte operator
+  57) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the lt/lte operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1162,10 +1123,10 @@ Failures:
          expected: [{"client_id":1,"id":1,"name":"Windows 7"},{"client_id":1,"id":2,"name":"Windows 10"}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'lt(all)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the lt/lte operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the lt/lte operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1768:9: 
-  61) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the match/imatch operator
+  58) pipeline mode = off, Feature.Query.QuerySpec, any/all quantifiers, works with the match/imatch operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1173,106 +1134,106 @@ Failures:
          expected: [{"id":1}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'match(any)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the match/imatch operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/any/all quantifiers/works with the match/imatch operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1779:9: 
-  62) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats a single column
+  59) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats a single column
        body mismatch:
          expected: [{"id":1,"label_color":"#000000"},{"id":2,"label_color":"#000100"},{"id":3,"label_color":"#01E240"}]
          but got:  [{"id":1,"label_color":"0"},{"id":2,"label_color":"256"},{"id":3,"label_color":"123456"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats a single column/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats a single column/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1784:9: 
-  63) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats two columns with different formatters
+  60) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats two columns with different formatters
        body mismatch:
          expected: [{"due_at":"2018-01-02T00:00:00Z","id":1,"label_color":"#000000"},{"due_at":"2018-01-03T00:00:00Z","id":2,"label_color":"#000100"},{"due_at":"2018-01-01T14:12:34.123456Z","id":3,"label_color":"#01E240"}]
          but got:  [{"id":1,"label_color":"0","due_at":"2018-01-02"},{"id":2,"label_color":"256","due_at":"2018-01-03"},{"id":3,"label_color":"123456","due_at":"2018-01-01 14:12:34.123456"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats two columns with different formatters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats two columns with different formatters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1798:9: 
-  64) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats columns in views including computed columns
+  61) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats columns in views including computed columns
        body mismatch:
          expected: [{"dark_color":"#000000","id":1,"label_color":"#000000"},{"dark_color":"#000080","id":2,"label_color":"#000100"},{"dark_color":"#00F120","id":3,"label_color":"#01E240"},{"dark_color":"","id":4,"label_color":""}]
          but got:  [{"id":1,"label_color":"0","dark_color":0},{"id":2,"label_color":"256","dark_color":128},{"id":3,"label_color":"123456","dark_color":61728},{"id":4,"label_color":null,"dark_color":null}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats columns in views including computed columns/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats columns in views including computed columns/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1808:9: 
-  65) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats and allows rename
+  62) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats and allows rename
        body mismatch:
          expected: [{"clr":"#000000","id":1},{"clr":"#000100","id":2},{"clr":"#01E240","id":3}]
          but got:  [{"id":1,"clr":"0"},{"id":2,"clr":"256"},{"id":3,"clr":"123456"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats and allows rename/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats and allows rename/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1813:9: 
-  66) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats, renames and allows manual casting on top
+  63) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats, renames and allows manual casting on top
        body mismatch:
          expected: [{"clr":"\"#000000\"","id":1},{"clr":"\"#000100\"","id":2},{"clr":"\"#01E240\"","id":3}]
          but got:  [{"id":1,"clr":"0"},{"id":2,"clr":"256"},{"id":3,"clr":"123456"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats, renames and allows manual casting on top/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats, renames and allows manual casting on top/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1819:9: 
-  67) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats nulls
+  64) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats nulls
        body mismatch:
          expected: [{"due_at":"2018-01-01T14:12:34.123456Z","id":3,"label_color":"#01E240"},{"due_at":null,"id":4,"label_color":""}]
          but got:  [{"id":3,"label_color":"123456","due_at":"2018-01-01 14:12:34.123456"},{"id":4,"label_color":null,"due_at":null}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats nulls/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats nulls/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1824:9: 
-  68) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star select
+  65) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star select
        body mismatch:
          expected: [{"budget":"12.50","created_at":1513213350,"due_at":"2018-01-02T00:00:00Z","icon_image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAAABBJREFUeJxiYAEAAAAA//8DAAAABgAFBXv6vUAAAAAASUVORK5CYII=","id":1,"label_color":"#000000","name":"Report"},{"budget":"100000000000000.13","created_at":1513213350,"due_at":"2018-01-03T00:00:00Z","icon_image":null,"id":2,"label_color":"#000100","name":"Essay"},{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"0","due_at":"2018-01-02","icon_image":"\\x89504e470d0a1a0a0000000d4948445200000001000000010100000000376ef924000000001049444154789c62600100000000ffff03000000060005057bfabd400000000049454e44ae426082","created_at":"2017-12-14 01:02:30","budget":"12.50"},{"id":2,"name":"Essay","label_color":"256","due_at":"2018-01-03","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"100000000000000.13"},{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star select/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star select/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1833:9: 
-  69) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats implicit star select
+  66) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats implicit star select
        body mismatch:
          expected: [{"budget":"12.50","created_at":1513213350,"due_at":"2018-01-02T00:00:00Z","icon_image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAAABBJREFUeJxiYAEAAAAA//8DAAAABgAFBXv6vUAAAAAASUVORK5CYII=","id":1,"label_color":"#000000","name":"Report"},{"budget":"100000000000000.13","created_at":1513213350,"due_at":"2018-01-03T00:00:00Z","icon_image":null,"id":2,"label_color":"#000100","name":"Essay"},{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"0","due_at":"2018-01-02","icon_image":"\\x89504e470d0a1a0a0000000d4948445200000001000000010100000000376ef924000000001049444154789c62600100000000ffff03000000060005057bfabd400000000049454e44ae426082","created_at":"2017-12-14 01:02:30","budget":"12.50"},{"id":2,"name":"Essay","label_color":"256","due_at":"2018-01-03","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"100000000000000.13"},{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats implicit star select/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats implicit star select/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1842:9: 
-  70) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star and explicit mix
+  67) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star and explicit mix
        body mismatch:
          expected: [{"budget":"12.50","created_at":1513213350,"due_at":"2018-01-02T00:00:00Z","icon_image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAAABBJREFUeJxiYAEAAAAA//8DAAAABgAFBXv6vUAAAAAASUVORK5CYII=","id":1,"label_color":"#000000","name":"Report"},{"budget":"100000000000000.13","created_at":1513213350,"due_at":"2018-01-03T00:00:00Z","icon_image":null,"id":2,"label_color":"#000100","name":"Essay"},{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"0","due_at":"2018-01-02","icon_image":"\\x89504e470d0a1a0a0000000d4948445200000001000000010100000000376ef924000000001049444154789c62600100000000ffff03000000060005057bfabd400000000049454e44ae426082","created_at":"2017-12-14 01:02:30","budget":"12.50"},{"id":2,"name":"Essay","label_color":"256","due_at":"2018-01-03","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"100000000000000.13"},{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star and explicit mix/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star and explicit mix/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1851:9: 
-  71) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join
+  68) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join
        body mismatch:
          expected: [{"first_item":{"due_at":"2018-01-03T00:00:00Z","label_color":"#000100"},"id":1,"name":"school related"},{"first_item":{"due_at":"2018-01-02T00:00:00Z","label_color":"#000000"},"id":2,"name":"do these first"}]
          but got:  [{"id":1,"name":"school related","first_item":{"label_color":"256","due_at":"2018-01-03"}},{"id":2,"name":"do these first","first_item":{"label_color":"0","due_at":"2018-01-02"}}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1856:9: 
-  72) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join with star select
+  69) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join with star select
        body mismatch:
          expected: [{"id":1,"name":"school related","second_item":{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}},{"id":2,"name":"do these first","second_item":{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}}]
          but got:  [{"id":1,"name":"school related","second_item":{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}},{"id":2,"name":"do these first","second_item":{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join with star select/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join with star select/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1864:9: 
-  73) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter given through query parameters
+  70) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter given through query parameters
        body mismatch:
          expected: [{"due_at":"2018-01-03T00:00:00Z","id":2}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter given through query parameters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter given through query parameters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1869:9: 
-  74) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, in the absense of text parser, does not try to use the JSON parser for query parameters
+  71) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, in the absense of text parser, does not try to use the JSON parser for query parameters
        status mismatch:
          expected: 400
          but got:  200
@@ -1283,43 +1244,43 @@ Failures:
          content-location: /datarep_todos?due_at=eq.Z&select=id%2Cdue_at
          content-range: */*
          content-type: application/json; charset=utf-8
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.839, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=10.086, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:44 GMT
+         Date: Thu, 17 Dec 2026 11:50:15 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"22007","details":null,"hint":null,"message":"invalid input syntax for type timestamp with time zone: \"Z\""}
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/in the absense of text parser, does not try to use the JSON parser for query parameters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/in the absense of text parser, does not try to use the JSON parser for query parameters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1880:9: 
-  75) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'IN' predicates
+  72) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'IN' predicates
        body mismatch:
          expected: [{"due_at":"2018-01-03T00:00:00Z","id":2},{"due_at":"2018-01-01T14:12:34.123456Z","id":3}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'IN' predicates/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'IN' predicates/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1888:9: 
-  76) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'NOT IN' predicates
+  73) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'NOT IN' predicates
        body mismatch:
          expected: [{"due_at":"2018-01-03T00:00:00Z","id":2}]
          but got:  [{"id":1,"due_at":"2018-01-02"},{"id":2,"due_at":"2018-01-03"},{"id":3,"due_at":"2018-01-01 14:12:34.123456"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'NOT IN' predicates/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'NOT IN' predicates/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1895:9: 
-  77) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter across relations
+  74) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter across relations
        body mismatch:
          expected: [{"datarep_todos":null,"id":1,"name":"school related"},{"datarep_todos":{"due_at":"2018-01-02T00:00:00Z","label_color":"#000000"},"id":2,"name":"do these first"}]
          but got:  [{"id":1,"name":"school related","datarep_todos":{"label_color":"256","due_at":"2018-01-03"}},{"id":2,"name":"do these first","datarep_todos":{"label_color":"0","due_at":"2018-01-02"}}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter across relations/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter across relations/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1902:9: 
-  78) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, fails safely on user trying to use ilike operator on data reps column
+  75) pipeline mode = off, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, fails safely on user trying to use ilike operator on data reps column
        status mismatch:
          expected: 404
          but got:  200
@@ -1327,10 +1288,10 @@ Failures:
          expected: {"code":"42883","details":"No operator of that name accepts the given argument types.","hint":"You might need to add explicit type casts.","message":"operator does not exist: public.color ~~* unknown"}
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/fails safely on user trying to use ilike operator on data reps column/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/fails safely on user trying to use ilike operator on data reps column/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1928:9: 
-  79) pipeline mode = off, Feature.Query.QuerySpec, test infinite recursion error 42P17, return http status 500
+  76) pipeline mode = off, Feature.Query.QuerySpec, test infinite recursion error 42P17, return http status 500
        status mismatch:
          expected: 500
          but got:  200
@@ -1341,27 +1302,27 @@ Failures:
          content-location: /infinite_recursion?select=*
          content-range: 0-4/*
          content-type: application/json; charset=utf-8
-         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=7.914, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=24.215, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:45 GMT
+         Date: Thu, 17 Dec 2026 11:50:15 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"42P17","details":null,"hint":null,"message":"infinite recursion detected in rules for relation \"infinite_recursion\""}
          but got:  [{"id":1,"name":"Windows 7","client_id":1},{"id":2,"name":"Windows 10","client_id":1},{"id":3,"name":"IOS","client_id":2},{"id":4,"name":"OSX","client_id":2},{"id":5,"name":"Orphan","client_id":null}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/test infinite recursion error 42P17/return http status 500/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec/test infinite recursion error 42P17/return http status 500/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1947:11: 
-  80) pipeline mode = off, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, Shaping response with select parameter, works when embedding the same table more than once
+  77) pipeline mode = off, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, Shaping response with select parameter, works when embedding the same table more than once
        body mismatch:
          expected: [{"name":"Lake","visits":[{"id":1,"start_time":"2025-01-01T10:00:00","visit_type":"vacation"},{"id":2,"start_time":"2025-01-01T15:00:00","visit_type":"vacation"}],"work_visits":[{"id":3,"start_time":"2025-01-01T20:00:00","visit_type":"work"}]}]
          but got:  [{"name":"Lake","visits":[],"work_visits":[]}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/Shaping response with select parameter/works when embedding the same table more than once/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/Shaping response with select parameter/works when embedding the same table more than once/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1959:11: 
-  81) pipeline mode = off, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, ordering response, filters, orders or limits do not work with aliased embeded entities using the target name
+  78) pipeline mode = off, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, ordering response, filters, orders or limits do not work with aliased embeded entities using the target name
        status mismatch:
          expected: 400
          but got:  200
@@ -1369,29 +1330,29 @@ Failures:
          expected: {"code":"PGRST108","details":"Target names are not allowed in filters if they have an alias","hint":"Change 'tasks' to 'the_tasks' in filters, orders or limits.","message":"'tasks' is not an embedded resource in this request"}
          but got:  [{"id":1,"name":"Windows 7","the_tasks":[{"id":2,"name":"Code w7"}]}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/ordering response/filters, orders or limits do not work with aliased embeded entities using the target name/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = off/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/ordering response/filters, orders or limits do not work with aliased embeded entities using the target name/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:30:9: 
-  82) pipeline mode = on, Feature.Query.QuerySpec, Querying a nonexistent table, causes a 404
+  79) pipeline mode = on, Feature.Query.QuerySpec, Querying a nonexistent table, causes a 404
        missing header:
          Content-Length: 120
        the actual headers were:
          content-length: 124
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.007
+         server-timing: jwt;dur=0.008
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:45 GMT
+         Date: Thu, 17 Dec 2026 11:50:15 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.faketable' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.faketable' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Querying a nonexistent table/causes a 404/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Querying a nonexistent table/causes a 404/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:204:13: 
-  83) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with to_tsquery
+  80) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1399,10 +1360,10 @@ Failures:
          expected: [{"text_search_vector":"'fun':5 'imposs':9 'kind':3"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:210:13: 
-  84) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery
+  81) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1410,10 +1371,10 @@ Failures:
          expected: [{"text_search_vector":"'also':2 'fun':3 'possibl':8"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:226:13: 
-  85) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with plainto_tsquery
+  82) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with plainto_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1421,10 +1382,10 @@ Failures:
          expected: [{"text_search_vector":"'ate':3 'cat':2 'fat':1 'rat':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'plfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with plainto_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with plainto_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:232:13: 
-  86) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with websearch_to_tsquery
+  83) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with websearch_to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1432,10 +1393,10 @@ Failures:
          expected: [{"text_search_vector":"'ate':3 'cat':2 'fat':1 'rat':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:238:13: 
-  87) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can use boolean operators(and, or, -) in websearch_to_tsquery
+  84) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can use boolean operators(and, or, -) in websearch_to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1443,10 +1404,10 @@ Failures:
          expected: [{"text_search_vector":"'also':2 'fun':3 'possibl':8"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:255:13: 
-  88) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with different dictionaries
+  85) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, finds matches with different dictionaries
        status mismatch:
          expected: 200
          but got:  400
@@ -1454,10 +1415,10 @@ Failures:
          expected: [{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(french)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with different dictionaries/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/finds matches with different dictionaries/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:270:13: 
-  89) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can be negated with not operator
+  86) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, can be negated with not operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1465,10 +1426,10 @@ Failures:
          expected: [{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"},{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:299:15: 
-  90) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, finds matches
+  87) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, finds matches
        status mismatch:
          expected: 200
          but got:  400
@@ -1476,10 +1437,10 @@ Failures:
          expected: [{"text_search_vector":"'ate':3 'cat':2 'fat':1 'rat':4"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:305:15: 
-  91) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, finds matches with different dictionaries
+  88) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, finds matches with different dictionaries
        status mismatch:
          expected: 200
          but got:  400
@@ -1487,10 +1448,10 @@ Failures:
          expected: [{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches with different dictionaries/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/finds matches with different dictionaries/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:311:15: 
-  92) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, can be negated with not operator
+  89) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, can be negated with not operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1498,10 +1459,10 @@ Failures:
          expected: [{"text_search_vector":"'fun':5 'imposs':9 'kind':3"},{"text_search_vector":"'also':2 'fun':3 'possibl':8"},{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"},{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(english)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:321:15: 
-  93) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, can be used with or query param
+  90) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, can be used with or query param
        status mismatch:
          expected: 200
          but got:  400
@@ -1509,10 +1470,10 @@ Failures:
          expected: [{"text_search_vector":"'fun':5 'imposs':9 'kind':3"},{"text_search_vector":"'amus':5 'fair':7 'impossibl':9 'peu':4"},{"text_search_vector":"'art':4 'spass':5 'unmog':7"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:331:15: 
-  94) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works with tsvector computed fields
+  91) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works with tsvector computed fields
        status mismatch:
          expected: 200
          but got:  400
@@ -1520,10 +1481,10 @@ Failures:
          expected: [{"text_search_vector":"'do':7 'fun':5 'impossible':9 'it':1 'kind':3 'of':4 's':2 'the':8 'to':6"}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'text_search_vector' column of 'tsearch_to_tsvector' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works with tsvector computed fields/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works with tsvector computed fields/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:339:15: 
-  95) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works when the column type is a tsvector domain
+  92) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works when the column type is a tsvector domain
        status mismatch:
          expected: 200
          but got:  400
@@ -1531,10 +1492,10 @@ Failures:
          expected: [{"text_search_domain":"'do':7 'fun':5 'impossible':9 'it':1 'kind':3 'of':4 's':2 'the':8 'to':6"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(simple)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a tsvector domain/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a tsvector domain/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:347:15: 
-  96) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works when the column type is a recursive tsvector domain
+  93) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, tsvector columns, Use of the phraseto_tsquery function, works when the column type is a recursive tsvector domain
        status mismatch:
          expected: 200
          but got:  400
@@ -1542,10 +1503,10 @@ Failures:
          expected: [{"text_search_rec_domain":"'do':7 'fun':5 'impossible':9 'it':1 'kind':3 'of':4 's':2 'the':8 'to':6"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(simple)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a recursive tsvector domain/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/tsvector columns/Use of the phraseto_tsquery function/works when the column type is a recursive tsvector domain/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:356:13: 
-  97) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with to_tsquery
+  94) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1553,10 +1514,10 @@ Failures:
          expected: [{"text_search":"It's kind of fun to do the impossible"},{"text_search":"C'est un peu amusant de faire l'impossible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:372:13: 
-  98) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery
+  95) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1564,10 +1525,10 @@ Failures:
          expected: [{"text_search":"But also fun to do what is possible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use lexeme boolean operators(&=%26, |=%7C, !) in to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:406:13: 
-  99) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with plainto_tsquery
+  96) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with plainto_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1575,10 +1536,10 @@ Failures:
          expected: [{"text_search":"Fat cats ate rats"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'plfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with plainto_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with plainto_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:416:13: 
-  100) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with websearch_to_tsquery
+  97) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with websearch_to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1586,10 +1547,10 @@ Failures:
          expected: [{"text_search":"Fat cats ate rats"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:426:13: 
-  101) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can use boolean operators(and, or, -) in websearch_to_tsquery
+  98) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can use boolean operators(and, or, -) in websearch_to_tsquery
        status mismatch:
          expected: 200
          but got:  400
@@ -1597,10 +1558,10 @@ Failures:
          expected: [{"text_search":"But also fun to do what is possible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'wfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can use boolean operators(and, or, -) in websearch_to_tsquery/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:460:13: 
-  102) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with different dictionaries and uses them as configuration for to_tsvector()
+  99) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, finds matches with different dictionaries and uses them as configuration for to_tsvector()
        status mismatch:
          expected: 200
          but got:  400
@@ -1608,10 +1569,10 @@ Failures:
          expected: [{"text_search":"C'est un peu amusant de faire l'impossible"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts(french)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:486:13: 
-  103) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can be negated with not operator
+  100) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, can be negated with not operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1619,10 +1580,10 @@ Failures:
          expected: [{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'fts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:531:15: 
-  104) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, finds matches
+  101) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, finds matches
        status mismatch:
          expected: 200
          but got:  400
@@ -1630,10 +1591,10 @@ Failures:
          expected: [{"text_search":"Fat cats ate rats"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:541:15: 
-  105) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, finds matches with different dictionaries and uses them as configuration for to_tsvector()
+  102) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, finds matches with different dictionaries and uses them as configuration for to_tsvector()
        status mismatch:
          expected: 200
          but got:  400
@@ -1641,10 +1602,10 @@ Failures:
          expected: [{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/finds matches with different dictionaries and uses them as configuration for to_tsvector()/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:551:15: 
-  106) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, can be negated with not operator
+  103) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, can be negated with not operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1652,10 +1613,10 @@ Failures:
          expected: [{"text_search":"It's kind of fun to do the impossible"},{"text_search":"But also fun to do what is possible"},{"text_search":"C'est un peu amusant de faire l'impossible"},{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(english)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be negated with not operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:571:15: 
-  107) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, can be used with or query param
+  104) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, Full text search operator, text and json columns, Use of the phraseto_tsquery function, can be used with or query param
        status mismatch:
          expected: 200
          but got:  400
@@ -1663,10 +1624,10 @@ Failures:
          expected: [{"text_search":"It's kind of fun to do the impossible"},{"text_search":"C'est un peu amusant de faire l'impossible"},{"text_search":"Es ist eine Art Spaß, das Unmögliche zu machen"}]
          but got:  {"code":"PGRST100","details":null,"hint":"Full-text search is only available on PostgreSQL (use like / ilike on this engine)","message":"the 'phfts(german)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/Full text search operator/text and json columns/Use of the phraseto_tsquery function/can be used with or query param/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:642:9: 
-  108) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, matches with cs operator
+  105) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, matches with cs operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1674,10 +1635,10 @@ Failures:
          expected: [{"id":2},{"id":3}]
          but got:  {"code":"PGRST100","details":null,"hint":"The contain/overlap/adjacency operators need array or range types (PostgreSQL)","message":"the 'cs' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/matches with cs operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/matches with cs operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:648:9: 
-  109) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, matches with cd operator
+  106) pipeline mode = on, Feature.Query.QuerySpec, Filtering response, matches with cd operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1685,37 +1646,37 @@ Failures:
          expected: [{"id":1},{"id":2}]
          but got:  {"code":"PGRST100","details":null,"hint":"The contain/overlap/adjacency operators need array or range types (PostgreSQL)","message":"the 'cd' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/matches with cd operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Filtering response/matches with cd operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:667:9: 
-  110) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, selectStar works in absense of parameter
+  107) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, selectStar works in absense of parameter
        body mismatch:
          expected: [{"arr_data":[1,2,3],"field-with_sep":3,"id":3,"name":"Three","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":"Three","settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":3}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/selectStar works in absense of parameter/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/selectStar works in absense of parameter/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:705:9: 
-  111) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, fails on bad casting (wrong cast type)
+  108) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, fails on bad casting (wrong cast type)
        missing header:
          Content-Length: 94
        the actual headers were:
          content-length: 214
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42704
-         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=5.370
+         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=6.729
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:46 GMT
+         Date: Thu, 17 Dec 2026 11:50:16 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"42704","details":null,"hint":null,"message":"type \"fakecolumntype\" does not exist"}
          but got:  {"code":"42704","details":null,"hint":"MySQL accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time, binary and json cast targets","message":"type \"fakecolumntype\" does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/fails on bad casting (wrong cast type)/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/fails on bad casting (wrong cast type)/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:712:9: 
-  112) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, can cast types with underscore and numbers
+  109) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, can cast types with underscore and numbers
        status mismatch:
          expected: 200
          but got:  400
@@ -1723,10 +1684,10 @@ Failures:
          expected: [{"id":1,"oid_array_col":[1,2,3,4,5],"oid_col":12345}]
          but got:  {"code":"42704","details":null,"hint":"MySQL accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time, binary and json cast targets","message":"type \"_int4\" does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/can cast types with underscore and numbers/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/can cast types with underscore and numbers/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:720:9: 
-  113) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, requesting parents and children
+  110) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, requesting parents and children
        missing header:
          Content-Length: 141
        the actual headers were:
@@ -1734,16 +1695,16 @@ Failures:
          content-location: /projects?id=eq.1&select=id%2C%20name%2C%20clients(*)%2C%20tasks(id%2C%20name)
          content-range: 0-0/*
          content-type: application/json; charset=utf-8
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.881, response;dur=0.000
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.859, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:46 GMT
+         Date: Thu, 17 Dec 2026 11:50:16 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/requesting parents and children/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/requesting parents and children/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:890:11: 
-  114) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, computed columns, computed column on rpc
+  111) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, computed columns, computed column on rpc
        status mismatch:
          expected: 200
          but got:  404
@@ -1751,10 +1712,10 @@ Failures:
          expected: [{"always_true":true,"id":1}]
          but got:  {"code":"PGRST202","details":"Searched for the function upstream.search with parameter id, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.search(id) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/computed column on rpc/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/computed column on rpc/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:906:11: 
-  115) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, computed columns, overloaded computed column on rpc
+  112) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, computed columns, overloaded computed column on rpc
        status mismatch:
          expected: 200
          but got:  404
@@ -1762,113 +1723,74 @@ Failures:
          expected: [{"computed_overload":true,"id":1}]
          but got:  {"code":"PGRST202","details":"Searched for the function upstream.search with parameter id, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.search(id) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/overloaded computed column on rpc/" --seed 1744696793
-
-  test/spec/Feature/Query/QuerySpec.hs:913:11: 
-  116) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, can request a table as parent from a partitioned table
-       status mismatch:
-         expected: 200
-         but got:  400
-       body mismatch:
-         expected: [{"car_brands":{"name":"DMC"},"name":"DeLorean","year":1981},{"car_brands":{"name":"Lamborghini"},"name":"Murcielago","year":2001}]
-         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models' and 'car_brands' in the schema 'upstream', but no matches were found.","hint":"Perhaps you meant 'car_racers' instead of 'car_brands'.","message":"Could not find a relationship between 'car_models' and 'car_brands' in the schema cache"}
-
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/can request a table as parent from a partitioned table/" --seed 1744696793
-
-  test/spec/Feature/Query/QuerySpec.hs:921:11: 
-  117) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, can request partitioned tables as children from a table
-       status mismatch:
-         expected: 200
-         but got:  400
-       body mismatch:
-         expected: [{"car_models":[{"name":"DeLorean","year":1981}],"name":"DMC"},{"car_models":[{"name":"F310-B","year":1997}],"name":"Ferrari"},{"car_models":[{"name":"Murcielago","year":2001},{"name":"Veneno","year":2013}],"name":"Lamborghini"}]
-         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_brands' and 'car_models' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'car_brands' and 'car_models' in the schema cache"}
-
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/can request partitioned tables as children from a table/" --seed 1744696793
-
-  test/spec/Feature/Query/QuerySpec.hs:963:11: 
-  118) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, can request many to many relationships between partitioned tables ignoring the intermediate table partitions
-       status mismatch:
-         expected: 200
-         but got:  300
-       body mismatch:
-         expected: [{"car_dealers":[{"city":"Springfield","name":"Springfield Cars S.A."}],"name":"DeLorean","year":1981},{"car_dealers":[],"name":"F310-B","year":1997},{"car_dealers":[{"city":"Franklin","name":"The Best Deals S.A."}],"name":"Murcielago","year":2001},{"car_dealers":[],"name":"Veneno","year":2013}]
-         but got:  {"code":"PGRST201","details":[{"cardinality":"many-to-many","embedding":"car_models with car_dealers","relationship":"car_models_car_dealers using car_models_car_dealers_ibfk_1(car_model_name, car_model_year) and car_models_car_dealers_ibfk_2(car_dealer_name, car_dealer_city)"},{"cardinality":"many-to-many","embedding":"car_models with car_dealers","relationship":"car_models_car_dealers_10to20 using car_models_car_dealers_10to20_ibfk_1(car_model_name, car_model_year) and car_models_car_dealers_10to20_ibfk_2(car_dealer_name, car_dealer_city)"},{"cardinality":"many-to-many","embedding":"car_models with car_dealers","relationship":"car_models_car_dealers_default using car_models_car_dealers_default_ibfk_1(car_model_name, car_model_year) and car_models_car_dealers_default_ibfk_2(car_dealer_name, car_dealer_city)"}],"hint":"Try changing 'car_dealers' to one of the following: 'car_dealers!car_models_car_dealers', 'car_dealers!car_models_car_dealers_10to20', 'car_dealers!car_models_car_dealers_default'. Find the desired relationship in the 'details' key.","message":"Could not embed because more than one relationship was found for 'car_models' and 'car_dealers'"}
-
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/can request many to many relationships between partitioned tables ignoring the intermediate table partitions/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/computed columns/overloaded computed column on rpc/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:974:11: 
-  119) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request partitions as children from a partitioned table
+  113) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request partitions as children from a partitioned table
        body mismatch:
          expected: {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models' and 'car_model_sales_202101' in the schema 'test', but no matches were found.","hint":"Perhaps you meant 'car_model_sales' instead of 'car_model_sales_202101'.","message":"Could not find a relationship between 'car_models' and 'car_model_sales_202101' in the schema cache"}
-         but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'id' column of 'car_models' in the schema cache"}
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models' and 'car_model_sales_202101' in the schema 'upstream', but no matches were found.","hint":"Perhaps you meant 'car_model_sales' instead of 'car_model_sales_202101'.","message":"Could not find a relationship between 'car_models' and 'car_model_sales_202101' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request partitions as children from a partitioned table/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request partitions as children from a partitioned table/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:987:11: 
-  120) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
-       status mismatch:
-         expected: 404
-         but got:  400
+  114) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.car_model_sales_202101' in the schema cache"}
-         but got:  {"code":"42703","details":null,"hint":null,"message":"column car_model_sales_202101.id does not exist"}
+         but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.car_model_sales_202101' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:994:11: 
-  121) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request a partition as parent from a partitioned table
+  115) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, cannot request a partition as parent from a partitioned table
        body mismatch:
          expected: {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_model_sales' and 'car_models_default' in the schema 'test', but no matches were found.","hint":"Perhaps you meant 'car_models' instead of 'car_models_default'.","message":"Could not find a relationship between 'car_model_sales' and 'car_models_default' in the schema cache"}
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_model_sales' and 'car_models_default' in the schema 'upstream', but no matches were found.","hint":"Perhaps you meant 'car_models' instead of 'car_models_default'.","message":"Could not find a relationship between 'car_model_sales' and 'car_models_default' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request a partition as parent from a partitioned table/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/cannot request a partition as parent from a partitioned table/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1005:11: 
-  122) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
-       status mismatch:
-         expected: 404
-         but got:  400
+  116) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, partitioned tables embedding, table not found error if first table does not exist
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.car_models_default' in the schema cache"}
-         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'car_models_default' and 'car_model_sales' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'car_models_default' and 'car_model_sales' in the schema cache"}
+         but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.car_models_default' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/partitioned tables embedding/table not found error if first table does not exist/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1015:56: 
-  123) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through materialized views to tables in the public schema
+  117) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through materialized views to tables in the public schema
        status mismatch:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through materialized views to tables in the public schema/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through materialized views to tables in the public schema/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1019:11: 
-  124) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can request two parents
+  118) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can request two parents
        body mismatch:
          expected: [{"article":{"id":1},"createdAt":"2015-12-08T04:22:57.472738","user":{"name":"Angela Martin"}}]
          but got:  [{"createdAt":"2015-12-08 04:22:57.472738","article":{"id":1},"user":{"name":"Angela Martin"}}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can request two parents/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can request two parents/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1058:60: 
-  125) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through multiple views recursively when all views are in api schema
+  119) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can detect fk relations through multiple views recursively when all views are in api schema
        status mismatch:
          expected: 200
          but got:  400
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through multiple views recursively when all views are in api schema/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can detect fk relations through multiple views recursively when all views are in api schema/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1069:11: 
-  126) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have case subselects
+  120) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have case subselects
        body mismatch:
          expected: [{"books":[{"title":"The Little Prince"}],"has_book_in_fifties":false,"has_book_in_forties":true,"has_book_in_sixties":false,"id":3,"name":"Antoine de Saint-Exupéry"}]
          but got:  [{"id":3,"name":"Antoine de Saint-ExupÃ©ry","has_book_in_forties":1,"has_book_in_fifties":0,"has_book_in_sixties":0,"books":[{"title":"The Little Prince"}]}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have case subselects/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have case subselects/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1076:11: 
-  127) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselect in the FROM clause
+  121) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselect in the FROM clause
        status mismatch:
          expected: 200
          but got:  400
@@ -1876,18 +1798,18 @@ Failures:
          expected: [{"author":{"name":"George Orwell"},"first_publisher":"Secker & Warburg","title":"1984"}]
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'forties_and_fifties_books' and 'authors' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'forties_and_fifties_books' and 'authors' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselect in the FROM clause/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselect in the FROM clause/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1082:11: 
-  128) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselects in a function call
+  122) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have subselects in a function call
        body mismatch:
          expected: [{"books":[{"title":"The Little Prince"}],"has_book_in_fifties":false,"has_book_in_forties":true,"has_book_in_sixties":false,"id":3,"name":"Antoine de Saint-Exupéry"}]
          but got:  [{"id":3,"name":"Antoine de Saint-ExupÃ©ry","has_book_in_forties":1,"has_book_in_fifties":0,"has_book_in_sixties":0,"books":[{"title":"The Little Prince"}]}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselects in a function call/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have subselects in a function call/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1087:11: 
-  129) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have CTE
+  123) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works with views that have CTE
        status mismatch:
          expected: 200
          but got:  400
@@ -1895,18 +1817,18 @@ Failures:
          expected: [{"author":{"name":"George Orwell"},"first_publisher":"Secker & Warburg","publication_year":1949,"title":"1984"},{"author":{"name":"Anne Frank"},"first_publisher":"Contact Publishing","publication_year":1947,"title":"The Diary of a Young Girl"},{"author":{"name":"Antoine de Saint-Exupéry"},"first_publisher":"Reynal & Hitchcock","publication_year":1947,"title":"The Little Prince"}]
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'odd_years_publications' and 'authors' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'odd_years_publications' and 'authors' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have CTE/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works with views that have CTE/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1132:32: 
-  130) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works when embedding two views that refer to tables with different column ordering
+  124) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, works when embedding two views that refer to tables with different column ordering
        status mismatch:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works when embedding two views that refer to tables with different column ordering/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/works when embedding two views that refer to tables with different column ordering/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1145:11: 
-  131) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can embed a view that has a subselect containing a select in a where
+  125) pipeline mode = on, Feature.Query.QuerySpec, Shaping response with select parameter, view embedding, can embed a view that has a subselect containing a select in a where
        status mismatch:
          expected: 200
          but got:  404
@@ -1914,18 +1836,18 @@ Failures:
          expected: [{"books":[{"title":"1984"}],"entities":[3,4],"name":"George Orwell"}]
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.authors_w_entities' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can embed a view that has a subselect containing a select in a where/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Shaping response with select parameter/view embedding/can embed a view that has a subselect containing a select in a where/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1470:9: 
-  132) pipeline mode = on, Feature.Query.QuerySpec, weird requests, will select and filter a column that has spaces
+  126) pipeline mode = on, Feature.Query.QuerySpec, weird requests, will select and filter a column that has spaces
        body mismatch:
          expected: [{"Just A Server Model":" IBM,9113-550 (P5-550)"},{"Just A Server Model":" IBM,9113-550 (P5-550)"},{"Just A Server Model":" IBM,9131-52A (P5-52A)"},{"Just A Server Model":" IBM,9133-55A (P5-55A)"}]
          but got:  [{"Just A Server Model":"IBM,9113-550 (P5-550)"},{"Just A Server Model":"IBM,9113-550 (P5-550)"},{"Just A Server Model":"IBM,9131-52A (P5-52A)"},{"Just A Server Model":"IBM,9133-55A (P5-55A)"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/weird requests/will select and filter a column that has spaces/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/weird requests/will select and filter a column that has spaces/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1480:9: 
-  133) pipeline mode = on, Feature.Query.QuerySpec, weird requests, will select and filter a quoted column that has PostgREST reserved characters
+  127) pipeline mode = on, Feature.Query.QuerySpec, weird requests, will select and filter a quoted column that has PostgREST reserved characters
        status mismatch:
          expected: 200
          but got:  400
@@ -1933,10 +1855,10 @@ Failures:
          expected: [{"  col  w  space  ":" space-1","(inside,parens)":" parens-1 ",":arr->ow::cast":" arrow-1 ","a.dotted.column":" dotted-1 "}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column pgrst_reserved_chars.  col  w  space   does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/weird requests/will select and filter a quoted column that has PostgREST reserved characters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/weird requests/will select and filter a quoted column that has PostgREST reserved characters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1600:9: 
-  134) pipeline mode = on, Feature.Query.QuerySpec, IN and NOT IN empty set, only returns an empty result set if the in value is empty
+  128) pipeline mode = on, Feature.Query.QuerySpec, IN and NOT IN empty set, only returns an empty result set if the in value is empty
        status mismatch:
          expected: 400
          but got:  200
@@ -1944,10 +1866,10 @@ Failures:
          expected: {"code":"22P02","details":null,"hint":null,"message":"invalid input syntax for type integer: \"\""}
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/IN and NOT IN empty set/only returns an empty result set if the in value is empty/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/IN and NOT IN empty set/only returns an empty result set if the in value is empty/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1620:9: 
-  135) pipeline mode = on, Feature.Query.QuerySpec, Foreign table, can be queried by using regular filters
+  129) pipeline mode = on, Feature.Query.QuerySpec, Foreign table, can be queried by using regular filters
        status mismatch:
          expected: 200
          but got:  404
@@ -1955,10 +1877,10 @@ Failures:
          expected: [{"client_id":1,"id":1,"name":"Windows 7"},{"client_id":1,"id":2,"name":"Windows 10"},{"client_id":2,"id":3,"name":"IOS"}]
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.projects_dump' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Foreign table/can be queried by using regular filters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Foreign table/can be queried by using regular filters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1625:9: 
-  136) pipeline mode = on, Feature.Query.QuerySpec, Foreign table, can be queried with select, order and limit
+  130) pipeline mode = on, Feature.Query.QuerySpec, Foreign table, can be queried with select, order and limit
        status mismatch:
          expected: 200
          but got:  404
@@ -1966,10 +1888,10 @@ Failures:
          expected: [{"id":5,"name":"Orphan"},{"id":4,"name":"OSX"},{"id":3,"name":"IOS"}]
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.projects_dump' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Foreign table/can be queried with select, order and limit/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Foreign table/can be queried with select, order and limit/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1635:9: 
-  137) pipeline mode = on, Feature.Query.QuerySpec, VIEW that has a source FK based on a UNIQUE key, can be embedded
+  131) pipeline mode = on, Feature.Query.QuerySpec, VIEW that has a source FK based on a UNIQUE key, can be embedded
        status mismatch:
          expected: 200
          but got:  400
@@ -1977,10 +1899,10 @@ Failures:
          expected: [{"link":{"url":"http://postgrest.org/en/v6.0/api.html"},"site":"github.com"},{"link":{"url":"http://postgrest.org/en/v6.0/admin.html"},"site":"hub.docker.com"}]
          but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'referrals' and 'pages' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'referrals' and 'pages' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/VIEW that has a source FK based on a UNIQUE key/can be embedded/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/VIEW that has a source FK based on a UNIQUE key/can be embedded/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1716:9: 
-  138) pipeline mode = on, Feature.Query.QuerySpec, empty root select, gives all columns
+  132) pipeline mode = on, Feature.Query.QuerySpec, empty root select, gives all columns
        status mismatch:
          expected: 200
          but got:  404
@@ -1988,10 +1910,10 @@ Failures:
          expected: [{"client_id":1,"id":1,"name":"Windows 7"},{"client_id":1,"id":2,"name":"Windows 10"},{"client_id":2,"id":3,"name":"IOS"},{"client_id":2,"id":4,"name":"OSX"},{"client_id":null,"id":5,"name":"Orphan"}]
          but got:  {"code":"PGRST202","details":"Searched for the function upstream.getallprojects without parameters, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.getallprojects without parameters in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/empty root select/gives all columns/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/empty root select/gives all columns/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1728:9: 
-  139) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the eq operator
+  133) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the eq operator
        status mismatch:
          expected: 200
          but got:  400
@@ -1999,10 +1921,10 @@ Failures:
          expected: [{"client_id":2,"id":3,"name":"IOS"},{"client_id":2,"id":4,"name":"OSX"},{"client_id":null,"id":5,"name":"Orphan"}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'eq(any)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the eq operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the eq operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1738:9: 
-  140) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the gt/gte operator
+  134) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the gt/gte operator
        status mismatch:
          expected: 200
          but got:  400
@@ -2010,10 +1932,10 @@ Failures:
          expected: [{"client_id":null,"id":5,"name":"Orphan"}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'gt(all)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the gt/gte operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the gt/gte operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1748:9: 
-  141) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the lt/lte operator
+  135) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the lt/lte operator
        status mismatch:
          expected: 200
          but got:  400
@@ -2021,10 +1943,10 @@ Failures:
          expected: [{"client_id":1,"id":1,"name":"Windows 7"},{"client_id":1,"id":2,"name":"Windows 10"}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'lt(all)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the lt/lte operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the lt/lte operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1768:9: 
-  142) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the match/imatch operator
+  136) pipeline mode = on, Feature.Query.QuerySpec, any/all quantifiers, works with the match/imatch operator
        status mismatch:
          expected: 200
          but got:  400
@@ -2032,106 +1954,106 @@ Failures:
          expected: [{"id":1}]
          but got:  {"code":"PGRST100","details":null,"hint":"The any/all quantifiers need array types (PostgreSQL)","message":"the 'match(any)' operator is not supported by mysql"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the match/imatch operator/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/any/all quantifiers/works with the match/imatch operator/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1779:9: 
-  143) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats a single column
+  137) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats a single column
        body mismatch:
          expected: [{"id":1,"label_color":"#000000"},{"id":2,"label_color":"#000100"},{"id":3,"label_color":"#01E240"}]
          but got:  [{"id":1,"label_color":"0"},{"id":2,"label_color":"256"},{"id":3,"label_color":"123456"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats a single column/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats a single column/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1784:9: 
-  144) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats two columns with different formatters
+  138) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats two columns with different formatters
        body mismatch:
          expected: [{"due_at":"2018-01-02T00:00:00Z","id":1,"label_color":"#000000"},{"due_at":"2018-01-03T00:00:00Z","id":2,"label_color":"#000100"},{"due_at":"2018-01-01T14:12:34.123456Z","id":3,"label_color":"#01E240"}]
          but got:  [{"id":1,"label_color":"0","due_at":"2018-01-02"},{"id":2,"label_color":"256","due_at":"2018-01-03"},{"id":3,"label_color":"123456","due_at":"2018-01-01 14:12:34.123456"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats two columns with different formatters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats two columns with different formatters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1798:9: 
-  145) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats columns in views including computed columns
+  139) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats columns in views including computed columns
        body mismatch:
          expected: [{"dark_color":"#000000","id":1,"label_color":"#000000"},{"dark_color":"#000080","id":2,"label_color":"#000100"},{"dark_color":"#00F120","id":3,"label_color":"#01E240"},{"dark_color":"","id":4,"label_color":""}]
          but got:  [{"id":1,"label_color":"0","dark_color":0},{"id":2,"label_color":"256","dark_color":128},{"id":3,"label_color":"123456","dark_color":61728},{"id":4,"label_color":null,"dark_color":null}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats columns in views including computed columns/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats columns in views including computed columns/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1808:9: 
-  146) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats and allows rename
+  140) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats and allows rename
        body mismatch:
          expected: [{"clr":"#000000","id":1},{"clr":"#000100","id":2},{"clr":"#01E240","id":3}]
          but got:  [{"id":1,"clr":"0"},{"id":2,"clr":"256"},{"id":3,"clr":"123456"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats and allows rename/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats and allows rename/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1813:9: 
-  147) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats, renames and allows manual casting on top
+  141) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats, renames and allows manual casting on top
        body mismatch:
          expected: [{"clr":"\"#000000\"","id":1},{"clr":"\"#000100\"","id":2},{"clr":"\"#01E240\"","id":3}]
          but got:  [{"id":1,"clr":"0"},{"id":2,"clr":"256"},{"id":3,"clr":"123456"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats, renames and allows manual casting on top/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats, renames and allows manual casting on top/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1819:9: 
-  148) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats nulls
+  142) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats nulls
        body mismatch:
          expected: [{"due_at":"2018-01-01T14:12:34.123456Z","id":3,"label_color":"#01E240"},{"due_at":null,"id":4,"label_color":""}]
          but got:  [{"id":3,"label_color":"123456","due_at":"2018-01-01 14:12:34.123456"},{"id":4,"label_color":null,"due_at":null}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats nulls/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats nulls/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1824:9: 
-  149) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star select
+  143) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star select
        body mismatch:
          expected: [{"budget":"12.50","created_at":1513213350,"due_at":"2018-01-02T00:00:00Z","icon_image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAAABBJREFUeJxiYAEAAAAA//8DAAAABgAFBXv6vUAAAAAASUVORK5CYII=","id":1,"label_color":"#000000","name":"Report"},{"budget":"100000000000000.13","created_at":1513213350,"due_at":"2018-01-03T00:00:00Z","icon_image":null,"id":2,"label_color":"#000100","name":"Essay"},{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"0","due_at":"2018-01-02","icon_image":"\\x89504e470d0a1a0a0000000d4948445200000001000000010100000000376ef924000000001049444154789c62600100000000ffff03000000060005057bfabd400000000049454e44ae426082","created_at":"2017-12-14 01:02:30","budget":"12.50"},{"id":2,"name":"Essay","label_color":"256","due_at":"2018-01-03","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"100000000000000.13"},{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star select/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star select/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1833:9: 
-  150) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats implicit star select
+  144) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats implicit star select
        body mismatch:
          expected: [{"budget":"12.50","created_at":1513213350,"due_at":"2018-01-02T00:00:00Z","icon_image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAAABBJREFUeJxiYAEAAAAA//8DAAAABgAFBXv6vUAAAAAASUVORK5CYII=","id":1,"label_color":"#000000","name":"Report"},{"budget":"100000000000000.13","created_at":1513213350,"due_at":"2018-01-03T00:00:00Z","icon_image":null,"id":2,"label_color":"#000100","name":"Essay"},{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"0","due_at":"2018-01-02","icon_image":"\\x89504e470d0a1a0a0000000d4948445200000001000000010100000000376ef924000000001049444154789c62600100000000ffff03000000060005057bfabd400000000049454e44ae426082","created_at":"2017-12-14 01:02:30","budget":"12.50"},{"id":2,"name":"Essay","label_color":"256","due_at":"2018-01-03","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"100000000000000.13"},{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats implicit star select/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats implicit star select/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1842:9: 
-  151) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star and explicit mix
+  145) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats star and explicit mix
        body mismatch:
          expected: [{"budget":"12.50","created_at":1513213350,"due_at":"2018-01-02T00:00:00Z","icon_image":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQAAAAA3bvkkAAAAABBJREFUeJxiYAEAAAAA//8DAAAABgAFBXv6vUAAAAAASUVORK5CYII=","id":1,"label_color":"#000000","name":"Report"},{"budget":"100000000000000.13","created_at":1513213350,"due_at":"2018-01-03T00:00:00Z","icon_image":null,"id":2,"label_color":"#000100","name":"Essay"},{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"0","due_at":"2018-01-02","icon_image":"\\x89504e470d0a1a0a0000000d4948445200000001000000010100000000376ef924000000001049444154789c62600100000000ffff03000000060005057bfabd400000000049454e44ae426082","created_at":"2017-12-14 01:02:30","budget":"12.50"},{"id":2,"name":"Essay","label_color":"256","due_at":"2018-01-03","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"100000000000000.13"},{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star and explicit mix/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats star and explicit mix/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1851:9: 
-  152) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join
+  146) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join
        body mismatch:
          expected: [{"first_item":{"due_at":"2018-01-03T00:00:00Z","label_color":"#000100"},"id":1,"name":"school related"},{"first_item":{"due_at":"2018-01-02T00:00:00Z","label_color":"#000000"},"id":2,"name":"do these first"}]
          but got:  [{"id":1,"name":"school related","first_item":{"label_color":"256","due_at":"2018-01-03"}},{"id":2,"name":"do these first","first_item":{"label_color":"0","due_at":"2018-01-02"}}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1856:9: 
-  153) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join with star select
+  147) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, formats through join with star select
        body mismatch:
          expected: [{"id":1,"name":"school related","second_item":{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}},{"id":2,"name":"do these first","second_item":{"budget":"0.00","created_at":1513213350,"due_at":"2018-01-01T14:12:34.123456Z","icon_image":null,"id":3,"label_color":"#01E240","name":"Algebra"}}]
          but got:  [{"id":1,"name":"school related","second_item":{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}},{"id":2,"name":"do these first","second_item":{"id":3,"name":"Algebra","label_color":"123456","due_at":"2018-01-01 14:12:34.123456","icon_image":null,"created_at":"2017-12-14 01:02:30","budget":"0"}}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join with star select/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/formats through join with star select/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1864:9: 
-  154) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter given through query parameters
+  148) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter given through query parameters
        body mismatch:
          expected: [{"due_at":"2018-01-03T00:00:00Z","id":2}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter given through query parameters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter given through query parameters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1869:9: 
-  155) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, in the absense of text parser, does not try to use the JSON parser for query parameters
+  149) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, in the absense of text parser, does not try to use the JSON parser for query parameters
        status mismatch:
          expected: 400
          but got:  200
@@ -2142,43 +2064,43 @@ Failures:
          content-location: /datarep_todos?due_at=eq.Z&select=id%2Cdue_at
          content-range: */*
          content-type: application/json; charset=utf-8
-         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=8.429, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=8.757, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:49 GMT
+         Date: Thu, 17 Dec 2026 11:50:19 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"22007","details":null,"hint":null,"message":"invalid input syntax for type timestamp with time zone: \"Z\""}
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/in the absense of text parser, does not try to use the JSON parser for query parameters/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/in the absense of text parser, does not try to use the JSON parser for query parameters/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1880:9: 
-  156) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'IN' predicates
+  150) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'IN' predicates
        body mismatch:
          expected: [{"due_at":"2018-01-03T00:00:00Z","id":2},{"due_at":"2018-01-01T14:12:34.123456Z","id":3}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'IN' predicates/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'IN' predicates/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1888:9: 
-  157) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'NOT IN' predicates
+  151) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser for filter with 'NOT IN' predicates
        body mismatch:
          expected: [{"due_at":"2018-01-03T00:00:00Z","id":2}]
          but got:  [{"id":1,"due_at":"2018-01-02"},{"id":2,"due_at":"2018-01-03"},{"id":3,"due_at":"2018-01-01 14:12:34.123456"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'NOT IN' predicates/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser for filter with 'NOT IN' predicates/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1895:9: 
-  158) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter across relations
+  152) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, uses text parser on value for filter across relations
        body mismatch:
          expected: [{"datarep_todos":null,"id":1,"name":"school related"},{"datarep_todos":{"due_at":"2018-01-02T00:00:00Z","label_color":"#000000"},"id":2,"name":"do these first"}]
          but got:  [{"id":1,"name":"school related","datarep_todos":{"label_color":"256","due_at":"2018-01-03"}},{"id":2,"name":"do these first","datarep_todos":{"label_color":"0","due_at":"2018-01-02"}}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter across relations/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/uses text parser on value for filter across relations/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1902:9: 
-  159) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, fails safely on user trying to use ilike operator on data reps column
+  153) pipeline mode = on, Feature.Query.QuerySpec, Data representations for customisable value formatting and parsing, fails safely on user trying to use ilike operator on data reps column
        status mismatch:
          expected: 404
          but got:  200
@@ -2186,10 +2108,10 @@ Failures:
          expected: {"code":"42883","details":"No operator of that name accepts the given argument types.","hint":"You might need to add explicit type casts.","message":"operator does not exist: public.color ~~* unknown"}
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/fails safely on user trying to use ilike operator on data reps column/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/Data representations for customisable value formatting and parsing/fails safely on user trying to use ilike operator on data reps column/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1928:9: 
-  160) pipeline mode = on, Feature.Query.QuerySpec, test infinite recursion error 42P17, return http status 500
+  154) pipeline mode = on, Feature.Query.QuerySpec, test infinite recursion error 42P17, return http status 500
        status mismatch:
          expected: 500
          but got:  200
@@ -2200,27 +2122,27 @@ Failures:
          content-location: /infinite_recursion?select=*
          content-range: 0-4/*
          content-type: application/json; charset=utf-8
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=8.060, response;dur=0.000
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=8.134, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 09:34:50 GMT
+         Date: Thu, 17 Dec 2026 11:50:20 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"42P17","details":null,"hint":null,"message":"infinite recursion detected in rules for relation \"infinite_recursion\""}
          but got:  [{"id":1,"name":"Windows 7","client_id":1},{"id":2,"name":"Windows 10","client_id":1},{"id":3,"name":"IOS","client_id":2},{"id":4,"name":"OSX","client_id":2},{"id":5,"name":"Orphan","client_id":null}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/test infinite recursion error 42P17/return http status 500/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec/test infinite recursion error 42P17/return http status 500/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1947:11: 
-  161) pipeline mode = on, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, Shaping response with select parameter, works when embedding the same table more than once
+  155) pipeline mode = on, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, Shaping response with select parameter, works when embedding the same table more than once
        body mismatch:
          expected: [{"name":"Lake","visits":[{"id":1,"start_time":"2025-01-01T10:00:00","visit_type":"vacation"},{"id":2,"start_time":"2025-01-01T15:00:00","visit_type":"vacation"}],"work_visits":[{"id":3,"start_time":"2025-01-01T20:00:00","visit_type":"work"}]}]
          but got:  [{"name":"Lake","visits":[],"work_visits":[]}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/Shaping response with select parameter/works when embedding the same table more than once/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/Shaping response with select parameter/works when embedding the same table more than once/" --seed 1658395851
 
   test/spec/Feature/Query/QuerySpec.hs:1959:11: 
-  162) pipeline mode = on, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, ordering response, filters, orders or limits do not work with aliased embeded entities using the target name
+  156) pipeline mode = on, Feature.Query.QuerySpec.specLegacyTargetNames, disable legacy target names, ordering response, filters, orders or limits do not work with aliased embeded entities using the target name
        status mismatch:
          expected: 400
          but got:  200
@@ -2228,11 +2150,11 @@ Failures:
          expected: {"code":"PGRST108","details":"Target names are not allowed in filters if they have an alias","hint":"Change 'tasks' to 'the_tasks' in filters, orders or limits.","message":"'tasks' is not an embedded resource in this request"}
          but got:  [{"id":1,"name":"Windows 7","the_tasks":[{"id":2,"name":"Code w7"}]}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/ordering response/filters, orders or limits do not work with aliased embeded entities using the target name/" --seed 1744696793
+  To rerun use: --match "/pipeline mode = on/Feature.Query.QuerySpec.specLegacyTargetNames/disable legacy target names/ordering response/filters, orders or limits do not work with aliased embeded entities using the target name/" --seed 1658395851
 
-Randomized with seed 1744696793
+Randomized with seed 1658395851
 
-Finished in 17.1912 seconds
-430 examples, 162 failures
+Finished in 19.9866 seconds
+430 examples, 156 failures
 exit=1
 done-mysql
