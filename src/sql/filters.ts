@@ -727,8 +727,13 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     case 'is':
       if (condition.trilean === 'unknown') {
         // PostgREST's `IsTriUnknown` is `IS UNKNOWN` (SqlFragment.hs:443), the
-        // third truth value of a boolean column.
-        qb.whereRaw(`${cast} IS UNKNOWN`);
+        // third truth value of a boolean column. Engines without a boolean
+        // type store it as 0/1 with NULL for the third value, and SQL Server
+        // has no `IS UNKNOWN` at all (`Incorrect syntax near 'UNKNOWN'`), so
+        // the unknown row is the null one.
+        if (booleanLiterals(options.dialect)) qb.whereRaw(`${cast} IS UNKNOWN`);
+        else if (forced) qb.whereRaw(`${cast} is null`);
+        else qb.whereNull(column);
       } else if (value === null) {
         if (forced) qb.whereRaw(`${cast} is null`);
         else qb.whereNull(column);

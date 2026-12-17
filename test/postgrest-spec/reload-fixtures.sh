@@ -45,10 +45,16 @@ case "$engine" in
     ;;
   mssql)
     sq=/opt/mssql-tools18/bin/sqlcmd
-    cred="-S localhost -U sa -P Str0ng!Passw0rd -C"
+    # `-I` turns QUOTED_IDENTIFIER on, which SQL Server requires for indexes on
+    # computed columns (`CREATE TABLE failed ... QUOTED_IDENTIFIER` on `foo`).
+    cred="-S localhost -U sa -P Str0ng!Passw0rd -C -I"
     docker cp "$schema" "$container:/tmp/fixture-schema.sql" > /dev/null || fail "cannot copy the schema into $container"
     docker cp "$data" "$container:/tmp/fixture-data.sql" > /dev/null || fail "cannot copy the data into $container"
-    docker exec "$container" $sq $cred -Q "ALTER DATABASE upstream SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE upstream; CREATE DATABASE upstream;" > "$tmp/setup.log" 2>&1 \
+    # PostgreSQL compares text case-sensitively; SQL Server's default collation
+    # is case-insensitive (`like` matched `xYYx` for `xyyx`, `~` too). The
+    # database collation decides the comparison of every column created under
+    # it, so it is case-sensitive from the start.
+    docker exec "$container" $sq $cred -Q "ALTER DATABASE upstream SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE upstream; CREATE DATABASE upstream COLLATE Latin1_General_CS_AS;" > "$tmp/setup.log" 2>&1 \
       || fail "cannot recreate database upstream in $container"
     # No `-b`: the converted fixture still carries statements SQL Server
     # refuses (its own error list is what the run records), and `-b` would stop
@@ -67,8 +73,12 @@ case "$engine" in
     ;;
   oracle)
     cred="upstream/Upstr34m@//localhost:1521/FREEPDB1"
-    docker cp "$schema" "$container:/tmp/fixture-schema.sql" > /dev/null || fail "cannot copy the schema into $container"
-    docker cp "$data" "$container:/tmp/fixture-data.sql" > /dev/null || fail "cannot copy the data into $container"
+    # A blank line inside a statement ends it in SQL*Plus; the fixture's
+    # statements carry blank lines, so the load keeps reading past them.
+    { printf 'set sqlblanklines on\nset define off\n'; cat "$schema"; } > "$tmp/oracle-schema.sql"
+    { printf 'set sqlblanklines on\nset define off\n'; cat "$data"; } > "$tmp/oracle-data.sql"
+    docker cp "$tmp/oracle-schema.sql" "$container:/tmp/fixture-schema.sql" > /dev/null || fail "cannot copy the schema into $container"
+    docker cp "$tmp/oracle-data.sql" "$container:/tmp/fixture-data.sql" > /dev/null || fail "cannot copy the data into $container"
     # Oracle's schema is the login (`upstream`), so a reload drops every object
     # the login owns. Views, routines and sequences go before their tables.
     cat > "$tmp/drop-all.sql" <<'SQL'

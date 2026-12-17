@@ -1,3 +1,6 @@
 mysql: 430 examples, 196 failures, 0 pending (31s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-QuerySpec-2026-12-16.log
 mssql: 430 examples, 266 failures, 0 pending (31s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-QuerySpec-2026-12-16.log
 oracle: 430 examples, 276 failures, 0 pending (31s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-QuerySpec-2026-12-16.log
+mysql: 430 examples, 194 failures, 0 pending (32s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-QuerySpec-2026-12-17.log
+mssql: 430 examples, 198 failures, 0 pending (32s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-QuerySpec-2026-12-17.log
+oracle: 430 examples, 266 failures, 0 pending (32s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-QuerySpec-2026-12-17.log

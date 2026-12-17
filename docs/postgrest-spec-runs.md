@@ -506,3 +506,23 @@ server's rather than a reduced set of settings.
 
 After the three runs the row counts are still 15 / 10 on each engine: the
 fixture is unchanged by a run.
+
+### QuerySpec rerun, 17 December 2026
+
+A further round of fixture conversion fixes (Oracle schema load now clean,
+MSSQL and Oracle constraint/identifier spellings, partition children taken from
+the parent's converted declaration, `IN` tuple form for composite keys and
+`is.unknown` on engines without boolean literals), measured with the fixture
+reloaded from scratch and `db-tx-rollback-all` on:
+
+| Engine | QuerySpec failures | Tables | Views | FKs | `items` / `authors` rows |
+| --- | --- | --- | --- | --- | --- |
+| MySQL | **194** (from 196) | 288 | - | - | 15 / 10 |
+| MSSQL | **198** (from 266) | 232 | - | 122 | 15 / 10 |
+| Oracle | **266** (from 276) | 232 | 56 | 122 | 15 / 10 |
+
+Oracle's schema load went from 26 to 0 errors and its data load from 49 to 2
+(the two remaining are one duplicated `children` row from the merged
+`v1.parents`/`v2.parents` fixtures). MSSQL's data log keeps 54 benign
+`Msg 4712` truncate warnings. The logs are
+`docs/spec-runs/<engine>-Feature-Query-QuerySpec-2026-12-17.log`.

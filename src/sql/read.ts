@@ -1974,12 +1974,27 @@ async function embedJunction(
   // A composite key matches on all of its columns: `(a, b) in ((…), (…))`.
   const tuples = uniqueKeyTuples(parents, parentColumns);
   if (tuples.length === 0) return null;
-  query.whereRaw(
-    `(${junctionColumns.map(() => '??').join(', ')}) in (${tuples
-      .map(() => `(${parentColumns.map(() => '?').join(', ')})`)
-      .join(', ')})`,
-    [...junctionColumns, ...tuples.flat()],
-  );
+  if (database.dialect === 'mssql') {
+    // SQL Server has no row-valued `IN` (`An expression of non-boolean type
+    // specified in a context where a condition is expected, near ','`): the
+    // tuple list is an `OR` of the row's own equalities.
+    const bindings: Array<string | number | boolean> = [];
+    const groups = tuples.map((tuple) => {
+      const parts = junctionColumns.map((column, index) => {
+        bindings.push(column, tuple[index] as string | number | boolean);
+        return '?? = ?';
+      });
+      return `(${parts.join(' and ')})`;
+    });
+    query.whereRaw(groups.join(' or '), bindings);
+  } else {
+    query.whereRaw(
+      `(${junctionColumns.map(() => '??').join(', ')}) in (${tuples
+        .map(() => `(${parentColumns.map(() => '?').join(', ')})`)
+        .join(', ')})`,
+      [...junctionColumns, ...tuples.flat()],
+    );
+  }
   // The junction rows are ordered by the related table's key, like PostgREST's
   // implicit join order. The pairs hold the junction's own columns: their
   // `foreignColumn` is the related table's column, not one of these rows'.
