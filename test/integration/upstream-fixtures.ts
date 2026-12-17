@@ -346,14 +346,23 @@ function tableOf(text: string): TableShape | undefined {
  * inserts into the parent only, so the child is filled once the parent holds
  * them.
  */
-function partitionStatements(child: PartitionChild, parent: TableShape | undefined): string {
+function partitionStatements(target: Target, child: PartitionChild, parent: TableShape | undefined): string {
   if (parent === undefined) return '';
   // The child repeats none of the parent's columns, so every column of the
   // built table is the parent's; the names are only compared against the ones
   // the child renamed to read the slice.
-  const names = parent.columns.map((column) => column.name);
+  const reserved = RESERVED[target] ?? [];
+  const spell = (name: string): string => {
+    if (reserved.includes(name.toLowerCase())) {
+      if (target === 'mssql') return `[${name}]`;
+      if (target === 'oracle') return `"${name.toUpperCase()}"`;
+      return '`' + name + '`';
+    }
+    return listedColumn(target, name);
+  };
+  const names = parent.columns.map((column) => spell(column.name));
   const key = parent.key.map((name) => child.renamed.get(name) ?? name);
-  const conditions = partitionConditions(child, key);
+  const conditions = partitionConditions(child, key, spell);
   const rows = `insert into ${child.table} (${names.join(', ')}) select ${names.join(', ')} ${FROM} ${child.parent}`;
   return `create table ${child.table} (\n${parent.body}\n);\n${conditions === undefined ? rows : `${rows} where ${conditions}`}`;
 }
@@ -364,8 +373,12 @@ function partitionStatements(child: PartitionChild, parent: TableShape | undefin
  * slice, so the remainder needs the other children's slices subtracted, and a
  * spec reads the parent's rows either way.
  */
-function partitionConditions(child: PartitionChild, key: string[]): string | undefined {
-  const column = key[0];
+function partitionConditions(
+  child: PartitionChild,
+  key: string[],
+  spell: (name: string) => string = (name) => name,
+): string | undefined {
+  const column = key[0] === undefined ? undefined : spell(key[0]);
   if (column === undefined) return undefined;
   if (child.values !== undefined) {
     return child.values.length === 1 && child.values[0] === 'null'
@@ -404,9 +417,10 @@ export function skipReason(target: Target, text: string): string | undefined {
   if (/^create\s+(?:or\s+replace\s+)?view\b/.test(head) && /\bfrom\s+[\w.]+\s*\(/i.test(head)) {
     return 'view over function';
   }
-  // `join lateral (...)` has no MySQL or MariaDB equivalent, and neither engine
-  // reads it inside a view, so the view cannot exist there.
-  if ((target === 'mysql' || target === 'mariadb') && /\bjoin\s+lateral\b/i.test(text)) {
+  // `join lateral (...)` has no equivalent on any target that reads it inside a
+  // view (SQL Server and Oracle spell it `cross apply`), so the view cannot
+  // exist there.
+  if (/\bjoin\s+lateral\b/i.test(text)) {
     return 'lateral join';
   }
   if (head === '') return 'empty';
@@ -447,6 +461,10 @@ export function skipReason(target: Target, text: string): string | undefined {
     ['grant ', 'privilege'],
     ['revoke ', 'privilege'],
     ['comment on', 'comment'],
+    // `copy (select ...) to '/tmp/...'` writes a server-side file: no other
+    // engine reads it, and the statement is the one thing the COPY pass
+    // leaves alone (`from stdin` is rewritten to inserts there).
+    ['copy (', 'copy to file'],
   ];
   for (const [prefix, reason] of prefixes) {
     if (head.startsWith(prefix)) return reason;
@@ -474,6 +492,19 @@ export function skipReason(target: Target, text: string): string | undefined {
   }
   if (/^create\s+(?:server|foreign\s+table)\b/i.test(head)) {
     return 'foreign table';
+  }
+  // PostGIS: no target has `ST_*` functions, and a row that calls one fails
+  // the whole load (`FUNCTION upstream.st_geomfromgeojson does not exist`).
+  if (target !== 'postgres' && target !== 'cockroachdb' && /\bst_\w+\s*\(/i.test(text)) {
+    return 'postgis';
+  }
+  // A data statement that calls a PostgreSQL-only function (`update ... set x =
+  // jsonb_build_object(...)`) cannot run anywhere else; the table stays empty.
+  // `insert ... select ... from generate_series(...)` is rewritten to a plain
+  // `values` list by the series pass, so it is not skipped here.
+  if (/^\s*(?:insert|update|delete|replace)\b/i.test(head) && POSTGRES_ONLY_FUNCTION.test(text)
+    && !/\bfrom\s+generate_series\s*\(/i.test(text)) {
+    return 'data function';
   }
   // PostgreSQL-only object families. The targets have no counterpart for any of
   // them, and each is a statement that aborts the load.
@@ -786,7 +817,7 @@ export function requote(target: Target, text: string): string {
     // A column name, recognised by its indent inside `create table`. The search
     // runs table by table: an indented line in a view body or an index is an
     // expression, and quoting `select` there is a syntax error.
-    text = text.replace(/^create\s+table\b[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (body: string): string => {
+    text = text.replace(/^create\s+table\b[\s\S]*?\n\)[\t ]*(?:partition\s+by[^\n]*?)?[\t ]*(?:;|$)/gim, (body: string): string => {
       // A generated column's expression is indented like a column and its
       // keywords (`case`, `when`, `then`) are reserved words, so the expression
       // is lifted out before the column pass and put back afterwards.
@@ -800,18 +831,42 @@ export function requote(target: Target, text: string): string {
           new RegExp(`^([\\t ]{2,})(?!(?:primary|foreign|unique|constraint|check|key|references|on|match|deferrable|initially|generated|stored|virtual)\\b)(${words})(?=[\\t ])`, 'gim'),
           (_w: string, indent: string, name: string) => `${indent}${quote(name)}`,
         )
+        // A reserved column named by a table constraint: `primary key (date)`
+        // is as much a syntax error as the declaration was.
+        .replace(new RegExp(`(\\b(?:primary\\s+key|foreign\\s+key|unique)\\s*\\()([^)]*)(\\))`, 'gi'),
+          (_w: string, head: string, list: string, tail: string) =>
+            `${head}${list.replace(new RegExp(`(^|,)([\\t ]*)(${words})\\b(?![\\t ]*\\()`, 'gi'), (_m: string, comma: string, gap: string, name: string) => `${comma}${gap}${quote(name)}`)}${tail}`)
         .replace(/\u0001(\d+)\u0001/g, (_w: string, i: string): string => expressions[Number(i)] ?? '');
     });
     // A relation name, recognised by following `create table` / `create view`.
     text = text.replace(new RegExp(`(\\bcreate\\s+(?:table|view)\\s+)(${words})\\b(?!\`)`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
+    // The same word as the *inserted-into* table: `create table `lines`` quotes
+    // it, and an unquoted `insert into lines` is a syntax error.
+    text = text.replace(new RegExp(`(\\binsert\\s+into\\s+)(${words})\\b(?!` + String.fromCharCode(96) + `)`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
     // The same word after `references`: a quoted name has to match the quoted
     // relation, or the foreign key points at a table that does not exist.
     text = text.replace(new RegExp(`(\\breferences\\s+)(${words})(?=[\\s(])`, 'gi'), (_w, head: string, name: string) => `${head}${quote(name)}`);
+    // A column list written by the fixture: `insert into t (character) ...`
+    // names the same word the `create table` quoted, so it needs the quotes.
+    text = text.replace(new RegExp(`(\\binsert\\s+into\\s+[\\w."\`\\[\\]]+\\s*\\()([^)]*)(\\))`, 'gi'),
+      (_w: string, head: string, list: string, tail: string) =>
+        `${head}${list.replace(new RegExp(`(^|,)([\\t ]*)(${words})\\b`, 'gi'), (_m: string, comma: string, gap: string, name: string) => `${comma}${gap}${quote(name)}`)}${tail}`);
   }
   if (target === 'mssql') {
-    return text.replace(/"((?:[^"]|"")+)"/g, (_whole: string, name: string) => '[' + name.replace(/""/g, '"') + ']');
+    // String literals are skipped: the JSON bodies in `'{"foo": …}'` carry
+    // double quotes that are data, not identifiers (`{[foo]: …}`).
+    return text.replace(/'(?:[^']|'')*'|"((?:[^"]|"")+)"/g, (whole: string, name: string | undefined) =>
+      name === undefined ? whole : '[' + name.replace(/""/g, '"') + ']');
   }
-  if (target === 'oracle') return text;
+  if (target === 'oracle') {
+    // A PG-quoted plain lower-case word (`"password"`) reaches the same column
+    // the schema spells bare (`password`, which Oracle folds to upper case):
+    // the quoted spelling would be a different, lower-case identifier. A
+    // reserved word (`"user"`, `"integer"`) keeps its quotes.
+    const reserved = RESERVED.oracle ?? [];
+    return text.replace(/'(?:[^']|'')*'|"([a-z][a-z0-9_$#]*)"/g, (whole: string, name: string | undefined) =>
+      name === undefined || reserved.includes(name) ? whole : name);
+  }
   // Every quoted run outside a string literal is an identifier; the fixture's
   // JSON bodies live inside `'...'` and are left untouched.
   return text.replace(/'[^']*'|"((?:[^"]|"")+)"/g, (whole: string, name: string | undefined) =>
@@ -1074,8 +1129,18 @@ function quoteSelfNamedColumns(target: Target, text: string): string {
         ? (n: string): string => `"${n.toUpperCase()}"`
         : (n: string): string => '`' + n + '`';
   return text.replace(
-    /^(\s{2,})([a-z_][\w]*)(\s+)\2(?=\s|,|$)/gim,
-    (_whole: string, indent: string, name: string, gap: string): string => `${indent}${quote(name)}${gap}${name}`,
+    /^(\s{2,})([a-z_][\w]*)(\s+)(\2|float)(?=\s|,|$)/gim,
+    (whole: string, indent: string, name: string, gap: string, type: string): string => {
+      // `double float` is the fixture's `double double precision` after the
+      // type was retyped; SQL Server reads the leading `double` as the start
+      // of `double precision` and rejects it, so the name is bracketed. Any
+      // other column named differently from its type is left alone.
+      if (target === 'mssql' && name.toLowerCase() === 'double' && type.toLowerCase() === 'float') {
+        return `${indent}${quote(name)}${gap}${type}`;
+      }
+      if (name !== type) return whole;
+      return `${indent}${quote(name)}${gap}${name}`;
+    },
   );
 }
 
@@ -1087,7 +1152,7 @@ function quoteSelfNamedColumns(target: Target, text: string): string {
  * the reverse order has to be indexed too or the constraint is refused.
  */
 export function mirrorForeignKeyKeys(target: Target, text: string): string {
-  if (target !== 'mysql' && target !== 'mariadb') return text;
+  if (target !== 'mysql' && target !== 'mariadb' && target !== 'mssql' && target !== 'oracle') return text;
   const statements = text.split(';');
   // Every target but PostgreSQL has a single namespace per database, so
   // dropping the schema prefixes makes `public.articles` (a view) collide with
@@ -1146,10 +1211,10 @@ export function mirrorForeignKeyKeys(target: Target, text: string): string {
       const index2 = `create unique index ${table}_${columns.join('_')} on ${table} (${columns.join(', ')});`;
       // `statements` is a `;` split, so the separator belongs to the space at
       // the start of the next entry; the index is appended after this one.
-      return `${statement};${index2}`;
+      return `${statement};\n${index2}`;
     })
     .join(';');
-  return dedupeConstraintNames(mirrored);
+  return dedupeConstraintNames(mirrored, target === 'oracle' ? 'mysql' : target);
 }
 
 /**
@@ -1164,25 +1229,33 @@ export function mirrorForeignKeyKeys(target: Target, text: string): string {
  */
 export function alignForeignKeyTypes(target: Target, list: string[]): string[] {
   // Oracle enforces the same rule (`ORA-02267 column type incompatible with
-  // referenced column type`).
-  if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle') return list;
+  // referenced column type`), and SQL Server answers `Msg 1778 is not the
+  // same data type as referencing column`.
+  if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle' && target !== 'mssql') return list;
   const tableOf = (statement: string): string | undefined =>
-    /create\s+table\s+[`"]?([\w]+)[`"]?\s*\(/i.exec(statement)?.[1];
+    /create\s+table\s+[`"\[]?([\w]+)[`"\]]?\s*\(/i.exec(statement)?.[1];
   // The declared type of every column of every table, by table then column.
   const types = new Map<string, Map<string, string>>();
+  const addColumn = (table: string, line: string): void => {
+    const column = /^[\t ]*[`"\[]?([\w]+)[`"\]]?[\t ]+([a-z][\w]*(?:\s*\([^)]*\))?)/i.exec(line);
+    if (column === null) return;
+    const columns = types.get(table) ?? new Map<string, string>();
+    columns.set((column[1] ?? '').toLowerCase(), (column[2] ?? '').trim().toLowerCase());
+    types.set(table, columns);
+  };
   for (const statement of list) {
     const table = tableOf(statement);
-    if (table === undefined) continue;
-    const columns = new Map<string, string>();
-    for (const line of statement.split('\n')) {
-      const column = /^[\t ]*[`"]?([\w]+)[`"]?[\t ]+([a-z][\w]*(?:\s*\([^)]*\))?)/i.exec(line);
-      if (column === null) continue;
-      columns.set((column[1] ?? '').toLowerCase(), (column[2] ?? '').trim().toLowerCase());
+    if (table !== undefined) {
+      for (const line of statement.split('\n')) addColumn(table, line);
     }
-    types.set(table, columns);
+    // `alter table t add <column type>` (SQL Server drops the `column` word):
+    // the column belongs to the table from that point on, and a later foreign
+    // key to it has to see the type.
+    const alter = /^alter\s+table\s+[`"\[]?([\w]+)[`"\]]?\s+add\s+(?!constraint\b|primary\b|foreign\b|unique\b|check\b)([^\n]+)/i.exec(statement);
+    if (alter !== null) addColumn(alter[1] ?? '', `  ${alter[2] ?? ''}`);
   }
   return list.map((statement) => {
-    const table = tableOf(statement);
+    const table = tableOf(statement) ?? /^alter\s+table\s+[`"\[]?([\w]+)[`"\]]?/i.exec(statement)?.[1];
     if (table === undefined) return statement;
     const columns = types.get(table);
     if (columns === undefined) return statement;
@@ -1206,6 +1279,24 @@ export function alignForeignKeyTypes(target: Target, list: string[]): string[] {
       );
       columns.set(column, referenced);
     }
+    // SQL Server keeps the column-level `references t(c)` in place (no other
+    // target does), and a column-level key has the same type rule.
+    for (const line of statement.split('\n')) {
+      // A table-level constraint names no column to retype: `foreign key
+      // (...) references t` would read `foreign` as a column of type `key`.
+      if (/^[\t ]*(?:constraint|foreign|primary|unique|check|key)\b/i.test(line)) continue;
+      const addHead = /^([\t ]*alter\s+table\s+[`"\[]?[\w]+[`"\]]?[\t ]+add[\t ]+(?:column[\t ]+)?)/i.exec(line)?.[1] ?? '';
+      const inline = /^([\t ]*[`"\[]?([\w]+)[`"\]]?[\t ]+)([a-z][\w]*(?:\s*\([^)]*\))?)([\s\S]*\breferences\s+[`"\[]?([\w]+)[`"\]]?\s*\(\s*[`"\[]?([\w]+)[`"\]]?\s*\))([\s\S]*)$/i.exec(
+        line.slice(addHead.length),
+      );
+      if (inline === null) continue;
+      const column = (inline[2] ?? '').toLowerCase();
+      const referenced = types.get(inline[5] ?? '')?.get((inline[6] ?? '').toLowerCase());
+      const declared = columns.get(column);
+      if (referenced === undefined || declared === undefined || declared === referenced) continue;
+      statement = statement.replace(line, `${addHead}${inline[1] ?? ''}${referenced}${inline[4] ?? ''}${inline[7] ?? ''}`);
+      columns.set(column, referenced);
+    }
     return statement;
   });
 }
@@ -1217,7 +1308,42 @@ export function alignForeignKeyTypes(target: Target, list: string[]): string[] {
  * A duplicate is renamed, which keeps the constraint and its embedding intact:
  * the name is metadata the specs do not read.
  */
-function dedupeConstraintNames(text: string): string {
+function dedupeConstraintNames(text: string, target: Target = 'mysql'): string {
+  if (target === 'mssql') {
+    // SQL Server keeps constraint names in the schema namespace as well
+    // (`There is already an object named 'user' in the database`), and spells
+    // them bracketed (`constraint [user]`) or bare.
+    const seen = new Map<string, number>();
+    const keyword = /^(?:foreign|primary|unique|check|default|references)$/i;
+    return text.replace(/\bconstraint\s+(\[([^\]]+)\]|([\w]+))/gi, (whole: string, written: string, bracketed: string | undefined, bare: string | undefined): string => {
+      const name = (bracketed ?? bare ?? '').toLowerCase();
+      if (bracketed === undefined && keyword.test(name)) return whole;
+      const count = seen.get(name) ?? 0;
+      seen.set(name, count + 1);
+      if (count === 0) return whole;
+      return `constraint [${`${name}_${count}`}]`;
+    });
+  }
+  if (target === 'oracle') {
+    // Oracle keeps constraint names in the schema namespace too: a name is
+    // written `"user"` or bare (`constraint user`), and a second use is
+    // `ORA-02264: name already used by an existing constraint`.
+    const seen = new Set<string>();
+    const keyword = /^(?:foreign|primary|unique|check|default|references)$/i;
+    return text.replace(/\bconstraint\s+("([^"]+)"|([\w]+))/gi, (whole: string, written: string, quoted: string | undefined, bare: string | undefined): string => {
+      const name = (quoted ?? bare ?? '').toLowerCase();
+      if (quoted === undefined && keyword.test(name)) return whole;
+      if (!seen.has(name)) {
+        seen.add(name);
+        return whole;
+      }
+      let same = 1;
+      while (seen.has(`${name}_${same}`)) same += 1;
+      const unique = `${name}_${same}`;
+      seen.add(unique);
+      return `constraint "${unique}"`;
+    });
+  }
   const seen = new Map<string, number>();
   return text.replace(/\bconstraint\s+`([^`]+)`/gi, (whole: string, name: string): string => {
     const count = seen.get(name) ?? 0;
@@ -1261,6 +1387,26 @@ function countValues(rest: string): number {
   return count;
 }
 
+/** The length of the first row's value list, from its first character to its closing `)`. */
+function valuesLength(rest: string): number {
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < rest.length; i++) {
+    const char = rest[i];
+    if (char === "'") {
+      if (quoted && rest[i + 1] === "'") i++;
+      else quoted = !quoted;
+    } else if (quoted) {
+      continue;
+    } else if (char === '(') depth++;
+    else if (char === ')') {
+      if (depth === 0) return i;
+      depth--;
+    }
+  }
+  return rest.length;
+}
+
 /**
  * How many values the row after `values (` writes. The list `columnListPass`
  * wrote is not part of it: it is the column count, not the value count.
@@ -1277,6 +1423,12 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
   const columnNames = new Map<string, string[]>();
   const defaults = new Map<string, Map<string, string>>();
   const padded = new Set<string>();
+  const nullable = new Set<string>();
+  // Columns the engine fills on its own (`identity(1,1)`, `generated … as
+  // identity`, `auto_increment`). A row that omits one must leave it out of
+  // the column list too: SQL Server refuses an explicit NULL or DEFAULT for
+  // an identity (`Msg 339`), and Oracle refuses it for `generated always`.
+  const identityColumns = new Map<string, Set<string>>();
   for (const statement of `${schema}${text}`.split(';')) {
     const match = /\bcreate\s+table\s+`?([\w]+)`?\s*\(/i.exec(statement);
     if (match === null) continue;
@@ -1288,7 +1440,9 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
     let withDefault = 0;
     const names: string[] = [];
     const tableDefaults = new Map<string, string>();
+    const tableIdentity = new Set<string>();
     defaults.set(match[1] ?? '', tableDefaults);
+    identityColumns.set(match[1] ?? '', tableIdentity);
     let start = 0;
     for (let i = 0; i <= body.length; i++) {
       const char = body[i] ?? ',';
@@ -1299,12 +1453,36 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
         start = i + 1;
         if (column === '' || /^(constraint|primary\s+key|foreign\s+key|unique\b|check\b)/i.test(column)) continue;
         count++;
-        if (/\bdefault\b/i.test(column)) withDefault++;
         const spelled = /^(?:"?([^"\s]+)"?|`([^`]+)`)/
           .exec(column)?.slice(1).find((n) => n !== undefined) ?? '';
         names.push(spelled);
-        const value = /\bdefault\s+('(?:[^']|'')*'|[^\s,]+)/i.exec(column);
-        if (value !== null) tableDefaults.set(spelled.replace(/^`|`$/g, '').toLowerCase(), value[1]!);
+        // One spelling for a column name: the schema keeps a keyword column
+        // quoted (`` `char` ``, `[field-with_sep]`) and the row's list may not.
+        const lower = spelled.replace(/^[`"[]|[`"\]]$/g, '').toLowerCase();
+        if (/\bidentity\s*\(|\bgenerated\s+(?:always\s+|by\s+default\s+)?as\s+identity\b/i.test(column)) {
+          tableIdentity.add(lower);
+          if (!/\bnot[\t ]+null\b/i.test(column)) nullable.add(`${match[1] ?? ''}.${lower}`);
+          continue;
+        }
+        if (/\bdefault\b/i.test(column)) withDefault++;
+        // A default may be a call with commas inside
+        // (`to_timestamp('2017-12-14 01:02:30', 'YYYY-MM-DD HH24:MI:SS.FF')`):
+        // splitting at the top-level comma keeps the whole expression, where a
+        // regex would stop at the first one and the filler would be a broken
+        // literal.
+        const after = /\bdefault[\t ]+([\s\S]*)$/i.exec(column);
+        const expression = after === null ? '' : (splitTop(after[1] ?? '')[0] ?? '');
+        // Only the expression itself: `default 1 not null` and
+        // `default to_timestamp(…) not null` both end in a column modifier.
+        const literal = /^'(?:[^']|'')*'/.exec(expression)?.[0]
+          ?? (expression.includes('(')
+            ? expression.slice(0, expression.indexOf(')') + 1)
+            : /^\S+/.exec(expression)?.[0]);
+        if (literal !== undefined && literal !== '') tableDefaults.set(lower, literal);
+        // An `auto_increment` column is filled by the engine exactly as a
+        // default is, so a row that omits it can be padded with `default`.
+        if (/\bauto_increment\b/i.test(column)) tableDefaults.set(lower, 'default');
+        if (!/\bnot[\t ]+null\b/i.test(column)) nullable.add(`${match[1] ?? ''}.${lower}`);
       }
     }
     const name = match[1] ?? '';
@@ -1326,46 +1504,65 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
   // filler).
   let out = '';
   let last = 0;
-  // The match stops just inside the row (on the `(` where there is one), so
-  // `whole.length - 1` is where the row itself starts. A column list
-  // `columnListPass` wrote sits before that point and is not counted.
+  // The match stops just inside the row (at the `(` where there is one), so the
+  // values start right after it. A column list `columnListPass` wrote sits
+  // before that point and is not counted as a value.
   const pattern = /(insert\s+into\s+`?([\w]+)`?)(?:\s*\(([^)]*)\))?\s+values\s*\(?/gi;
   for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
     const [whole, head, table, list] = [match[0], match[1] ?? '', match[2] ?? '', match[3]];
     if (!columnNames.has(table)) continue;
     if (list === undefined && !padded.has(table)) continue;
     // The pass is idempotent: a row it already rewrote opens its filler with
-    // `values (default, ...); /*`, and counting that filler again would pad a
+    // `values (default, ...)`, and counting that filler again would pad a
     // padded row.
     if (/^\s*default\s*[,)]/i.test(text.slice(match.index + whole.length, match.index + whole.length + 24))) continue;
     // A row the fixture already writes in full needs no filler; only a short
     // row replays PostgreSQL's omitted trailing defaults.
-    const counted = rowValues(text.slice(match.index + whole.length - 1));
-    const missing = (sizes.get(table) ?? 0) - counted;
-    if (missing <= 0) continue;
-    // PostgreSQL pads the row positionally, so the filler is the columns that
-    // follow the ones the row names; anything else is left untouched.
+    const start = match.index + whole.length;
+    const counted = rowValues('(' + text.slice(start));
     const all = columnNames.get(table) ?? [];
-    const named = list === undefined
+    const missing = all.length - counted;
+    if (missing <= 0 || counted === 0) continue;
+    // PostgreSQL pads the row positionally: a column list is read as written
+    // and its first `counted` names are the ones the row filled.
+    const named = (list === undefined
       ? all.slice(0, counted)
-      : list.split(',').map((c) => c.trim().replace(/^`|`$/g, ''));
-    if (named.length + missing !== all.length || counted === 0) continue;
-    // Every engine counts the values against the columns the row names, so the
-    // trailing ones are written out. Only a column with a default is filled:
-    // the rest were never loadable, and `NULL` would load a row PostgreSQL
-    // would have stored a `not null` value in.
-    const omitted = all.slice(named.length);
-    if (!omitted.every((c) => defaults.get(table)?.has(c.replace(/^`|`$/g, '').toLowerCase()) === true)) continue;
-    const filler = omitted
-      .map((c) => defaults.get(table)?.get(c.replace(/^`|`$/g, '').toLowerCase()) ?? 'NULL')
-      .join(', ');
-    const spelled = list === undefined ? '' : ` (${list.split(',').map((c) => c.trim()).join(', ')})`;
-    // The row keeps its values after the filler, and the row's own closing
-    // bracket is left where it is; the marker only has to make a second pass
-    // skip the row, and it must not cut the row short.
-    const kept = text.slice(match.index + whole.length, text.indexOf(';', match.index + whole.length));
-    out += text.slice(last, match.index) + head + spelled + ` values (${filler}, ${kept})/*`;
-    last = match.index + whole.length;
+      : list.split(',').map((c) => c.trim().replace(/^`|`$/g, ''))).slice(0, counted);
+    if (named.length !== counted || named.length === 0) continue;
+    // The columns the row leaves out, in the table's declaration order. A
+    // column with a default takes it, a nullable one without a default takes
+    // NULL -- which is what PostgreSQL pads the row with too. A `not null`
+    // without a default has no value here and is left alone.
+    // Both sides are compared in one spelling: the schema keeps a keyword
+    // column quoted (`` `char` ``) while the row's column list is written bare.
+    const lowerOf = (c: string): string => c.replace(/^[`"[]|[`"\]]$/g, '').toLowerCase();
+    const namedSet = new Set(named.map(lowerOf));
+    // An identity column the row omits is not listed at all: the engine fills
+    // it, and naming it with a filler would be refused.
+    const identities = identityColumns.get(table) ?? new Set<string>();
+    const omitted = all.filter((c) => !namedSet.has(lowerOf(c)) && !identities.has(lowerOf(c)));
+    if (omitted.length === 0) continue;
+    if (!omitted.every((c) => defaults.get(table)?.has(lowerOf(c)) === true || nullable.has(`${table}.${lowerOf(c)}`))) continue;
+    const filler = omitted.map((c) => defaults.get(table)?.get(lowerOf(c)) ?? 'NULL').join(', ');
+    // The filler goes ahead of the row's values, so the column list carries the
+    // omitted columns first or the values would land in the wrong column.
+    const spelled = ` (${[...omitted, ...named].map((c) => listedColumn(target, bareColumnName(c))).join(', ')})`;
+    // Every row in the `values` list gets the filler, not only the first:
+    // PostgreSQL pads each row positionally.
+    let cursor = start;
+    const first = valuesLength(text.slice(cursor));
+    let rows = `${filler}, ${text.slice(cursor, cursor + first + 1)}`;
+    cursor += first + 1;
+    let next = /^\s*,\s*\(/.exec(text.slice(cursor));
+    while (next !== null) {
+      cursor += next[0].length;
+      const length = valuesLength(text.slice(cursor));
+      rows += `, (${filler}, ${text.slice(cursor, cursor + length + 1)}`;
+      cursor += length + 1;
+      next = /^\s*,\s*\(/.exec(text.slice(cursor));
+    }
+    out += text.slice(last, match.index) + head + spelled + ` values (${rows}`;
+    last = cursor;
   }
   return `${out}${text.slice(last)}`;
 }
@@ -1406,9 +1603,16 @@ function jsonLiteral(target: Target, text: string, schema: string): string {
       const cells = splitValues(values);
       const literal = cells[at];
       if (literal === undefined || literal.length < 2 || literal[0] !== "'" || literal[literal.length - 1] !== "'") return whole;
-      const columns = shape.before.map((name) => `\`${name}\`, `).join('');
       cells[at] = `CONVERT(${literal}, JSON)`;
-      return `INSERT INTO \`${table}\` (${columns}\`${shape.json}\`) values (${cells.slice(0, at + 1).join(', ')});`;
+      // The row's own values are still aligned once the literal is one value:
+      // the columns after the JSON keep theirs (`("field-with_sep")` is not
+      // lost). Only a row that already lists fewer columns than values is cut
+      // at the JSON, so every value it keeps lines up with its column.
+      if (named.length === cells.length) {
+        return `INSERT INTO \`${table}\` (${named.map((name) => `\`${name}\``).join(', ')}) values (${cells.join(', ')});`;
+      }
+      const columns = named.slice(0, at + 1).map((name) => `\`${name}\``).join(', ');
+      return `INSERT INTO \`${table}\` (${columns}) values (${cells.slice(0, at + 1).join(', ')});`;
     },
   );
 }
@@ -1450,15 +1654,51 @@ function splitValues(values: string): string[] {
  * table stays queryable -- which is what a spec needs -- and the array column
  * reads as `null`.
  */
-export function cutAtArrayColumns(text: string): string {
+/** Whether MySQL/MariaDB reads `name` as a keyword, so it has to be quoted in a column list. */
+function reservedMysqlName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return (RESERVED.mysql ?? []).includes(lower) || (RESERVED.mariadb ?? []).includes(lower);
+}
+
+/**
+ * The column name as the target spells it in a list: SQL Server brackets and
+ * Oracle double quotes when the name is not plain upper case (the schema keeps
+ * the source's own `"field-with_sep"` spelling, so the quotes have to match
+ * it), MySQL and MariaDB backticks. A plain name stays bare on Oracle.
+ */
+function listedColumn(target: Target, name: string): string {
+  if (target === 'mssql') return `[${name}]`;
+  if (target === 'oracle') {
+    // A reserved word is quoted the way the schema quoted it (`"DATE"`), and a
+    // quoted name keeps its own spelling (`"cHostname"`, `"field-with_sep"`).
+    if ((RESERVED.oracle ?? []).includes(name.toLowerCase())) return `"${name.toUpperCase()}"`;
+    // An unquoted Oracle name folds to upper case, so only a lower-case or
+    // plain word resolves bare; `"cHostname"` has to stay quoted.
+    if (/^[a-z][a-z0-9_$#]*$/.test(name)) return name;
+    return `"${name}"`;
+  }
+  if (target === 'mysql' || target === 'mariadb') return '`' + name + '`';
+  return name;
+}
+
+/** The name without the brackets or backticks a converted schema spells it with. */
+function bareColumnName(name: string): string {
+  return name.replace(/^[`"\[]+|[`"\]]+$/g, '');
+}
+
+export function cutAtArrayColumns(text: string, target?: Target): string {
   let out = '';
   let last = 0;
   // A row may wrap onto the next line (`,\n  (?, ?)`), so the literal spans
   // newlines. The text is read, not replaced: a statement here may hold several
   // rows (`values (...), (...)`), and a replacement that cut the first would
   // move the second row's values onto it.
+  // A value the conversion rewrote may carry its own parentheses
+  // (`to_timestamp('2017-12-14 01:02:30', 'YYYY-MM-DD HH24:MI:SS.FF')`), so the
+  // row pattern takes one level of them inside the row's own parentheses.
+  const cell = '(?:[^()]|\\([^()]*\\))*';
   const pattern = new RegExp(
-    `\\binsert\\s+into\\s+(${NAME})\\s*(?:\\(([^()]*)\\)\\s*|\\s+)values\\s+((?:\\([^()]*\\)(?:\\s*,\\s*|(?=\\s*;)))+)`,
+    `\\binsert\\s+into\\s+(${NAME})\\s*(?:\\(([^()]*)\\)\\s*|\\s+)values\\s+((?:\\(${cell}\\)(?:\\s*,\\s*|(?=\\s*;)))+)`,
     'gi',
   );
   for (let match = pattern.exec(text); match !== null; match = pattern.exec(text)) {
@@ -1481,20 +1721,39 @@ export function cutAtArrayColumns(text: string): string {
     const cells0 = groups[0] ?? [];
     const header = cells0.length === named.length ? named : shape.kept;
     if (header.length !== cells0.length && groups.some((cells) => cells.length !== header.length)) continue;
-    // The array may be the first column, which leaves no column to keep.
-    const at = header.findIndex((name) => columns.includes(name.toLowerCase()));
-    // The statement is cut only where the row is longer than the columns
-    // before the array: the whole row, or a row shorter than the columns it
-    // would keep, would reach the engine with values in the wrong columns.
-    if (at < 0 || groups.some((cells) => cells.length !== header.length)) {
+    // Every column that is not an array is kept, in its own order: the column
+    // list names it, so a column after the array still takes the value the
+    // row gave it (`("field-with_sep")` after `arr_data` keeps its `3`). An
+    // insert whose only columns are arrays has nothing to keep: an
+    // `insert into t () values ()` is not a statement any target accepts, so
+    // it is dropped.
+    const keptIndexes = header
+      .map((name, index) => ({ name, index }))
+      .filter(({ name }) => !columns.includes(name.toLowerCase()));
+    if (keptIndexes.length === 0 || groups.some((cells) => cells.length !== header.length)) {
       const gap = text.slice(last, match.index);
-      out += gap.trim() === '' && gap.includes(';') ? gap : gap.replace(/\s*$/, '');
+      // Only the trailing spaces of the line go: the newlines are the `GO`
+      // separators SQL Server reads, and stripping one glues the next piece of
+      // the gap onto it (`GO;`).
+      out += gap.trim() === '' && gap.includes(';') ? gap : gap.replace(/[ \t]*$/, '');
       last = match.index + tail;
       continue;
     }
-    const kept = header.slice(0, at);
-    const rows = groups.map((cells) => `(${cells.slice(0, at).join(', ')})`).join(', ');
-    out += `${text.slice(last, match.index)}insert into ${table} (${kept.join(', ')}) values ${rows}`;
+    const kept = keptIndexes.map(({ name }) => name);
+    const rows = groups
+      .map((cells) => `(${keptIndexes.map(({ index }) => cells[index]).join(', ')})`)
+      .join(', ');
+    // A kept column the target reads as a keyword (`char` on MySQL) needs the
+    // quotes the `create table` gave it, and one with a hyphen resolves
+    // quoted on every target.
+    const quoted = kept.map((name) =>
+      target === 'oracle' || target === 'mssql'
+        ? listedColumn(target, name)
+        : reservedMysqlName(name) || !/^\w+$/.test(name)
+          ? '`' + name + '`'
+          : name,
+    );
+    out += `${text.slice(last, match.index)}insert into ${table} (${quoted.join(', ')}) values ${rows}`;
     last = match.index + tail;
   }
   return `${out}${text.slice(last)}`;
@@ -1567,15 +1826,17 @@ export function valuesFromSeries(target: Target, text: string): string {
     (whole: string, table: string, named: string | undefined, body: string, from: string, to: string, alias?: string): string => {
       // A cast on the series item (`x::int as val`) names the column; only the
       // series itself is replaced.
-      const items = (body ?? '').split(',').map((item) => item.trim()).filter((item) => item !== '');
+      const items = splitTop(body ?? '').map((item) => item.trim()).filter((item) => item !== '');
       if (items.length === 0) return whole;
       const series = new RegExp(`^(?:generate_series|${alias ?? 'generate_series'})(?:\\s*::\\s*\\w+)?\\b`, 'i');
       const rows: string[] = [];
       for (let n = Number(from); n <= Number(to); n++) {
         const values = items.map((item) => {
           if (series.test(item)) return String(n);
-          const concat = /^'((?:[^']|'')*)'\s*\|\|\s*(?:i\b|generate_series)/i.exec(item);
+          const concat = new RegExp(`^'((?:[^']|'')*)'\\s*\\|\\|\\s*(?:i\\b|generate_series|${alias ?? 'generate_series'})`, 'i').exec(item);
           if (concat !== null) return `'${(concat[1] ?? '').replace(/''/g, "'")}${n}'`;
+          const suffix = new RegExp(`^(?:i\\b|generate_series|${alias ?? 'generate_series'})\\s*\\|\\|\\s*'((?:[^']|'')*)'$`, 'i').exec(item);
+          if (suffix !== null) return `'${n}${(suffix[1] ?? '').replace(/''/g, "'")}'`;
           const times = /^(\d+)\s*\*\s*generate_series$/i.exec(item);
           if (times !== null) return String(Number(times[1]) * n);
           const date = /^'(\d{4}-\d{2}-\d{2})'$/.exec(item);
@@ -1685,7 +1946,7 @@ export function copyFromStdin(target: Target, text: string): string {
   if (isPostgres(target)) return text;
   // The splitter joins the converted statements with `;\n`, so only the first
   // one of a batch starts at the beginning of the string.
-  const head = /^copy\s+((?:"[^"]+"|[\w.]+))\s*\(/i.exec(text);
+  const head = /^copy\s+((?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[\w.]+))\s*\(/i.exec(text);
   if (head === null) return text;
   // The column list is scanned rather than matched: a requoted identifier may
   // hold a parenthesis (`"(inside,parens)"`), so the close is the first `)` that
@@ -1706,6 +1967,14 @@ export function copyFromStdin(target: Target, text: string): string {
         index += 1;
       }
       columns.push(name);
+    } else if (text[index] === '`') {
+      const close = text.indexOf('`', index + 1);
+      columns.push(close === -1 ? text.slice(index + 1) : text.slice(index + 1, close));
+      index = close === -1 ? text.length : close + 1;
+    } else if (text[index] === '[') {
+      const close = text.indexOf(']', index + 1);
+      columns.push(close === -1 ? text.slice(index + 1) : text.slice(index + 1, close));
+      index = close === -1 ? text.length : close + 1;
     } else {
       const bare = /^[^,\s)]+/.exec(text.slice(index));
       if (bare === null) { index += 1; continue; }
@@ -1734,7 +2003,16 @@ export function copyFromStdin(target: Target, text: string): string {
       })
       .join(', ')})`);
   if (rows.length === 0) return text;
-  const list = columns.length === 0 ? '' : ` (${columns.map((c) => `\`${c}\``).join(', ')})`;
+  // The names were already quoted for the target by `requote`, so the list is
+  // spelled the way the target's identifiers are: `[...]` on SQL Server, the
+  // source's own `"..."` spelling on Oracle, backticks elsewhere.
+  const quoted = (name: string): string =>
+    target === 'mssql'
+      ? `[${name}]`
+      : target === 'oracle'
+        ? `"${name}"`
+        : '`' + name + '`';
+  const list = columns.length === 0 ? '' : ` (${columns.map(quoted).join(', ')})`;
   return `INSERT INTO ${table}${list} values ${rows.join(', ')}`;
 }
 
@@ -1865,7 +2143,7 @@ function liftOne(target: Target, statement: string): string {
  * to the end of the definition, where both engines look for it.
  */
 function moveLeadingConstraints(target: Target, text: string): string {
-  if (target !== 'mysql' && target !== 'mariadb') return text;
+  if (target !== 'mysql' && target !== 'mariadb' && target !== 'mssql' && target !== 'oracle') return text;
   return text.replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string => {
     const lines = statement.split('\n');
     // The scan starts after the `create table ? (` line, which is itself two
@@ -1919,6 +2197,114 @@ function dropRedundantUnique(target: Target, text: string): string {
 }
 
 /**
+ * SQL Server has no trailing `limit n`; the row count goes right after
+ * `select` (`select top 1 1 from ...`). Subqueries in a view
+ * (`coalesce((select 1 from t where ... limit 1), 0)`) are the fixture's way
+ * of asking whether any row exists. Each `select` is scanned for a `limit`
+ * at its own parenthesis depth, so an inner `limit` is not taken for the
+ * outer query's.
+ */
+function mssqlLimitToTop(text: string): string {
+  const edits: { from: number; to: number; insert: string }[] = [];
+  const selects = /\bselect\b/gi;
+  for (let match = selects.exec(text); match !== null; match = selects.exec(text)) {
+    let depth = 0;
+    let index = match.index + match[0].length;
+    let found: { from: number; to: number; count: string } | null = null;
+    while (index < text.length) {
+      const char = text[index];
+      if (char === "'") {
+        index = text.indexOf("'", index + 1);
+        if (index < 0) break;
+      } else if (char === '(') depth += 1;
+      else if (char === ')') {
+        if (depth === 0) break;
+        depth -= 1;
+      } else if (depth === 0 && char === ';') break;
+      else if (depth === 0 && /[\s)]/.test(text[index - 1] ?? ' ')) {
+        const limit = /^limit[\t ]+(\d+)/i.exec(text.slice(index));
+        if (limit !== null) {
+          found = { from: index, to: index + limit[0].length, count: limit[1] ?? '' };
+          break;
+        }
+      }
+      index += 1;
+    }
+    if (found === null || /^[\t ]+top\b/i.test(text.slice(match.index + match[0].length))) continue;
+    edits.push({ from: found.from, to: found.to, insert: '' });
+    edits.push({
+      from: match.index + match[0].length,
+      to: match.index + match[0].length,
+      insert: ` top ${found.count}`,
+    });
+  }
+  let result = text;
+  for (const edit of edits.sort((a, b) => b.from - a.from)) {
+    result = result.slice(0, edit.from) + edit.insert + result.slice(edit.to);
+  }
+  return result;
+}
+
+/**
+ * SQL Server has no `now()` (`'now' is not a recognized built-in function
+ * name`); the current timestamp is `getdate()`.
+ */
+function mssqlDialect(target: Target, text: string): string {
+  if (target !== 'mssql') return text;
+  const rewritten = (
+    text
+      .replace(/\bnow\s*\(\s*\)/gi, 'getdate()')
+      // SQL Server has no `true`/`false` literal (`Invalid column name 'true'`),
+      // the two are its `bit` values 1 and 0. Values inside literals stay.
+      .replace(/('(?:[^']|'')*')|\b(true|false)\b/gi, (_whole: string, literal: string | undefined, word: string | undefined): string =>
+        literal !== undefined ? literal : word?.toLowerCase() === 'true' ? '1' : '0',
+      )
+      // SQL Server takes `add <column>`, where PostgreSQL writes
+      // `add column <column>` (`Incorrect syntax near the keyword 'column'`).
+      .replace(/\b(add)\s+column\b/gi, '$1')
+      // PostgreSQL's `generated by default as identity` is SQL Server's
+      // `identity(1,1)` (the `int auto_increment` the shared rewrite would
+      // otherwise leave is not SQL Server syntax).
+      .replace(/\bgenerated\s+(?:(?:by\s+default|always)\s+)?as\s+identity\b/gi, 'identity(1,1)')
+      // `random()` is SQL Server's `rand()`.
+      .replace(/\brandom\s*\(\s*\)/gi, 'rand()')
+      // `datetimeoffset` reads an offset as `+hh:mm`, while PostgreSQL writes
+      // `+0000` (`Conversion failed when converting date and/or time`).
+      .replace(/('(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?))([+-])(\d{2})(\d{2})'/g,
+        (_whole: string, stamp: string, date: string, time: string, sign: string, hours: string, minutes: string): string =>
+          `'${date} ${time} ${sign}${hours}:${minutes}'`)
+      // `a join b using (id)` has no SQL Server spelling (`"id" is not a
+      // recognized table hints option`); the join condition is spelled out.
+      .replace(/\b(from\s+\(?\s*([\w."`\[\]]+)\s+join\s+([\w."`\[\]]+))\s+using\s*\(\s*([\w."`\[\]]+)\s*\)/gi,
+        (_whole: string, head: string, left: string, right: string, column: string): string =>
+          `${head} on ${left}.${column} = ${right}.${column}`)
+      // `create or replace view` is not SQL Server syntax (`Incorrect syntax
+      // near 'REPLACE'`); `create or alter view` (SQL Server 2016+) replaces
+      // an existing view in both cases.
+      .replace(/\bcreate\s+or\s+replace\s+view\b/gi, 'create or alter view')
+      // A PostgreSQL generated column `b text GENERATED ALWAYS AS (expr)
+      // STORED` is a SQL Server computed column `b AS (expr) PERSISTED`: the
+      // type is inferred from the expression (`Incorrect syntax near '('`).
+      .replace(/(\bgenerated[\t ]+always[\t ]+as[\t ]*\([\s\S]*?\))[\t ]*stored\b/gi, '$1 PERSISTED')
+      .replace(
+        /^([\t ]+\[?[\w]+\]?[\t ]+)(?:[a-z][\w]*(?:\([^)]*\))?[\t ]+)?generated[\t ]+always[\t ]+as[\t ]*\(/gim,
+        '$1AS (',
+      )
+      // One `alter table` with several comma-led arms is a single statement in
+      // PostgreSQL; SQL Server takes one arm per statement (`Incorrect syntax
+      // near the keyword 'add'` on the second arm).
+      .replace(/^alter\s+table\b[^;]*/gim, (statement: string): string => {
+        const head = /^alter\s+table\s+[\w."`\[\]]+/i.exec(statement);
+        if (head === null) return statement;
+        return statement
+          .replace(/,([\t ]*[\r\n]?[\t ]*[\r\n]+[\t ]*add\b)/gi, `;\n${head[0]}$1`)
+          .replace(/,[\t ]*(\n\s*)?$/g, '');
+      })
+  );
+  return mssqlLimitToTop(rewritten);
+}
+
+/**
  * Oracle spells the current timestamp `systimestamp`, and refuses a call to any
  * other function in a `default` (`ORA-04044 "procedure, function, package, or
  * type is not allowed here"`). It also rejects `add constraint` as an `alter
@@ -1931,6 +2317,12 @@ function oracleDialect(target: Target, text: string): string {
   return (
     text
       .replace(/\bnow\s*\(\s*\)/gi, 'systimestamp')
+      // `uuid` becomes `raw(16)`, and a literal needs `hextoraw` (`ORA-01465
+      // invalid hex number` on the dashed text).
+      .replace(/'([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})'/gi, "hextoraw('$1$2$3$4$5')")
+      // Oracle reads a bare `_` alias as an illegal character (`ORA-00936`
+      // inside a view, `ORA-00911` in a query).
+      .replace(/\)[\t ]+_(\s|$)/g, ') subq$1')
       // `on update ...` runs into the next arm; Oracle has no such action, so
       // it goes along with the action's own arguments.
       .replace(/\s+on\s+update\s+(?:set\s+null|cascade|restrict|no\s+action)\b/gi, '')
@@ -1957,15 +2349,46 @@ function oracleDialect(target: Target, text: string): string {
       // `nls_date_format`, which does not carry fractional seconds, so the
       // fixture's `'2015-12-08 04:22:57.472738'` is `ORA-01843 an invalid month
       // was specified`. An explicit `to_timestamp` makes the format literal.
+      // A `timestamp with time zone` literal carries its offset as `+0000`,
+      // which no NLS setting reads; `to_timestamp_tz` wants `+00:00`.
+      .replace(
+        /'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)([+-]\d{2})(\d{2})'/g,
+        (_whole: string, value: string, hours: string, minutes: string): string =>
+          `to_timestamp_tz('${value} ${hours}:${minutes}', 'YYYY-MM-DD HH24:MI:SS.FF TZH:TZM')`,
+      )
       .replace(
         /'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)'/g,
         (_whole: string, value: string): string => `to_timestamp('${value}', 'YYYY-MM-DD HH24:MI:SS.FF')`,
       )
-      // Oracle has no `true`/`false` literal and no `limit n`: the fixture's
-      // `select true ... limit 1` becomes a `rownum` test.
+      // Oracle has no `true`/`false` literal; `1`/`0` stand in for `bit`-like
+      // columns (`number(1)`).
       .replace(/\btrue\b/gi, '1')
       .replace(/\bfalse\b/gi, '0')
-      .replace(/\blimit[\t ]+(\d+)\s*;/gi, ';')
+      // PostgreSQL's `limit n` is Oracle's `fetch first n rows only`, and it
+      // is valid in a scalar subquery too (`ORA-00907` / `ORA-00936` without
+      // it on `(select 1 from t where … limit 1)`).
+      .replace(/\blimit[\t ]+(\d+)\b/gi, 'fetch first $1 rows only')
+      // Oracle takes `add <column>`, where PostgreSQL writes `add column`
+      // (`ORA-03050: "COLUMN" is a reserved word`).
+      .replace(/\b(add)\s+column\b/gi, '$1')
+      // `random()` is not an Oracle function; `dbms_random.value` is the same
+      // double in [0, 1).
+      .replace(/\brandom\s*\(\s*\)/gi, 'dbms_random.value')
+      // Oracle refuses `as` before a table alias (`ORA-03048: SQL reserved
+      // word 'AS' is not syntactically valid following … from t as`), and the
+      // keyword is optional, so it is dropped.
+      .replace(/\b(from|join)\s+([\w."]+)\s+as\s+/gi, '$1 $2 ')
+      // Oracle wants `generated always as identity` before the inline
+      // constraints (`ORA-03076 unexpected item GENERATED`).
+      .replace(
+        /\b(primary[\t ]+key|unique|not[\t ]+null)([\t ]+)(generated[\t ]+(?:always|by[\t ]+default)[\t ]+as[\t ]+identity)\b/gi,
+        '$3$2$1',
+      )
+      // `a join b using (id)` cannot be qualified in the select list on Oracle
+      // (`ORA-25154`); the join condition is spelled out.
+      .replace(/\b(from\s+\(?\s*([\w."`\[\]]+)\s+join\s+([\w."`\[\]]+))\s+using\s*\(\s*([\w."`\[\]]+)\s*\)/gi,
+        (_whole: string, head: string, left: string, right: string, column: string): string =>
+          `${head} on ${left}.${column} = ${right}.${column}`)
       // `a % b` is `mod(a, b)`: `%` is not an operator in Oracle.
       .replace(/([\w."]+)[\t ]*%[\t ]*([\w."]+)/g, 'mod($1, $2)')
   );
@@ -2037,6 +2460,17 @@ function dropDeferrable(target: Target, text: string): string {
  * the column it is listed under.
  */
 /** Every rewrite a statement needs, in order. */
+/**
+ * A table name in a `truncate`/`delete` the conversion generated: a name the
+ * target reads as a keyword (`json_table` on MySQL 8.0) needs its quotes back.
+ */
+function deleteTarget(target: Target, name: string): string {
+  const bare = name.replace(/^[`"\[]|[`"\]]$/g, '');
+  const reserved = RESERVED[target];
+  if (reserved === undefined || !reserved.includes(bare.toLowerCase())) return name;
+  return target === 'mssql' ? `[${bare}]` : target === 'oracle' ? `"${bare.toUpperCase()}"` : '`' + bare + '`';
+}
+
 export function convert(target: Target, text: string, primaryKeys?: Map<string, string[]>): string {
   const base = padEmptyTable(
     target,
@@ -2059,14 +2493,21 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   // error, so the fixture's first cascade would drop every row after it. Their
   // loads run with `foreign_key_checks = 0`, so a delete needs no order; the
   // other engines keep the truncate they can do.
-  const truncated = target === 'mysql' || target === 'mariadb'
-    ? base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'delete from $1')
-    : base.replace(/\btruncate(?:\s+table)?\s+([\w."`\[\]]+)\s+cascade\b/gi, 'truncate table $1');
+  const truncateName = '((?:`[^`]+`|"[^"]+"|\\[[^\\]]+\\]|[\\w.$]+))';
+  // Oracle refuses to truncate a table an enabled foreign key points at
+  // (`ORA-02266`), and the fixture truncates the same parent twice (once per
+  // schema) after its children hold rows. The load runs on an empty schema, so
+  // the truncate is dropped there.
+  const truncated = target === 'oracle'
+    ? base.replace(new RegExp(`\\btruncate(?:\\s+table)?\\s+${truncateName}(?:\\s+cascade)?\\s*(?:;|$)`, 'gi'), '')
+    : target === 'mysql' || target === 'mariadb'
+      ? base.replace(new RegExp(`\\btruncate(?:\\s+table)?\\s+${truncateName}\\s+cascade\\b`, 'gi'), (_m: string, n: string) => `delete from ${deleteTarget(target, n)}`)
+      : base.replace(new RegExp(`\\btruncate(?:\\s+table)?\\s+${truncateName}\\s+cascade\\b`, 'gi'), (_m: string, n: string) => `truncate table ${deleteTarget(target, n)}`);
   // `alter table only t` is PostgreSQL's inheritance syntax; every other
   // engine has no inheritance and reads `only` as a syntax error.
   const altered = widenTimestampOffset(
     target,
-    oracleDialect(target, truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table')),
+    oracleDialect(target, mssqlDialect(target, truncated.replace(/\balter\s+table\s+only\b/gi, 'alter table'))),
   );
   const widened = widenPartitionColumns(target, [altered])[0] ?? altered;
   const body = dropDeferrable(
@@ -2087,6 +2528,12 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
  * is PostgreSQL's base64 encoder, which MySQL and MariaDB spell `to_base64`.
  */
 function viewBody(target: Target, text: string): string {
+  // `insert ... returning *` is PostgreSQL's `insert ... returning`: only the
+  // row count reaches the client, and nothing here reads it, so the clause goes.
+  text = text.replace(/\s+returning\s+[^;]*/gi, '');
+  // `ROW(a, b)` is PostgreSQL's composite value: the column is text on the
+  // other targets, and `(a,b)` is what PostgreSQL writes into it.
+  text = text.replace(/\bROW\s*\(\s*([^()]*?)\s*\)/gi, (_w: string, inner: string) => `'(${inner.replace(/\s*,\s*/g, ',')})'`);
   // `random()` is MySQL's `rand()`; PostgreSQL's spelling is not resolvable.
   if (target === 'mysql' || target === 'mariadb') {
     text = text.replace(/\brandom\s*\(\s*\)/gi, 'rand()');
@@ -2107,7 +2554,10 @@ export function filterFor(target: Target, list: string[]): { kept: string[]; ski
     // skipped statement would leave its comment behind as a bare line. MySQL
     // reads `---` as an operator rather than a comment, so the dashes are
     // normalised to the one form every target accepts.
-    const text = isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--');
+    // `\.` is PostgreSQL's COPY terminator: the splitter leaves it glued to
+    // the statement that follows the COPY, which has already become an `insert`
+    // by the time this runs.
+    const text = isPostgres(target) ? original : original.replace(/^-{2,}/gm, '--').replace(/^\\\.\s*\r?\n?/, '');
     const reason = skipReason(target, text);
     if (reason === undefined) kept.push(text);
     else skipped.push({ reason, text });
@@ -2128,14 +2578,23 @@ export function report(target: Target, skipped: Skipped[]): string {
  * it accepts the value). Table names come from the same statement list, so the
  * two never disagree.
  */
-function identityWrap(kept: string[], converted: string): string {
+export function identityWrap(kept: string[], converted: string): string {
   const identity = new Set<string>();
+  // The identity column of each such table: an insert that leaves it out (the
+  // engine fills it) must not be wrapped, because with `IDENTITY_INSERT ON`
+  // SQL Server insists on an explicit value for it (`Msg 545`).
+  const identityColumn = new Map<string, string>();
   const columns = new Map<string, string[]>();
   for (const text of kept) {
     const table = /create\s+table\s+([^\s(]+)/i.exec(text);
     if (table === null) continue;
     const name = table[1]!.replace(/^["`[]|["`\]]$/g, '');
-    if (/identity\s*\(\s*1\s*,\s*1\s*\)/i.test(text)) identity.add(name);
+    if (/identity\s*\(\s*1\s*,\s*1\s*\)/i.test(text)) {
+      identity.add(name);
+      const line = text.split('\n').find((l) => /identity\s*\(\s*1\s*,\s*1\s*\)/i.test(l));
+      const column = /^\s*(\[[^\]]+\]|"[^"]+"|[A-Za-z_][\w$#]*)/.exec(line ?? '');
+      if (column !== null) identityColumn.set(name.toLowerCase(), column[1]!.replace(/^\[|\]$/g, '').replace(/^"|"$/g, '').toLowerCase());
+    }
     const names = text
       .split('\n')
       .map((line) => /^\s{2,}(\[[^\]]+\]|"[^"]+"|[A-Za-z_][\w$#]*)\s+/.exec(line))
@@ -2145,17 +2604,29 @@ function identityWrap(kept: string[], converted: string): string {
   }
   return converted
     .split('GO\n')
-    .filter((batch) => batch.trim() !== '')
+    // A statement dropped by an earlier pass leaves a bare `;` between its
+    // `GO` separators (`Incorrect syntax near 'GO'`).
+    .filter((batch) => !/^[\s;]*$/.test(batch))
     .map((batch) => {
-      const insert = /INSERT INTO (\[?\w+\]?) VALUES/.exec(batch);
+      const insert = /INSERT INTO (\[?\w+\]?)(\s*\([^)]*\))?\s+VALUES/i.exec(batch);
       if (insert === null) return batch;
       const name = insert[1]!.replace(/^\[|\]$/g, '');
       if (!identity.has(name)) return batch;
+      const key = identityColumn.get(name.toLowerCase());
+      if (insert[2] !== undefined && key !== undefined) {
+        const listed = insert[2]
+          .replace(/^[\s(]+|[\s)]+$/g, '')
+          .split(',')
+          .map((c) => c.trim().replace(/^\[|\]$/g, '').replace(/^"|"$/g, '').toLowerCase());
+        if (!listed.includes(key)) return batch;
+      }
       const names = columns.get(name) ?? [];
+      // `columnListPass` has usually written the list already; only an insert
+      // that still lacks one is given it here.
       const listed =
-        names.length > 0
-          ? batch.replace(/INSERT INTO \[?\w+\]? VALUES/, `INSERT INTO ${insert[1]} (${names.join(', ')}) VALUES`)
-          : batch;
+        insert[2] !== undefined || names.length === 0
+          ? batch
+          : batch.replace(/INSERT INTO \[?\w+\]?\s+VALUES/i, `INSERT INTO ${insert[1]} (${names.join(', ')}) VALUES`);
       return `SET IDENTITY_INSERT ${insert[1]} ON;\nGO\n${listed}GO\nSET IDENTITY_INSERT ${insert[1]} OFF;\nGO\n`;
     })
     .join('GO\n');
@@ -2251,7 +2722,9 @@ function withPartitionTables(target: Target, kept: string[], children: string[])
       if (child === undefined) return '';
       const declared = parents.get(tailName(child.parent));
       const shape = declared === undefined ? undefined : tableOf(convert(target, declared, new Map()));
-      return partitionStatements(child, shape);
+      // The child's names come from the raw script, which spells the schema
+      // out (`test.car_models_2021`); the parent's half is converted already.
+      return unqualify(target, partitionStatements(target, child, shape));
     })
     .filter((text) => text !== '');
 }
@@ -2268,18 +2741,20 @@ function schemaStatements(target: Target): { sep: string; list: string[] } {
   // replaced here; the parent's statement is taken from the unskipped
   // statements, which is what the child is built from.
   const partitions = raw.filter((entry) => partitionTables(entry) !== undefined);
-  const list = [
-    ...kept.filter((entry) => partitionTables(entry) === undefined),
-    ...withPartitionTables(target, raw, partitions),
-  ];
-  const keys = collectPrimaryKeys(list.join(';\n'));
+  const rest = kept.filter((entry) => partitionTables(entry) === undefined);
+  // The children are built from the parent's converted declaration already.
+  const built = withPartitionTables(target, raw, partitions);
+  const keys = collectPrimaryKeys([...rest, ...built].join(';\n'));
   const sep = target === 'mssql' ? ';\nGO\n' : ';\n';
-  return { sep, list: list.map((text) => convert(target, text, keys)) };
+  return { sep, list: [...rest.map((text) => convert(target, text, keys)), ...built] };
 }
 
 function schemaPass(target: Target): string {
   const { sep, list } = schemaStatements(target);
-  return list.join(sep) + ';\n';
+  const joined = list.join(sep) + ';\n';
+  // Oracle and SQL Server keep constraint names in the schema namespace, so a
+  // name reused by a later `alter table … add constraint` is rejected.
+  return target === 'oracle' ? dedupeConstraintNames(joined, 'oracle') : joined;
 }
 
 if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
@@ -2312,7 +2787,10 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
       : kept;
     const convertedList = alignForeignKeyTypes(
       target,
-      [...rest, ...built].map((text) => convert(target, text, keys)),
+      // The partition children are built from the parent's *converted*
+      // declaration, so a second conversion would retype Oracle's own
+      // `number` as an unknown type (`varchar2(255)`).
+      [...rest.map((text) => convert(target, text, keys)), ...built],
     );
     // `padDefaults` needs a column count, which only the converted `create
     // table` carries, so the schema is joined for the pass and then dropped.
@@ -2322,13 +2800,16 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     const withColumns = columnListPass(target, convertedList.join(sep) + ';', columns);
     const padded = padDefaults(target, withColumns, columns);
     const mirrored = mirrorForeignKeyKeys(target, padded);
+    // Oracle and SQL Server keep constraint names in the schema namespace, so a
+    // name reused by a later `alter table ? add constraint` is rejected.
+    const named = file === 'schema.sql' && target === 'oracle' ? dedupeConstraintNames(mirrored, 'oracle') : mirrored;
     // The array shapes live in the table declarations, so the data pass reads
     // them from the schema's own conversion: this is the pass that sees an
     // array type before it becomes an alias's type.
     if (file === 'data.sql') schemaPass(target);
     const converted = file === 'data.sql'
-      ? cutAtArrayColumns(jsonLiteral(target, mirrored, columns))
-      : mirrored;
+      ? cutAtArrayColumns(jsonLiteral(target, named, columns), target)
+      : named;
     // SQL Server refuses an explicit value for an `identity` column unless
     // `IDENTITY_INSERT` is on *for that one table*, and only one table may
     // have it on at a time. The fixture's rows carry their ids, so every
@@ -2343,9 +2824,17 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     // tables reference each other in both directions. MySQL and MariaDB allow
     // that only with the checks off, and the setting is per connection, so it
     // has to lead the script rather than be typed into the client.
-    const wrapped = file === 'data.sql' && (target === 'mysql' || target === 'mariadb')
-      ? `set foreign_key_checks = 0;\n${body}`
+    // MySQL and MariaDB compare text case-insensitively by default, where
+    // PostgreSQL compares bytes: `'xyyx'` and `'xYYx'` would be the same key,
+    // a `like.xYYx` filter would also match `xyyx`, and the fixture's own
+    // `simple_pk` row pair would collide on the primary key. A binary
+    // collation on every table restores the byte comparison the suite expects.
+    const collation = file === 'schema.sql' && (target === 'mysql' || target === 'mariadb')
+      ? body.replace(/^(create table\b[\s\S]*?\n\))(;?)/gim, (_w: string, head: string, tail: string) => `${head} character set utf8mb4 collate utf8mb4_bin${tail}`)
       : body;
+    const wrapped = file === 'data.sql' && (target === 'mysql' || target === 'mariadb')
+      ? `set foreign_key_checks = 0;\n${collation}`
+      : collation;
     const out = `${process.env.TEMP ?? '/tmp'}/upstream-${target}-${file}`;
     writeFileSync(out, `${wrapped}\n`, 'utf8');
   }

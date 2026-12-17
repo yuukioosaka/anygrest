@@ -245,8 +245,45 @@ export function rowSerializer(
 ): RowSerializer {
   if (!table) return identity;
   if (isPostgresFamily(dialect)) return serializerFor(table, projected, lifted);
+  if (isMssql(dialect)) return mssqlSerializer(table);
   if (!isNumericBoolean(dialect)) return identity;
   return numericBooleanSerializer(table);
+}
+
+/** Whether the dialect is SQL Server, whose driver returns `bigint` as text. */
+function isMssql(dialect: DialectInfo): boolean {
+  const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
+  return name === 'mssql';
+}
+
+/**
+ * SQL Server's driver returns `bigint` (and the exact numeric types) as a
+ * string to keep every digit, while PostgreSQL's `to_json` writes an integer
+ * as a JSON number. Convert the ones a JS number holds exactly; a wider value
+ * keeps its text, as PostgreSQL's `int8` does.
+ */
+function mssqlSerializer(table: SerializedTable): RowSerializer {
+  const numbers = new Set<string>();
+  for (const column of table.columns) {
+    const type = (column.dataType ?? '').trim().toLowerCase();
+    if (type === 'bigint' || type === 'decimal' || type === 'numeric' || type === 'money' || type === 'smallmoney') {
+      numbers.add(column.name.toLowerCase());
+    }
+  }
+  for (const computed of table.computedColumns ?? []) {
+    const type = (computed.returnType ?? '').trim().toLowerCase();
+    if (type === 'bigint' || type === 'decimal' || type === 'numeric' || type === 'money' || type === 'smallmoney') {
+      numbers.add(computed.name.toLowerCase());
+    }
+  }
+  if (numbers.size === 0) return identity;
+  return (row: Record<string, unknown>): void => {
+    for (const [name, value] of Object.entries(row)) {
+      if (!numbers.has(name.toLowerCase()) || typeof value !== 'string') continue;
+      const converted = convert('integer', value);
+      if (converted !== value) defineSafeProperty(row, name, converted);
+    }
+  };
 }
 
 /** Converts the columns whose declared type spells a boolean numerically. */

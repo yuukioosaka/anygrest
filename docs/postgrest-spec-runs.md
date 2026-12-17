@@ -71,6 +71,41 @@ first/last, computed columns, partitioned tables, views, empty embeds.
    resolves the target name anyway. Runs only with
    `url-use-legacy-target-names=false`.
 
+## QuerySpec: failures that are PostgreSQL-only
+
+`QuerySpec` alone, re-run on MySQL (430 examples, 328 failures). After
+removing the operators no other engine has (`fts`/`plfts`/`phfts`/`wfts`,
+`cs`/`cd`, `any`/`all`) the failures that remain are of two kinds. The second
+is the PostgreSQL-only set: the expected *error code* is a PostgreSQL SQLSTATE
+that no other engine raises, so the status and body can never match.
+
+| PostgreSQL-only cause | Examples | Expected error |
+| --- | --- | --- |
+| Infinite recursion | 1 | `42P17` from `infinite recursion detected in rules for relation` |
+| Bad cast | 2 | `42704` (`type "fakecolumntype" does not exist`, `type "_int4" does not exist`) |
+| Computed columns | 4 | `42703` `column items.always_true does not exist` (x2); `PGRST202` for the RPC `search(id)` (x2) |
+| Empty `in` value | 1 | `22P02` `invalid input syntax for type integer: ""` |
+| Text parser | 1 | `22007` `invalid input syntax for type timestamp with time zone` |
+| `ilike` on a data-rep column | 1 | `42883` `operator does not exist: public.color ~~* unknown` |
+
+Ten examples in all. The rest of the 328 split as follows:
+
+| Cause | Examples | Compats as YES | Can be served |
+| --- | --- | --- | --- |
+| PGRST100 unsupported operator (`fts`/`plfts`/`phfts`/`wfts`, `cs`/`cd`, `any`/`all`) | 30 | no (table says no) | no, by design |
+| PGRST200 missing relationship (views, partitioned tables) | 22 | embed = yes | **yes** (the fixture/lexicon gap) |
+| PGRST205 missing table (`authors_w_entities`, `projects_dump`, partition children) | 6 | read = yes | **partly** (converter gap) |
+| PGRST204/PGRST202 computed column/function | 5 | n/a | yes once computed columns port |
+| Header mismatch (Content-Length/Content-Range/Content-Location order) | 15 | yes | **yes** |
+| `matches with equality` series returning `503 PGRST000` | 5 | yes | server health, not a spec gap |
+| Body mismatch: ordering, nulls, jsonb operator formatting, cast rendering | 68 | yes | **yes**, in the query compiler |
+| Remaining status/body mismatches | ~177 | yes | individual gaps |
+
+The `503 PGRST000` rows in the table above (the `Filtering response` equality
+series) are a container that stopped mid-run; the healthy re-run of the same
+file gives 328 not 331. They are not a code defect and are recorded so the
+next measurement does not chase them.
+
 ## Other engines
 
 The suite is PostgreSQL-only by construction: its fixtures declare 118
@@ -116,6 +151,25 @@ fixture work described below.
 | every statement loads | 292 | 279 | 33 |
 | column-level `references` lifted | 244 | 279 | 113 |
 | `nullsfirst` / `nullslast` written as `is null` | 234 | 279 | 113 |
+| binary collation, full dataset load (430 examples) | 328 | 288 | 113 |
+| case-sensitive `like`, in-place `*` expansion, dotted-name quoting, fixture replay | **200** | 288 | 113 |
+
+The 200 are the figure below; the 328 was the first run after the fixture
+finally loaded in full.
+
+### Identifier case and dotted names on MySQL
+
+The schema cache folded every MySQL/MariaDB name to lower case, on the
+assumption that the engine is case-insensitive. A server running with
+`lower_case_table_names = 0` (the Linux default, and what the image uses)
+keeps the spelling, so `/Escap3e;` and `/Server Today` produced SQL for
+`escap3e;` and answered 500. Introspection now reads
+`@@lower_case_table_names` and skips the fold when it is `0`.
+
+`oneIdentifier` built a knex query compiler to quote a column name that holds
+a dot; the MySQL compiler reads `this.single` from the builder it is handed,
+so a column such as `:arr->ow::cast` threw a `TypeError` and answered 500. It
+now uses the client's own `wrapIdentifierImpl`.
 
 The remaining 234 split into four causes, in order of size:
 
@@ -247,27 +301,80 @@ engine:
 fixture load had stabilised. The suite is manual: it needs a live server on
 each engine, so it is not part of CI.
 
-| Engine | Tables | Foreign keys | Failures |
-| --- | --- | --- | --- |
-| PostgreSQL | 470 objects | pristine | **30** |
-| CockroachDB | 164 | 62 | 266 |
-| MySQL | 288 | 128 | 234 -> 296 |
-| MariaDB | 88 | 36 | 370 -> 420 |
+### Full-suite run, every engine, December 2026
 
-The MySQL/MariaDB arrows show the effect of the array-column cut described
-below: MySQL 288 tables and 128 foreign keys against 278/100 before, and the
-number moved from 306 to 296 there and from 370 to 420 on MariaDB. The drop is
-real on MySQL; the MariaDB figure rose because the MariaDB fixture load is only
-88 tables and the 430 examples now reach further into it before failing. Both
-are full-suite numbers for QuerySpec run with the server pointed at the
-`upstream` schema, which postdates the older 234 on MySQL (`search_path` was
-later set to the fixture schema without re-measuring).
+All six engines, every spec file (2688 examples each), after the array-column
+fixture cut and the QuerySpec rerun. Object counts are from the live database
+at the time of the run.
+
+| Engine | Tables | Foreign keys | Failures | vs QuerySpec-only |
+| --- | --- | --- | --- | --- |
+| PostgreSQL | 470 objects | pristine | **569** | 30 |
+| CockroachDB | 78 | 62 | **2211** | 266 |
+| MSSQL | 209 | 102 | **2030** | 332 -> 272 -> 270 |
+| MySQL | 288 | 128 | **2200** | 234 -> 296 |
+| Oracle | 224 | 106 | **2176** | 292 -> 276 -> 274 |
+| MariaDB | 88 | 36 | **2349** | 370 -> 420 |
+
+The two columns on the right are the earlier QuerySpec-only numbers, recorded
+before and after the array-column fixture cut. The full-suite totals are
+dominated by the PostgreSQL-only families (`RpcSpec`, `PlanSpec`, `Explain`,
+`Ltree`, `PostGIS`, `Transaction`, ...) and are a reachability record, not a
+conformance claim.
 | MSSQL | 209 | 102 | 332 -> 272 -> **270** |
 | Oracle | 217 | 111 | 292 -> 276 -> **274** |
 
 The MSSQL and Oracle columns show the effect of the two defects below: the
 first arrow is the integer aliases, the second the boolean serialization. No
 fixture changed between the three numbers.
+
+### Full-suite run, MySQL / MSSQL / Oracle, 16 December 2026
+
+Re-run after the MySQL identifier-case fix and the full fixture replay, with
+the current code. Each engine loads the fixture from scratch: MySQL 288
+tables, MSSQL 209 tables / 102 foreign keys, Oracle 217 tables / 50 views /
+111 foreign keys. `QuerySpec` alone is the same date: MySQL 200, MSSQL 308,
+Oracle 278 (430 examples each).
+
+| Engine | Examples | Failures | Distinct (÷2) | Pending |
+| --- | --- | --- | --- | --- |
+| MySQL | 2688 | **1932** | 966 | 2 |
+| MSSQL | 2688 | **2044** | 1022 | 2 |
+| Oracle | 2688 | **2191** | 1095 | 2 |
+
+Every example runs twice (pipeline mode on/off), so distinct failures are
+about half. The failures are dominated by the families that cannot exist
+outside PostgreSQL — `RpcSpec` (284 on every engine: the 135 fixture routines
+are absent), `PlanSpec` (86), `MultipleSchemaSpec` (62), the three
+`Rollback*Spec` (54 each), `AggregateFunctionsSpec` (74), `CustomMediaSpec`
+(68), `PostGISSpec` (24) — plus `QuerySpec` (268 / 304 / 322), whose own
+breakdown is the section above.
+
+The largest families, counted in both pipeline modes:
+
+| Family | MySQL | MSSQL | Oracle |
+| --- | --- | --- | --- |
+| QuerySpec | 268 | 304 | 322 |
+| RpcSpec | 284 | 284 | 284 |
+| InsertSpec | 104 | 116 | 116 |
+| PlanSpec | 86 | 86 | 86 |
+| EmbedDisambiguationSpec | 63 | 74 | 86 |
+| AggregateFunctionsSpec (allowed) | 74 | 74 | 74 |
+| OpenApiSpec | 70 | 74 | 78 |
+| JsonOperatorSpec | 70 | 70 | 68 |
+| CustomMediaSpec | 68 | 68 | 68 |
+| UpdateSpec | 54 | 66 | 72 |
+| UpsertSpec | 50 | 66 | 74 |
+| RangeSpec | 56 | 64 | 67 |
+| MultipleSchemaSpec | 62 | 62 | 62 |
+| AndOrParamsSpec | 39 | 48 | 78 |
+
+The PGRST codes in the failures are likewise the same three on every engine,
+led by `PGRST202` (458 — the absent fixture routines), then `PGRST200`
+(relationship/view inference, 116-144), `PGRST500` (136-198, dominated by
+`JsonOperatorSpec`'s JSON-path selects and `RelatedQueriesSpec`'s `is` on an
+embed), `PGRST123` (58-72), `PGRST100` (66-76), `PGRST205` (22-110) and
+`PGRST204` (14-45).
 
 ### The two defects that cost the most across the engines
 
@@ -321,3 +428,101 @@ than `number`, the way `oracleTypeName` already spelled an argument type. MSSQL'
  {"id":3,"name":"wash the dishes","done":null}]
 ```
 
+## Re-running from a known fixture (16 December 2026)
+
+The QuerySpec numbers on MySQL and Oracle moved between identical commands
+(MySQL 200 -> 276, Oracle 278 -> 326). That was not noise in the results: the
+fixture itself had changed. The spec suite writes to its fixture
+(`safe_update_items`, `authors`, `items`), so the only reason a run leaves the
+database as it found it is `db-tx-rollback-all`, which the server reads as
+`PGRST_DB_TX_ROLLBACK_ALL`. `src/server.ts` -- the launcher the non-PostgreSQL
+engines are served with -- never read it (only `examples/postgrest-spec`
+did), so every write spec committed. The next run then asserted against rows a
+previous run had rewritten, and which write specs happened to run first
+decided what the run saw.
+
+Three things make a re-run reproduce the last one:
+
+1. **`PGRST_DB_TX_ROLLBACK_ALL` reaches the server.**
+   `src/server.ts` now passes `PGRST_DB_TX_ROLLBACK_ALL=true` and
+   `PGRST_DB_TX_ALLOW_OVERRIDE=false` through as `txRollbackAll` /
+   `txAllowOverride`, as `examples/postgrest-spec/server.ts` already did.
+   `examples/postgrest-spec/server.ts` itself now takes its engine from the
+   `DATABASE_URL` scheme (`clientFromUrl` in `src/db/knex.ts`), so every engine
+   runs the *same* spec configuration rather than a reduced copy of it.
+2. **The fixture is reloaded from scratch.** `test/postgrest-spec/reload-fixtures.ps1`
+   regenerates `upstream-<engine>-{schema,data}.sql`
+   (`test/integration/upstream-fixtures.ts <engine> --write`) and reloads the
+   container (`reload-fixtures.sh`): MySQL/MariaDB drop and recreate the
+   database, MSSQL drops and recreates it, Oracle drops the login's objects.
+   The reload also creates the spec suite's anonymous role
+   (`postgrest_test_anonymous`, `SpecHelper.hs` `baseCfg`'s `configDbAnonRole`):
+   PostgreSQL's fixture ships it, the converted fixture has no roles, and
+   `SET ROLE` (Oracle) / `EXECUTE AS USER` (MSSQL) fails without it. Grants:
+   `db_datareader`/`db_datawriter` + `EXECUTE` on MSSQL; all fixture tables,
+   views and routines on Oracle.
+3. **One command does both.** `test/postgrest-spec/serve-spec.ps1` starts (or
+   stops) the spec server for an engine with the spec settings and
+   `db-tx-rollback-all` on; `run-spec.ps1 -Restart` calls it with `-Reload` for
+   each selected engine before running:
+
+```powershell
+pwsh -NoProfile -File .\test\postgrest-spec\run-spec.ps1 -Engines mysql,mssql,oracle -Match Feature.Query.QuerySpec -Restart
+```
+
+Two generator defects surfaced once the fixture was reloaded cleanly and the
+reloaders were made to assert on row counts:
+
+- `identityWrap` (MSSQL `IDENTITY_INSERT`) matched only `INSERT INTO t VALUES`;
+  `columnListPass` writes the column list first, so no `SET IDENTITY_INSERT`
+  was emitted and `items` loaded empty (0 rows). It now accepts the list.
+- `now()` stayed `now()` on MSSQL (`'now' is not a recognized built-in function
+  name`); `mssqlDialect` spells it `getdate()` the way `oracleDialect` spells
+  `systimestamp`.
+
+### Result: the same run twice
+
+With the fixture reloaded and `db-tx-rollback-all` on, QuerySpec (430
+examples) gives the same numbers twice in a row, and the failure lists match
+line for line (`Compare-Object`: 0 differences):
+
+| Engine | Run 1 | Run 2 | Run 3 (after `-Restart`) |
+| --- | --- | --- | --- |
+| MySQL | 196 | 196 | 196 |
+| MSSQL | 266 | 266 | 266 |
+| Oracle | 276 | 276 | 276 |
+
+The earlier figures (200 / 308 / 278 before the drift, 276 / 308 / 326 after
+it) are superseded by these. They are lower because the fixture now loads
+whole: MSSQL `items` is its 15 rows (identity inserts fixed), the anonymous
+role is real on MSSQL and Oracle, and the server configuration is the example
+server's rather than a reduced set of settings.
+
+| Engine | Tables | Views | FKs | `items` / `authors` rows |
+| --- | --- | --- | --- | --- |
+| MySQL | 288 | - | - | 15 / 10 |
+| MSSQL | 221 | - | 109 | 15 / 10 |
+| Oracle | 220 | 51 | 111 | 15 / 10 |
+
+After the three runs the row counts are still 15 / 10 on each engine: the
+fixture is unchanged by a run.
+
+### QuerySpec rerun, 17 December 2026
+
+A further round of fixture conversion fixes (Oracle schema load now clean,
+MSSQL and Oracle constraint/identifier spellings, partition children taken from
+the parent's converted declaration, `IN` tuple form for composite keys and
+`is.unknown` on engines without boolean literals), measured with the fixture
+reloaded from scratch and `db-tx-rollback-all` on:
+
+| Engine | QuerySpec failures | Tables | Views | FKs | `items` / `authors` rows |
+| --- | --- | --- | --- | --- | --- |
+| MySQL | **194** (from 196) | 288 | - | - | 15 / 10 |
+| MSSQL | **198** (from 266) | 232 | - | 122 | 15 / 10 |
+| Oracle | **266** (from 276) | 232 | 56 | 122 | 15 / 10 |
+
+Oracle's schema load went from 26 to 0 errors and its data load from 49 to 2
+(the two remaining are one duplicated `children` row from the merged
+`v1.parents`/`v2.parents` fixtures). MSSQL's data log keeps 54 benign
+`Msg 4712` truncate warnings. The logs are
+`docs/spec-runs/<engine>-Feature-Query-QuerySpec-2026-12-17.log`.

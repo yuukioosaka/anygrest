@@ -101,6 +101,12 @@ describe('scalar serialization (unit)', () => {
     rowSerializer('sqlite', tableOf({ id: 'bigint', at: 'timestamp with time zone', amount: 'numeric' }))(row);
     assert.deepEqual(row, { id: 1, at: new Date('2025-01-01T10:00:00Z'), amount: 1.5 });
   });
+
+  it('turns the bigint text SQL Server hands back into a JSON number', () => {
+    const row = { id: '5', big: '9007199254740993', label: '5' };
+    rowSerializer('mssql', tableOf({ id: 'bigint', big: 'bigint', label: 'nvarchar' }))(row);
+    assert.deepEqual(row, { id: 5, big: '9007199254740993', label: '5' });
+  });
 });
 
 const SERVER_URL = process.env.ANYGREST_IT_POSTGRES;

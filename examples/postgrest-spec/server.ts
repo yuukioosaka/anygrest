@@ -24,7 +24,7 @@
  */
 import { serve } from '@hono/node-server';
 import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { clientFromUrl, connectDatabase } from '../../src/db/knex.ts';
 import type { ErrorVerbosity } from '../../src/errors.ts';
 import { parseLogLevel } from '../../src/log.ts';
 
@@ -32,8 +32,17 @@ const url =
   process.env.DATABASE_URL ??
   'postgres://Postgrest_Test_Authenticator:postgres@127.0.0.1:5432/postgres';
 
+// The scheme decides the engine: PostgreSQL is what the upstream harness
+// runs, the other engines are the same fixture loaded into their own schema
+// (`anygrest-mysql`, `anygrest-mssql`, `anygrest-oracle` in
+// `test/integration/start.sh`). `ANYGREST_SCHEMA` names the schema the
+// fixture fills there (`upstream`, `dbo`, `UPSTREAM`).
+const client = clientFromUrl(url);
+if (client === undefined) {
+  throw new Error(`Unsupported DATABASE_URL '${url}'. Use a postgres://, mysql://, mariadb://, cockroachdb://, sqlserver:// or oracle:// URL.`);
+}
 const { knex, dialect } = connectDatabase({
-  client: 'postgres',
+  client,
   connection: url,
 });
 
@@ -88,6 +97,10 @@ const anygrest: Anygrest = await createAnygrest(
     // `log-level`: the spec helper runs PostgREST at `crit` so its stdout stays
     // the spec's own output (`SpecHelper.hs:183` `configLogLevel = LogCrit`).
     logLevel: parseLogLevel(process.env.ANYGREST_LOG_LEVEL ?? 'crit'),
+    // `debug` prints a request's failed statement and its driver error to
+    // stderr (the spec runs at `crit`, which keeps the log to the spec's own
+    // output); `src/server.ts` has it on, this server is off unless asked.
+    ...(process.env.ANYGREST_DEBUG === 'true' ? { debug: true } : {}),
     // `db-tx-rollback-all`: every request's transaction is rolled back unless
     // it asked to commit (`MainTx.hs` `rollbackRequested`), which is how the
     // suite runs a write spec without the fixtures drifting.

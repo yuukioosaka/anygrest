@@ -415,12 +415,15 @@ function oneIdentifier(knex: KnexInstance, name: string): string {
   if (!bare.includes('.')) return wrapIdentifier(knex, bare);
   const client = knex.client as unknown as {
     wrapIdentifier: (value: string, origImpl?: (value: string) => string) => string;
-    queryCompiler?: (qb: unknown) => { wrapString?: (value: string) => string };
+    wrapIdentifierImpl?: (value: string) => string;
   };
-  const compiler = client.queryCompiler?.({} as never);
-  const quote = (part: string): string => (compiler && typeof compiler.wrapString === 'function'
-    ? compiler.wrapString(part)
-    : `"${part.replace(/"/g, '""')}"`);
+  // `wrapIdentifierImpl` quotes one identifier the way the client always does
+  // (`"x"`, `` `x` ``, `[x]`), without a query builder; building one here is
+  // what broke a name holding `:arr->ow::cast` on MySQL, whose compiler reads
+  // the builder's `single` on construction.
+  const quote = typeof client.wrapIdentifierImpl === 'function'
+    ? (part: string): string => client.wrapIdentifierImpl!(part)
+    : (part: string): string => `"${part.replace(/"/g, '""')}"`;
   // One part, so the dots stay inside one name.
   return client.wrapIdentifier(bare.replace(/"/g, '""'), quote);
 }
@@ -1108,11 +1111,24 @@ export function shapeSelectOrder(
   row: Record<string, unknown>,
   select: SelectNode[],
 ): Record<string, unknown> {
-  if (select.length === 0 || select.some((node) => node.kind === 'relation' || node.column === '*')) {
+  if (select.length === 0 || select.some((node) => node.kind === 'relation' && node.spread !== true)) {
     return row;
   }
   const ordered: Record<string, unknown> = {};
+  // A `*` expands in place: the row's own columns, in table order, at the
+  // position the request wrote it, then the remaining select items
+  // (`QuerySpec.hs`: `select=id,field-with_sep` puts `id` first even though the
+  // table declares the other column first; `rpc:data->>name` beside a column
+  // keeps both). A column the row does not carry is skipped.
+  const rowColumnNames = Object.keys(row);
   for (const node of select) {
+    if (node.kind === 'column' && node.column === '*') {
+      for (const column of rowColumnNames) {
+        if (Object.hasOwn(ordered, column)) continue;
+        defineSafeProperty(ordered, column, row[column]);
+      }
+      continue;
+    }
 
     if (node.kind !== 'column') {
       // A spread's lifted names sit where the request wrote the spread.

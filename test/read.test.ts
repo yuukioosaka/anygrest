@@ -424,7 +424,7 @@ describe('range / array operators (F)', () => {
   };
 
   it('renders each operator bare, with one placeholder operand', () => {
-    for (const dialect of ['postgres', 'sqlite', 'mssql'] as const) {
+    for (const dialect of ['postgres', 'sqlite'] as const) {
       for (const [operator, sqlOperator] of Object.entries(operators)) {
         const sql = compiled(`${operator}.{1,2}`, dialect);
         assert.ok(
@@ -432,6 +432,12 @@ describe('range / array operators (F)', () => {
           `${operator} should bind its operand as ${sqlOperator} ? on ${dialect}: ${sql}`,
         );
       }
+    }
+  });
+
+  it('refuses the operators on SQL Server like it does on MySQL and Oracle', () => {
+    for (const operator of Object.keys(operators)) {
+      assert.throws(() => compiled(`${operator}.{1,2}`, 'mssql'), new RegExp(`the '${operator}' operator is not supported by mssql`));
     }
   });
 

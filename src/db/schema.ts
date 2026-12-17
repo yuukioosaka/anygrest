@@ -349,6 +349,8 @@ export class SchemaCache {
     readonly mediaHandlers: readonly MediaHandlerMeta[] = INITIAL_MEDIA_HANDLERS,
     /** Domain type name -> the relation its base row type names (`returnTable`). */
     readonly returnedRelations: ReadonlyMap<string, string> = new Map(),
+    /** The engine keeps identifier case (`lower_case_table_names = 0`). */
+    readonly caseSensitiveNames = false,
   ) {
     this.schema = schema;
     // The map is keyed with `key()`; `name` is the spelling the request sees.
@@ -418,6 +420,7 @@ export class SchemaCache {
    * and SQLite's `LIKE` — keep the lower-case key they always had.
    */
   key(name: string): string {
+    if (this.caseSensitiveNames) return name;
     return isCaseInsensitive(this.dialect) ? name.toLowerCase() : name;
   }
 
@@ -1317,6 +1320,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     typeof dialect === 'string' ? dialect : ((dialect as { dialect: Dialect }).dialect ?? 'postgres'),
     raw.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
     raw.returnedRelations ?? new Map(),
+    raw.caseSensitiveNames === true,
   );
   // A computed relationship is a function from one relation's row type to
   // another's (`SchemaCache.hs:760-793` `computedRels`).
@@ -2914,6 +2918,8 @@ interface RawSchema {
   viewBaseForeignKeys?: ForeignKeyRow[];
   /** Domain type name -> the relation its base row type names; see `PG_RETURNED_RELATIONS_SQL`. */
   returnedRelations?: Map<string, string>;
+  /** The engine keeps identifier case (`lower_case_table_names = 0`). */
+  caseSensitiveNames?: boolean;
 }
 
 /**
@@ -2928,6 +2934,7 @@ interface RawSchema {
  */
 function foldRawSchema(raw: RawSchema, dialect: string): RawSchema {
   if (dialect === 'postgres') return raw;
+  if (raw.caseSensitiveNames) return raw;
   const fold = (name: string): string => name.toLowerCase();
   const foldMap = <T>(source: Map<string, T>): Map<string, T> =>
     new Map([...source].map(([name, value]) => [fold(name), value]));
@@ -4211,11 +4218,28 @@ const MYSQL_COLUMNS_WITH_VIEWS_SQL = `
   ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
 `;
 
+/**
+ * MySQL/MariaDB keep identifiers in the case they were written only when the
+ * server runs with `lower_case_table_names = 0` (the default on Linux). With
+ * `1` or `2` the catalogue folds every name to lower case, which is what the
+ * schema cache used to assume unconditionally: `Escap3e;` then answered with
+ * the lower-cased name in its SQL and the table was not found.
+ */
+async function mysqlLowerCasesTables(db: Knex): Promise<boolean> {
+  const rows = await queryRows<Record<string, unknown>>(db, 'SELECT @@lower_case_table_names AS lctn');
+  const value = Number(rows[0]?.lctn ?? rows[0]?.LCTN ?? 0);
+  return value !== 0;
+}
+
 async function readMysqlSchema(db: Knex): Promise<RawSchema> {
   const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_WITH_VIEWS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mysql', '');
-  return buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations);
+  const foldNames = await mysqlLowerCasesTables(db);
+  return {
+    ...buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations),
+    ...(foldNames ? {} : { caseSensitiveNames: true }),
+  };
 }
 
 /**

@@ -535,6 +535,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       else qb.where(column, '<=', value as string);
       return;
     case 'like':
+      // MySQL/MariaDB default to a case-insensitive collation, where `a LIKE
+      // 'xYYx'` would also match `xyyx` (QuerySpec: "matches with like" expects
+      // the case-sensitive match only). `BINARY` forces a byte comparison, as
+      // `REGEXP BINARY` already does for `match`.
+      if (options.dialect === 'mysql' || options.dialect === 'mariadb') {
+        qb.whereRaw(`${cast} LIKE BINARY ?`, [value as string]);
+        return;
+      }
       qb.whereRaw(`${cast} LIKE ?`, [value as string]);
       return;
     case 'ilike':
@@ -584,15 +592,20 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // SqlFragment.hs:138): PostgreSQL has no `-||-`, so the name resolves.
       //
       // Every one of these eight operators is a PostgreSQL array or range
-      // operator, and none of the engines below has either type. MySQL and
-      // MariaDB answer the emitted `@>` with a syntax error, which surfaced
-      // as an opaque 500 through the compat probe; Oracle's `@` is not an
-      // operator at all. Refusing names the operator, as `fts` and the
-      // quantifiers above already do.
+      // operator, and none of the engines below has either type. MySQL,
+      // MariaDB and SQL Server answer the emitted `@>` with a syntax error,
+      // which surfaced as an opaque 500 through the compat probe; Oracle's
+      // `@` is not an operator at all. Refusing names the operator, as `fts`
+      // and the quantifiers above already do.
       //
-      // SQLite and SQL Server stay on the emit-and-let-the-engine-answer
-      // path, which is what `test/read.test.ts` pins for them.
-      if (options.dialect === 'mysql' || options.dialect === 'mariadb' || options.dialect === 'oracle') {
+      // SQLite stays on the emit-and-let-the-engine-answer path, which is what
+      // `test/read.test.ts` pins for it.
+      if (
+        options.dialect === 'mysql' ||
+        options.dialect === 'mariadb' ||
+        options.dialect === 'mssql' ||
+        options.dialect === 'oracle'
+      ) {
         throw AnygrestError.badRequest(
           `the '${operator}' operator is not supported by ${options.dialect}`,
           'The contain/overlap/adjacency operators need array or range types (PostgreSQL)',
@@ -714,8 +727,13 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     case 'is':
       if (condition.trilean === 'unknown') {
         // PostgREST's `IsTriUnknown` is `IS UNKNOWN` (SqlFragment.hs:443), the
-        // third truth value of a boolean column.
-        qb.whereRaw(`${cast} IS UNKNOWN`);
+        // third truth value of a boolean column. Engines without a boolean
+        // type store it as 0/1 with NULL for the third value, and SQL Server
+        // has no `IS UNKNOWN` at all (`Incorrect syntax near 'UNKNOWN'`), so
+        // the unknown row is the null one.
+        if (booleanLiterals(options.dialect)) qb.whereRaw(`${cast} IS UNKNOWN`);
+        else if (forced) qb.whereRaw(`${cast} is null`);
+        else qb.whereNull(column);
       } else if (value === null) {
         if (forced) qb.whereRaw(`${cast} is null`);
         else qb.whereNull(column);

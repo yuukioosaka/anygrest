@@ -146,6 +146,17 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
     return { sql: `${wrap(columns[0]!)} in (${placeholders})`, bindings: selection.rows.map((row) => asBinding(row[0])) };
   }
   const tuples = selection.rows.map(() => `(${columns.map(() => '?').join(', ')})`).join(', ');
+  if (database.dialect === 'mssql') {
+    // SQL Server has no row-valued `IN`: the tuple list becomes an `OR` of the
+    // row's own equalities (`An expression of non-boolean type ... near ','`).
+    const groups = selection.rows
+      .map((row) => `(${columns.map((column) => `${wrap(column)} = ?`).join(' and ')})`)
+      .join(' or ');
+    return {
+      sql: `(${groups})`,
+      bindings: selection.rows.flatMap((row) => row.map(asBinding)),
+    };
+  }
   return {
     sql: `(${columns.map(wrap).join(', ')}) in (${tuples})`,
     bindings: selection.rows.flatMap((row) => row.map(asBinding)),
