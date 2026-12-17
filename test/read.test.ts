@@ -237,7 +237,9 @@ describe('computed columns', () => {
   });
 
   it('projects a computed column and an alias of it', () => {
-    const db = knex({ client: 'sqlite3', useNullAsDefault: true });
+    // PostgreSQL passes the whole row (`"anti_id"(posts)`); an engine without
+    // row types passes the primary key (`anti_id`(`id`)`), checked below.
+    const db = knex({ client: 'postgres', useNullAsDefault: true });
     const sql = db('posts')
       .select(buildSelectList(posts, parseSelect('id,anti_id,always:always_true'), db))
       .toSQL()
@@ -245,6 +247,22 @@ describe('computed columns', () => {
     assert.match(sql, new RegExp('anti_id[`"]?\\([`"]?posts[`"]?\\)', 'i'));
     assert.match(sql, new RegExp('always_true[`"]?\\([`"]?posts[`"]?\\)[\\s\\S]*as [`"]?always[`"]', 'i'));
     void db.destroy();
+  });
+
+  it('calls the function with the primary key on engines without row types', () => {
+    for (const [client, call, embed, projected] of [
+      ['mysql2', '`anti_id`(`id`)', '`anti_id`(`posts_1`.`id`)', '`anti_id`(`id`) as `anti_id`'],
+      ['mssql', '[anti_id]([id])', '[anti_id]([posts_1].[id])', '[anti_id]([id]) as [anti_id]'],
+      ['oracledb', '"anti_id"("id")', '"anti_id"("posts_1"."id")', '"anti_id"("id") as "anti_id"'],
+    ] as const) {
+      const db = knex({ client, useNullAsDefault: true });
+      assert.equal(computedExpression(db, undefined, posts, posts.computedColumns![2]!), call, client);
+      // An embedded row qualifies the primary key with the embed's alias.
+      assert.equal(computedExpression(db, 'posts_1', posts, posts.computedColumns![2]!), embed, `${client} embed`);
+      const sql = db('posts').select(buildSelectList(posts, parseSelect('id,anti_id'), db)).toSQL().toNative().sql;
+      assert.ok(sql.includes(projected), `${client}: ${sql}`);
+      void db.destroy();
+    }
   });
 
   it('renders the function call for a computed filter', () => {
@@ -259,6 +277,42 @@ describe('computed columns', () => {
     });
     assert.match(qb.toSQL().toNative().sql, /"is_first"\(posts\)/i);
     void db.destroy();
+  });
+
+  it('binds `eq.true` as 1 on an engine whose boolean is numeric', () => {
+    // MySQL's `tinyint(1)` compared with the string `'true'` coerces the string
+    // to 0, so `always_true=eq.true` matched nothing (`QuerySpec.hs:587-600`).
+    // The value is bound as 1/0 on the engines without a boolean literal.
+    const computed = { name: 'always_true', functionName: 'items__always_true', returnType: 'tinyint(1)', dataType: 'tinyint(1)' };
+    const items = { ...posts, name: 'items', computedColumns: [computed] } as unknown as TableMeta;
+    const db = knex({ client: 'mysql2', useNullAsDefault: true });
+    for (const [query, expected] of [['always_true=eq.true', 1], ['always_true=eq.false', 0]] as const) {
+      const qb = db('items').select('*');
+      applyFilters(qb, parseFilters(new URLSearchParams(query)), {
+        dialect: 'mysql',
+        knex: db,
+        table: items,
+        columnType: columnType(items),
+        computedColumn: (name) => { const found = findComputedColumn(items, name); return found ? { ...found, table: items.name } : undefined; },
+      });
+      const { sql, bindings } = qb.toSQL().toNative();
+      assert.match(sql, /`items__always_true`\(`id`\)/);
+      assert.deepEqual(bindings, [expected], query);
+    }
+    // PostgreSQL keeps the literal text: its boolean input accepts it.
+    const pg = knex({ client: 'postgres', useNullAsDefault: true });
+    const qb = pg('posts').select('*');
+    const pgPosts = { ...posts, computedColumns: [{ ...computed, functionName: 'always_true', returnType: 'boolean', dataType: 'boolean' }] } as unknown as TableMeta;
+    applyFilters(qb, parseFilters(new URLSearchParams('always_true=eq.true')), {
+      dialect: 'postgres',
+      knex: pg,
+      table: pgPosts,
+      columnType: columnType(pgPosts),
+      computedColumn: (name) => { const found = findComputedColumn(pgPosts, name); return found ? { ...found, table: pgPosts.name } : undefined; },
+    });
+    assert.deepEqual(qb.toSQL().toNative().bindings, ['true']);
+    void db.destroy();
+    void pg.destroy();
   });
 
   it('selects and searches a function named after the whole written name', () => {

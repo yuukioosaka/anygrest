@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { convert, cutAtArrayColumns, copyFromStdin, identityWrap, padDefaults, skipReason, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
+import { computedFunction, computedFunctionStatements, convert, cutAtArrayColumns, copyFromStdin, exposedComputedFunctions, identityWrap, padDefaults, skipReason, statementSchemas, statements, valuesFromSeries } from './integration/upstream-fixtures.ts';
 
 /**
  * The converter feeds the upstream `test/spec/fixtures` to a non-PostgreSQL
@@ -508,5 +508,77 @@ describe('converting the fixture for Oracle', () => {
     const schema = 'create table datarep_todos (\n  id number,\n  created_at varchar2(255) default to_timestamp(\'2017-12-14 01:02:30\', \'YYYY-MM-DD HH24:MI:SS.FF\')\n);';
     const padded = padDefaults('oracle', 'INSERT INTO datarep_todos (id) values (3);', schema);
     assert.match(padded, /values \(to_timestamp\('2017-12-14 01:02:30', 'YYYY-MM-DD HH24:MI:SS\.FF'\), 3\)/);
+  });
+});
+
+describe('computed column functions of the fixture', () => {
+  const alwaysTrue = [
+    'SET search_path = test, pg_catalog;',
+    'CREATE FUNCTION always_true(test.items) RETURNS boolean',
+    '    LANGUAGE sql IMMUTABLE',
+    '    AS $$ SELECT true $$;',
+    'CREATE FUNCTION computed_overload(test.items) RETURNS boolean',
+    '    LANGUAGE sql IMMUTABLE',
+    '    AS $$ SELECT true $$;',
+    'CREATE FUNCTION is_first(test.items) RETURNS boolean',
+    '    LANGUAGE sql IMMUTABLE',
+    '    AS $$ SELECT $1.id = 1 $$;',
+    'CREATE FUNCTION anti_id(test.items) RETURNS bigint',
+    '    LANGUAGE sql IMMUTABLE',
+    '    AS $_$ SELECT $1.id * -1 $_$;',
+  ].join('\n');
+  const alwaysFalse = [
+    'SET search_path = public, pg_catalog;',
+    'CREATE FUNCTION always_false(test.items) RETURNS boolean',
+    '    LANGUAGE sql IMMUTABLE',
+    '    AS $$ SELECT false $$;',
+  ].join('\n');
+
+  it('reads a function over a table row type as a computed column', () => {
+    const fn = computedFunction('CREATE FUNCTION is_first(test.items) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT $1.id = 1 $$;');
+    assert.deepEqual(fn, { schema: 'test', name: 'is_first', table: 'items', returnType: 'boolean', body: 'p_arg = 1' });
+    assert.equal(computedFunction('CREATE FUNCTION search(id BIGINT) RETURNS SETOF items LANGUAGE plpgsql AS $$ BEGIN END $$;'), undefined);
+    assert.equal(computedFunction('CREATE FUNCTION other.public(items) RETURNS boolean LANGUAGE sql AS $$ SELECT true $$;'), undefined);
+  });
+
+  it('tells a computed column in `public` from one in the exposed schema', () => {
+    const list = statements(`${alwaysTrue}\n${alwaysFalse}`);
+    // `always_false` is created after `SET search_path = public`, so it belongs
+    // to `public` and no target creates it (the spec asserts it 400s).
+    assert.deepEqual(exposedComputedFunctions(list).map((fn) => fn.name), ['always_true', 'computed_overload', 'is_first', 'anti_id']);
+    const schemas = statementSchemas(list);
+    assert.equal(schemas[0], 'test');
+    assert.equal(schemas[schemas.length - 1], 'public');
+    assert.notEqual(skipReason('mysql', list[list.length - 1]!, 'public'), undefined);
+    assert.equal(skipReason('mysql', list[1]!, 'test'), undefined);
+  });
+
+  it('emits a scalar function named after the table and column for MySQL', () => {
+    const emitted = computedFunctionStatements('mysql', exposedComputedFunctions(statements(alwaysTrue)));
+    assert.deepEqual(emitted, [
+      'CREATE FUNCTION `items__always_true`(p_arg bigint) RETURNS tinyint(1) DETERMINISTIC NO SQL RETURN TRUE',
+      'CREATE FUNCTION `items__computed_overload`(p_arg bigint) RETURNS tinyint(1) DETERMINISTIC NO SQL RETURN TRUE',
+      'CREATE FUNCTION `items__is_first`(p_arg bigint) RETURNS tinyint(1) DETERMINISTIC NO SQL RETURN p_arg = 1',
+      'CREATE FUNCTION `items__anti_id`(p_arg bigint) RETURNS bigint DETERMINISTIC NO SQL RETURN p_arg * -1',
+    ]);
+  });
+
+  it('returns bits from a CASE on SQL Server, which has no boolean literal', () => {
+    const emitted = computedFunctionStatements('mssql', exposedComputedFunctions(statements(alwaysTrue)));
+    assert.match(emitted[0]!, /CREATE FUNCTION \[dbo\]\.\[items__always_true\] \(@p_arg bigint\) RETURNS bit AS BEGIN RETURN 1; END/);
+    assert.match(emitted[2]!, /RETURNS bit AS BEGIN RETURN case when @p_arg = 1 then 1 else 0 end; END/);
+    assert.match(emitted[3]!, /RETURNS bigint AS BEGIN RETURN @p_arg \* -1; END/);
+  });
+
+  it('returns a real BOOLEAN from Oracle 23 and terminates the block with `/`', () => {
+    const emitted = computedFunctionStatements('oracle', exposedComputedFunctions(statements(alwaysTrue)));
+    assert.match(emitted[0]!, /^CREATE OR REPLACE FUNCTION items__always_true \(p_arg number\) RETURN boolean DETERMINISTIC IS BEGIN RETURN TRUE; END;/);
+    assert.match(emitted[0]!, /\n\/\n--$/);
+    assert.match(emitted[2]!, /RETURN boolean DETERMINISTIC IS BEGIN RETURN p_arg = 1; END/);
+    assert.match(emitted[3]!, /RETURN number DETERMINISTIC IS BEGIN RETURN p_arg \* -1; END/);
+  });
+
+  it('creates nothing for PostgreSQL, which calls the row function itself', () => {
+    assert.deepEqual(computedFunctionStatements('postgres', exposedComputedFunctions(statements(alwaysTrue))), []);
   });
 });

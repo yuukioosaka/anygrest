@@ -353,30 +353,56 @@ const CAST_DIALECTS: Record<string, CastDialect> = {
   },
 };
 
+/** The engine's dialect name (`postgres`, `mysql`, `mssql`, `oracle`, …). */
+function dialectName(knex: KnexInstance): string {
+  const dialect = knex.client?.dialect;
+  return typeof dialect === 'string' ? dialect.toLowerCase() : '';
+}
+
 /**
- * The SQL expression of a computed column: the function called on the row
- * (`"always_true"("items")`, or `"always_true"("p"."items")` in an embed).
+ * The SQL expression of a computed column.
  *
- * The row argument is the relation's row variable, exactly as PostgREST writes
- * it (`QueryBuilder.hs:302-316`: `fromQi relFunction <> "(" <> pgFmtIdent table <> "::" <> …`),
- * so an overloaded function resolves against the right table.
+ * PostgreSQL takes the whole row as its argument (`"always_true"("items")`, or
+ * `"always_true"("p"."items")` in an embed): the relation's row variable,
+ * exactly as PostgREST writes it (`QueryBuilder.hs:302-316`: `fromQi
+ * relFunction <> "(" <> pgFmtIdent table <> "::" <> …`), so an overloaded
+ * function resolves against the right table.
+ *
+ * MySQL, SQL Server and Oracle have no row-typed arguments, so the second phase
+ * of the definition (`Query.hs` `computedColumn` second argument) is a scalar:
+ * the function takes the table's single-column primary key
+ * (`"items__always_true"("items"."id")` or `"items__always_true"("p"."id")` in
+ * an embed) and the schema reader registers each `<table>__<column>` function
+ * under the column's requested name.
  */
 export function computedExpression(
   knex: KnexInstance,
   prefix: string | undefined,
-  table: { name: string },
+  table: { name: string; primaryKey?: readonly string[] },
   computed: { functionName: string },
   /** The column's data representation (`text -> json`), applied to the value. */
   formatter?: string | null,
 ): string {
   const quote = (name: string): string => wrapIdentifier(knex, name);
-  // The row is the relation's own variable, which PostgREST leaves unquoted
-  // and PostgreSQL folds to lower case (`pgFmtIdent` is applied to the function
-  // name only, `QueryBuilder.hs:315`). A qualifier is an alias and stays quoted;
-  // a `row` that is not a bare identifier is a cast (`anygrest_rpc::items`) and
-  // is SQL as written.
-  const row = prefix ? `${quote(prefix)}.${quote(table.name)}` : table.name;
-  const call = `${quote(computed.functionName)}(${row})`;
+  const dialect = dialectName(knex);
+  let argument: string;
+  if (dialect === '' || dialect === 'postgres' || dialect === 'postgresql' || dialect === 'cockroachdb' || dialect === 'redshift') {
+    // The row is the relation's own variable, which PostgREST leaves unquoted
+    // and PostgreSQL folds to lower case (`pgFmtIdent` is applied to the function
+    // name only, `QueryBuilder.hs:315`). A qualifier is an alias and stays quoted;
+    // a `row` that is not a bare identifier is a cast (`anygrest_rpc::items`) and
+    // is SQL as written.
+    argument = prefix ? `${quote(prefix)}.${quote(table.name)}` : table.name;
+  } else {
+    // The primary key column is the row's identity for engines without row
+    // types; a table without a primary key has nothing to pass.
+    const key = table.primaryKey?.[0] ?? 'id';
+    argument = prefix ? `${quote(prefix)}.${quote(key)}` : quote(key);
+  }
+  // A schema-qualified function name (`dbo.items__always_true` on SQL Server,
+  // which resolves a scalar function only when qualified) is quoted part by
+  // part: `wrapIdentifier` does not split dots on every dialect.
+  const call = `${computed.functionName.split('.').map(quote).join('.')}(${argument})`;
   // A computed column has no stored form, so its text representation is applied
   // to the function's value (`pgFmtTableCoerce` over the computed item).
   return formatter ? `${formatter}(${call})` : call;
