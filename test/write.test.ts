@@ -135,6 +135,24 @@ describe('write response decisions', () => {
       (error: { code: string; status: number }) => error.code === 'PGRST115' && error.status === 400,
     );
   });
+
+  it('matches the key filter against a folded catalogue spelling (Oracle, SQL Server)', () => {
+    // Oracle reports the key as `NAME` while the request writes `?name=eq.Go`.
+    const meta = { name: 'tiobe_pls', primaryKey: ['NAME'], columns: [{ name: 'NAME' }, { name: 'RANK' }] } as never;
+    const filters = { kind: 'condition', column: 'name', operator: 'eq', value: 'Go', raw: 'Go' };
+    const payload = [{ name: 'Go', rank: 19 }];
+    assert.doesNotThrow(() => assertReplaceRequest(meta, { filters } as never, payload, true));
+    // Without folding the same filter stays a 405 (`PGRST105`).
+    assert.throws(
+      () => assertReplaceRequest(meta, { filters } as never, payload),
+      (error: { code: string; status: number }) => error.code === 'PGRST105' && error.status === 405,
+    );
+    // A payload that disagrees with the URL is still PGRST115 under folding.
+    assert.throws(
+      () => assertReplaceRequest(meta, { filters } as never, [{ name: 'Rust', rank: 19 }], true),
+      (error: { code: string; status: number }) => error.code === 'PGRST115' && error.status === 400,
+    );
+  });
 });
 
 describe('upsert conflict target resolution', () => {

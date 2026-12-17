@@ -526,3 +526,35 @@ Oracle's schema load went from 26 to 0 errors and its data load from 49 to 2
 `v1.parents`/`v2.parents` fixtures). MSSQL's data log keeps 54 benign
 `Msg 4712` truncate warnings. The logs are
 `docs/spec-runs/<engine>-Feature-Query-QuerySpec-2026-12-17.log`.
+
+### Other spec families, 18 December 2026
+
+The QuerySpec replay was extended to the write and range families on MySQL,
+MSSQL and Oracle (fixture reloaded, `db-tx-rollback-all` on, servers restarted
+with the current code). Counts are failures of the whole family; the logs are
+`docs/spec-runs/<engine>-Feature-Query-<name>-2026-12-18.log`.
+
+| Spec | Examples | MySQL | MSSQL | Oracle |
+| --- | ---: | ---: | ---: | ---: |
+| `InsertSpec` | 148 | 94 | 86 | 102 |
+| `UpdateSpec` | 108 | 42 | 48 | 38 |
+| `UpsertSpec` | 90 | 22 | 46 (54) | 48 (70) |
+| `DeleteSpec` | 28 | 4 | 4 | 4 |
+| `RangeSpec` | 86 | 30 | 30 | 42 |
+| `SingularSpec` | 56 | 15 | 19 | 17 |
+| `AggregateFunctionsSpec` | 82 | 50 | 34 | 28 |
+
+Most remaining failures are fixture gaps shared with QuerySpec: PostgreSQL-only
+types and semantics (`money` with a currency sign, `jsonb`, computed columns,
+`getitemrange`/`getproject` routines the converter does not create, partition
+tests) and messages that name the schema (`test` against `upstream`/`dbo`/
+`UPSTREAM`). Two were fixed:
+
+- **MSSQL / Oracle `MERGE` upsert** emitted `when matched then when not
+  matched …` (an empty matched branch) for `ignore-duplicates` and for a
+  payload of key columns only; `MERGE` rejects it, and Oracle refuses to update
+  an `ON` column (`ORA-38104`). The matched branch is now omitted in those
+  cases. UpsertSpec: MSSQL 54 → 46, Oracle 70 → 48.
+- **PUT with a folded key column** (`?name=eq.Go` on a catalogue key `NAME`)
+  answered `405 PGRST105`; the key filter is now matched the way the engine
+  compares identifiers (`isCaseInsensitive`).

@@ -362,13 +362,27 @@ function preferenceAppliedHeader(input: WriteResponseInput): string | null {
  * (`UpsertSpec.hs` "rejects every other filter than pk cols eq's",
  * `?id=not.eq.Java` and `?id=in.(Go)`).
  */
-export function assertReplaceRequest(table: TableMeta, query: QueryAST, rows: Record<string, unknown>[]): void {
+export function assertReplaceRequest(
+  table: TableMeta,
+  query: QueryAST,
+  rows: Record<string, unknown>[],
+  caseInsensitive = false,
+): void {
   if (query.limit !== undefined || query.offset !== undefined) {
     throw replaceError(400, 'PGRST114', 'limit/offset querystring parameters are not allowed for PUT');
   }
   const keys = table.primaryKey;
   const root = topLevelConditions(query.filters);
-  const filtered = new Set(root.map((node) => node.column));
+  // Engines that fold identifiers (`isCaseInsensitive`: Oracle, SQL Server)
+  // report the key as their catalog spells it (`NAME`), while the filter
+  // carries the request's spelling (`?name=eq.Go`).
+  const columnOf = (name: string): string => {
+    if (!caseInsensitive) return name;
+    const folded = name.toLowerCase();
+    return table.columns.find((column) => column.name.toLowerCase() === folded)?.name ?? name;
+  };
+  const filterColumns = root.map((node) => columnOf(node.column));
+  const filtered = new Set(filterColumns);
   const expected = new Set(keys);
   const same =
     keys.length > 0
@@ -382,7 +396,7 @@ export function assertReplaceRequest(table: TableMeta, query: QueryAST, rows: Re
   const filters = root as Array<FilterNode & { kind: 'condition' }>;
   const [first = {}] = rows;
   for (const key of keys) {
-    const filter = filters.find((node) => node.column === key)!;
+    const filter = filters.find((node) => columnOf(node.column) === key)!;
     const value = valueOf(first, key);
     if (value !== undefined && String(value) !== String(filter.value)) {
       throw replaceError(400, 'PGRST115', 'Payload values do not match URL in primary key column(s)');
