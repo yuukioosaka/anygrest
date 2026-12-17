@@ -346,8 +346,17 @@ function require(id: string): unknown {
  */
 function oracleIdentifying(): Record<string, unknown> {
   return {
-    wrapIdentifier: (value: string, origImpl: (v: string) => string) =>
-      origImpl(value === '*' ? value : value.toUpperCase()),
+    wrapIdentifier: (value: string, origImpl: (v: string) => string) => {
+      if (value === '*') return origImpl(value);
+      // Only a name Oracle itself folds -- one it stores upper-case because it
+      // is plain and unquoted -- is upper-cased. A quoted name keeps the
+      // spelling it was created with, and mixed case or any character an
+      // unquoted identifier cannot hold (`field-with_sep`, `myId`) means it
+      // was quoted, so it is passed through as written.
+      const plain = /^[A-Za-z_][A-Za-z0-9_$#]*$/.test(value);
+      const folded = value === value.toUpperCase() || value === value.toLowerCase();
+      return origImpl(plain && folded ? value.toUpperCase() : value);
+    },
   };
 }
 

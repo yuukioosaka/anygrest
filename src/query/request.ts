@@ -2025,7 +2025,9 @@ function stripEmbedName(value: string, name: string): string {
 /** Columns an embed can be filtered on, from the schema (`undefined` without one). */
 function embedColumns(schema: SchemaLookup | undefined, table: string): Set<string> | undefined {
   const meta = schema?.table(table);
-  return meta ? new Set(meta.columns.map((column) => column.name)) : undefined;
+  // The names are matched against keys the request wrote, which anygrest reads
+  // in lower case; Oracle and SQL Server report unquoted columns upper-case.
+  return meta ? new Set(meta.columns.map((column) => column.name.toLowerCase())) : undefined;
 }
 
 /** An embed of the select tree and the path the request addresses it by. */
