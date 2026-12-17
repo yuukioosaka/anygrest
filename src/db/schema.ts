@@ -13,7 +13,7 @@ import {
   sqliteTableInfoSql,
   viewCatalog,
 } from './introspect/views.js';
-import { oracleViewKeyDependencies, type OracleKeyConstraint } from './introspect/oracle-views.js';
+import { viewKeyDependencies, type ViewKeyConstraint } from './introspect/view-keys.js';
 
 export interface ColumnMeta {
   name: string;
@@ -2537,16 +2537,17 @@ function addViewPrimaryKeys(tables: Map<string, TableMeta>, keyDeps: readonly Vi
   const primaryDeps = new Map<string, ViewKeyDependency[]>();
   for (const dependency of keyDeps) {
     if (dependency.type !== 'p') continue;
-    const listed = primaryDeps.get(dependency.viewTable);
+    const name = dependency.viewTable.toLowerCase();
+    const listed = primaryDeps.get(name);
     if (listed) listed.push(dependency);
-    else primaryDeps.set(dependency.viewTable, [dependency]);
+    else primaryDeps.set(name, [dependency]);
   }
   for (const table of tables.values()) {
     // PostgREST's `tableIsView` is `relkind IN ('v','m')`; a foreign table is
     // not given a key it does not own.
     if (table.kind !== 'view' && table.kind !== 'materialized view') continue;
     const columns: string[] = [];
-    for (const dependency of primaryDeps.get(table.name) ?? []) {
+    for (const dependency of primaryDeps.get(table.name.toLowerCase()) ?? []) {
       for (const key of dependency.columns) {
         const first = key.viewColumns[0];
         if (first === undefined) continue;
@@ -2960,7 +2961,7 @@ async function readRawSchema(db: Knex, dialect: DialectInfo, options: Introspect
     case 'mariadb':
       return readMysqlSchema(db);
     case 'mssql':
-      return readMssqlSchema(db);
+      return readMssqlSchema(db, options.schema);
     case 'oracle':
       return readOracleSchema(db, options.schema);
     default:
@@ -4199,6 +4200,7 @@ const MYSQL_FK_SQL = `
   WHERE k.TABLE_SCHEMA = DATABASE()
     AND k.REFERENCED_TABLE_NAME IS NOT NULL
     AND k.REFERENCED_COLUMN_NAME IS NOT NULL
+  ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION
 `;
 
 /** Views are columns from `information_schema.COLUMNS`, which lists both kinds. */
@@ -4232,13 +4234,125 @@ async function mysqlLowerCasesTables(db: Knex): Promise<boolean> {
   return value !== 0;
 }
 
+/*
+ * MySQL keeps a view's SELECT text in `information_schema.VIEWS.VIEW_DEFINITION`
+ * (schema-qualified and back-ticked); the keys of its base tables come from
+ * `TABLE_CONSTRAINTS` / `KEY_COLUMN_USAGE`. Both are read so a view over a
+ * table exposes the table's primary key and foreign keys, as the PostgreSQL
+ * reader derives them from `pg_rewrite`.
+ */
+const MYSQL_VIEW_KEY_DEPS_SQL = `
+  SELECT v.TABLE_NAME AS \`viewName\`,
+         v.VIEW_DEFINITION AS \`text\`
+  FROM information_schema.VIEWS v
+  WHERE v.TABLE_SCHEMA = DATABASE()
+    AND v.VIEW_DEFINITION IS NOT NULL
+  ORDER BY v.TABLE_NAME
+`;
+
+const MYSQL_VIEW_KEYS_SQL = `
+  SELECT tc.CONSTRAINT_NAME AS \`name\`,
+         tc.TABLE_NAME AS \`table\`,
+         tc.CONSTRAINT_TYPE AS \`type\`,
+         kcu.COLUMN_NAME AS \`column\`
+  FROM information_schema.TABLE_CONSTRAINTS tc
+  JOIN information_schema.KEY_COLUMN_USAGE kcu
+    ON kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+   AND kcu.TABLE_NAME = tc.TABLE_NAME
+   AND kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+  JOIN information_schema.TABLES t
+    ON t.TABLE_SCHEMA = tc.TABLE_SCHEMA AND t.TABLE_NAME = tc.TABLE_NAME AND t.TABLE_TYPE = 'BASE TABLE'
+  WHERE tc.CONSTRAINT_SCHEMA = DATABASE()
+    AND tc.CONSTRAINT_TYPE IN ('PRIMARY KEY', 'FOREIGN KEY')
+  ORDER BY tc.TABLE_NAME, tc.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
+`;
+
+const MYSQL_REF_KEYS_SQL = `
+  SELECT kcu.CONSTRAINT_NAME AS \`name\`,
+         kcu.REFERENCED_TABLE_NAME AS \`table\`,
+         kcu.REFERENCED_COLUMN_NAME AS \`column\`
+  FROM information_schema.TABLE_CONSTRAINTS tc
+  JOIN information_schema.KEY_COLUMN_USAGE kcu
+    ON kcu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA
+   AND kcu.TABLE_NAME = tc.TABLE_NAME
+   AND kcu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME
+  WHERE tc.CONSTRAINT_SCHEMA = DATABASE()
+    AND tc.CONSTRAINT_TYPE = 'FOREIGN KEY'
+    AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+  ORDER BY kcu.CONSTRAINT_NAME, kcu.ORDINAL_POSITION
+`;
+
+async function readMysqlViewKeyDeps(db: Knex, viewSchema: string): Promise<ViewKeyDependency[]> {
+  const viewRows = await queryRows<{ viewName: string; text: string | null }>(db, MYSQL_VIEW_KEY_DEPS_SQL);
+  if (viewRows.length === 0) return [];
+  const keyRows = await queryRows<{ name: string; table: string; type: string; column: string }>(db, MYSQL_VIEW_KEYS_SQL);
+  const refRows = await queryRows<{ name: string; table: string; column: string }>(db, MYSQL_REF_KEYS_SQL);
+  const keys: ViewKeyConstraint[] = [];
+  const grouped = new Map<string, ViewKeyConstraint>();
+  for (const row of keyRows) {
+    const type = row.type === 'PRIMARY KEY' ? 'p' : row.type === 'FOREIGN KEY' ? 'f' : undefined;
+    if (type === undefined) continue;
+    const key = `${row.name}\u0000${row.table}\u0000${type}`;
+    const existing = grouped.get(key);
+    if (existing) existing.columns.push(String(row.column));
+    else {
+      const entry: ViewKeyConstraint = { name: String(row.name), table: String(row.table), type, columns: [String(row.column)] };
+      grouped.set(key, entry);
+      keys.push(entry);
+    }
+  }
+  // The referenced columns of each foreign key, in the target key's order.
+  const refColumns = new Map<string, { name: string; table: string; columns: string[] }>();
+  for (const row of refRows) {
+    const key = `${row.name}\u0000${row.table}`;
+    const entry = refColumns.get(key) ?? { name: String(row.name), table: String(row.table), columns: [] };
+    entry.columns.push(String(row.column));
+    refColumns.set(key, entry);
+  }
+  for (const entry of refColumns.values()) {
+    if (entry.columns.length === 0) continue;
+    keys.push({ name: entry.name, table: entry.table, type: 'f_ref', columns: entry.columns });
+  }
+  const views = viewRows.map((row) => ({ name: String(row.viewName), text: String(row.text ?? '') }));
+  const schemas = new Map<string, string>();
+  for (const key of keys) {
+    if (!key.table) continue;
+    schemas.set(key.table.toLowerCase(), viewSchema);
+  }
+  return viewKeyDependencies(views, keys, schemas, viewSchema);
+}
+
 async function readMysqlSchema(db: Knex): Promise<RawSchema> {
   const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_WITH_VIEWS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mysql', '');
   const foldNames = await mysqlLowerCasesTables(db);
+  const dbNameRows = await queryRows<Record<string, unknown>>(db, 'SELECT DATABASE() AS db');
+  const viewSchema = String(dbNameRows[0]?.db ?? '');
+  const catalogColumns = new Map<string, Map<string, string>>();
+  const catalogTables = new Map<string, string>();
+  for (const row of columnRows) {
+    const table = String(row.table);
+    catalogTables.set(table.toLowerCase(), table);
+    const columns = catalogColumns.get(table.toLowerCase()) ?? new Map<string, string>();
+    columns.set(String(row.name).toLowerCase(), String(row.name));
+    catalogColumns.set(table.toLowerCase(), columns);
+  }
+  const spellTable = (table: string): string => catalogTables.get(table.toLowerCase()) ?? table;
+  const spell = (table: string, column: string): string =>
+    catalogColumns.get(table.toLowerCase())?.get(column.toLowerCase()) ?? column;
+  const viewKeyDeps = (await readMysqlViewKeyDeps(db, viewSchema)).map((dependency) => ({
+    ...dependency,
+    baseSchema: viewSchema,
+    baseTable: spellTable(dependency.baseTable),
+    viewTable: spellTable(dependency.viewTable),
+    columns: dependency.columns.map((entry) => ({
+      column: spell(dependency.baseTable, entry.column),
+      viewColumns: entry.viewColumns.map((column) => spell(dependency.viewTable, column)),
+    })),
+  }));
   return {
-    ...buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations),
+    ...buildRawSchema(normalizeMysqlBooleans(columnRows), fkRows, relations, undefined, undefined, undefined, undefined, undefined, viewKeyDeps),
     ...(foldNames ? {} : { caseSensitiveNames: true }),
   };
 }
@@ -4265,7 +4379,10 @@ async function readCatalogue(db: Knex, dialect: string, schema: string): Promise
   if (!catalog) return relations;
   const rows = await readRelations((sql, bindings) => queryRows<Record<string, unknown>>(db, sql, bindings), catalog, schema);
   for (const row of rows) {
-    relations.set(row.name.toLowerCase(), relationCapabilities(row));
+    // The relation keeps the catalogue's spelling; `foldRawSchema` folds it for
+    // the engines that match names without regard to case, and a MySQL server
+    // with `lower_case_table_names = 0` keeps every name exact.
+    relations.set(row.name, relationCapabilities(row));
   }
   return relations;
 }
@@ -4423,19 +4540,148 @@ const MSSQL_FK_SQL = `
   JOIN sys.columns sc ON sc.object_id = f.parent_object_id AND sc.column_id = f.parent_column_id
   JOIN sys.tables tt ON tt.object_id = f.referenced_object_id
   JOIN sys.columns tc ON tc.object_id = f.referenced_object_id AND tc.column_id = f.referenced_column_id
+  ORDER BY fk.name, f.constraint_column_id
 `;
 
-async function readMssqlSchema(db: Knex): Promise<RawSchema> {
+/*
+ * SQL Server keeps a view's statement in `sys.sql_modules.definition` (with
+ * the `CREATE VIEW ... AS` header); the keys of its base tables come from
+ * `sys.key_constraints` and `sys.foreign_keys`. Both are read so a view over a
+ * table exposes the table's primary key and foreign keys, as the PostgreSQL
+ * reader derives them from `pg_rewrite`.
+ */
+const MSSQL_VIEW_KEY_DEPS_SQL = `
+  SELECT v.name AS [viewName],
+         m.definition AS [text]
+  FROM sys.views v
+  JOIN sys.sql_modules m ON m.object_id = v.object_id
+  WHERE v.is_ms_shipped = 0
+  ORDER BY v.name
+`;
+
+const MSSQL_VIEW_KEYS_SQL = `
+  SELECT kc.name AS [name],
+         t.name AS [table],
+         SCHEMA_NAME(t.schema_id) AS [schema],
+         'p' AS [type],
+         c.name AS [column],
+         ic.key_ordinal AS [position]
+  FROM sys.key_constraints kc
+  JOIN sys.tables t ON t.object_id = kc.parent_object_id
+  JOIN sys.index_columns ic ON ic.object_id = kc.parent_object_id AND ic.index_id = kc.unique_index_id
+  JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+  WHERE kc.type = 'PK'
+  UNION ALL
+  SELECT fk.name AS [name],
+         t.name AS [table],
+         SCHEMA_NAME(t.schema_id) AS [schema],
+         'f' AS [type],
+         c.name AS [column],
+         fkc.constraint_column_id AS [position]
+  FROM sys.foreign_keys fk
+  JOIN sys.tables t ON t.object_id = fk.parent_object_id
+  JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+  JOIN sys.columns c ON c.object_id = fkc.parent_object_id AND c.column_id = fkc.parent_column_id
+  ORDER BY [type], [table], [name], [position]
+`;
+
+const MSSQL_REF_KEYS_SQL = `
+  SELECT fk.name AS [name],
+         t.name AS [table],
+         SCHEMA_NAME(t.schema_id) AS [schema],
+         c.name AS [column],
+         fkc.constraint_column_id AS [position]
+  FROM sys.foreign_keys fk
+  JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id
+  JOIN sys.tables t ON t.object_id = fkc.referenced_object_id
+  JOIN sys.columns c ON c.object_id = fkc.referenced_object_id AND c.column_id = fkc.referenced_column_id
+  ORDER BY fk.name, t.name, fkc.constraint_column_id
+`;
+
+async function readMssqlViewKeyDeps(db: Knex, viewSchema: string, tableColumns: ReadonlyMap<string, string[]>): Promise<ViewKeyDependency[]> {
+  const viewRows = await queryRows<{ viewName: string; text: string | null }>(db, MSSQL_VIEW_KEY_DEPS_SQL);
+  if (viewRows.length === 0) return [];
+  const keyRows = await queryRows<{ name: string; table: string; schema: string; type: string; column: string }>(
+    db,
+    MSSQL_VIEW_KEYS_SQL,
+  );
+  const refRows = await queryRows<{ name: string; table: string; schema: string; column: string }>(db, MSSQL_REF_KEYS_SQL);
+  const keys: ViewKeyConstraint[] = [];
+  const grouped = new Map<string, ViewKeyConstraint>();
+  const schemas = new Map<string, string>();
+  for (const row of keyRows) {
+    const type = row.type === 'p' ? 'p' : row.type === 'f' ? 'f' : undefined;
+    if (type === undefined) continue;
+    schemas.set(String(row.table).toLowerCase(), String(row.schema));
+    const key = `${row.name}\u0000${row.table}\u0000${type}`;
+    const existing = grouped.get(key);
+    if (existing) existing.columns.push(String(row.column));
+    else {
+      const entry: ViewKeyConstraint = { name: String(row.name), table: String(row.table), type, columns: [String(row.column)] };
+      grouped.set(key, entry);
+      keys.push(entry);
+    }
+  }
+  // The referenced columns of each foreign key, in the target key's order.
+  const refColumns = new Map<string, { name: string; table: string; columns: string[] }>();
+  for (const row of refRows) {
+    const key = `${row.name}\u0000${row.table}`;
+    const entry = refColumns.get(key) ?? { name: String(row.name), table: String(row.table), columns: [] };
+    entry.columns.push(String(row.column));
+    refColumns.set(key, entry);
+    if (!schemas.has(String(row.table).toLowerCase())) schemas.set(String(row.table).toLowerCase(), String(row.schema));
+  }
+  for (const entry of refColumns.values()) {
+    if (entry.columns.length === 0) continue;
+    keys.push({ name: entry.name, table: entry.table, type: 'f_ref', columns: entry.columns });
+  }
+  const views = viewRows.map((row) => ({ name: String(row.viewName), text: String(row.text ?? '') }));
+  return viewKeyDependencies(views, keys, schemas, viewSchema, tableColumns);
+}
+
+async function readMssqlSchema(db: Knex, schema = ''): Promise<RawSchema> {
   const catalog = viewCatalog('mssql');
   // `sys.objects` (U + V) already spans tables and views, so the view-aware
   // column query replaces the table-only one.
   const columnRows = await queryRows<ColumnInfoRow>(db, catalog?.columnsSql ?? MSSQL_COLUMNS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MSSQL_FK_SQL);
   const relations = await readCatalogue(db, 'mssql', '');
+  const viewSchema = schema === '' ? 'dbo' : schema;
+  const catalogColumns = new Map<string, Map<string, string>>();
+  const catalogTables = new Map<string, string>();
+  const tableColumns = new Map<string, string[]>();
+  for (const row of columnRows) {
+    const table = String(row.table);
+    catalogTables.set(table.toLowerCase(), table);
+    const columns = catalogColumns.get(table.toLowerCase()) ?? new Map<string, string>();
+    columns.set(String(row.name).toLowerCase(), String(row.name));
+    catalogColumns.set(table.toLowerCase(), columns);
+    const names = tableColumns.get(table.toLowerCase()) ?? [];
+    names.push(String(row.name));
+    tableColumns.set(table.toLowerCase(), names);
+  }
+  const spellTable = (table: string): string => catalogTables.get(table.toLowerCase()) ?? table;
+  const spell = (table: string, column: string): string =>
+    catalogColumns.get(table.toLowerCase())?.get(column.toLowerCase()) ?? column;
+  const viewKeyDeps = (await readMssqlViewKeyDeps(db, viewSchema, tableColumns)).map((dependency) => ({
+    ...dependency,
+    baseTable: spellTable(dependency.baseTable),
+    viewTable: spellTable(dependency.viewTable),
+    columns: dependency.columns.map((entry) => ({
+      column: spell(dependency.baseTable, entry.column),
+      viewColumns: entry.viewColumns.map((column) => spell(dependency.viewTable, column)),
+    })),
+  }));
   return buildRawSchema(
     columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
     fkRows,
     relations,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    viewKeyDeps,
   );
 }
 
@@ -4524,8 +4770,8 @@ async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDe
     bindings(ORACLE_VIEW_KEYS_SQL),
   );
   const refRows = await queryRows<{ name: string; table: string; column: string; position: number }>(db, ORACLE_REF_KEYS_SQL, bindings(ORACLE_REF_KEYS_SQL));
-  const keys: OracleKeyConstraint[] = [];
-  const grouped = new Map<string, OracleKeyConstraint>();
+  const keys: ViewKeyConstraint[] = [];
+  const grouped = new Map<string, ViewKeyConstraint>();
   for (const row of keyRows) {
     const type = row.type === 'P' ? 'p' : row.type === 'R' ? 'f' : undefined;
     if (type === undefined) continue;
@@ -4533,7 +4779,7 @@ async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDe
     const existing = grouped.get(key);
     if (existing) existing.columns.push(String(row.column));
     else {
-      const entry: OracleKeyConstraint = { name: String(row.name), table: String(row.table), type, columns: [String(row.column)] };
+      const entry: ViewKeyConstraint = { name: String(row.name), table: String(row.table), type, columns: [String(row.column)] };
       grouped.set(key, entry);
       keys.push(entry);
     }
@@ -4558,7 +4804,7 @@ async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDe
     if (!key.table) continue;
     schemas.set(key.table.toLowerCase(), scope);
   }
-  return oracleViewKeyDependencies(views, keys, schemas, scope);
+  return viewKeyDependencies(views, keys, schemas, scope);
 }
 
 async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
