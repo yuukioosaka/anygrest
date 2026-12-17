@@ -2011,7 +2011,7 @@ async function embedJunction(
   if (relatedTerms.length > 0) {
     // The junction's own column pointing at the related row (`users_tasks.task_id`).
     const rankKey = far[0]?.column ?? relatedColumn;
-    const keys = [...new Set(rows.map((row) => row[rankKey]).filter((value) => value !== null && value !== undefined))];
+    const keys = [...new Set(rows.map((row) => rowValue(row, rankKey)).filter((value) => value !== null && value !== undefined))];
     if (keys.length > 0) {
       const ordered = knex(childTable.name).select({ [relatedColumn]: relatedColumn }).whereIn(relatedColumn, keys);
       await applyOrders(database, childTable, ordered, relation.orders ?? [], {
@@ -2019,9 +2019,10 @@ async function embedJunction(
       });
       const rank = new Map<unknown, number>();
       for (const [index, row] of ((await ordered) as Record<string, unknown>[]).entries()) {
-        if (!rank.has(row[relatedColumn])) rank.set(row[relatedColumn], index);
+        const relatedKey = rowValue(row, relatedColumn);
+        if (!rank.has(relatedKey)) rank.set(relatedKey, index);
       }
-      const place = (row: Record<string, unknown>): number => rank.get(row[rankKey]) ?? Number.MAX_SAFE_INTEGER;
+      const place = (row: Record<string, unknown>): number => rank.get(rowValue(row, rankKey)) ?? Number.MAX_SAFE_INTEGER;
       rows.sort((left, right) => place(left) - place(right));
     }
   }
@@ -2136,8 +2137,8 @@ async function embedJunction(
     for (const parent of parents) {
       const matches =
         junctionColumns.length === 1
-          ? (grouped.get(String(parent[parentKey])) ?? [])
-          : (grouped.get(JSON.stringify(parentColumns.map((column) => parent[column]))) ?? []);
+          ? (grouped.get(String(rowValue(parent, parentKey))) ?? [])
+          : (grouped.get(JSON.stringify(parentColumns.map((column) => rowValue(parent, column)))) ?? []);
       // A filter on the spread's own name decides whether this parent survives.
       // The lift still happens for every parent: the rows of the parent rows
       // PostgREST keeps are read from the join, not from the filter.
@@ -2176,15 +2177,15 @@ async function embedJunction(
     // is reported so the payload keeps only the parents that survived.
     if (keptNarrowed.size !== parents.length) return keptNarrowed;
     const presence = spreadPresence(constraints, relation);
-    const narrowed = parents.filter((parent) => presence((grouped.get(String(parent[parentKey])) ?? []).length));
+    const narrowed = parents.filter((parent) => presence((grouped.get(String(rowValue(parent, parentKey))) ?? []).length));
     return narrowed.length !== parents.length ? new Set(narrowed) : null;
   }
   const keptParents = new Set<Record<string, unknown>>();
   for (const parent of parents) {
     const matches =
       junctionColumns.length === 1
-        ? (grouped.get(String(parent[parentKey])) ?? [])
-        : (grouped.get(JSON.stringify(parentColumns.map((column) => parent[column]))) ?? []);
+        ? (grouped.get(String(rowValue(parent, parentKey))) ?? [])
+        : (grouped.get(JSON.stringify(parentColumns.map((column) => rowValue(parent, column)))) ?? []);
     if (emptyEmbed) {
       // The key an empty embed would have carried is dropped; only the join it
       // represents stays observable (`QuerySpec.hs:1651-1700`).
@@ -2362,13 +2363,30 @@ function shapeName(node: ColumnNode): string {
  * to stitch or filter embedded relations but were not explicitly selected.
  * Columns used to match this level's parent (`keys`) are kept.
  */
+/**
+ * The names as row keys after `foldKeys`: Oracle returns an unquoted identifier
+ * upper-case and `foldKeys` lower-cases it, while the hidden and key sets are
+ * still built from the catalogue's spellings (`CLIENT_ID`). A name with no
+ * lower-case letter therefore also matches its folded spelling.
+ */
+function foldedNames(names: Iterable<string>): Set<string> {
+  const set = new Set<string>();
+  for (const name of names) {
+    set.add(name);
+    if (name === name.toUpperCase() && name !== name.toLowerCase()) set.add(name.toLowerCase());
+  }
+  return set;
+}
+
 function shapeTopLevel(
   rows: Record<string, unknown>[],
   select: SelectNode[],
   hidden: ReadonlySet<string>,
   keys: ReadonlySet<string> = new Set(),
 ): void {
-  if (hidden.size === 0) return;
+  const hiddenNames = foldedNames(hidden);
+  const keyNames = foldedNames(keys);
+  if (hiddenNames.size === 0) return;
   const hasStar = select.length === 0 || select.some((node) => node.kind === 'column' && node.column === '*');
   if (hasStar) return;
   const requested = new Set(
@@ -2391,7 +2409,7 @@ function shapeTopLevel(
   const spreads = select.filter((node): node is RelationNode => node.kind === 'relation');
   // A `(*)` is still unexpanded at this level, so every hidden column may be
   // one the spread lifts.
-  if (spreads.some(hasSpreadStar)) for (const column of hidden) laid.add(column);
+  if (spreads.some(hasSpreadStar)) for (const column of hiddenNames) laid.add(column);
   for (const node of spreads) {
     if (node.spread !== true) continue;
     for (const name of spreadOutputNames(node)) laid.add(name);
@@ -2399,7 +2417,7 @@ function shapeTopLevel(
   for (const row of rows) {
     for (const column of Object.keys(row)) {
       if (laid.has(column)) continue;
-      if (!requested.has(column) && !keys.has(column) && hidden.has(column)) deleteOwn(row, column);
+      if (!requested.has(column) && !keyNames.has(column) && hiddenNames.has(column)) deleteOwn(row, column);
     }
   }
 }
@@ -4138,9 +4156,10 @@ function shapeRow(
   // key of a branch that renders nothing.
   const keepsEmptyKey = new Set(nested.filter((node) => node.spread === true).map((node) => node.alias));
 
+  const hiddenNames = foldedNames(hidden);
   const copy: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
-    if (key !== columnKey && hidden.has(key) && !requested.has(key)) continue;
+    if (key !== columnKey && hiddenNames.has(key) && !requested.has(key)) continue;
     if (hasStar || requested.has(key)) setOwn(copy, key, value);
     // Nested embeds were already stitched onto the row.
     if (nested.some((child) => child.alias === key)) setOwn(copy, key, value);
@@ -4856,7 +4875,9 @@ function groupColumn(
   parentColumn: string | undefined,
 ): string {
   if (parentColumn === undefined || parentColumn === junctionColumn) return junctionColumn;
-  return rows.some((row) => junctionColumn in row) ? junctionColumn : parentColumn;
+  return rows.some((row) => Object.hasOwn(row, junctionColumn) || Object.hasOwn(row, junctionColumn.toLowerCase()))
+    ? junctionColumn
+    : parentColumn;
 }
 
 function groupByRows(
@@ -4907,11 +4928,11 @@ function rowValue(row: Record<string, unknown>, key: string): unknown {
  */
 function keyValue(row: Record<string, unknown>, columns: readonly string[]): Array<string | number | boolean | null> {
   if (columns.length > 1) {
-    const composite = row[compositeKey(columns)];
+    const composite = rowValue(row, compositeKey(columns));
     if (Array.isArray(composite)) return composite as Array<string | number | boolean | null>;
   }
   return columns.map((column) => {
-    const value = row[column];
+    const value = rowValue(row, column);
     return value === null || value === undefined ? null : (value as string | number | boolean);
   });
 }

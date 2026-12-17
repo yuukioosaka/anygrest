@@ -13,6 +13,7 @@ import {
   sqliteTableInfoSql,
   viewCatalog,
 } from './introspect/views.js';
+import { oracleViewKeyDependencies, type OracleKeyConstraint } from './introspect/oracle-views.js';
 
 export interface ColumnMeta {
   name: string;
@@ -4467,6 +4468,99 @@ const ORACLE_FK_SQL = `
     )
 `;
 
+const ORACLE_VIEW_KEY_DEPS_SQL = `
+  SELECT v.view_name AS "viewName",
+         v.text_vc AS "text"
+  FROM all_views v
+  WHERE v.owner = ${ORACLE_SCOPE}
+    AND NOT EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = v.owner AND m.mview_name = v.view_name)
+  ORDER BY v.view_name
+`;
+
+/*
+ * The primary keys, unique keys and foreign keys of the tables a view reads,
+ * with their columns in key order: the keys the PostgreSQL reader finds in
+ * \`pg_constraint\`. For a foreign key the columns are the key's own (\`contype = 'f'\`)
+ * and, separately, the columns it references (\`f_ref\`).
+ */
+const ORACLE_VIEW_KEYS_SQL = `
+  SELECT c.constraint_name AS "name",
+         c.table_name AS "table",
+         c.constraint_type AS "type",
+         cc.column_name AS "column",
+         cc.position AS "position",
+         r.table_name AS "targetTable"
+  FROM all_constraints c
+  JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name
+  LEFT JOIN all_constraints r ON r.owner = c.owner AND r.constraint_name = c.r_constraint_name
+  WHERE c.owner = ${ORACLE_SCOPE}
+    AND c.constraint_type IN ('P', 'U', 'R')
+    AND c.table_name IN (SELECT table_name FROM all_tables WHERE owner = ${ORACLE_SCOPE})
+  ORDER BY c.constraint_name, cc.position
+`;
+
+const ORACLE_REF_KEYS_SQL = `
+  SELECT c.constraint_name AS "name",
+         r.table_name AS "table",
+         rcc.column_name AS "column",
+         rcc.position AS "position"
+  FROM all_constraints c
+  JOIN all_constraints r ON r.owner = c.owner AND r.constraint_name = c.r_constraint_name
+  JOIN all_cons_columns rcc ON rcc.owner = r.owner AND rcc.constraint_name = r.constraint_name
+  WHERE c.owner = ${ORACLE_SCOPE}
+    AND c.constraint_type = 'R'
+    AND rcc.position IS NOT NULL
+    AND c.table_name IN (SELECT table_name FROM all_tables WHERE owner = ${ORACLE_SCOPE})
+  ORDER BY c.constraint_name, r.table_name, rcc.position
+`;
+
+async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDependency[]> {
+  const bindings = (sql: string): string[] => Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => scope);
+  const viewRows = await queryRows<{ viewName: string; text: string }>(db, ORACLE_VIEW_KEY_DEPS_SQL, bindings(ORACLE_VIEW_KEY_DEPS_SQL));
+  if (viewRows.length === 0) return [];
+  const keyRows = await queryRows<{ name: string; table: string; type: string; column: string; position: number; targetTable: string | null }>(
+    db,
+    ORACLE_VIEW_KEYS_SQL,
+    bindings(ORACLE_VIEW_KEYS_SQL),
+  );
+  const refRows = await queryRows<{ name: string; table: string; column: string; position: number }>(db, ORACLE_REF_KEYS_SQL, bindings(ORACLE_REF_KEYS_SQL));
+  const keys: OracleKeyConstraint[] = [];
+  const grouped = new Map<string, OracleKeyConstraint>();
+  for (const row of keyRows) {
+    const type = row.type === 'P' ? 'p' : row.type === 'R' ? 'f' : undefined;
+    if (type === undefined) continue;
+    const key = `${row.name}\u0000${row.table}\u0000${type}`;
+    const existing = grouped.get(key);
+    if (existing) existing.columns.push(String(row.column));
+    else {
+      const entry: OracleKeyConstraint = { name: String(row.name), table: String(row.table), type, columns: [String(row.column)] };
+      grouped.set(key, entry);
+      keys.push(entry);
+    }
+  }
+  // The referenced columns of each foreign key, in their target key's order:
+  // the target table and its key columns (the `f_ref` dependency).
+  const refColumns = new Map<string, { table: string; columns: string[] }>();
+  for (const row of refRows) {
+    const key = `${row.name}\u0000${row.table}`;
+    const entry = refColumns.get(key) ?? { table: String(row.table), columns: [] };
+    entry.columns.push(String(row.column));
+    refColumns.set(key, entry);
+  }
+  for (const [key, entry] of refColumns) {
+    const [name] = key.split('\u0000');
+    if (entry.columns.length === 0) continue;
+    keys.push({ name: name!, table: entry.table, type: 'f_ref', columns: entry.columns });
+  }
+  const views = viewRows.map((row) => ({ name: String(row.viewName), text: String(row.text ?? '') }));
+  const schemas = new Map<string, string>();
+  for (const key of keys) {
+    if (!key.table) continue;
+    schemas.set(key.table.toLowerCase(), scope);
+  }
+  return oracleViewKeyDependencies(views, keys, schemas, scope);
+}
+
 async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
   // Oracle stores unquoted identifiers upper-case.
   const scope = schema.toUpperCase();
@@ -4491,6 +4585,31 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
     [scope],
   );
   const unique = new Set(uniqueRows.map((row) => `${row.table}.${row.name}`));
+  // The parser reads SQL text, where Oracle identifiers are written in either
+  // case; the relation has to name columns as the catalogue spells them
+  // (`CLIENT_ID`, not `client_id`) so the join quotes a column that exists.
+  const catalogColumns = new Map<string, Map<string, string>>();
+  const catalogTables = new Map<string, string>();
+  for (const row of columnRows) {
+    const table = String(row.table);
+    catalogTables.set(table.toLowerCase(), table);
+    const key = table.toLowerCase();
+    const columns = catalogColumns.get(key) ?? new Map<string, string>();
+    columns.set(String(row.name).toLowerCase(), String(row.name));
+    catalogColumns.set(key, columns);
+  }
+  const spellTable = (table: string): string => catalogTables.get(table.toLowerCase()) ?? table;
+  const spell = (table: string, column: string): string =>
+    catalogColumns.get(table.toLowerCase())?.get(column.toLowerCase()) ?? column;
+  const viewKeyDeps = (await readOracleViewKeyDeps(db, scope)).map((dependency) => ({
+    ...dependency,
+    baseTable: spellTable(dependency.baseTable),
+    viewTable: spellTable(dependency.viewTable),
+    columns: dependency.columns.map((entry) => ({
+      column: spell(dependency.baseTable, entry.column),
+      viewColumns: entry.viewColumns.map((column) => spell(dependency.viewTable, column)),
+    })),
+  }));
 
   return buildRawSchema(
     columnRows.map((row) => ({
@@ -4500,6 +4619,12 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
     })),
     fkRows,
     relations,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    viewKeyDeps,
   );
 }
 
