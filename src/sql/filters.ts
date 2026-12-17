@@ -21,7 +21,7 @@ export function tableFilterOptions(
   table: TableMeta,
   schema?: Pick<SchemaCache, 'textParser'>,
   prefix?: string,
-): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn' | 'textParser' | 'prefix' | 'qualify'> {
+): Pick<ApplyFiltersOptions, 'dialect' | 'knex' | 'columns' | 'columnType' | 'computedColumn' | 'textParser' | 'prefix' | 'qualify' | 'table'> {
   const textParser = schema
     ? (column: string) => {
       // The filter key reaches this map under the name the request wrote, which
@@ -46,6 +46,7 @@ export function tableFilterOptions(
       const computed = findComputedColumn(table, column);
       return computed ? { ...computed, table: table.name } : undefined;
     },
+    table,
   };
 }
 
@@ -182,7 +183,7 @@ export interface ApplyFiltersOptions {
    * on: the row argument is `table.name` (`QueryBuilder.hs:302-316`). Without
    * it the name the computed column carries is used.
    */
-  table?: { name: string };
+  table?: { name: string; primaryKey?: readonly string[] };
 }
 
 /**
@@ -396,6 +397,16 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   const qualifiedByPrefix = options.prefix !== undefined;
   const column = qualify(options, condition.column, 'plain');
   const { value } = condition;
+  // `eq.true` against a `tinyint(1)` / `bit` / `number(1)` column: MySQL compares
+  // the 0/1 value with the string `'true'`, which it coerces to 0, so the match
+  // is always false (`QuerySpec.hs:587-600` `always_true=eq.true`). Engines with
+  // no boolean type store booleans numerically, so the spelling is bound as
+  // 1/0. PostgreSQL and CockroachDB keep the text (their literals parse).
+  const booleanBinding = !booleanLiterals(options.dialect)
+    && (value === 'true' || value === 'false')
+    && isBooleanType(columnType(options, condition.column))
+    ? (value === 'true' ? 1 : 0)
+    : undefined;
   // A computed column is not a stored one: PostgREST compares the function's
   // value (`select * from items where always_true(items)`, `QuerySpec.hs:587-600`),
   // so the qualified name is replaced by the call. A JSON access
@@ -431,24 +442,28 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   // raw expression; the plain builders would name a column that does not exist.
   const forced = condition.cast !== undefined || condition.jsonPath !== undefined || computed !== undefined || qualifiedByPrefix;
 
+  // The comparison literal: an engine without a boolean type binds a boolean
+  // spelling as 1/0 (see `booleanBinding`), every other literal is as written.
+  const bound = booleanBinding ?? value;
+
   // `?id::text=eq.1` compares the cast expression, so the plain builders are
   // used only when the filter does not ask for one.
   const compare = (sqlOperator: string): void => {
     if (comparison) {
-      qb.whereRaw(`${cast} ${sqlOperator} ${comparison}(?)`, [value as string]);
+      qb.whereRaw(`${cast} ${sqlOperator} ${comparison}(?)`, [bound as string]);
       return;
     }
     // A JSON access on a column wrapped in `to_jsonb` yields json (`->`) or its
     // text (`->>`), neither of which the driver parses, whatever the column's
     // type was: the response renders it as the JSON value (or its text), like
     // PostgreSQL's own `to_jsonb` output.
-    qb.whereRaw(`${cast} ${sqlOperator} ${condition.jsonPath === undefined || jsonText ? '?' : jsonOperand(options.dialect)}`, [value as string]);
+    qb.whereRaw(`${cast} ${sqlOperator} ${condition.jsonPath === undefined || jsonText ? '?' : jsonOperand(options.dialect)}`, [bound as string]);
   };
   // An `IN` list compares each element, so it needs the same JSON operand form.
   const equality = (): string => (jsonText ? '= ?' : `= ${jsonOperand(options.dialect)}`);
   // A raw boolean expression (`col @@ to_tsquery(?)`) is already a predicate.
   const rawPredicate = (sql: string): void => {
-    qb.whereRaw(sql, [value as string]);
+    qb.whereRaw(sql, [bound as string]);
   };
 
   // With a text parser the engine would compare a parameter of unknown type
@@ -512,27 +527,27 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
   switch (operator) {
     case 'eq':
       if (forced) compare('=');
-      else qb.where(column, value as string);
+      else qb.where(column, bound as string);
       return;
     case 'neq':
       if (forced) compare('<>');
-      else qb.whereNot(column, value as string);
+      else qb.whereNot(column, bound as string);
       return;
     case 'gt':
       if (forced) compare('>');
-      else qb.where(column, '>', value as string);
+      else qb.where(column, '>', bound as string);
       return;
     case 'gte':
       if (forced) compare('>=');
-      else qb.where(column, '>=', value as string);
+      else qb.where(column, '>=', bound as string);
       return;
     case 'lt':
       if (forced) compare('<');
-      else qb.where(column, '<', value as string);
+      else qb.where(column, '<', bound as string);
       return;
     case 'lte':
       if (forced) compare('<=');
-      else qb.where(column, '<=', value as string);
+      else qb.where(column, '<=', bound as string);
       return;
     case 'like':
       // MySQL/MariaDB default to a case-insensitive collation, where `a LIKE
@@ -1084,4 +1099,13 @@ function textSearchQuery(dialect: Dialect, operator: string): string {
 /** Engines with a real boolean type: `IS TRUE` / `IS FALSE`. */
 function booleanLiterals(dialect: Dialect): boolean {
   return dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift';
+}
+
+/**
+ * Whether a column type is one of the numeric booleans the engines without a
+ * boolean type use: MySQL's `tinyint(1)` (the `boolean` alias), SQL Server's
+ * `bit` and Oracle's `number(1)`.
+ */
+function isBooleanType(type: string): boolean {
+  return /^(?:bool|boolean|bit|tinyint\(1\)|number\(1\))$/.test(type.trim().toLowerCase());
 }
