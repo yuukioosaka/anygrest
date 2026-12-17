@@ -909,6 +909,10 @@ function hintedRelationMatches(
   alias: string,
   hint: string,
 ): boolean {
+  // Oracle spells unquoted columns (`ID`) and constraints upper-case while the
+  // request writes them lower; names the engine matches without regard to case
+  // compare through the cache's key.
+  const sameName = (a: string, b: string): boolean => a === b || schema.key(a) === schema.key(b);
   const foreignTable = isInverseRelation(table, rel) ? rel.sourceTable : rel.targetTable;
   // `Plan.hs:713-720`: `target == qiName relForeignTable && (...)`, so the row
   // decides which end is foreign before the hint is read: one listed forward
@@ -920,12 +924,12 @@ function hintedRelationMatches(
     // also name the pair the same way an unqualified embed does.
     // `Plan.hs:667-669` `matchJunction` is the junction test and nothing else;
     // that the row reaches the written table is already settled above.
-    return rel.junction.table === hint;
+    return sameName(rel.junction.table, hint);
   }
   // `Plan.hs:709-720`: the written name is the foreign table, and the hint is
   // the constraint, a single-column key of either side, or -- for many-to-many
   // -- the junction (handled above).
-  if (rel.name === hint) {
+  if (sameName(rel.name, hint)) {
     // A view over the far table carries the base key's constraint name
     // (`addViewM2OAndO2ORels`), so the constraint test names this relationship
     // only when the far end is the table the request wrote
@@ -946,11 +950,11 @@ function hintedRelationMatches(
   // derives answers, and only through the column the key references there.
   if (rel.sourceTable === rel.targetTable) {
     const selfColumns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
-    return rel.role === 'inverse' && selfColumns.length === 1 && selfColumns[0]!.foreignColumn === hint;
+    return rel.role === 'inverse' && selfColumns.length === 1 && sameName(selfColumns[0]!.foreignColumn, hint);
   }
   const columns = rel.columns ?? [{ column: rel.sourceColumn, foreignColumn: rel.targetColumn }];
   if (columns.length !== 1) return false;
-  return columns[0]!.column === hint || columns[0]!.foreignColumn === hint;
+  return sameName(columns[0]!.column, hint) || sameName(columns[0]!.foreignColumn, hint);
 }
 
 /**
@@ -1377,7 +1381,13 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     const keyColumns = rows.map((fk) => String(fk.sourceColumn));
     const isToOne = keyColumns.length > 0 ? isUniqueKey(source, keyColumns) : sourceColumn.isUnique;
     const relation: RelationMeta = {
-      name: String(first.name ?? ''),
+      // A relation is named by its constraint, which the request writes as a
+      // hint. Engines that match names without regard to case fold it like the
+      // table names (`foldRawSchema`): Oracle spells every unquoted constraint
+      // upper-case (`CAPITAL_COUNTRY_ID_FKEY`), the request writes it lower.
+      name: raw.caseSensitiveNames === true || !isCaseInsensitive(dialect)
+        ? String(first.name ?? '')
+        : String(first.name ?? '').toLowerCase(),
       sourceTable: source.name,
       sourceColumn: sourceColumn.name,
       targetTable: target.name,
@@ -4665,6 +4675,10 @@ async function readMssqlSchema(db: Knex, schema = ''): Promise<RawSchema> {
     catalogColumns.get(table.toLowerCase())?.get(column.toLowerCase()) ?? column;
   const viewKeyDeps = (await readMssqlViewKeyDeps(db, viewSchema, tableColumns)).map((dependency) => ({
     ...dependency,
+    // The relation's name is folded like every other constraint name on a
+    // case-insensitive engine, so the dependency's key is too:
+    // \`bar_fooId_fkey\` would not match \`bar_fooid_fkey\`.
+    constraint: dependency.constraint.toLowerCase(),
     baseTable: spellTable(dependency.baseTable),
     viewTable: spellTable(dependency.viewTable),
     columns: dependency.columns.map((entry) => ({
@@ -4747,6 +4761,7 @@ const ORACLE_VIEW_KEYS_SQL = `
 
 const ORACLE_REF_KEYS_SQL = `
   SELECT c.constraint_name AS "name",
+         c.table_name AS "sourceTable",
          r.table_name AS "table",
          rcc.column_name AS "column",
          rcc.position AS "position"
@@ -4769,7 +4784,7 @@ async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDe
     ORACLE_VIEW_KEYS_SQL,
     bindings(ORACLE_VIEW_KEYS_SQL),
   );
-  const refRows = await queryRows<{ name: string; table: string; column: string; position: number }>(db, ORACLE_REF_KEYS_SQL, bindings(ORACLE_REF_KEYS_SQL));
+  const refRows = await queryRows<{ name: string; table: string; column: string; position: number; sourceTable: string }>(db, ORACLE_REF_KEYS_SQL, bindings(ORACLE_REF_KEYS_SQL));
   const keys: ViewKeyConstraint[] = [];
   const grouped = new Map<string, ViewKeyConstraint>();
   for (const row of keyRows) {
@@ -4786,17 +4801,16 @@ async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDe
   }
   // The referenced columns of each foreign key, in their target key's order:
   // the target table and its key columns (the `f_ref` dependency).
-  const refColumns = new Map<string, { table: string; columns: string[] }>();
+  const refColumns = new Map<string, { name: string; table: string; columns: string[] }>();
   for (const row of refRows) {
-    const key = `${row.name}\u0000${row.table}`;
-    const entry = refColumns.get(key) ?? { table: String(row.table), columns: [] };
+    const key = `${row.name}\u0000${row.sourceTable}\u0000${row.table}`;
+    const entry = refColumns.get(key) ?? { name: String(row.name), table: String(row.table), columns: [] };
     entry.columns.push(String(row.column));
     refColumns.set(key, entry);
   }
-  for (const [key, entry] of refColumns) {
-    const [name] = key.split('\u0000');
+  for (const entry of refColumns.values()) {
     if (entry.columns.length === 0) continue;
-    keys.push({ name: name!, table: entry.table, type: 'f_ref', columns: entry.columns });
+    keys.push({ name: entry.name, table: entry.table, type: 'f_ref', columns: entry.columns });
   }
   const views = viewRows.map((row) => ({ name: String(row.viewName), text: String(row.text ?? '') }));
   const schemas = new Map<string, string>();
@@ -4849,6 +4863,9 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
     catalogColumns.get(table.toLowerCase())?.get(column.toLowerCase()) ?? column;
   const viewKeyDeps = (await readOracleViewKeyDeps(db, scope)).map((dependency) => ({
     ...dependency,
+    // Oracle spells unquoted constraint names upper-case; the relation name is
+    // folded (see the foreign-key relation below), so the dependency's key is too.
+    constraint: dependency.constraint.toLowerCase(),
     baseTable: spellTable(dependency.baseTable),
     viewTable: spellTable(dependency.viewTable),
     columns: dependency.columns.map((entry) => ({

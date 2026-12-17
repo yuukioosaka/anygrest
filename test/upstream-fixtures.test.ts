@@ -109,6 +109,22 @@ describe('statements the fixture produces but psql never does', () => {
     assert.match(converted, /constraint c_p_fkey foreign key \(p\) references p \(`id`\) on delete cascade/i);
   });
 
+  it('lifts a bracket-quoted column reference on SQL Server under the PostgreSQL key name', () => {
+    const converted = convert(
+      'mssql',
+      'CREATE TABLE bar(\n  id int primary key,\n  "fooId" int references "Foo"(id)\n);',
+    );
+    assert.match(converted, /\[fooId\] int,\n\s*constraint \[bar_fooId_fkey\] foreign key \(\[fooId\]\) references \[Foo\] \(\[id\]\)/);
+  });
+
+  it('names an unnamed table-level foreign key as PostgreSQL does', () => {
+    const converted = convert(
+      'mssql',
+      'CREATE TABLE capital (\n  country_id int,\n  foreign key (country_id) references country(id)\n);',
+    );
+    assert.match(converted, /constraint \[capital_country_id_fkey\] foreign key \(country_id\) references country\(id\)/);
+  });
+
   it('leaves a table-level foreign key alone', () => {
     const statement =
       'CREATE TABLE personnages (\n  film_id int not null,\n  constraint p_film_fkey foreign key (film_id) references films(id)\n)';

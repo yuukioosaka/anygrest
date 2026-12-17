@@ -948,7 +948,8 @@ function namespaceParam(
  * The part of the schema cache a request is resolved against: its tables, and
  * the computed relationships that are not tables of it.
  */
-export type SchemaLookup = Pick<SchemaCache, 'table'> & Partial<Pick<SchemaCache, 'computedRelations'>>;
+export type SchemaLookup = Pick<SchemaCache, 'table'> &
+  Partial<Pick<SchemaCache, 'computedRelations' | 'key'>>;
 
 /**
  * Relation names an embed may borrow from its foreign key instead of naming a
@@ -968,6 +969,11 @@ export function relationNameResolution(
   const bang = item.indexOf('!');
   if (bang !== -1) return undefined;
   const name = item;
+  // Oracle spells unquoted columns upper-case (`COUNTRY_ID`) while the request
+  // writes `country_id`; names the engine matches without regard to case
+  // compare through the cache's key.
+  const sameName = (a: string, b: string): boolean =>
+    a === b || (schema.key !== undefined && schema.key(a) === schema.key(b));
   // A computed relationship is addressed by its function's name; the embed
   // reads the function's result type but keeps the name (`SchemaCache.hs:175`).
   // `computed_videogames` names a function and a plain column of `designers`
@@ -1002,7 +1008,7 @@ export function relationNameResolution(
     (relation) =>
       relation.junction === undefined &&
       (isSelfReference(parent, relation) || !farIsView(parent, relation)) &&
-      (relation.name === name ||
+      (sameName(relation.name, name) ||
         // A row that has reached this table had its columns swapped with its
         // ends (`addInverseRels`, `inverseRow`), so its `sourceColumn` is this
         // *parent's* key and its `targetColumn` the far one. A filter term must
@@ -1011,8 +1017,8 @@ export function relationNameResolution(
         // `Plan.hs:652` `matchFKRefSingleCol` reads the far side of the key,
         // which is `sourceColumn` on a row that reached this table, and
         // `matchFKSingleCol` reads the side the parent holds.
-        ((relation.role === 'forward' || isEmbed) && relation.sourceColumn === name) ||
-        ((!ownColumn || isEmbed) && relation.targetColumn === name)),
+        ((relation.role === 'forward' || isEmbed) && sameName(relation.sourceColumn, name)) ||
+        ((!ownColumn || isEmbed) && sameName(relation.targetColumn, name))),
   );
   const keyTables = new Set(byKey.map((relation) => farTableOf(parent, relation)));
   if (keyTables.size === 1) {
@@ -1023,7 +1029,7 @@ export function relationNameResolution(
     // hintless branch (`matchFKSingleCol`), and it is what tells a self
     // reference's two rows apart (`parent(*)` is the many-to-one row, the
     // table's own name the one-to-many one).
-    return { table: farTableOf(parent, key), ...(name === key.sourceColumn ? {} : { hints: [name] }) };
+    return { table: farTableOf(parent, key), ...(sameName(name, key.sourceColumn) ? {} : { hints: [name] }) };
   }
   for (const relation of parent.forward) {
     if (relation.junction) {
@@ -1038,7 +1044,7 @@ export function relationNameResolution(
     }
     const table = relation.targetTable === parent.name ? relation.sourceTable : relation.targetTable;
     if (table === parent.name) continue;
-    if (relation.name === name || relation.sourceColumn === name) {
+    if (sameName(relation.name, name) || sameName(relation.sourceColumn, name)) {
       // Same rule as `byKey`: a view standing in for the far table does not
       // make its key name a relation of its own.
       if (!farIsView(parent, relation)) candidates.push({ table, hint: relation.name || relation.sourceColumn });
