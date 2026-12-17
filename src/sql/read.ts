@@ -2841,7 +2841,7 @@ async function embedRelation(
       ? null
       : parents.filter((row) =>
           compositeParentColumns.every(
-            (column) => row[column] !== null && row[column] !== undefined,
+            (column) => rowValue(row, column) !== null && rowValue(row, column) !== undefined,
           ),
         );
   // A star decides what is *rendered*, never what is *projected*: the join
@@ -2905,7 +2905,7 @@ async function embedRelation(
         isSingleRow,
       );
       for (const parent of parents) {
-        if (!(surviving ?? new Set<string>()).has(String(parent[parentKey]))) kept.delete(parent);
+        if (!(surviving ?? new Set<string>()).has(String(rowValue(parent, parentKey)))) kept.delete(parent);
       }
     }
     for (const parent of parents) deleteOwn(parent, relation.alias);
@@ -2973,7 +2973,7 @@ async function embedRelation(
       const row = parent as Record<string, unknown>;
       const terms = compositeKeys.map(
         (_pair, index) =>
-          ['?? = ?', compositeChildColumns![index]!, row[compositeParentColumns![index]!] as string | number | boolean] as const,
+          ['?? = ?', compositeChildColumns![index]!, rowValue(row, compositeParentColumns![index]!) as string | number | boolean] as const,
       );
       joinTerms.push(`(${terms.map((term) => term[0]).join(' and ')})`);
       for (const term of terms) joinBindings.push(term[1], term[2]);
@@ -3200,7 +3200,7 @@ async function embedRelation(
   const keptParents = new Set<Record<string, unknown>>();
   for (const parent of parents) {
     const key = stitchKeys
-      ? JSON.stringify(compositeParentColumns!.map((column) => parent[column]))
+      ? JSON.stringify(compositeParentColumns!.map((column) => rowValue(parent, column)))
       : String(rowValue(parent, parentKey));
     if (isSpread) {
       // A call made for one child reads that child's rows alone, not the level's.
@@ -3856,7 +3856,7 @@ async function innerSurvivors(
   match.whereRaw(`(${values.map(() => '?? = ?').join(' or ')})`, binds);
   const rows = (await match) as Record<string, unknown>[];
   foldKeys(rows);
-  return new Set(rows.map((row) => String(row[key])));
+  return new Set(rows.map((row) => String(rowValue(row, key))));
 }
 
 /**
@@ -4066,7 +4066,7 @@ async function embedCounts(
   }
 
   for (const parent of parents) {
-    const value = parent[parentKey];
+    const value = rowValue(parent, parentKey);
     // A parent without any matching child still gets one row: the aggregate of
     // an empty set is `0` for a count and NULL for the others.
     const matches = value === null || value === undefined ? [] : groupedRows.get(String(value)) ?? [];
