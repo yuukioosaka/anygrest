@@ -2074,7 +2074,7 @@ function liftInlineReferences(target: Target, text: string): string {
   // Oracle parses a column-level `references` and creates the key, but the value
   // checks it applies differ (and a named one is simply refused), so it is
   // lifted the same way: one table-level form works everywhere.
-  if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle') return text;
+  if (target !== 'mysql' && target !== 'mariadb' && target !== 'oracle' && target !== 'mssql') return text;
   // The closing parenthesis is not always on its own line: `message` ends
   // `recipient bigint ... references person(id));` on the last column's line,
   // and every later pass anchors on `\n)`. The straddling close is split onto
@@ -2084,15 +2084,53 @@ function liftInlineReferences(target: Target, text: string): string {
       liftOne(target, statement));
 }
 
+/**
+ * Names a table-level foreign key nobody named: PostgreSQL generates
+ * `<table>_<column>_fkey` (the columns joined with `_`), and the specs embed
+ * by that name (`capital_country_id_fkey`), so the same name is written into a
+ * `create table` or `alter table ... add` clause that stands alone.
+ */
+function nameUnnamedForeignKeys(target: Target, text: string): string {
+  if (isPostgres(target)) return text;
+  const nameOf = (table: string, columns: string): string => {
+    const bare = columns
+      .split(',')
+      .map((part: string) => part.trim().replace(/^[`"\[]|[\]`"]$/g, ''))
+      .join('_');
+    return target === 'mssql' ? `[${table}_${bare}_fkey]` : `${table}_${bare}_fkey`;
+  };
+  // A clause already introduced by `constraint <name>` (which may sit on the
+  // line above the `foreign key`) is left as it is.
+  const named = (before: string): boolean => /(?:^|[\s,])constraint[\t ]+[`"\[]?[\w]+[`"\]]?\s*$/i.test(before);
+  return text
+    .replace(/^create\s+table\s+[\s\S]*?\n\)[\t ]*(?:;|$)/gim, (statement: string): string => {
+      const table = /^\s*create\s+table\s+(?:if\s+not\s+exists\s+)?[`"\[]?(?:[\w]+\.[`"\[]?)?([\w]+)/i.exec(statement)?.[1];
+      if (table === undefined) return statement;
+      return statement.replace(
+        /^([\t ]*(?:,)?[\t ]*)(foreign[\t ]+key[\t ]*\(\s*([^\)]+?)\s*\))/gim,
+        (whole: string, lead: string, clause: string, columns: string, offset: number): string =>
+          named(statement.slice(0, offset)) ? whole : `${lead}constraint ${nameOf(table, columns)} ${clause}`,
+      );
+    })
+    .replace(
+      /^(\s*alter\s+table\s+(?:only\s+)?[`"\[]?(?:[\w]+\.[`"\[]?)?([\w]+)[\t ]+add[`"\]]?[\t ]+)(foreign[\t ]+key[\t ]*\(\s*([^\)]+?)\s*\))/gim,
+      (whole: string, lead: string, table: string, clause: string, columns: string): string =>
+        `${lead}constraint ${nameOf(table, columns)} ${clause}`,
+    );
+}
 function liftOne(target: Target, statement: string): string {
   // Oracle folds an unquoted identifier to upper case and quotes with `"`.
   const quoteName = (name: string): string =>
-    target === 'oracle' ? `"${name.toUpperCase()}"` : '`' + name + '`';
+    target === 'oracle' ? `"${name.toUpperCase()}"` : target === 'mssql' ? `[${name}]` : '`' + name + '`';
+  // PostgreSQL names an unnamed foreign key `<table>_<column>_fkey`, and the
+  // specs embed by that name (`capital_country_id_fkey`); the same name is
+  // given here rather than each engine's generated name.
+  const tableName = /^\s*create\s+table\s+(?:if\s+not\s+exists\s+)?[`"\[]?(?:[\w]+\.[`"\[]?)?([\w]+)/i.exec(statement)?.[1] ?? 'fk';
   const added: string[] = [];
   const body = statement.replace(
     // A column definition runs from its indent to the comma that ends it; the
     // reference clause, its target and its actions are the tail of that run.
-    /^([\t ]+)(`[^`]+`|"[^"]+"|[\w]+)([\t ]+(?:\w+(?:\([^)]*\))?[\t ]+)*?)(?:constraint\s+(`[^`]+`|"[^"]+"|[\w]+)\s+)?references\s+((?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w.]+))(?:\s*\(([^)]*)\))?([^,\n]*)(,?)[\t ]*$/gim,
+    /^([\t ]+)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w]+)([\t ]+(?:\w+(?:\([^)]*\))?[\t ]+)*?)(?:constraint\s+(`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w]+)\s+)?references\s+((?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w.]+))(?:\s*\(([^)]*)\))?([^,\n]*)(,?)[\t ]*$/gim,
     (
       _whole: string,
       indent: string,
@@ -2120,7 +2158,9 @@ function liftOne(target: Target, statement: string): string {
       // where they belong.
       const actions = after.trim().replace(/\b(?:unique|primary\s+key)\b/gi, '').trim();
       const modifiers = after.trim().replace(/\bon\s+(?:delete|update)\b[\s\S]*/i, '').replace(/\s+/g, ' ').trim();
-      const named = name === undefined ? '' : `${name} `;
+      const columnName = column.replace(/^[`"\[]|[`"\]]$/g, '');
+      const constraintName = name ?? `${tableName}_${columnName}_fkey`;
+      const named = target === 'mssql' ? `[${constraintName}] ` : `${constraintName} `;
       added.push(
         `${indent}constraint ${named}foreign key (${column}) references ${relation} (${referenced})` +
           (actions === '' ? '' : ` ${actions}`),
@@ -2512,7 +2552,7 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   const widened = widenPartitionColumns(target, [altered])[0] ?? altered;
   const body = dropDeferrable(
     target,
-    viewBody(target, dropRedundantUnique(target, nameConstraintClause(target, moveLeadingConstraints(target, orderColumnConstraints(target, liftInlineReferences(target, widened)))))),
+    viewBody(target, dropRedundantUnique(target, nameConstraintClause(target, moveLeadingConstraints(target, orderColumnConstraints(target, nameUnnamedForeignKeys(target, liftInlineReferences(target, widened))))))),
   );
   // Outermost: the clause is added to `references t` exactly as the statement
   // will read on the target, so it must not run before the passes that rename a
