@@ -532,7 +532,9 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     boolean: 'tinyint(1)',
     oid: 'int unsigned',
     name: 'varchar(64)',
-    money: 'numeric(19,2)',
+    // PostgreSQL's `money` takes its own text input (`'$3.99'`); a numeric
+    // column rejects it (`22P02`), so the column stores that text.
+    money: 'varchar(64)',
     tsvector: 'varchar(4000)',
     timetz: 'time',
     tsrange: 'varchar(64)',
@@ -577,7 +579,9 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     boolean: 'tinyint(1)',
     oid: 'int unsigned',
     name: 'varchar(64)',
-    money: 'numeric(19,2)',
+    // PostgreSQL's `money` takes its own text input (`'$3.99'`); a numeric
+    // column rejects it (`22P02`), so the column stores that text.
+    money: 'varchar(64)',
     tsvector: 'varchar(4000)',
   },
   mssql: {
@@ -605,7 +609,8 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     boolean: 'bit',
     oid: 'int',
     name: 'nvarchar(64)',
-    money: 'money',
+    // `'$3.99'` is the fixture's `money` input; the nvarchar column stores it.
+    money: 'nvarchar(64)',
     tsvector: 'nvarchar(4000)',
     double: 'float',
     'double precision': 'float',
@@ -639,7 +644,8 @@ const TYPE_ALIASES: Record<Target, Record<string, string>> = {
     boolean: 'number(1)',
     oid: 'number(10)',
     name: 'varchar2(64)',
-    money: 'number(19,2)',
+    // `'$3.99'` is the fixture's `money` input; the varchar2 column stores it.
+    money: 'varchar2(64)',
     tsvector: 'varchar2(4000)',
     double: 'binary_double',
   },
@@ -1411,7 +1417,10 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
           ?? (expression.includes('(')
             ? expression.slice(0, expression.indexOf(')') + 1)
             : /^\S+/.exec(expression)?.[0]);
-        if (literal !== undefined && literal !== '') tableDefaults.set(lower, literal);
+        // A SQL Server sequence default (`default next value for [t_col_seq]`)
+        // is filled by the keyword itself: its first word is not a literal.
+        if (/^next\s+value\s+for\b/i.test(expression)) tableDefaults.set(lower, 'default');
+        else if (literal !== undefined && literal !== '') tableDefaults.set(lower, literal);
         // An `auto_increment` column is filled by the engine exactly as a
         // default is, so a row that omits it can be padded with `default`.
         if (/\bauto_increment\b/i.test(column)) tableDefaults.set(lower, 'default');
@@ -2100,7 +2109,7 @@ function liftOne(target: Target, statement: string): string {
   const body = statement.replace(
     // A column definition runs from its indent to the comma that ends it; the
     // reference clause, its target and its actions are the tail of that run.
-    /^([\t ]+)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w]+)([\t ]+(?:\w+(?:\([^)]*\))?[\t ]+)*?)(?:constraint\s+(`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w]+)\s+)?references\s+((?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w.]+))(?:\s*\(([^)]*)\))?([^,\n]*)(,?)[\t ]*$/gim,
+    /^([\t ]*,?[\t ]*)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w]+)([\t ]+(?:\w+(?:\([^)]*\))?[\t ]+)*?)(?:constraint\s+(`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w]+)\s+)?references\s+((?:`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w.]+))(?:\s*\(([^)]*)\))?([^,\n]*)(,?)[\t ]*$/gim,
     (
       _whole: string,
       indent: string,
@@ -2126,13 +2135,17 @@ function liftOne(target: Target, statement: string): string {
       // Only `on delete ...` / `on update ...` belong to the reference clause;
       // `unique` / `not null` that followed it are column modifiers and go back
       // where they belong.
-      const actions = after.trim().replace(/\b(?:unique|primary\s+key)\b/gi, '').trim();
+      const actions = after.trim().replace(/\b(?:unique|primary\s+key|not\s+null)\b/gi, '').trim();
       const modifiers = after.trim().replace(/\bon\s+(?:delete|update)\b[\s\S]*/i, '').replace(/\s+/g, ' ').trim();
       const columnName = column.replace(/^[`"\[]|[`"\]]$/g, '');
       const constraintName = name ?? `${tableName}_${columnName}_fkey`;
       const named = target === 'mssql' ? `[${constraintName}] ` : `${constraintName} `;
+      // A column line written with a leading comma (`\n, project_id …`) indents
+      // with it; the comma moved to the end of the column, so the lifted
+      // constraint starts from plain indentation.
+      const clauseIndent = /^\s*,/.test(indent) ? '  ' : indent;
       added.push(
-        `${indent}constraint ${named}foreign key (${column}) references ${relation} (${referenced})` +
+        `${clauseIndent}constraint ${named}foreign key (${column}) references ${relation} (${referenced})` +
           (actions === '' ? '' : ` ${actions}`),
       );
       const tail = modifiers === '' ? '' : ` ${modifiers}`;
@@ -2481,6 +2494,65 @@ function deleteTarget(target: Target, name: string): string {
   return target === 'mssql' ? `[${bare}]` : target === 'oracle' ? `"${bare.toUpperCase()}"` : '`' + bare + '`';
 }
 
+/**
+ * SQL Server's `identity(1,1)` refuses an explicit value without
+ * `IDENTITY_INSERT` and is never updateable, while PostgreSQL's `serial` is an
+ * ordinary column whose default draws from `nextval` (`UpdateSpec.hs`
+ * "can update a single item" writes `id`). Each converted `serial` / `bigserial`
+ * / `generated … as identity` column therefore becomes a sequence default:
+ * `create sequence … start with 1 increment by 1` and
+ * `default next value for …`, which an insert computes (and `OUTPUT INSERTED`
+ * still reports) and an update may overwrite.
+ */
+function mssqlSequenceDefaults(text: string): string {
+  if (!/identity\s*\(\s*1\s*,\s*1\s*\)/i.test(text)) return text;
+  const creates: string[] = [];
+  const rewritten = text.replace(
+    /(create\s+table\s+)(\[[^\]]+\]|"[^"]+"|[\w$#]+)(\s*\()([\s\S]*?)(\n\s*\)[\s\S]*)$/i,
+    (whole: string, head: string, tableToken: string, paren: string, body: string, tail: string): string => {
+      const table = unquoteName(tableToken);
+      const lines = body.split('\n').map((line: string): string => {
+        const match = /^(\s*)(\[[^\]]+\]|"[^"]+"|[A-Za-z_][\w$#]*)(\s+)([\s\S]*?)\bidentity\s*\(\s*1\s*,\s*1\s*\)/.exec(line);
+        if (match === null) return line;
+        const column = unquoteName(match[2] ?? '');
+        const sequence = `${table}_${column}_seq`.slice(0, 128);
+        creates.push(`create sequence [${sequence}] start with 1 increment by 1;`);
+        return `${match[1]}${match[2]}${match[3]}${match[4]}default next value for [${sequence}]${line.slice(match[0].length)}`;
+      });
+      return `${head}${tableToken}${paren}${lines.join('\n')}${tail}`;
+    },
+  );
+  if (creates.length === 0) return text;
+  return `${creates.join('\n')}\nGO\n${rewritten}`;
+}
+
+/**
+ * After the data load, every sequence the conversion created continues past
+ * the ids the rows carry: PostgreSQL's load ends with `setval`, which the
+ * conversion drops (`sequence setting`), so the next insert must still get
+ * `max + 1` rather than an id already stored.
+ */
+function mssqlSequenceSync(converted: string, schema: string[]): string {
+  const syncs: string[] = [];
+  for (const text of schema) {
+    const table = /create\s+table\s+(\[[^\]]+\]|"[^"]+"|[\w$#]+)/i.exec(text)?.[1];
+    if (table === undefined) continue;
+    for (const line of text.split('\n')) {
+      const match = /^\s*(\[[^\]]+\]|"[^"]+"|[A-Za-z_][\w$#]*)\s+.*\bdefault next value for \[([^\]]+)\]/i.exec(line);
+      if (match === null) continue;
+      const column = match[1]!;
+      const sequence = match[2]!;
+      syncs.push(
+        `DECLARE @next bigint = isnull((SELECT max(${column}) FROM ${table}), 0) + 1;\n` +
+        `DECLARE @sync nvarchar(400) = N'alter sequence [${sequence}] restart with ' + CAST(@next AS nvarchar(20));\n` +
+        `EXEC sp_executesql @sync`,
+      );
+    }
+  }
+  if (syncs.length === 0) return converted;
+  return `${converted};\nGO\n${syncs.join(';\nGO\n')};`;
+}
+
 export function convert(target: Target, text: string, primaryKeys?: Map<string, string[]>): string {
   const base = padEmptyTable(
     target,
@@ -2529,7 +2601,8 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
   // constraint, quote a name or rewrite the keys being pointed at.
   // Before the COPY pass: both rewrite a whole statement into one `insert`.
   const series = valuesFromSeries(target, fillOmittedReferenceColumns(target, body, primaryKeys));
-  return copyFromStdin(target, series);
+  const converted = copyFromStdin(target, series);
+  return target === 'mssql' ? mssqlSequenceDefaults(converted) : converted;
 }
 
 /**
@@ -2779,7 +2852,9 @@ if (process.argv[1]?.endsWith('upstream-fixtures.ts')) {
     const schema = file === 'data.sql' && target === 'mssql'
       ? schemaStatements(target).list
       : [];
-    const body = file === 'data.sql' && target === 'mssql' ? identityWrap(schema, converted) : converted;
+    const body = file === 'data.sql' && target === 'mssql'
+      ? mssqlSequenceSync(identityWrap(schema, converted), schema)
+      : converted;
     // The data file clears each table before it fills it, and the fixture's
     // tables reference each other in both directions. MySQL and MariaDB allow
     // that only with the checks off, and the setting is per connection, so it

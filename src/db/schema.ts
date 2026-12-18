@@ -2947,7 +2947,14 @@ interface RawSchema {
 function foldRawSchema(raw: RawSchema, dialect: string): RawSchema {
   if (dialect === 'postgres') return raw;
   if (raw.caseSensitiveNames) return raw;
-  const fold = (name: string): string => name.toLowerCase();
+  // Oracle stores a quoted identifier with the spelling it was created with
+  // (`"UnitTest"`), and only an unquoted name is stored upper-case. A
+  // mixed-case name is therefore a quoted one, whose spelling SQL must keep:
+  // folding it would ask for `"UNITTEST"`, which does not exist.
+  const fold = (name: string): string =>
+    dialect === 'oracle' && name !== name.toLowerCase() && name !== name.toUpperCase()
+      ? name
+      : name.toLowerCase();
   const foldMap = <T>(source: Map<string, T>): Map<string, T> =>
     new Map([...source].map(([name, value]) => [fold(name), value]));
   return {
@@ -4686,17 +4693,27 @@ async function readMssqlSchema(db: Knex, schema = ''): Promise<RawSchema> {
       viewColumns: entry.viewColumns.map((column) => spell(dependency.viewTable, column)),
     })),
   }));
-  return buildRawSchema(
-    columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
-    fkRows,
-    relations,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    viewKeyDeps,
+  // A case-sensitive collation tells names apart the way PostgreSQL does, so
+  // the cache keeps every spelling (`"UnitTest"` is not `unittest`).
+  const collationRows = await queryRows<{ collation: string | null }>(
+    db,
+    `SELECT CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS nvarchar(128)) AS collation`,
   );
+  const caseSensitive = String(collationRows[0]?.collation ?? '').toUpperCase().includes('_CS_');
+  return {
+    ...buildRawSchema(
+      columnRows.map((row) => ({ ...row, ...normalizeBooleans(row) })),
+      fkRows,
+      relations,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      viewKeyDeps,
+    ),
+    ...(caseSensitive ? { caseSensitiveNames: true } : {}),
+  };
 }
 
 // ---------------------------------------------------------------------------
