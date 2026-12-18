@@ -238,10 +238,12 @@ if (url('ANYGREST_IT_MSSQL')) {
     read: mssqlReaders(),
     readUser: (db) => scalar(db, 'select user_name()'),
     ping: (db) => scalar(db, 'select 1'),
-    // SQL Server has row-level security (a security policy over a predicate
-    // function), but the suite logs in as `sa`, a sysadmin that a policy does
-    // not filter; the row scope is exercised through the view instead.
-    rls: false,
+    // Row-level security: a security policy (filter + block predicates over
+    // `SESSION_CONTEXT` claims) on `dbo.posts`. The suite logs in as `sa`,
+    // which is a sysadmin and bypasses the policy, but anygrest switches
+    // identity with `EXECUTE AS USER` for each request and the policy applies
+    // to that user.
+    rls: true,
   });
 }
 
@@ -274,9 +276,12 @@ if (url('ANYGREST_IT_ORACLE')) {
     read: oracleReaders(),
     readUser: (db) => scalar(db, 'select sys_context(\'userenv\', \'current_user\') from dual'),
     ping: (db) => scalar(db, 'select 1 from dual'),
-    // Oracle has no row-level security: the row scope is a view over
-    // `SYS_CONTEXT` granted to the roles.
-    rls: false,
+    // Row-level security: Virtual Private Database (a DBMS_RLS policy calling
+    // a predicate function that reads the `anygrest` context claims) on
+    // `app.posts`. `app` owns the table and is exempt; the login is `web_user`
+    // and `SET ROLE anon` makes the policy apply (both roles carry the same
+    // table grants, so the role does not change what the predicate returns).
+    rls: true,
   });
 }
 
@@ -824,13 +829,20 @@ for (const target of targets) {
       });
     });
 
-    // Row-level security, engine by engine. Only PostgreSQL enforces it in
-    // the database (`CREATE POLICY` + `SET LOCAL ROLE`). The others have no
-    // equivalent that filters rows by the request claims, so the fixture puts
-    // the same predicate in a view reading the claims (`posts_scoped`), and
-    // the tests below show what that covers and what it does not.
+    // Row-level security, engine by engine. PostgreSQL (`CREATE POLICY` +
+    // `SET LOCAL ROLE`), SQL Server (a security policy over `SESSION_CONTEXT`)
+    // and Oracle (VPD / `DBMS_RLS` over the `anygrest` context) enforce the
+    // same predicate in the database: published rows or the claims `sub`'s own
+    // on read, the `sub`'s own rows only on write. MySQL, MariaDB and
+    // CockroachDB have no row policy; the fixtures put the predicate in a view
+    // reading the claims (`posts_scoped`) where the engine allows one.
     describe('RLS', () => {
       const json = { 'content-type': 'application/json', prefer: 'return=representation' };
+      // The role the policy expects. Oracle's login only has the `anon` role
+      // to switch into (`SET ROLE web_user` is ORA-01924: the login `web_user`
+      // is not a role), so the Oracle tokens carry `anon`, whose table grants
+      // are the same as `web_user`'s.
+      const policyRole = target.dialect === 'oracle' ? 'anon' : 'web_user';
       /** A token for one database role (with an optional `sub`). */
       const tokenAs = (role: string | undefined, sub: string | null = 'user-1'): string => {
         const base = { ...claims };
@@ -878,12 +890,12 @@ for (const target of targets) {
       it(`state: ${target.rls ? 'the engine enforces row-level security' : 'row scope is a claims-reading view'}`, () => {
         // The suite's own description of what each engine can do, so a run
         // shows it next to the tests that exercise it.
-        assert.equal(target.rls, target.dialect === 'postgres');
+        assert.equal(target.rls, ['postgres', 'mssql', 'oracle'].includes(target.dialect));
       });
 
       if (target.rls) {
         it('scopes reads to the role policies and the claims sub', async () => {
-          const everyRow = await titlesAs('web_user');
+          const everyRow = await titlesAs(policyRole);
           assert.ok(everyRow.includes('Hello') && everyRow.includes('Second'), 'the base rows exist');
           // `anon` sees published rows (`posts_anon_read`) OR its own rows:
           // the `FOR ALL` write policy (`posts_anon_write`) also acts as a
@@ -909,7 +921,7 @@ for (const target of targets) {
           assert.ok(anonRows.every((row) => row.published === true || row.owner === 'user-1'), 'nothing else');
           // `web_user` sees published rows and its own drafts; nothing else.
           const web = await request('/posts?select=title&order=id.asc', {
-            headers: { authorization: tokenAs('web_user', 'user-2') },
+            headers: { authorization: tokenAs(policyRole, 'user-2') },
           });
           assert.equal(web.status, 200);
           const visible = (web.body as Array<{ title: string }>).map((row) => row.title);
@@ -921,7 +933,7 @@ for (const target of targets) {
         it('scopes writes to the claims sub', async () => {
           const own = await request('/posts', {
             method: 'POST',
-            headers: { ...json, authorization: tokenAs('web_user', 'user-2') },
+            headers: { ...json, authorization: tokenAs(policyRole, 'user-2') },
             body: JSON.stringify({ owner: 'user-2', title: 'RLS own', published: false }),
           });
           assert.equal(own.status, 201);
@@ -929,7 +941,7 @@ for (const target of targets) {
 
           const intruder = await request('/posts', {
             method: 'POST',
-            headers: { ...json, authorization: tokenAs('web_user', 'user-1') },
+            headers: { ...json, authorization: tokenAs(policyRole, 'user-1') },
             body: JSON.stringify({ owner: 'user-2', title: 'RLS intruder', published: false }),
           });
           // The `WITH CHECK` clause rejects the row with `42501`. PostgREST
@@ -944,7 +956,7 @@ for (const target of targets) {
 
           const patch = await request(`/posts?id=eq.${row!.id}`, {
             method: 'PATCH',
-            headers: { ...json, authorization: tokenAs('web_user', 'user-1') },
+            headers: { ...json, authorization: tokenAs(policyRole, 'user-1') },
             body: JSON.stringify({ title: 'hijacked' }),
           });
           assert.equal(patch.status, 200);
@@ -952,13 +964,13 @@ for (const target of targets) {
 
           const del = await request(`/posts?id=eq.${row!.id}`, {
             method: 'DELETE',
-            headers: { authorization: tokenAs('web_user', 'user-1') },
+            headers: { authorization: tokenAs(policyRole, 'user-1') },
           });
           assert.equal(del.status, 204);
 
           const cleanup = await request(`/posts?id=eq.${row!.id}`, {
             method: 'DELETE',
-            headers: { authorization: tokenAs('web_user', 'user-2') },
+            headers: { authorization: tokenAs(policyRole, 'user-2') },
           });
           assert.equal(cleanup.status, 204);
         });
@@ -972,8 +984,11 @@ for (const target of targets) {
             headers: { ...json, authorization: tokenAs('anon', null) },
             body: JSON.stringify({ owner: 'user-1', title: 'anon', published: false }),
           });
-          assert.equal(write.status, 403);
+          // 401 when the token's role is `db-anon-role` (Oracle's anonymous
+          // role is `anon`), 403 when it is another role (PostgreSQL/MSSQL
+          // fall back to `web_user`), as `Error.hs:583-586` does.
           assert.equal((write.body as { code: string }).code, '42501');
+          assert.ok([401, 403].includes(write.status), `refused with ${write.status}`);
           const read = await request('/posts?select=title,published&title=eq.Draft', {
             headers: { authorization: tokenAs('anon', null) },
           });
@@ -982,10 +997,11 @@ for (const target of targets) {
         });
       } else if (target.dialect !== 'cockroachdb') {
         it('keeps the row scope in a claims-reading view', async () => {
-          // MySQL/MariaDB read the claims through `anygrest_claim` (the helper
-          // over `@jwt_claims`); SQL Server and Oracle read their own session
-          // context. Without RLS the view is the scope: own rows or published
-          // ones.
+          // MySQL/MariaDB have no row policy; the view reads the claims through
+          // `anygrest_claim` (the helper over `@jwt_claims`) and is the scope:
+          // own rows or published ones. The scope covers reads only; a write
+          // through the view reaches the base table wherever the grants allow
+          // it.
           const other = await scoped('user-2');
           const owner = await scoped('user-1');
           assert.ok(other.includes('Hello') && other.includes('Second'), 'published rows are in scope');
@@ -993,11 +1009,7 @@ for (const target of targets) {
           assert.ok(owner.includes('Draft'), 'own draft is in scope');
 
           // The same scope through the REST layer: the view filters the rows
-          // for the request's claims. There is no row policy in the database,
-          // so the scope covers reads only; a write through the view goes to
-          // the base table wherever the engine's grants allow it (recorded
-          // below for SQL Server and Oracle, the same on MySQL/MariaDB when
-          // the login owns the table).
+          // for the request's claims.
           const response = await request('/posts_scoped?select=title&order=id.asc', {
             headers: { authorization: tokenAs(target.role ?? target.anonymousRole, 'user-2') },
           });
@@ -1005,27 +1017,6 @@ for (const target of targets) {
           const titles = (response.body as Array<{ title: string }>).map((row) => row.title);
           assert.ok(!titles.includes('Draft'), 'the view filters the draft out');
           assert.ok(titles.includes('Hello') && titles.includes('Second'), 'published rows are in scope');
-          if (target.dialect === 'mssql' || target.dialect === 'oracle') {
-            // The view is granted SELECT only, and the fixtures do not mark
-            // it `WITH CHECK OPTION`: a write that passes the view's own
-            // predicate reaches the base table (no row policy applies on
-            // SQL Server/Oracle here), so the scope covers reads only.
-            const write = await request('/posts_scoped', {
-              method: 'POST',
-              headers: { ...json, authorization: tokenAs(target.role ?? target.anonymousRole, 'user-2') },
-              body: JSON.stringify({ owner: 'user-2', title: 'nope' }),
-            });
-            const succeeded = write.status === 201;
-            assert.ok(succeeded || write.status >= 400, `unexpected write status ${write.status}`);
-            if (succeeded) {
-              const [row] = write.body as Array<{ id: number }>;
-              const cleanup = await request(`/posts_scoped?id=eq.${row!.id}`, {
-                method: 'DELETE',
-                headers: { authorization: tokenAs(target.role ?? target.anonymousRole, 'user-2') },
-              });
-              assert.ok(cleanup.status >= 200 && cleanup.status < 300, `cleanup answered ${cleanup.status}`);
-            }
-          }
         });
       } else {
         it('has neither RLS nor a claims-reading view (no row scope)', () => {

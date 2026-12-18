@@ -35,6 +35,7 @@ go
 grant select on schema::dbo to anon;
 grant select on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to web_user;
+grant insert, update, delete on schema::dbo to anon;
 grant execute to web_user;
 go
 
@@ -84,20 +85,37 @@ go
 -- `sa` is a sysadmin, so it can already impersonate database users; no extra
 -- `IMPERSONATE` grant is needed (that permission only applies to non-admins).
 
--- Row scope (the PostgreSQL RLS policies' closest equivalent): the claims are
--- read like a policy would read `request.jwt.claims`. The view is the policy's
--- predicate for a user role (own rows or published ones; every row while no
--- claims were set) and is granted to both database users.
-create or alter view posts_scoped as
-  select p.*
-  from posts p
-  where p.owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub')
-     or p.published = 1
-     or cast(session_context(N'jwt_claims') as nvarchar(max)) is null;
+-- Row-level security: a security policy (SQL Server 2016+) filters rows on
+-- read and rejects writes that break the predicate, the same way the
+-- PostgreSQL policies on `api.posts` do. The claims are read from
+-- `SESSION_CONTEXT`, which anygrest sets per request (`sp_set_session_context`)
+-- and clears before the connection is reused. `sa` is a sysadmin and bypasses
+-- the policy; anygrest switches identity with `EXECUTE AS USER` before the
+-- query, and the policy applies to that user. The FILTER predicate leaves
+-- published rows and the claims `sub`'s own (only published rows without a
+-- `sub`); the BLOCK predicates accept a write only when `owner` is the `sub`
+-- (a refused write raises error 33504, mapped to `42501`).
+create or alter function dbo.posts_visible(@owner nvarchar(100), @published bit)
+  returns table with schemabinding
+as
+  return select 1 as ok
+  where @published = 1
+     or @owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub');
 go
 
-grant select on dbo.posts_scoped to web_user;
-grant select on dbo.posts_scoped to anon;
+create or alter function dbo.posts_writable(@owner nvarchar(100))
+  returns table with schemabinding
+as
+  return select 1 as ok
+  where @owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub');
+go
+
+create security policy posts_rls
+  add filter predicate dbo.posts_visible(owner, published) on dbo.posts,
+  add block predicate dbo.posts_writable(owner) on dbo.posts after insert,
+  add block predicate dbo.posts_writable(owner) on dbo.posts after update,
+  add block predicate dbo.posts_writable(owner) on dbo.posts before delete
+  with (state = on);
 go
 
 -- Routines for `/rpc`: a scalar function and an inline table-valued function

@@ -408,3 +408,26 @@ describe('AnygrestError factories', () => {
     assert.equal(error.message, 'None of these media types are available: application/json, text/csv');
   });
 });
+
+describe('row-level security refusals (MSSQL / Oracle)', () => {
+  it('maps a SQL Server security policy block predicate (33504) to 42501', () => {
+    const error = translateDbError(
+      {
+        number: 33504,
+        message:
+          "The attempted operation failed because the target object 'app.dbo.posts' has a block predicate that conflicts with this operation. If the operation is performed on a view, the block predicate might be enforced on the underlying table. Modify the operation to target only the rows that are allowed by the block predicate.",
+      },
+      'mssql',
+    );
+    assert.equal(error.code, '42501');
+    assert.ok([401, 403].includes(error.status), `answered ${error.status}`);
+  });
+
+  it('maps an Oracle VPD WITH CHECK violation (ORA-28115) to 42501', () => {
+    const error = translateDbError(
+      { errorNum: 28115, message: 'ORA-28115: policy with check option violation' },
+      'oracle',
+    );
+    assert.equal(error.code, '42501');
+  });
+});

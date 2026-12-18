@@ -75,19 +75,57 @@ insert into comments (post_id, body) values (3, 'wip');
 
 commit;
 
--- 4. Read the request claims like a PostgreSQL policy would -------------------
+-- 4. Row-level security (VPD / DBMS_RLS) --------------------------------------
 
--- Row scope (the PostgreSQL RLS policies' closest equivalent): the view reads
--- the request claims with `SYS_CONTEXT` and is granted to the roles, which is
--- what Oracle uses instead of a per-row policy. `posts_scoped` is the policy's
--- predicate for a user role (own rows or published ones; every row while no
--- claims were set).
-create or replace view posts_scoped as
-  select p.*
-  from posts p
-  where p.published = 1
-     or p.owner = json_value(sys_context('anygrest', 'jwt_claims'), '$.sub')
-     or coalesce(sys_context('anygrest', 'jwt_claims'), '') = '';
+-- The VPD predicate functions build the `WHERE` clause DBMS_RLS appends to a
+-- statement over `posts`. A predicate function takes the two arguments Oracle
+-- passes (`p_schema`, `p_object`) and returns the clause; this Oracle build
+-- does not pass the statement type as a third argument. The read and the write
+-- rules differ (reads see published rows or the `sub`'s own; writes may only
+-- touch the `sub`'s own), so each policy has its own function:
+--
+--   read  (`SELECT`)            `published = 1 or owner = '<sub>'`, or
+--                               `published = 1` without a `sub`
+--   write (`INSERT`/`UPDATE`/   `owner = '<sub>'`, or `1 = 0` without a `sub`;
+--          `DELETE`)            INSERT/UPDATE get it as a WITH CHECK OPTION
+--                               (`update_check => true`, ORA-28115), DELETE as
+--                               the USING clause (another user's row is not
+--                               deleted, not an error)
+--
+-- The `sub` is quoted by doubling `'` before it goes into the clause. The
+-- policies themselves are added in oracle-pdb-sysdba.sql, which runs as SYSDBA
+-- after the roles exist; the predicate runs with its owner's (`app`) rights.
+create or replace function posts_rls_read(
+  p_schema in varchar2, p_object in varchar2
+) return varchar2 as
+  l_claims varchar2(4000) := sys_context('anygrest', 'jwt_claims');
+  l_sub varchar2(1000);
+begin
+  if l_claims is not null then
+    l_sub := json_value(l_claims, '$.sub');
+  end if;
+  if l_sub is null then
+    return 'published = 1';
+  end if;
+  return 'published = 1 or owner = ''' || replace(l_sub, '''', '''''') || '''';
+end;
+/
+
+create or replace function posts_rls_write(
+  p_schema in varchar2, p_object in varchar2
+) return varchar2 as
+  l_claims varchar2(4000) := sys_context('anygrest', 'jwt_claims');
+  l_sub varchar2(1000);
+begin
+  if l_claims is not null then
+    l_sub := json_value(l_claims, '$.sub');
+  end if;
+  if l_sub is null then
+    return '1 = 0';
+  end if;
+  return 'owner = ''' || replace(l_sub, '''', '''''') || '''';
+end;
+/
 
 -- 5. Routines (/rpc) --------------------------------------------------------
 
