@@ -41,7 +41,7 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 | Area | Documents |
 | --- | --- |
-| **Start here** | [Getting started](getting-started.md) · [Options](options.md) · [Querying](querying.md) · [Authentication](authentication.md) · [Deployment](deployment.md) |
+| **Start here** | [Getting started](getting-started.md) · [Options](options.md) · [Querying](querying.md) · [Authentication](authentication.md) · [Row-level security](rls.md) · [Deployment](deployment.md) |
 | **Reference** | [Errors](errors.md) · [OpenAPI](openapi.md) · [Compatibility matrix](compatibility.md) · [PostgREST differences](postgrest-differences.md) |
 | **anygrest extensions** | [Schema cache snapshots](extensions/schema-cache.md) · [Hooks and custom routes](extensions/hooks.md) |
 | **Examples** | [`examples/`](../examples) — one runnable setup per framework |
@@ -122,6 +122,7 @@ docs/
   options.md                    リファレンス: AnygrestOptions の全項目
   querying.md                   ガイド: クエリ構文（select / filter / embed / range / prefer）
   authentication.md             ガイド: JWT・ロール・リクエストコンテキスト
+  rls.md                        ガイド: エンジン別の行レベルセキュリティ設定例
   extensions/
     schema-cache.md             anygrest 独自: introspection スナップショット
     hooks.md                    anygrest 独自: ライフサイクルフックとカスタムルート
@@ -148,7 +149,8 @@ docs/
 | `docs/getting-started.md` | チュートリアル | 利用者 | インストール → DB 設定 → `createAnygrest` → `fetch` → 最初の SELECT / INSERT。SQLite と PostgreSQL の両例 |
 | `docs/options.md` | リファレンス | 利用者 | `AnygrestOptions` 全項目を表形式（既定値・エンジン差・PostgREST 対応設定名）。`schemaCache` / `hooks` / `routes` は要点だけ書いて `extensions/` へリンク |
 | `docs/querying.md` | ガイド | 利用者 | `select` / フィルタ演算子 / `and`/`or` / `order` / `limit`/`offset` / `Range` / `count` / embed / `Prefer` ヘッダ。PostgREST との同一性を断言し、差分は差分文書へリンク |
-| `docs/authentication.md` | ガイド | 利用者 | JWT の設定、`role` と `db-anon-role`、RLS、`db-pre-request`、リクエストコンテキスト（セッション変数）のエンジン別設定 |
+| `docs/authentication.md` | ガイド | 利用者 | JWT の設定、`role` と `db-anon-role`、`db-pre-request`、リクエストコンテキスト（セッション変数）のエンジン別設定 |
+| `docs/rls.md` | ガイド | 利用者 | エンジン別の行レベルセキュリティ設定例（PostgreSQL・SQL Server・Oracle・MySQL/MariaDB・CockroachDB）、書き込み拒否、注意点 |
 | `docs/extensions/schema-cache.md` | 独自機能 | 利用者 | `schemaCache` の保存・ロード・`bundled`・複数スキーマ・CI での生成方法 |
 | `docs/extensions/hooks.md` | 独自機能 | 利用者 | `hooks` 5 種の実行順・コンテキスト・`hookError`・`routes`・トランザクション上の注意 |
 | `docs/deployment.md` | ガイド | 利用者 | Node HTTP / Express / Fastify / Hono / Next.js / Bun / Deno / AWS Lambda / Cloudflare Workers / Vercel の最小コードと `examples/` への対応表 |

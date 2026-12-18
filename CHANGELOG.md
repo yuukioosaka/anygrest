@@ -5,6 +5,16 @@ All notable changes to this project are documented here. This file starts at
 
 ## Unreleased
 
+### Added
+
+- **Row-level security guide per engine (`docs/rls.md`).** A setup guide with
+  copy-paste examples for the same rule on every engine: PostgreSQL
+  (`CREATE POLICY`), SQL Server (security policy: FILTER + BLOCK predicates
+  over `SESSION_CONTEXT`), Oracle (VPD / `DBMS_RLS` with two policies and
+  `update_check`), MySQL/MariaDB (claims-reading view with `WITH CHECK
+  OPTION` + grants) and CockroachDB. Linked from the docs index and from
+  `docs/authentication.md`.
+
 ### Changed
 
 - **Live integration suite: row-level security per engine.** The live suite
