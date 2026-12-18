@@ -120,6 +120,30 @@ describe('statements the fixture produces but psql never does', () => {
     assert.doesNotMatch(converted, /client_id int references/i);
   });
 
+  it('lifts a reference from a leading-comma column line without doubling the comma', () => {
+    const converted = convert(
+      'mysql',
+      'CREATE TABLE project_invoices (\n  id integer primary key\n, project_id integer references projects(id)\n)',
+    );
+    assert.match(converted, /, project_id int,\n  constraint .*foreign key \(project_id\) references projects \(`id`\)\n\)/);
+    assert.doesNotMatch(converted, /,,/);
+  });
+
+  it('keeps a trailing `not null` on the column, not on the lifted constraint', () => {
+    const converted = convert(
+      'mysql',
+      'CREATE TABLE referrals (\n  id integer primary key\n, link integer references pages(link) not null\n)',
+    );
+    assert.match(converted, /, link int not null,\n  constraint .*foreign key \(link\) references pages \(`link`\)\n\)/);
+  });
+
+  it('gives SQL Server a sequence default in place of an identity column', () => {
+    const converted = convert('mssql', 'CREATE TABLE items (\n  id serial primary key\n, name text\n)');
+    assert.match(converted, /create sequence \[items_id_seq\] start with 1 increment by 1/);
+    assert.match(converted, /id int default next value for \[items_id_seq\] primary key/);
+    assert.doesNotMatch(converted, /identity\(/i);
+  });
+
   it('keeps a named reference and its `on delete` action on the lifted constraint', () => {
     const converted = convert(
       'mysql',

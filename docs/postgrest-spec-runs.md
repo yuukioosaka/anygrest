@@ -558,3 +558,35 @@ tests) and messages that name the schema (`test` against `upstream`/`dbo`/
 - **PUT with a folded key column** (`?name=eq.Go` on a catalogue key `NAME`)
   answered `405 PGRST105`; the key filter is now matched the way the engine
   compares identifiers (`isCaseInsensitive`).
+
+### Fixture-derived fixes, 18 December 2026 (second pass)
+
+Fixtures reloaded for all three engines (`reload-fixtures.ps1`), servers
+restarted. Failures of the whole family:
+
+| Spec | Examples | MySQL | MSSQL | Oracle |
+| --- | ---: | ---: | ---: | ---: |
+| `InsertSpec` | 148 | 88 (94) | 84 (86) | 100 (102) |
+| `UpdateSpec` | 108 | 42 | 38 (48) | 38 |
+| `UpsertSpec` | 90 | 20 (22) | 38 (54) | 38 (70) |
+| `DeleteSpec` | 28 | 4 | 4 | 4 |
+| `RangeSpec` | 86 | 30 | 30 | 42 |
+| `SingularSpec` | 56 | 15 | 17 (19) | 17 |
+| `AggregateFunctionsSpec` | 82 | 38 (50) | 34 | 28 |
+
+- **PK-less upsert with `resolution=merge-duplicates`** (`upsertWithoutTarget`)
+  returned 500 on all three: it went through the PostgreSQL-only `RETURNING`
+  path (and Oracle's single out-bind form). MySQL/MariaDB/Oracle now insert and
+  return the payload rows; SQL Server inserts with `OUTPUT INSERTED.*`.
+- **Mixed-case quoted table/column names** (`"UnitTest"`): Oracle no longer
+  folds names that are neither all-lower nor all-upper; SQL Server reads the
+  database collation and treats names as case-sensitive on a `_CS_` collation.
+- **MSSQL `serial`**: identity columns cannot be updated in place, so the
+  converter emits a sequence default (`default next value for [...]`) plus a
+  sync of each sequence past its table's rows in the data script.
+- **`money`**: mapped to a text type (varchar) on the three targets, since the
+  crate writes `'$3.99'`.
+- **References on leading-comma column lines** (`, col int references t(id)`)
+  are now lifted to table constraints like trailing-comma ones, with trailing
+  `not null` kept on the column. This adds the FKs of many fixture tables.
+- **`default next value for ...`** is treated as a default by `padDefaults`.

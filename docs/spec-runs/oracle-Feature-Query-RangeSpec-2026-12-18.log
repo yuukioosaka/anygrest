@@ -138,7 +138,7 @@ Failures:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/with response under server size limit/returns whole range with status 200/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/with response under server size limit/returns whole range with status 200/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:23:13: 
   2) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with */* for empty range
@@ -153,16 +153,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=10.961
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=10.411
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with */* for empty range/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with */* for empty range/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:32:13: 
   3) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with range/*
@@ -175,16 +175,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.105
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=10.585
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8},{"id":9},{"id":10},{"id":11},{"id":12},{"id":13},{"id":14},{"id":15}]
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with range/*/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with range/*/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:43:13: 
   4) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range with nonzero start when there are no items
@@ -199,16 +199,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.656
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.456
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:62:13: 
   5) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range requesting start past last item
@@ -221,22 +221,22 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.085
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.208
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range requesting start past last item/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range requesting start past last item/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:82:29: 
   6) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, succeeds with partial content
-       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=10.823"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:48 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.344"),("vary","Accept, Prefer, Range"),("Date","Fri, 18 Dec 2026 00:35:30 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/succeeds with partial content/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/succeeds with partial content/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:92:13: 
   7) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, understands open-ended ranges
@@ -244,7 +244,7 @@ Failures:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/understands open-ended ranges/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/understands open-ended ranges/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:100:13: 
   8) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, returns an empty body when there are no results
@@ -257,28 +257,28 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.453
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.699
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:114:15: 
   9) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, allows one-item requests
-       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.934"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:48 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.511"),("vary","Accept, Prefer, Range"),("Date","Fri, 18 Dec 2026 00:35:30 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/allows one-item requests/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/allows one-item requests/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:126:15: 
   10) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, handles ranges beyond collection length via truncation
-       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.663"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:48 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.995"),("vary","Accept, Prefer, Range"),("Date","Fri, 18 Dec 2026 00:35:30 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/handles ranges beyond collection length via truncation/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/handles ranges beyond collection length via truncation/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:151:13: 
   11) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range with nonzero start when there are no items
@@ -293,16 +293,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.301
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.426
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:170:13: 
   12) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range requesting start past last item
@@ -315,16 +315,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.375
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.326
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range requesting start past last item/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range requesting start past last item/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:204:13: 
   13) pipeline mode = off, Feature.Query.RangeSpec, GET /items, without range headers, when I don't want the count, returns range Content-Range with /*
@@ -337,16 +337,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.833
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=32.291
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/without range headers/when I don't want the count/returns range Content-Range with /*/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/without range headers/when I don't want the count/returns range Content-Range with /*/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:254:11: 
   14) pipeline mode = off, Feature.Query.RangeSpec, GET /items, with limit/offset parameters, limit works on all levels
@@ -359,16 +359,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.391
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=39.972
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":1,"projects":[{"id":1,"tasks":[{"id":1}]},{"id":2,"tasks":[{"id":3}]}]}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/limit works on all levels/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/limit works on all levels/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:280:11: 
   15) pipeline mode = off, Feature.Query.RangeSpec, GET /items, with limit/offset parameters, works alongside order by with nulls order
@@ -381,16 +381,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.029, parse;dur=0.000, plan;dur=0.000, transaction;dur=25.902
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=23.392
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":1,"projects":[{"id":1,"tasks":[{"id":1},{"id":2}]},{"id":2,"tasks":[{"id":3},{"id":4}]}]}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/works alongside order by with nulls order/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/works alongside order by with nulls order/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:339:13: 
   16) pipeline mode = off, Feature.Query.RangeSpec, GET /items, with limit/offset parameters, of invalid range, refuses a range with nonzero start when there are no items
@@ -405,16 +405,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.020, parse;dur=0.000, plan;dur=0.000, transaction;dur=33.169
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=23.807
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:375:11: 
   17) pipeline mode = off, Feature.Query.RangeSpec, GET /items, when count=planned, obtains a filtered range
@@ -429,13 +429,13 @@ Failures:
          content-range: 0-6/7
          content-type: application/json; charset=utf-8
          preference-applied: count=planned
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=52.818, response;dur=0.000
+         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=73.758, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/obtains a filtered range/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/obtains a filtered range/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:432:11: 
   18) pipeline mode = off, Feature.Query.RangeSpec, GET /items, when count=planned, obtains the full range
@@ -447,13 +447,13 @@ Failures:
        the actual headers were:
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.008
+         server-timing: jwt;dur=0.007
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/obtains the full range/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/obtains the full range/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:472:11: 
   19) pipeline mode = off, Feature.Query.RangeSpec, GET /items, when count=planned, ignores limit/offset on the planned count
@@ -465,13 +465,13 @@ Failures:
        the actual headers were:
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.009
+         server-timing: jwt;dur=0.007
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/ignores limit/offset on the planned count/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/ignores limit/offset on the planned count/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:522:13: 
   20) pipeline mode = off, Feature.Query.RangeSpec, GET /items, with range headers, of acceptable range, returns an empty body when there are no results
@@ -484,16 +484,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.381
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.388
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:573:13: 
   21) pipeline mode = off, Feature.Query.RangeSpec, GET /items, with range headers, of invalid range, refuses a range with nonzero start when there are no items
@@ -508,16 +508,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.880
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.746
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:18:48: 
   22) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, with response under server size limit, returns whole range with status 200
@@ -525,7 +525,7 @@ Failures:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/with response under server size limit/returns whole range with status 200/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/with response under server size limit/returns whole range with status 200/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:23:13: 
   23) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with */* for empty range
@@ -540,16 +540,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.180
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.538
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with */* for empty range/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with */* for empty range/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:32:13: 
   24) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with range/*
@@ -562,16 +562,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.652
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.954
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8},{"id":9},{"id":10},{"id":11},{"id":12},{"id":13},{"id":14},{"id":15}]
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with range/*/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with range/*/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:43:13: 
   25) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range with nonzero start when there are no items
@@ -586,16 +586,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.725
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.264
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:62:13: 
   26) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range requesting start past last item
@@ -608,22 +608,22 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=23.595
+         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.867
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range requesting start past last item/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range requesting start past last item/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:82:29: 
   27) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, succeeds with partial content
-       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.008"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:50 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.321"),("vary","Accept, Prefer, Range"),("Date","Fri, 18 Dec 2026 00:35:32 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/succeeds with partial content/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/succeeds with partial content/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:92:13: 
   28) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, understands open-ended ranges
@@ -631,7 +631,7 @@ Failures:
          expected: 200
          but got:  404
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/understands open-ended ranges/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/understands open-ended ranges/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:100:13: 
   29) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, returns an empty body when there are no results
@@ -644,28 +644,28 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.985
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.421
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:114:15: 
   30) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, allows one-item requests
-       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.834"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:50 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=25.534"),("vary","Accept, Prefer, Range"),("Date","Fri, 18 Dec 2026 00:35:32 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/allows one-item requests/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/allows one-item requests/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:126:15: 
   31) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, handles ranges beyond collection length via truncation
-       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.260"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:50 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+       predicate failed on: [("content-length","256"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.822"),("vary","Accept, Prefer, Range"),("Date","Fri, 18 Dec 2026 00:35:32 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/handles ranges beyond collection length via truncation/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/handles ranges beyond collection length via truncation/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:151:13: 
   32) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range with nonzero start when there are no items
@@ -680,16 +680,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.779
+         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.315
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:170:13: 
   33) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range requesting start past last item
@@ -702,16 +702,16 @@ Failures:
          content-length: 256
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.233
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.497
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getitemrange(max, min) in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range requesting start past last item/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range requesting start past last item/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:204:13: 
   34) pipeline mode = on, Feature.Query.RangeSpec, GET /items, without range headers, when I don't want the count, returns range Content-Range with /*
@@ -724,16 +724,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.181
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.587
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/without range headers/when I don't want the count/returns range Content-Range with /*/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/without range headers/when I don't want the count/returns range Content-Range with /*/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:254:11: 
   35) pipeline mode = on, Feature.Query.RangeSpec, GET /items, with limit/offset parameters, limit works on all levels
@@ -746,16 +746,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.224
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.021
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":1,"projects":[{"id":1,"tasks":[{"id":1}]},{"id":2,"tasks":[{"id":3}]}]}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/limit works on all levels/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/limit works on all levels/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:280:11: 
   36) pipeline mode = on, Feature.Query.RangeSpec, GET /items, with limit/offset parameters, works alongside order by with nulls order
@@ -768,16 +768,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.168
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.075
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":1,"projects":[{"id":1,"tasks":[{"id":1},{"id":2}]},{"id":2,"tasks":[{"id":3},{"id":4}]}]}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/works alongside order by with nulls order/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/works alongside order by with nulls order/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:339:13: 
   37) pipeline mode = on, Feature.Query.RangeSpec, GET /items, with limit/offset parameters, of invalid range, refuses a range with nonzero start when there are no items
@@ -792,16 +792,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.586
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.355
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with limit/offset parameters/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:375:11: 
   38) pipeline mode = on, Feature.Query.RangeSpec, GET /items, when count=planned, obtains a filtered range
@@ -816,13 +816,13 @@ Failures:
          content-range: 0-6/7
          content-type: application/json; charset=utf-8
          preference-applied: count=planned
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.087, response;dur=0.000
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.474, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/obtains a filtered range/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/obtains a filtered range/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:432:11: 
   39) pipeline mode = on, Feature.Query.RangeSpec, GET /items, when count=planned, obtains the full range
@@ -834,13 +834,13 @@ Failures:
        the actual headers were:
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.008
+         server-timing: jwt;dur=0.007
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/obtains the full range/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/obtains the full range/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:472:11: 
   40) pipeline mode = on, Feature.Query.RangeSpec, GET /items, when count=planned, ignores limit/offset on the planned count
@@ -852,13 +852,13 @@ Failures:
        the actual headers were:
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.008
+         server-timing: jwt;dur=0.007
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/ignores limit/offset on the planned count/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/ignores limit/offset on the planned count/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:522:13: 
   41) pipeline mode = on, Feature.Query.RangeSpec, GET /items, with range headers, of acceptable range, returns an empty body when there are no results
@@ -871,16 +871,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.049
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.571
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 730793771
 
   test/spec/Feature/Query/RangeSpec.hs:573:13: 
   42) pipeline mode = on, Feature.Query.RangeSpec, GET /items, with range headers, of invalid range, refuses a range with nonzero start when there are no items
@@ -895,20 +895,20 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.670
+         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=45.500
          vary: Accept, Prefer, Range
-         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Date: Fri, 18 Dec 2026 00:35:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'VARCHAR' column of 'MENAGERIE' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 2124536796
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 730793771
 
-Randomized with seed 2124536796
+Randomized with seed 730793771
 
-Finished in 8.0773 seconds
+Finished in 7.5478 seconds
 86 examples, 42 failures
 exit=1
 done-oracle

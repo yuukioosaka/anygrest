@@ -735,6 +735,23 @@ async function upsertWithoutTarget(
 ): Promise<UpsertWritten & { created: boolean }> {
   const { database } = ctx;
   const keys = primaryKeys(table);
+  if (database.dialect === 'mysql' || database.dialect === 'mariadb' || database.dialect === 'oracle') {
+    // No `RETURNING` (Oracle's `returning … into` names one key, not the whole
+    // row): a PK-less table's written rows are the payload itself (no key reads
+    // them back). Oracle spells an unquoted column upper-case in its catalogue,
+    // and the response names it the way a request does (lower-case).
+    await insertStatements(database, table, rows);
+    const named = database.dialect === 'oracle'
+      ? rows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) =>
+          [/^[A-Za-z_][A-Za-z0-9_$]*$/.test(key) ? key.toLowerCase() : key, value])))
+      : rows;
+    return { targets: [], keys: [], tuples: [], values: named, written: rows.length, created: rows.length > 0 };
+  }
+  if (database.dialect === 'mssql') {
+    const result = await database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows).returning('*');
+    const insertedRows = (Array.isArray(result) ? result : [result]) as Record<string, unknown>[];
+    return { targets: [], keys: [], tuples: [], values: insertedRows, written: insertedRows.length, created: insertedRows.length > 0 };
+  }
   const returned = await returningBatch(database, table, rows, returningColumns(table), ctx.schema);
   const insertedRows = returned.rows;
   return {

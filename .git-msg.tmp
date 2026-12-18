@@ -1,0 +1,15 @@
+Fix fixture-derived write/aggregate conformance on MySQL, MSSQL and Oracle
+
+- PK-less upsert without a target (merge-duplicates) inserts and returns the
+  payload rows on MySQL/MariaDB/Oracle and uses OUTPUT on SQL Server instead of
+  the PostgreSQL-only RETURNING path.
+- Oracle keeps mixed-case quoted names unfolded; SQL Server marks names
+  case-sensitive on a _CS_ database collation.
+- MSSQL serial columns become sequence defaults with a sequence sync in the
+  data script, so they are updatable.
+- money maps to a text type on the three targets.
+- References on leading-comma column lines are lifted to table constraints,
+  with trailing not null kept on the column.
+- Spec run logs and docs updated.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
