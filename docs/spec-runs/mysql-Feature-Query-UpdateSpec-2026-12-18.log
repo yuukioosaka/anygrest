@@ -176,16 +176,16 @@ Failures:
          content-length: 119
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.009
+         server-timing: jwt;dur=0.022
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.fake' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.fake' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:67:11: 
   2) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, insignificant whitespace, ignores it and successfuly updates with json payload
@@ -196,16 +196,16 @@ Failures:
          content-range: 0-0/*
          content-type: application/json; charset=utf-8
          preference-applied: return=representation
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.862, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.907, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:174:13: 
   3) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, is successful
@@ -222,14 +222,14 @@ Failures:
          proxy-status: PostgREST; error=PGRST204
          server-timing: jwt;dur=0.010, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":100}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'is_first' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:189:13: 
   4) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, returns empty array when no rows updated and return=rep
@@ -242,16 +242,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.009, parse;dur=0.000
+         server-timing: jwt;dur=0.010, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'always_true' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:205:13: 
   5) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can provide a representation
@@ -259,7 +259,7 @@ Failures:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:220:13: 
   6) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can return computed columns
@@ -272,16 +272,16 @@ Failures:
          content-length: 95
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.299
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.116
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"always_true":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.always_true does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:233:13: 
   7) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can select overloaded computed columns
@@ -294,16 +294,16 @@ Failures:
          content-length: 101
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.839
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.098
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:30 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"computed_overload":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.computed_overload does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:405:11: 
   8) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, with unicode values, succeeds and returns values intact
@@ -311,7 +311,7 @@ Failures:
          expected: [{"a":"圍棋","b":"￥"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:414:11: 
   9) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, ignores json keys not included in ?columns
@@ -319,7 +319,7 @@ Failures:
          expected: [{"body":"Some real content","id":1,"owner":"postgrest_test_anonymous"}]
          but got:  [{"id":1,"body":"Some real content","owner":"diogo"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:443:11: 
   10) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, returns missing table error even if also has invalid ?columns
@@ -329,16 +329,16 @@ Failures:
          content-length: 121
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.007
+         server-timing: jwt;dur=0.008
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:50 GMT
+         Date: Fri, 18 Dec 2026 00:51:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.garlic' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.garlic' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:455:13: 
   11) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table using default values(field-with_sep) when json keys are undefined
@@ -346,7 +346,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":1}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:468:13: 
   12) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table default values(field-with_sep) when json keys are undefined
@@ -354,7 +354,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":1}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:483:13: 
   13) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates view default values(field-with_sep) when json keys are undefined
@@ -362,7 +362,7 @@ Failures:
          expected: [{"arr_data":null,"field-with_sep":3,"id":3,"name":"Default","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":null,"settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":3}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:498:11: 
   14) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, bit and char columns with length, should update a bit column with length
@@ -375,16 +375,16 @@ Failures:
          content-length: 70
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22003
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=9.465
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.215
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:51 GMT
+         Date: Fri, 18 Dec 2026 00:51:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"bit":"11100","char":"aaaaa"}]
          but got:  {"code":"22003","details":null,"hint":null,"message":"database error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a bit column with length/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a bit column with length/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:509:11: 
   15) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, bit and char columns with length, should update a char column with length
@@ -392,7 +392,7 @@ Failures:
          expected: [{"bit":"00000","char":"zzzyy"}]
          but got:  [{"bit":false,"char":"zzzyy"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a char column with length/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a char column with length/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:535:11: 
   16) pipeline mode = off, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds children after update, with ordering on top-level resource
@@ -400,7 +400,7 @@ Failures:
          expected: [{"a":null,"b":"1"},{"a":"2","b":"1"},{"a":"1","b":"1"}]
          but got:  [{"a":"2","b":"1"},{"a":"1","b":"1"},{"a":null,"b":"1"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds children after update/with ordering on top-level resource/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds children after update/with ordering on top-level resource/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:586:11: 
   17) pipeline mode = off, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds parent, children and grandchildren after update, with filters
@@ -413,16 +413,16 @@ Failures:
          content-length: 131
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.006, parse;dur=0.000, plan;dur=0.000, transaction;dur=7.297
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=9.445
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:51 GMT
+         Date: Fri, 18 Dec 2026 00:51:31 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":0,"name":"tardis-patched-2","parent_content":null,"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]}]}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'name' column of 'parent_content' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:786:11: 
   18) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, for a single row, parses values in payload and formats values in return=representation
@@ -430,7 +430,7 @@ Failures:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:20Z","id":2,"label_color":"#221100","name":"Essay"}]
          but got:  [{"id":2,"name":"Essay","label_color":"#221100","due_at":"2019-01-03T11:00:20Z","dark_color":0}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:801:11: 
   19) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats individually selected values in return=representation
@@ -438,7 +438,7 @@ Failures:
          expected: [{"dark_color":"#110880","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"#221100","dark_color":0},{"id":2,"name":"Essay","label_color":"#221100","dark_color":0},{"id":3,"name":"Algebra","label_color":"#221100","dark_color":0}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:820:11: 
   20) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats values in return=representation
@@ -446,7 +446,7 @@ Failures:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"#221100","due_at":"2019-01-03T11:00:00Z","dark_color":0},{"id":2,"name":"Essay","label_color":"#221100","due_at":"2019-01-03T11:00:00Z","dark_color":0},{"id":3,"name":"Algebra","label_color":"#221100","due_at":"2019-01-03T11:00:00Z","dark_color":0}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:839:11: 
   21) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -454,7 +454,7 @@ Failures:
          expected: [{"dark_color":"#000080","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#000100","name":"Essay"}]
          but got:  [{"id":2,"name":"Essay","label_color":"256","due_at":"2019-01-03T11:00:00Z","dark_color":128}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 650481144
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:21:11: 
   22) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, to unknown uri, indicates no table found by returning 404
@@ -464,16 +464,16 @@ Failures:
          content-length: 119
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.007
+         server-timing: jwt;dur=0.012
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.fake' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.fake' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:67:11: 
   23) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, insignificant whitespace, ignores it and successfuly updates with json payload
@@ -484,16 +484,16 @@ Failures:
          content-range: 0-0/*
          content-type: application/json; charset=utf-8
          preference-applied: return=representation
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.829, response;dur=0.000
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=45.047, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:174:13: 
   24) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, is successful
@@ -508,16 +508,16 @@ Failures:
          content-length: 126
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.008, parse;dur=0.000
+         server-timing: jwt;dur=0.009, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":100}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'is_first' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:189:13: 
   25) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, returns empty array when no rows updated and return=rep
@@ -532,14 +532,14 @@ Failures:
          proxy-status: PostgREST; error=PGRST204
          server-timing: jwt;dur=0.009, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'always_true' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:205:13: 
   26) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can provide a representation
@@ -547,7 +547,7 @@ Failures:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:220:13: 
   27) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can return computed columns
@@ -560,16 +560,16 @@ Failures:
          content-length: 95
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.028, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.224
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.543
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"always_true":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.always_true does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:233:13: 
   28) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can select overloaded computed columns
@@ -582,16 +582,16 @@ Failures:
          content-length: 101
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=11.324
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.508
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:32 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"computed_overload":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.computed_overload does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:405:11: 
   29) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, with unicode values, succeeds and returns values intact
@@ -599,7 +599,7 @@ Failures:
          expected: [{"a":"圍棋","b":"￥"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:414:11: 
   30) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, ignores json keys not included in ?columns
@@ -607,7 +607,7 @@ Failures:
          expected: [{"body":"Some real content","id":1,"owner":"postgrest_test_anonymous"}]
          but got:  [{"id":1,"body":"Some real content","owner":"diogo"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:443:11: 
   31) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, returns missing table error even if also has invalid ?columns
@@ -617,16 +617,16 @@ Failures:
          content-length: 121
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.007
+         server-timing: jwt;dur=0.009
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.garlic' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'upstream.garlic' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:455:13: 
   32) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table using default values(field-with_sep) when json keys are undefined
@@ -634,7 +634,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":1}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:468:13: 
   33) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table default values(field-with_sep) when json keys are undefined
@@ -642,7 +642,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":1}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:483:13: 
   34) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates view default values(field-with_sep) when json keys are undefined
@@ -650,7 +650,7 @@ Failures:
          expected: [{"arr_data":null,"field-with_sep":3,"id":3,"name":"Default","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  [{"id":3,"name":null,"settings":{"foo":{"bar":"baz","int":1}},"arr_data":null,"field-with_sep":3}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:498:11: 
   35) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, bit and char columns with length, should update a bit column with length
@@ -663,16 +663,16 @@ Failures:
          content-length: 70
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22003
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=9.810
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=10.711
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:52 GMT
+         Date: Fri, 18 Dec 2026 00:51:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"bit":"11100","char":"aaaaa"}]
          but got:  {"code":"22003","details":null,"hint":null,"message":"database error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a bit column with length/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a bit column with length/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:509:11: 
   36) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, bit and char columns with length, should update a char column with length
@@ -680,7 +680,7 @@ Failures:
          expected: [{"bit":"00000","char":"zzzyy"}]
          but got:  [{"bit":false,"char":"zzzyy"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a char column with length/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/bit and char columns with length/should update a char column with length/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:535:11: 
   37) pipeline mode = on, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds children after update, with ordering on top-level resource
@@ -688,7 +688,7 @@ Failures:
          expected: [{"a":null,"b":"1"},{"a":"2","b":"1"},{"a":"1","b":"1"}]
          but got:  [{"a":"2","b":"1"},{"a":"1","b":"1"},{"a":null,"b":"1"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds children after update/with ordering on top-level resource/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds children after update/with ordering on top-level resource/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:586:11: 
   38) pipeline mode = on, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds parent, children and grandchildren after update, with filters
@@ -701,16 +701,16 @@ Failures:
          content-length: 131
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=7.739
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=8.801
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:53 GMT
+         Date: Fri, 18 Dec 2026 00:51:33 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":0,"name":"tardis-patched-2","parent_content":null,"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]}]}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'name' column of 'parent_content' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:786:11: 
   39) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, for a single row, parses values in payload and formats values in return=representation
@@ -718,7 +718,7 @@ Failures:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:20Z","id":2,"label_color":"#221100","name":"Essay"}]
          but got:  [{"id":2,"name":"Essay","label_color":"#221100","due_at":"2019-01-03T11:00:20Z","dark_color":0}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:801:11: 
   40) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats individually selected values in return=representation
@@ -726,7 +726,7 @@ Failures:
          expected: [{"dark_color":"#110880","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"#221100","dark_color":0},{"id":2,"name":"Essay","label_color":"#221100","dark_color":0},{"id":3,"name":"Algebra","label_color":"#221100","dark_color":0}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:820:11: 
   41) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats values in return=representation
@@ -734,7 +734,7 @@ Failures:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  [{"id":1,"name":"Report","label_color":"#221100","due_at":"2019-01-03T11:00:00Z","dark_color":0},{"id":2,"name":"Essay","label_color":"#221100","due_at":"2019-01-03T11:00:00Z","dark_color":0},{"id":3,"name":"Algebra","label_color":"#221100","due_at":"2019-01-03T11:00:00Z","dark_color":0}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 1423517255
 
   test/spec/Feature/Query/UpdateSpec.hs:839:11: 
   42) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -742,11 +742,11 @@ Failures:
          expected: [{"dark_color":"#000080","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#000100","name":"Essay"}]
          but got:  [{"id":2,"name":"Essay","label_color":"256","due_at":"2019-01-03T11:00:00Z","dark_color":128}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 650481144
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1423517255
 
-Randomized with seed 650481144
+Randomized with seed 1423517255
 
-Finished in 8.1973 seconds
+Finished in 8.9368 seconds
 108 examples, 42 failures
 exit=1
 done-mysql

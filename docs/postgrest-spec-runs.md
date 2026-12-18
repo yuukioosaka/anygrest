@@ -597,3 +597,10 @@ The Oracle fixture maps `json`/`jsonb` to Oracle's own `json` type (with its
 default) instead of `clob`, so reads return the parsed document and a write
 binds the document's text on the drivers that cannot bind a JavaScript object
 (`sanitizeWriteValues`). Oracle `QuerySpec`: 176 → 174 failures.
+
+### Singular error content type, 18 December 2026
+
+The 406 of a singular request with no or several rows answered with the
+request's `application/vnd.pgrst.object+json` media type; an error body is
+always `application/json`, as the write-negative paths already did.
+SingularSpec: MySQL 15 → 14, MSSQL 17 → 16, Oracle 17 → 16.

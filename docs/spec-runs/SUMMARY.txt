@@ -96,3 +96,12 @@ oracle: 28 examples, 4 failures, 0 pending (4s) -> C:\repo\anygrest\docs\spec-ru
 oracle: 86 examples, 42 failures, 0 pending (6s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-RangeSpec-2026-12-18.log
 oracle: 56 examples, 17 failures, 0 pending (4s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-SingularSpec-2026-12-18.log
 oracle: 82 examples, 28 failures, 0 pending (6s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-AggregateFunctionsSpec-2026-12-18.log
+mysql: 56 examples, 14 failures, 0 pending (9s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-SingularSpec-2026-12-18.log
+mssql: 56 examples, 16 failures, 0 pending (9s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-SingularSpec-2026-12-18.log
+oracle: 56 examples, 16 failures, 0 pending (9s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-SingularSpec-2026-12-18.log
+mysql: 108 examples, 42 failures, 0 pending (15s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-UpdateSpec-2026-12-18.log
+mssql: 108 examples, 38 failures, 0 pending (15s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-UpdateSpec-2026-12-18.log
+oracle: 108 examples, 38 failures, 0 pending (15s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-UpdateSpec-2026-12-18.log
+mysql: 148 examples, 88 failures, 2 pending (17s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-InsertSpec-2026-12-18.log
+mssql: 148 examples, 84 failures, 2 pending (17s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-InsertSpec-2026-12-18.log
+oracle: 148 examples, 100 failures, 2 pending (16s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-InsertSpec-2026-12-18.log
