@@ -2319,9 +2319,9 @@ function readResponse(
     ? csvResponse(result.rows, { status, headers })
     : single
       ? result.rows.length === 0
-        ? jsonResponse(singularNoRows(), { status: 406, headers })
+        ? singularityResponse(singularNoRows(), headers)
         : result.rows.length > 1
-          ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
+          ? singularityResponse(singularMultiple(result.rows.length), headers)
           : jsonResponse(
               mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
               { status, headers },
@@ -2364,9 +2364,9 @@ function mutationResponse(
   let response: Response;
   if (singular) {
     response = result.rows.length === 0
-      ? jsonResponse(singularNoRows(), { status: 406, headers })
+      ? singularityResponse(singularNoRows(), headers)
       : result.rows.length > 1
-        ? jsonResponse(singularMultiple(result.rows.length), { status: 406, headers })
+        ? singularityResponse(singularMultiple(result.rows.length), headers)
         : jsonResponse(
             mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
             { status: written.status, headers },
@@ -2385,6 +2385,17 @@ function singularNoRows(): Record<string, unknown> {
 
 function singularMultiple(rows: number): Record<string, unknown> {
   return { ...singularityError(rows).toJSON() };
+}
+
+/**
+ * The 406 of a singular request whose result has no or several rows: an error
+ * response, so its body is `application/json` whatever the request accepted
+ * (`Error.hs` `errorResponseFor`, which answers every error as JSON).
+ */
+function singularityResponse(body: Record<string, unknown>, headers: Headers): Response {
+  const errorHeaders = new Headers(headers);
+  errorHeaders.set('content-type', JSON_CONTENT_TYPE);
+  return jsonResponse(body, { status: 406, headers: errorHeaders });
 }
 
 /**
