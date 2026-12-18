@@ -6,7 +6,9 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 `yes` means a real request against that engine returned a successful response.
 `no` means the feature could not be served, and the reasons table says why. A `no` is
 a property of the engine or of its type system, not of a missing code path, except
-where the reason says otherwise.
+where the reason says otherwise. `no` on every engine (the **Explain** rows) means
+anygrest does not implement the feature at all: PostgREST's query-plan media type
+`application/vnd.pgrst.plan` is answered `406 PGRST107` before any SQL runs.
 
 | | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -44,6 +46,9 @@ where the reason says otherwise.
 | OpenAPI document at / | yes | yes | yes | yes | yes | yes |
 | routines (RPC) | yes | yes | yes | yes | yes | yes |
 | set-returning routine | yes | no | no | no | yes | yes |
+| **Explain** |  |  |  |  |  |  |
+| explain (Accept: application/vnd.pgrst.plan) | no | no | no | no | no | no |
+| explain analyze (options=analyze) | no | no | no | no | no | no |
 
 ## Why a cell says no
 
@@ -54,6 +59,8 @@ where the reason says otherwise.
 | cs (array contains) |  |  | refused by name (PGRST100) | refused by name (PGRST100) | the engine has no array type (its JSON has no containment operator) | the engine has no array type (its JSON has no containment operator) |
 | adj (range adjacent) |  | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type |
 | set-returning routine |  | no such routine in the fixture | the engine has no routine that returns a result set | the engine has no routine that returns a result set |  |  |
+| explain (Accept: application/vnd.pgrst.plan) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) |
+| explain analyze (options=analyze) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) |
 
 ### Fixture objects a target cannot create
 
@@ -104,6 +111,8 @@ on MySQL, where the schema is the database). The status code and the code
 - **upsert (merge-duplicates)** — ON CONFLICT on the PostgreSQL family, ON DUPLICATE KEY on MySQL/MariaDB, MERGE on MSSQL / Oracle
 - **routines (RPC)** — each engine's catalog is read; arguments are positional outside PostgreSQL
 - **set-returning routine** — PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function
+- **explain (Accept: application/vnd.pgrst.plan)** — not implemented: anygrest answers 406 PGRST107 (the media type is not offered) on every engine
+- **explain analyze (options=analyze)** — not implemented: EXPLAIN ANALYZE; the same 406 PGRST107 as explain
 - Every engine shares the same fixture tables; the JSON / array / range columns are
   created per engine in that engine's own spelling, so a `no` there reflects the type
   system rather than the fixture.

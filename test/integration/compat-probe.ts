@@ -416,6 +416,32 @@ const probes: Probe[] = [
     unhostable: (pb) => (pb.setReturningRoutine === false ? 'the engine has no routine that returns a result set' : undefined),
     note: 'PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function',
   },
+
+  // --- explain -------------------------------------------------------------
+  // PostgREST renders a query plan for `Accept: application/vnd.pgrst.plan`
+  // (postgrest-js `explain()`, with or without `analyze`). anygrest does not
+  // implement the media type, so the answer is the same 406 PGRST107 on every
+  // engine: the refusal happens in the Accept negotiation, before any SQL.
+  {
+    group: 'Explain',
+    feature: 'explain (Accept: application/vnd.pgrst.plan)',
+    request: {
+      path: '/posts?select=id&limit=1',
+      init: { headers: { accept: 'application/vnd.pgrst.plan+text; for="application/json"; options=;' } },
+    },
+    expectedWhenUnsupported: 'error',
+    note: 'not implemented: anygrest answers 406 PGRST107 (the media type is not offered) on every engine',
+  },
+  {
+    group: 'Explain',
+    feature: 'explain analyze (options=analyze)',
+    request: {
+      path: '/posts?select=id&limit=1',
+      init: { headers: { accept: 'application/vnd.pgrst.plan+text; for="application/json"; options=analyze;' } },
+    },
+    expectedWhenUnsupported: 'error',
+    note: 'not implemented: EXPLAIN ANALYZE; the same 406 PGRST107 as explain',
+  },
 ];
 
 type Outcome = 'ok' | 'unsupported' | 'unexpected';

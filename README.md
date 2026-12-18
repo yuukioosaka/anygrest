@@ -223,8 +223,16 @@ The reasons behind every `no`, and how to regenerate this table, are in
 | OpenAPI document at / | yes | yes | yes | yes | yes | yes |
 | routines (RPC) | yes | yes | yes | yes | yes | yes |
 | set-returning routine | yes | no | no | no | yes | yes |
+| **Explain** |  |  |  |  |  |  |
+| explain (Accept: application/vnd.pgrst.plan) | no | no | no | no | no | no |
+| explain analyze (options=analyze) | no | no | no | no | no | no |
 
 <!-- compat-matrix:end -->
+
+`no` on every engine (the **Explain** rows) means anygrest does not implement the
+feature at all: PostgREST's query-plan media type `application/vnd.pgrst.plan`
+(postgrest-js `explain()`, with or without `analyze`) is answered `406 PGRST107`
+before any SQL runs.
 
 ```ts
 import { connectDatabase } from 'anygrest';

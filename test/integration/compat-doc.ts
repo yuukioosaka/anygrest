@@ -47,6 +47,9 @@ function reason(c: Cell): string {
   // `PGRST100: the 'cs' operator is not supported by mysql` -> the operator is
   // refused before it reaches the engine.
   if (/PGRST100/.test(detail)) return 'refused by name (PGRST100)';
+  // `PGRST107: None of these media types are available: …` -> the answer's
+  // media type is not implemented at all (same on every engine).
+  if (/PGRST107/.test(detail)) return 'media type not offered (PGRST107)';
   if (/PGRST204/.test(detail)) {
     const column = /'([^']+)' column/.exec(detail)?.[1];
     return column ? `no \`${column}\` column on this engine` : 'no such column on this engine';
@@ -73,7 +76,9 @@ lines.push(
   '`yes` means a real request against that engine returned a successful response.',
   '`no` means the feature could not be served, and the reasons table says why. A `no` is',
   'a property of the engine or of its type system, not of a missing code path, except',
-  'where the reason says otherwise.',
+  'where the reason says otherwise. `no` on every engine (the **Explain** rows) means',
+  'anygrest does not implement the feature at all: PostgREST\'s query-plan media type',
+  '`application/vnd.pgrst.plan` is answered `406 PGRST107` before any SQL runs.',
 );
 flush();
 
@@ -112,6 +117,44 @@ for (const feature of matrix.features) {
   if (reasons.every((r) => r === '')) continue;
   lines.push(`| ${feature.feature} | ${reasons.join(' | ')} |`);
 }
+flush();
+
+// --- fixture objects a target cannot create --------------------------------
+// Not a cell reason: these are fixture objects the converter skips, so a spec that
+// reads one fails on a missing relation rather than on an engine limitation.
+lines.push(
+  '### Fixture objects a target cannot create',
+  '',
+  'The upstream fixture declares several objects with PostgreSQL-only DDL. The',
+  'converter skips them, so the relation does not exist on that engine and a spec',
+  'that reads it answers `PGRST205 Could not find the table ... in the schema',
+  'cache` (or `PGRST200` for a view with no relation). None of these is a defect in',
+  'the engine support: the object has no counterpart to compile to. `QuerySpec`',
+  'alone reaches 20 such examples on MySQL, across the first four objects below.',
+  '`infinite_recursion` is listed with them because it is skipped for the same',
+  'reason, but its spec fails on the status code (200 where 500 is expected)',
+  'rather than on a missing relation.',
+  '',
+  '| fixture object | declared as | why the target has no counterpart |',
+  '| --- | --- | --- |',
+  '| `projects_dump` | `create foreign table ... server import_csv` over `file_fdw` | The table *is* a CSV file read through the server\'s filesystem. MySQL, MariaDB, SQL Server and Oracle can read a file only on explicit `LOAD DATA` / `BULK INSERT` / `SQL*Loader` with a schema the fixture does not declare. |',
+  '| `authors_w_entities` | `create view ... (select json_agg(id) ...)` | `json_agg` is PostgreSQL\'s aggregate-to-JSON. The targets have `JSON_ARRAYAGG` (`STRING_AGG` on SQL Server), but the view also nests a correlated `not in` over the same rows, so the body would have to be rewritten rather than translated, and only this one spec reads it. |',
+  '| the 8 `partition of` children (`car_models_2021`, `car_models_default`, `car_model_sales_202101`, `car_model_sales_default`, `car_dealers_springfield`, `car_dealers_default`, `car_models_car_dealers_10to20`, `car_models_car_dealers_default`) | `create table ... partition of parent default` / `for values in (...)` | PostgreSQL declares a partition as a child table. MySQL and MariaDB declare the same split on the *parent* (`partition by range`), so a `partition of` statement has no meaning; the parent still holds every row, so the specs that read the parent pass. |',
+  '| `empty_string` | `create table ... as select 1 as id, \'\'::text as string` | MySQL accepts CTAS, but an unnamed expression column is named by PostgreSQL\'s own rule; MySQL reads the empty name and fails with `1166 Incorrect column name`. |',
+  '| `infinite_recursion` | `create or replace view ... as select * from itself` | The view exists only to make PostgreSQL raise `42P17`. Every target rejects the definition, and a view over the parent table instead answers 200, so the one spec that expects the error cannot match. |',
+  '',
+  '`empty_string` is the only one reachable with a fixture change: it would load if',
+  'the converter named the literal column, but the spec then reads a column name',
+  'PostgreSQL invented, so the skip is kept.',
+  '',
+  'One entry in a "missing table" tally is not a fixture gap at all. `faketable`',
+  'deliberately does not exist -- the spec asserts the 404 -- so it appears in that',
+  'tally only because the message names the schema the request resolved to. The',
+  'spec expects `test.faketable`, the fixture\'s PostgreSQL schema; the same request',
+  'against another engine names that engine\'s schema instead (`upstream.faketable`',
+  'on MySQL, where the schema is the database). The status code and the code',
+  '`PGRST205` both match; only the qualified name differs.',
+);
 flush();
 
 // --- unexpected ------------------------------------------------------------
