@@ -185,6 +185,34 @@ describe('Oracle session', () => {
     assert.equal(last.sql, 'BEGIN DBMS_SESSION.SET_IDENTIFIER(?); END;');
     assert.equal(last.bindings[0], JSON.stringify(CONTEXT.claims));
   });
+
+  it('keeps the request when the identifier rejects long claims (ORA-28264)', async () => {
+    const trx = {
+      transaction: async () => trx,
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        if (/SET_IDENTIFIER/.test(sql)) {
+          return Promise.reject(new Error('BEGIN DBMS_SESSION.SET_IDENTIFIER(:1); END; - ORA-28264: Client identifier is too long.'));
+        }
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+
+    await new OracleSession().apply(trx, CONTEXT);
+  });
+
+  it('still throws another identifier failure', async () => {
+    const trx = {
+      transaction: async () => trx,
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        if (/SET_IDENTIFIER/.test(sql)) return Promise.reject(new Error('ORA-01031: insufficient privileges'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+
+    await assert.rejects(() => new OracleSession().apply(trx, CONTEXT), /ORA-01031/);
+  });
 });
 
 describe('Redshift session', () => {

@@ -562,7 +562,11 @@ export class OracleSession implements DialectSession {
     }
 
     // Fallback: the identifier is the only writable session slot by default.
-    await trx.raw('BEGIN DBMS_SESSION.SET_IDENTIFIER(?); END;', [stringifyJson(context.claims)]);
+    // Its 64-byte limit rejects a Supabase-shaped claim set (`iss`, `iat`, ...)
+    // with ORA-28264; the request still runs, just without SQL-visible claims.
+    await trx.raw('BEGIN DBMS_SESSION.SET_IDENTIFIER(?); END;', [stringifyJson(context.claims)]).catch((error: unknown) => {
+      if (!/ORA-28264/.test(String((error as Error)?.message ?? ''))) throw error;
+    });
   }
 
   async reset(trx: Knex.Transaction): Promise<void> {

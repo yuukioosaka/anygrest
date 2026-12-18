@@ -1453,7 +1453,7 @@ async function readEntity(
   // `readPlan`: `from = newFrom, fromAlias = newAlias`).
   const base: FilterQueryBuilder | undefined = options.source === undefined
     ? undefined
-    : knex.from(knex.raw(`(${options.source.sql}) as ??`, [...(options.source.bindings as import('knex').Knex.RawBinding[]), table.name]));
+    : knex.from(subqueryFrom(knex, database.dialect, options.source, table.name));
   const qb: FilterQueryBuilder = base ?? (computedLevelAlias !== undefined
     ? knex.select(knex.raw('??.*', [computedLevelAlias])).from({ [computedLevelAlias]: table.name })
     : knex(table.name));
@@ -4797,6 +4797,20 @@ interface EmbedWindow {
 }
 
 /**
+ * A derived table `(<source>) <alias>`: Oracle has no `AS` before a table
+ * alias (`ORA-03048`), every other engine accepts both spellings.
+ */
+export function subqueryFrom(
+  knex: KnexInstance,
+  dialect: Dialect | undefined,
+  source: { sql: string; bindings: readonly unknown[] } | FilterQueryBuilder,
+  alias: string,
+): KnexInstance.Raw {
+  const keyword = dialect === 'oracle' ? ' ' : ' as ';
+  if ('toSQL' in source) return knex.raw(`(?)${keyword}??`, [source, alias] as unknown as KnexInstance.RawBinding[]);
+  return knex.raw(`(${source.sql})${keyword}??`, [...source.bindings, alias] as unknown as KnexInstance.RawBinding[]);
+}
+/**
  * Runs an embed's child query, either plainly (no `limit` / `offset`) or through
  * the per-parent window: the child query is ranked by `row_number()` over the
  * foreign key, and only the rows whose rank lies in `[offset, offset + limit]`
@@ -4823,7 +4837,7 @@ async function fetchChildren(
   // The outer `order by` names the columns through the sub-query's alias: the
   // inner `order by` of the same column would make a bare name ambiguous.
   const from = (source: FilterQueryBuilder, alias: string): FilterQueryBuilder =>
-    database.knex.from(database.knex.raw('(?) as ??', [source, alias])).select('*');
+    database.knex.from(subqueryFrom(database.knex, database.dialect, source, alias)).select('*');
   const ranked = childQuery.select(rank);
   // The inner order is the window's own `order by`; repeating it outside would
   // be ambiguous over the window's `order by` column (PostgreSQL).
