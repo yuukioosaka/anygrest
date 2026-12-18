@@ -14,8 +14,15 @@ All notable changes to this project are documented here. This file starts at
   load: true }` serves requests from that file without introspecting the
   database. A missing or unusable snapshot (other dialect, `formatVersion`,
   anygrest version or schema) logs the reason to stderr and falls back to
-  introspection. `reload()` always introspects. `serializeSchemaCache` and
-  `deserializeSchemaCache` are exported alongside `SchemaCacheSnapshot`.
+  introspection for that schema. `reload()` always introspects.
+  `path` accepts a `URL` (`new URL('./schema-cache.json', import.meta.url)`);
+  `bundled: true` finds `schemaCache.json` / `schema-cache.json` beside the
+  module that calls `createAnygrest`. The document holds one snapshot per
+  served schema (`schemas[]`), so `schemas: ['a', 'b']` loads from a single
+  file; the first single-schema format is still accepted.
+  `serializeSchemaCache`, `deserializeSchemaCache`, `serializeSchemaCaches`,
+  `deserializeSchemaCaches` and `snapshotEntries` are exported alongside
+  `SchemaCacheSnapshot` and `SchemaCacheSnapshotDocument`.
 
 ## 0.7.0
 
