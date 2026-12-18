@@ -90,6 +90,13 @@ matching helpers (`sql/*.sql`):
 The helpers live in [`sql/`](../sql): `postgres.sql`, `cockroachdb.sql`,
 `mysql.sql`, `mssql.sql`, `oracle.sql`, `redshift.sql`.
 
+## Row-level security
+
+anygrest exposes the role and the claims; the row filter itself is written in
+the database. Copy-paste setups per engine — PostgreSQL policies, SQL Server
+security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
+`42501` refusals and pitfalls — are in [rls.md](rls.md).
+
 ## Per-engine notes
 
 - Only PostgreSQL holds the claims transaction-locally

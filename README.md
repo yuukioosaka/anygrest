@@ -22,13 +22,14 @@ npm install anygrest knex pg @hono/node-server   # swap pg for sqlite3 / mysql2 
 | pass any option to `createAnygrest()` | [docs/options.md](docs/options.md) |
 | write queries (filters, embeds, `Prefer`, paging, RPC) | [docs/querying.md](docs/querying.md) |
 | authenticate with JWT and expose claims to SQL | [docs/authentication.md](docs/authentication.md) |
+| enforce row-level security (policies per database engine) | [docs/rls.md](docs/rls.md) |
 | mount it in a framework or serverless platform | [docs/deployment.md](docs/deployment.md) |
 
 ## Documentation index
 
 | Area | Documents |
 | --- | --- |
-| **Guides** | [Getting started](docs/getting-started.md) · [Options](docs/options.md) · [Querying](docs/querying.md) · [Authentication](docs/authentication.md) · [Deployment](docs/deployment.md) |
+| **Guides** | [Getting started](docs/getting-started.md) · [Options](docs/options.md) · [Querying](docs/querying.md) · [Authentication](docs/authentication.md) · [Row-level security](docs/rls.md) · [Deployment](docs/deployment.md) |
 | **Reference** | [Errors](docs/errors.md) · [OpenAPI](docs/openapi.md) · [Compatibility matrix](docs/compatibility.md) · [PostgREST differences](docs/postgrest-differences.md) |
 | **anygrest extensions** | [Schema cache snapshots](docs/extensions/schema-cache.md) · [Hooks and custom routes](docs/extensions/hooks.md) |
 | **Examples** | [`examples/`](examples) — one runnable setup per framework |
