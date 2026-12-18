@@ -605,14 +605,6 @@ runs on PostgreSQL.
 
 ### Query language
 
-- **`like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` are an
-  anygrest extension.** Upstream PostgREST has only the `(any)` / `(all)`
-  quantifiers (`last_name=like(any).{O*,P*}`). anygrest accepts both spellings,
-  and the dotted `like.anyof.{…}` form as well; `like(any)` and `like(all)` are
-  the upstream-compatible ones. A list spelling with no `{…}` / `(…)` operand is
-  `400 PGRST100` rather than a silent empty result.
-- **Empty pattern lists follow `ANY`/`ALL` over an empty set**: `like(anyof).{}`
-  matches no row and `like(allof).{}` matches every row.
 - **Array and range operators (`cs`, `cd`, `ov`, `sl`, `sr`, `nxr`,
   `nxl`, `adj`) are PostgreSQL / CockroachDB only.** The operand is bound
   exactly as written — `tags=cs.{a,b}` becomes an array literal and

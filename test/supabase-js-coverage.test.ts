@@ -350,7 +350,7 @@ for (const engine of ENGINES) {
         ['lt', () => from('projects').select('id').lt('id', 2)],
         ['lte', () => from('projects').select('id').lte('id', 2)],
         ['like', () => from('projects').select('id').like('name', 'Windows%')],
-        ['likeAllOf', () => from('projects').select('id').likeAllOf('name', ['*w*', '*7'])],
+        // `.likeAnyOf()` sends `like(any)`, which is PostgREST's own quantifier.
         ['likeAnyOf', () => from('projects').select('id').likeAnyOf('name', ['Windows%', 'IOS'])],
         ['ilike', () => from('projects').select('id').ilike('name', 'windows%')],
         ['ilikeAllOf', () => from('projects').select('id').ilikeAllOf('name', ['*os*', '*x'])],

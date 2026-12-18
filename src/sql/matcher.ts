@@ -90,15 +90,6 @@ function matchesOperator(value: unknown, expected: ConditionNode['value'], opera
       return matchesPattern(value, expected, false, true);
     case 'imatch':
       return matchesPattern(value, expected, true, true);
-    case 'like(anyof)':
-    case 'ilike(anyof)':
-    case 'like(allof)':
-    case 'ilike(allof)': {
-      const patterns = Array.isArray(expected) ? expected : [expected];
-      const insensitive = operator.startsWith('ilike');
-      const match = (item: ConditionNode['value']): boolean => matchesPattern(value, item, insensitive, false);
-      return operator.endsWith('(allof)') ? patterns.every(match) : patterns.some(match);
-    }
     default:
       return true;
   }

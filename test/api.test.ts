@@ -90,41 +90,7 @@ describe('GET /:table', () => {
     assert.equal((ilike.body as unknown[]).length, 1);
   });
 
-  it('supports pattern lists, regex and distinct filters', async () => {
-    const anyof = await request('/users?name=like(anyof).(%25Ada%25,%25Grace%25)&order=id.asc');
-    assert.deepEqual((anyof.body as Array<{ name: string }>).map((row) => row.name), ['Ada Lovelace', 'Grace Hopper']);
-
-    const allof = await request('/users?name=like(allof).(%25Ada%25,%25Lovelace%25)');
-    assert.equal((allof.body as unknown[]).length, 1);
-
-    const notAnyof = await request('/users?name=not.like(anyof).(%25Ada%25,%25Grace%25)&order=id.asc');
-    assert.deepEqual((notAnyof.body as Array<{ name: string }>).map((row) => row.name), ['Alan Turing']);
-
-    // `allof` needs *every* pattern to match: one pattern alone is not enough.
-    const allofNoMatch = await request('/users?name=ilike(allof).(%25Ada%25,%25Turing%25)');
-    assert.deepEqual(allofNoMatch.body, []);
-
-    // The `{…}` array form is what postgrest-js sends (`.likeAnyOf`).
-    const bracesAnyof = await request('/users?name=like(anyof).{%25Ada%25,%25Grace%25}&order=id.asc');
-    assert.deepEqual((bracesAnyof.body as Array<{ name: string }>).map((row) => row.name), ['Ada Lovelace', 'Grace Hopper']);
-
-    // The dotted spelling (`like.anyof.{…}`) is the same list operator, not a
-    // literal `like` pattern that silently matches nothing.
-    const dottedAnyof = await request('/users?name=like.anyof.{%25Ada%25,%25Grace%25}&order=id.asc');
-    assert.deepEqual((dottedAnyof.body as Array<{ name: string }>).map((row) => row.name), ['Ada Lovelace', 'Grace Hopper']);
-
-    // Without a `{…}` / `(…)` list the dotted spelling is a clear error, not an
-    // empty result.
-    const dottedBad = await request('/users?name=like.anyof.Ada');
-    assert.equal(dottedBad.status, 400);
-
-    // An empty list follows ANY / ALL over an empty set: `anyof` matches no row,
-    // `allof` every row. Neither may drop the predicate and match everything.
-    const anyofEmpty = await request('/users?name=like(anyof).{}');
-    assert.deepEqual(anyofEmpty.body, []);
-    const allofEmpty = await request('/users?name=like(allof).{}&select=id&order=id.asc');
-    assert.deepEqual((allofEmpty.body as Array<{ id: number }>).map((row) => row.id), [1, 2, 3]);
-
+  it('supports regex and distinct filters, and refuses the removed pattern lists', async () => {
     const distinct = await request('/users?id=isdistinct.1&order=id.asc');
     assert.deepEqual((distinct.body as Array<{ id: number }>).map((row) => row.id), [2, 3]);
 
@@ -132,6 +98,25 @@ describe('GET /:table', () => {
     // instead of being silently ignored.
     const match = await request('/users?name=match.^Al');
     assert.equal(match.status, 400);
+  });
+
+  it('refuses the removed like(anyof) / like(allof) spellings as unknown operators', async () => {
+    for (const query of [
+      'name=like(anyof).(%25Ada%25,%25Grace%25)',
+      'name=like(allof).(%25Ada%25,%25Grace%25)',
+      'name=ilike(anyof).{%25Ada%25,%25Grace%25}',
+      'name=not.like(allof).(%25Ada%25)',
+    ]) {
+      const response = await request(`/users?${query}`);
+      assert.equal(response.status, 400, query);
+      assert.equal((response.body as { code: string }).code, 'PGRST100', query);
+    }
+
+    // The dotted spelling is not an operator at all: upstream reads it as the
+    // literal `like` pattern `anyof.{…}`, which matches no row.
+    const dotted = await request('/users?name=like.anyof.{%25Ada%25,%25Grace%25}');
+    assert.equal(dotted.status, 200);
+    assert.deepEqual(dotted.body, []);
   });
 
   it('refuses full-text search on engines without it', async () => {

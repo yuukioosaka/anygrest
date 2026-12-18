@@ -476,10 +476,6 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         return;
       case 'like':
       case 'ilike':
-      case 'like(anyof)':
-      case 'like(allof)':
-      case 'ilike(anyof)':
-      case 'ilike(allof)':
         // Data representations do not cover a pattern operator, and upstream
         // says so by leaving the operand untransformed: the engine then sees
         // the domain on the left and an `unknown` literal on the right, and
@@ -691,37 +687,6 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
           ? `ARRAY[${items.map(() => item).join(', ')}]::${element}`
           : `ARRAY[]::${element}`;
       qb.whereRaw(`(${expression}) ${quantifierOperator(operator)} ${quantifier(operator)}(${array})`, items);
-      return;
-    }
-    case 'like(anyof)':
-    case 'like(allof)':
-    case 'ilike(anyof)':
-    case 'ilike(allof)': {
-      // PostgREST splits the list itself so one `LIKE` per pattern is issued.
-      const patterns = (Array.isArray(value) ? value : [value]).filter((item): item is string => item !== null);
-      const insensitive = operator.startsWith('ilike');
-      const every = operator.endsWith('(allof)');
-      // An empty list has no `LIKE` to issue. `ANY` over an empty set matches
-      // nothing and `ALL` over an empty set matches everything
-      // (`SqlFragment.hs:456-459` renders `LIKE ANY('{}')` / `LIKE ALL('{}')`),
-      // so emit the same constant instead of leaving the filter out (which
-      // matched everything for `anyof` too).
-      if (patterns.length === 0) {
-        qb.whereRaw(every ? '1 = 1' : '1 = 0');
-        return;
-      }
-      qb.where((sub: KnexInstance.QueryBuilder) => {
-        patterns.forEach((pattern, index) => {
-          const method = every || index === 0 ? 'whereRaw' : 'orWhereRaw';
-          if (insensitive && nativeIlike(options.dialect)) {
-            sub[method](`${cast} ILIKE ?`, [pattern]);
-          } else if (insensitive) {
-            sub[method](`LOWER(${cast}) LIKE LOWER(?)`, [pattern]);
-          } else {
-            sub[method](`${cast} LIKE ?`, [pattern]);
-          }
-        });
-      });
       return;
     }
     case 'is':
