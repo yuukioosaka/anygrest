@@ -176,16 +176,16 @@ Failures:
          content-length: 119
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST205
-         server-timing: jwt;dur=0.021
+         server-timing: jwt;dur=0.008
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:30 GMT
+         Date: Fri, 18 Dec 2026 01:01:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.fake' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.fake' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:67:11: 
   2) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, insignificant whitespace, ignores it and successfuly updates with json payload
@@ -196,16 +196,16 @@ Failures:
          content-range: 0-0/*
          content-type: application/json; charset=utf-8
          preference-applied: return=representation
-         server-timing: jwt;dur=0.016, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.344, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=42.909, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:30 GMT
+         Date: Fri, 18 Dec 2026 01:01:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:174:13: 
   3) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, is successful
@@ -220,16 +220,16 @@ Failures:
          content-length: 126
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.011, parse;dur=0.000
+         server-timing: jwt;dur=0.010, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:30 GMT
+         Date: Fri, 18 Dec 2026 01:01:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":100}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'is_first' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:189:13: 
   4) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, returns empty array when no rows updated and return=rep
@@ -242,16 +242,16 @@ Failures:
          content-length: 129
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.011, parse;dur=0.000
+         server-timing: jwt;dur=0.010, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:30 GMT
+         Date: Fri, 18 Dec 2026 01:01:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'always_true' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:205:13: 
   5) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can provide a representation
@@ -259,7 +259,7 @@ Failures:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:220:13: 
   6) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can return computed columns
@@ -272,16 +272,16 @@ Failures:
          content-length: 95
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=31.769
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.805
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:30 GMT
+         Date: Fri, 18 Dec 2026 01:01:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"always_true":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.always_true does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:233:13: 
   7) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can select overloaded computed columns
@@ -294,16 +294,16 @@ Failures:
          content-length: 101
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=30.617
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=24.566
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:30 GMT
+         Date: Fri, 18 Dec 2026 01:01:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"computed_overload":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.computed_overload does not exist"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:405:11: 
   8) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, with unicode values, succeeds and returns values intact
@@ -311,7 +311,7 @@ Failures:
          expected: [{"a":"圍棋","b":"￥"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:414:11: 
   9) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, ignores json keys not included in ?columns
@@ -319,7 +319,7 @@ Failures:
          expected: [{"body":"Some real content","id":1,"owner":"postgrest_test_anonymous"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:443:11: 
   10) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, returns missing table error even if also has invalid ?columns
@@ -331,14 +331,14 @@ Failures:
          proxy-status: PostgREST; error=PGRST205
          server-timing: jwt;dur=0.010
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:31 GMT
+         Date: Fri, 18 Dec 2026 01:01:39 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.garlic' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.garlic' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:455:13: 
   11) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table using default values(field-with_sep) when json keys are undefined
@@ -346,7 +346,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:468:13: 
   12) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table default values(field-with_sep) when json keys are undefined
@@ -354,7 +354,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:483:13: 
   13) pipeline mode = off, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates view default values(field-with_sep) when json keys are undefined
@@ -362,7 +362,7 @@ Failures:
          expected: [{"arr_data":null,"field-with_sep":3,"id":3,"name":"Default","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:564:11: 
   14) pipeline mode = off, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds parent, children and grandchildren after update, without filters
@@ -370,7 +370,7 @@ Failures:
          expected: [{"id":0,"name":"tardis-patched-2","parent_content":{"name":"wat"},"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]},{"name":"bar","web_content":[]}]}]
          but got:  [{"id":0,"name":"tardis-patched-2","parent_content":[{"name":"fezz"},{"name":"foo"},{"name":"bar"}],"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]},{"name":"bar","web_content":[]}]}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/without filters/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/without filters/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:586:11: 
   15) pipeline mode = off, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds parent, children and grandchildren after update, with filters
@@ -383,16 +383,16 @@ Failures:
          content-length: 131
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.847
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.729
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:31 GMT
+         Date: Fri, 18 Dec 2026 01:01:39 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":0,"name":"tardis-patched-2","parent_content":null,"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]}]}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'name' column of 'parent_content' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:786:11: 
   16) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, for a single row, parses values in payload and formats values in return=representation
@@ -407,16 +407,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=27.653
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=78.126
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:32 GMT
+         Date: Fri, 18 Dec 2026 01:01:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:20Z","id":2,"label_color":"#221100","name":"Essay"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #221100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:801:11: 
   17) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats individually selected values in return=representation
@@ -431,16 +431,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.986
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=53.451
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:32 GMT
+         Date: Fri, 18 Dec 2026 01:01:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#110880","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #221100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:820:11: 
   18) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats values in return=representation
@@ -455,16 +455,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=60.849
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=47.416
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:32 GMT
+         Date: Fri, 18 Dec 2026 01:01:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #221100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:839:11: 
   19) pipeline mode = off, Feature.Query.UpdateSpec, Data representations, with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -475,16 +475,16 @@ Failures:
          content-range: */*
          content-type: application/json; charset=utf-8
          preference-applied: return=representation
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.399, response;dur=0.000
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.700, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:32 GMT
+         Date: Fri, 18 Dec 2026 01:01:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#000080","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#000100","name":"Essay"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = off/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:21:11: 
   20) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, to unknown uri, indicates no table found by returning 404
@@ -496,14 +496,14 @@ Failures:
          proxy-status: PostgREST; error=PGRST205
          server-timing: jwt;dur=0.010
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:32 GMT
+         Date: Fri, 18 Dec 2026 01:01:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.fake' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.fake' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/to unknown uri/indicates no table found by returning 404/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:67:11: 
   21) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, insignificant whitespace, ignores it and successfuly updates with json payload
@@ -514,16 +514,16 @@ Failures:
          content-range: 0-0/*
          content-type: application/json; charset=utf-8
          preference-applied: return=representation
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=33.694, response;dur=0.000
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=34.118, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:32 GMT
+         Date: Fri, 18 Dec 2026 01:01:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/insignificant whitespace/ignores it and successfuly updates with json payload/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:174:13: 
   22) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, is successful
@@ -538,16 +538,16 @@ Failures:
          content-length: 126
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.010, parse;dur=0.000
+         server-timing: jwt;dur=0.012, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:33 GMT
+         Date: Fri, 18 Dec 2026 01:01:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":100}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'is_first' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/is successful/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:189:13: 
   23) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, filtering by a computed column, returns empty array when no rows updated and return=rep
@@ -562,14 +562,14 @@ Failures:
          proxy-status: PostgREST; error=PGRST204
          server-timing: jwt;dur=0.010, parse;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:33 GMT
+         Date: Fri, 18 Dec 2026 01:01:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: []
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'always_true' column of 'items' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/filtering by a computed column/returns empty array when no rows updated and return=rep/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:205:13: 
   24) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can provide a representation
@@ -577,7 +577,7 @@ Failures:
          expected: [{"id":99}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can provide a representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:220:13: 
   25) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can return computed columns
@@ -590,16 +590,16 @@ Failures:
          content-length: 95
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.496
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=24.817
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:33 GMT
+         Date: Fri, 18 Dec 2026 01:01:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"always_true":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.always_true does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can return computed columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:233:13: 
   26) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, in a nonempty table, with representation requested, can select overloaded computed columns
@@ -612,16 +612,16 @@ Failures:
          content-length: 101
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=42703
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=37.597
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=30.195
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:33 GMT
+         Date: Fri, 18 Dec 2026 01:01:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"computed_overload":true,"id":1}]
          but got:  {"code":"42703","details":null,"hint":null,"message":"column items.computed_overload does not exist"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/in a nonempty table/with representation requested/can select overloaded computed columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:405:11: 
   27) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, with unicode values, succeeds and returns values intact
@@ -629,7 +629,7 @@ Failures:
          expected: [{"a":"圍棋","b":"￥"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/with unicode values/succeeds and returns values intact/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:414:11: 
   28) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, ignores json keys not included in ?columns
@@ -637,7 +637,7 @@ Failures:
          expected: [{"body":"Some real content","id":1,"owner":"postgrest_test_anonymous"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/ignores json keys not included in ?columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:443:11: 
   29) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, returns missing table error even if also has invalid ?columns
@@ -649,14 +649,14 @@ Failures:
          proxy-status: PostgREST; error=PGRST205
          server-timing: jwt;dur=0.010
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:33 GMT
+         Date: Fri, 18 Dec 2026 01:01:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.garlic' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.garlic' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:455:13: 
   30) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table using default values(field-with_sep) when json keys are undefined
@@ -664,7 +664,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table using default values(field-with_sep) when json keys are undefined/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:468:13: 
   31) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates table default values(field-with_sep) when json keys are undefined
@@ -672,7 +672,7 @@ Failures:
          expected: [{"arr_data":[1,2,3],"field-with_sep":1,"id":3,"name":"Tres","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates table default values(field-with_sep) when json keys are undefined/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:483:13: 
   32) pipeline mode = on, Feature.Query.UpdateSpec, Patching record, PATCH with ?columns parameter, apply defaults on missing values, updates view default values(field-with_sep) when json keys are undefined
@@ -680,7 +680,7 @@ Failures:
          expected: [{"arr_data":null,"field-with_sep":3,"id":3,"name":"Default","settings":{"foo":{"bar":"baz","int":1}}}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Patching record/PATCH with ?columns parameter/apply defaults on missing values/updates view default values(field-with_sep) when json keys are undefined/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:564:11: 
   33) pipeline mode = on, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds parent, children and grandchildren after update, without filters
@@ -688,7 +688,7 @@ Failures:
          expected: [{"id":0,"name":"tardis-patched-2","parent_content":{"name":"wat"},"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]},{"name":"bar","web_content":[]}]}]
          but got:  [{"id":0,"name":"tardis-patched-2","parent_content":[{"name":"fezz"},{"name":"foo"},{"name":"bar"}],"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]},{"name":"bar","web_content":[]}]}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/without filters/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/without filters/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:586:11: 
   34) pipeline mode = on, Feature.Query.UpdateSpec, tables with self reference foreign keys, embeds parent, children and grandchildren after update, with filters
@@ -701,16 +701,16 @@ Failures:
          content-length: 131
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST204
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.118
+         server-timing: jwt;dur=0.013, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.117
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:34 GMT
+         Date: Fri, 18 Dec 2026 01:01:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"id":0,"name":"tardis-patched-2","parent_content":null,"web_content":[{"name":"fezz","web_content":[{"name":"wut"}]},{"name":"foo","web_content":[]}]}]
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'name' column of 'parent_content' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/tables with self reference foreign keys/embeds parent, children and grandchildren after update/with filters/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:786:11: 
   35) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, for a single row, parses values in payload and formats values in return=representation
@@ -725,16 +725,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=39.368
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.730
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:34 GMT
+         Date: Fri, 18 Dec 2026 01:01:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:20Z","id":2,"label_color":"#221100","name":"Essay"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #221100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for a single row/parses values in payload and formats values in return=representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:801:11: 
   36) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats individually selected values in return=representation
@@ -749,16 +749,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.014, parse;dur=0.000, plan;dur=0.000, transaction;dur=36.087
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=32.071
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:34 GMT
+         Date: Fri, 18 Dec 2026 01:01:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#110880","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #221100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats individually selected values in return=representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:820:11: 
   37) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, for multiple rows, parses values in payload and formats values in return=representation
@@ -773,16 +773,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=45.327
+         server-timing: jwt;dur=0.013, parse;dur=0.000, plan;dur=0.000, transaction;dur=35.576
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:35 GMT
+         Date: Fri, 18 Dec 2026 01:01:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":1,"label_color":"#221100","name":"Report"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#221100","name":"Essay"},{"dark_color":"#110880","due_at":"2019-01-03T11:00:00Z","id":3,"label_color":"#221100","name":"Algebra"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #221100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/for multiple rows/parses values in payload and formats values in return=representation/" --seed 553095038
 
   test/spec/Feature/Query/UpdateSpec.hs:839:11: 
   38) pipeline mode = on, Feature.Query.UpdateSpec, Data representations, with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -793,20 +793,20 @@ Failures:
          content-range: */*
          content-type: application/json; charset=utf-8
          preference-applied: return=representation
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.874, response;dur=0.000
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.373, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:51:35 GMT
+         Date: Fri, 18 Dec 2026 01:01:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#000080","due_at":"2019-01-03T11:00:00Z","id":2,"label_color":"#000100","name":"Essay"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1783234732
+  To rerun use: --match "/pipeline mode = on/Feature.Query.UpdateSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 553095038
 
-Randomized with seed 1783234732
+Randomized with seed 553095038
 
-Finished in 9.8557 seconds
+Finished in 9.0999 seconds
 108 examples, 38 failures
 exit=1
 done-oracle
