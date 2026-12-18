@@ -7,6 +7,15 @@ All notable changes to this project are documented here. This file starts at
 
 ### Added
 
+- **Lifecycle hooks and custom routes (anygrest extension).** `hooks`:
+  `beforeRequest`, `afterRead`, `beforeWrite`, `afterWrite`, `afterResponse`
+  run your TypeScript around a request (validation, masking, audit, rate
+  limits) — `afterRead`/`beforeWrite`/`afterWrite` inside the request's
+  transaction. `routes` adds your own `'<METHOD> <path>'` endpoints beside
+  the generated API, sharing CORS, profiles, JWT and error handling. Exports
+  `hookError`, `Hooks`, `HookContext`, `WritePayload`, `Routes` and the
+  route helpers.
+
 - **`schemaCache` option: save and load the introspection result.** An anygrest
   extension with no PostgREST counterpart. `schemaCache: { path, save: true }`
   writes the introspected schema (tables, columns, keys, relations, functions,

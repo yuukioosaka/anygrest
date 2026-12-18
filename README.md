@@ -206,6 +206,66 @@ When `path` is unset and `load` or `save` is set, the file is
 `deserializeSchemaCache`, `serializeSchemaCaches`, `deserializeSchemaCaches`
 and `snapshotEntries` are exported for hosts that manage the file themselves.
 
+### Hooks and custom routes
+
+This is an anygrest extension: PostgREST only has the database-side
+`db-pre-request` and `db-post-request` (SQL). anygrest also runs your
+TypeScript at fixed points of a request, and serves your own endpoints beside
+the generated API.
+
+```ts
+import { createAnygrest, hookError } from 'anygrest';
+
+const anygrest = await createAnygrest(database, {
+  hooks: {
+    // Before auth, profile and routing: answer (return a Response) or refuse (throw).
+    beforeRequest: async (ctx) => {
+      if (ctx.path === '/posts' && ctx.method === 'POST') throw hookError(429, 'RATE1', 'slow down');
+    },
+    // On a table read, inside the request's transaction, after the rows were fetched.
+    afterRead: async (ctx, rows) => rows.map((row) => ({ ...row, email: '***' })),
+    // On a table write, before the statement runs: validate or rewrite the payload.
+    beforeWrite: async (ctx, payload) => {
+      if (payload.op === 'insert') {
+        for (const row of payload.rows ?? []) {
+          if (typeof row.title === 'string' && row.title.length > 200) {
+            throw hookError(422, 'TITLE1', 'title is too long');
+          }
+        }
+      }
+      return payload;
+    },
+    // On a table write, after it ran, with the rows it returns.
+    afterWrite: async (ctx, rows) => rows,
+    // On every finished response (errors included); a throwing hook is ignored.
+    afterResponse: async (ctx, response) => response,
+  },
+  // Custom endpoints under the same pathPrefix, CORS, profiles, JWT and errors.
+  routes: {
+    'GET /custom/search/:term': async (ctx) => Response.json({ term: ctx.params.term }),
+  },
+});
+```
+
+Every hook receives a `HookContext`: `request`, `method`, `path`, `resource`,
+`kind` (`table` | `rpc` | `root` | `route`), `schema`, `claims`, `role`,
+`database` (the request's `DbHandle`, i.e. its transaction when the engine
+has one), `schemaCache`, and for reads/writes `query` and `body`. Hooks run in
+this order: `beforeRequest` → JWT / profile / route → `afterRead` (reads) or
+`beforeWrite` → statement → `afterWrite` → response → `afterResponse`.
+
+- A `beforeRequest` returning a `Response` short-circuits (e.g. 429). Any hook
+  throwing turns into a PostgREST-shaped error response; `hookError(status,
+  code, message, details?, hint?)` builds one with any `code` you like.
+- The write hooks see `WritePayload`: `{ op: 'insert' | 'upsert' | 'update' |
+  'replace' | 'delete', rows?, patch? }` and return the payload to use.
+- `routes` keys are `'<METHOD> <path>'` (`*` matches any method; `:name`
+  segments capture into `ctx.params`). Handlers run inside the request's
+  transaction and return a `Response`. `HEAD` matches a `GET` route.
+- Transaction caveat: SQLite has no request transaction; on PostgreSQL, MySQL,
+  MSSQL and Oracle the hooks' `database` writes commit or roll back with the
+  request.
+
 ## Databases
 
 Every engine is driven through Knex; pass the driver name from `connectDatabase()` or an existing Knex instance.
