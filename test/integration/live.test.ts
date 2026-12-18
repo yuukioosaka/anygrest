@@ -464,16 +464,7 @@ for (const target of targets) {
           }
         });
 
-        it('supports pattern lists, regex and distinct filters', async () => {
-          const anyof = await request('/users?select=name&name=like(anyof).(%25Ada%25,%25Grace%25)&order=id.asc');
-          assert.deepEqual(anyof.body, [{ name: 'Ada Lovelace' }, { name: 'Grace Hopper' }]);
-
-          const allof = await request('/users?select=name&name=like(allof).(%25Ada%25,%25Lovelace%25)');
-          assert.deepEqual(allof.body, [{ name: 'Ada Lovelace' }]);
-
-          const notAnyof = await request('/users?select=name&name=not.like(anyof).(%25Ada%25,%25Grace%25)');
-          assert.deepEqual(notAnyof.body, [{ name: 'Alan Turing' }]);
-
+        it('supports regex and distinct filters', async () => {
           const match = await request('/users?select=name&name=match.^Al');
           assert.deepEqual(match.body, [{ name: 'Alan Turing' }]);
 

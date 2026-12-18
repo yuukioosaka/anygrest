@@ -75,19 +75,6 @@ const FILTER_OPERATORS: ReadonlySet<string> = new Set([
   'not.nxl',
   'not.adj',
   /**
-   * `like(anyof)` / `like(allof)` and their case-insensitive twins.
-   * `(any)` / `(all)` are the quantifier spelling postgrest-js sends
-   * (`.likeAnyOf`), parsed into the same operators.
-   */
-  'like(anyof)',
-  'like(allof)',
-  'ilike(anyof)',
-  'ilike(allof)',
-  'not.like(anyof)',
-  'not.like(allof)',
-  'not.ilike(anyof)',
-  'not.ilike(allof)',
-  /**
    * PostgREST's `(any)` / `(all)` quantifiers on a single-value operator
    * (`QueryParams.hs:227-238,696-699`): `id=eq(any).{1,2}` is
    * `id = ANY(ARRAY[1,2])` (`SqlFragment.hs:427-458`), not a list of ORs.
@@ -148,7 +135,7 @@ const LOGIC_OPERATOR_NAMES =
  * the key is a quoted name read whole, else every segment up to the operator
  * (`pField`, `QueryParams.hs:475-476`). The operator is a `pOpExpr` word,
  * `not.`-prefixed or not and followed by its `(…)` (`fts(english)`,
- * `eq(any)`, `like(anyof)`), and it is followed by `.` or ends the term
+ * `eq(any)`), and it is followed by `.` or ends the term
  * (`arr.cs.{1,2}`, `id.in.(1,2)`). A JSON path (`data->>name`) or a cast
  * (`name::text`) is part of the key, so a term like `data->>name.eq.x` keeps
  * its path: `pSingleVal` reads a dotted operand to the end of the term.
@@ -1623,18 +1610,13 @@ export function parseCondition(writtenColumn: string, rawValue: string, operator
   };
 }
 
-/** A list of values: the `in` filter and the `(anyof)` / `(allof)` pattern lists. */
+/** A list of values: the `in` filter. */
 function isListOperator(operator: FilterOperator): boolean {
-  return (
-    operator === 'in' ||
-    operator === 'not.in' ||
-    operator.endsWith('(anyof)') ||
-    operator.endsWith('(allof)')
-  );
+  return operator === 'in' || operator === 'not.in';
 }
 
 /** PostgREST maps `*` to `%` in every `like` / `ilike` operand. */
-const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:anyof|allof|(?:not\.)?(?:any|all))\))?$/;
+const PATTERN_OPERATOR = /^(?:not\.)?i?like(?:\((?:not\.)?(?:any|all)\))?$/;
 
 function applyStarWildcard(
   operator: FilterOperator,
@@ -1647,14 +1629,13 @@ function applyStarWildcard(
 }
 
 /**
- * Splits `op.value` at the first top-level dot, keeping the `anyof|allof`
- * suffix attached to its operator (`like(anyof)` contains no dot but does
- * contain parentheses, which end the operator).
+ * Splits `op.value` at the first top-level dot. The operator may carry a
+ * parenthesised suffix (`fts(english)`, `eq(any)`), which ends the name.
  */
 export function splitOperator(input: string): { operator: FilterOperator; rest: string } | null {
-  // `fts(english)` carries a text-search configuration, `like(anyof)` a suffix,
-  // and `eq(not.any)` a negated quantifier (`QueryParams.hs:227-238`), so the
-  // operator may hold parentheses; the delimiter is the first dot after them.
+  // `fts(english)` carries a text-search configuration, and `eq(not.any)` a
+  // negated quantifier (`QueryParams.hs:227-238`), so the operator may hold
+  // parentheses; the delimiter is the first dot after them.
   const negated = input.startsWith('not.') ? 4 : 0;
   const open = input.indexOf('(', negated);
   const firstDot = input.indexOf('.', negated);
@@ -1663,17 +1644,6 @@ export function splitOperator(input: string): { operator: FilterOperator; rest: 
   const name = input.slice(0, delimiter);
   const base = name.startsWith('not.') ? name.slice(4) : name;
   if (!isOperationName(base)) return null;
-  // `like.anyof.{…}` / `ilike.allof.{…}`: the dotted spelling of the pattern
-  // list (`like(anyof)` / `like(allof)`). Without it the parser reads
-  // `anyof.{…}` as the literal `like` pattern, which matches no row and hides
-  // a mistake behind an empty result. Read as the list operator, so a missing
-  // `{…}` / `(…)` operand is a clear error instead (`parseValue`).
-  const list = /^(like|ilike)$/i.exec(base) && /^(anyof|allof)\./.exec(input.slice(delimiter + 1));
-  if (list) {
-    const negatedPrefix = name.startsWith('not.') ? 'not.' : '';
-    const operator = `${negatedPrefix}${base.toLowerCase()}(${list[1]!.toLowerCase()})` as FilterOperator;
-    return { operator, rest: input.slice(delimiter + 1 + list[1]!.length + 1) };
-  }
   return { operator: normalizeOperator(name) as FilterOperator, rest: input.slice(delimiter + 1) };
 }
 
@@ -1684,8 +1654,7 @@ const OPERATION_NAMES = new Set<string>([
 
 /**
  * The operation a written `op(…)` names: `pFts` takes a configuration, the
- * quantified operators an `any` / `all` (`QueryParams.hs:696-699`), and
- * `anyof` / `allof` are the pattern lists `parseValue` reads.
+ * quantified operators an `any` / `all` (`QueryParams.hs:696-699`).
  */
 function isOperationName(base: string): boolean {
   if (OPERATION_NAMES.has(base)) return true;
@@ -1694,7 +1663,7 @@ function isOperationName(base: string): boolean {
   const name = group[1]!.toLowerCase();
   if (['fts', 'plfts', 'phfts', 'wfts'].includes(name)) return true;
   if ((QUANT_OPERATORS as readonly string[]).includes(name)) return true;
-  return /^i?like\((?:anyof|allof)\)$/.test(base.toLowerCase());
+  return false;
 }
 
 /**
@@ -1711,9 +1680,9 @@ function operationFailure(input: string): QueryParseError | null {
 }
 
 /**
- * The operator as written. `(anyof)` / `(allof)` keep their spelling (a list of
- * `LIKE`s) and `(any)` / `(all)` theirs (`ANY(…)` / `ALL(…)`, see
- * `QueryParams.hs:696-699`); only the quantifier's case is normalised.
+ * The operator as written. `(any)` / `(all)` keep their spelling (`ANY(…)` /
+ * `ALL(…)`, see `QueryParams.hs:696-699`); only the quantifier's case is
+ * normalised.
  *
  * `not.eq(any)` and `eq(not.any)` both mean `NOT (x = ANY (…))`: `pQuantOp`
  * parses the negations `pSingleVal` allows on either side of the operator
@@ -1737,20 +1706,16 @@ function parseValue(
   operator: FilterOperator,
   rest: string,
 ): { value: ConditionNode['value']; trilean?: ConditionNode['trilean']; raw: string } {
-  const anyof = operator.endsWith('(anyof)') || operator.endsWith('(allof)');
-  if (operator === 'in' || operator === 'not.in' || anyof || QUANTIFIED_OPERATOR.test(operator)) {
-    // PostgREST's `pSingleVal` takes the rest of the value as is; for the
-    // pattern lists a PostgreSQL array literal (`{a,b}`, what postgrest-js
-    // sends) means the same as the documented `(a,b)` list. The quantified
-    // operators are written `{…}` in the specs (`QuerySpec.hs:1725-1774`) and
-    // read `(…)` as the same list.
+  if (operator === 'in' || operator === 'not.in' || QUANTIFIED_OPERATOR.test(operator)) {
+    // The quantified operators are written `{…}` in the specs
+    // (`QuerySpec.hs:1725-1774`) and read `(…)` as the same list.
     const braces = rest.startsWith('{') && rest.endsWith('}');
     if (braces) {
       const items = splitList(rest.slice(1, -1));
       return { value: items, raw: rest };
     }
     if (!rest.startsWith('(') || !rest.endsWith(')')) {
-      const expected = anyof || QUANTIFIED_OPERATOR.test(operator) ? '(...) or {...}' : '(...)';
+      const expected = QUANTIFIED_OPERATOR.test(operator) ? '(...) or {...}' : '(...)';
       throw new QueryParseError(`failed to parse in filter, expected ${expected} but got '${rest}'`);
     }
     const items = splitList(rest.slice(1, -1));

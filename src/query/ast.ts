@@ -208,17 +208,8 @@ export type FilterOperator =
   | 'not.nxr'
   | 'not.nxl'
   | 'not.adj'
-  | 'like(anyof)'
-  | 'like(allof)'
-  | 'ilike(anyof)'
-  | 'ilike(allof)'
-  | 'not.like(anyof)'
-  | 'not.like(allof)'
-  | 'not.ilike(anyof)'
-  | 'not.ilike(allof)'
-  // `(any)` / `(all)` quantifiers of a single-value operator (`id=eq(any).{1,2}`),
-  // kept apart from `(anyof)` / `(allof)`: they render `= ANY(ARRAY[...])` /
-  // `= ALL(ARRAY[...])` (`SqlFragment.hs:427-458`) instead of a list of `LIKE`s.
+  // `(any)` / `(all)` quantifiers of a single-value operator (`id=eq(any).{1,2}`):
+  // they render `= ANY(ARRAY[...])` / `= ALL(ARRAY[...])` (`SqlFragment.hs:427-458`).
   | 'eq(any)'
   | 'eq(all)'
   | 'gt(any)'

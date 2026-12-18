@@ -247,14 +247,10 @@ describe('like patterns (F15 / F2)', () => {
   });
 
   it('reads the {…} array form and (any)/(all) quantifier (F2)', async () => {
-    const braces = await request('/users?name=like(anyof).{%25ada%25,%25grace%25}&select=id&order=id.asc');
-    assert.deepEqual((braces.body as Array<{ id: number }>).map((row) => row.id), [1, 3]);
     const any = await request('/users?name=like(any).{%25ada%25,%25grace%25}&select=id&order=id.asc');
     assert.deepEqual((any.body as Array<{ id: number }>).map((row) => row.id), [1, 3]);
     const all = await request('/users?name=ilike(all).{%25ada%25,%25ADA%20LOVELACE%25}&select=id');
     assert.deepEqual(all.body, [{ id: 1 }]);
-    const allof = await request('/users?name=ilike(allof).(%25ada%25,%25ADA%20LOVELACE%25)&select=id');
-    assert.deepEqual(allof.body, [{ id: 1 }]);
   });
 
   it('applies * to the {…} list elements too (F2 / F15)', async () => {

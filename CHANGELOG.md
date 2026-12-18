@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## Unreleased
+
+### Removed
+
+- **The `like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` pattern
+  lists** and the dotted `like.anyof.{…}` spelling. They were an anygrest-only
+  extension with no PostgREST counterpart; PostgREST's own `(any)` / `(all)`
+  quantifiers (`like(any).{…}`, what postgrest-js's `.likeAnyOf()` sends) are
+  unchanged. The removed spellings now fail as unknown operators with
+  `400 PGRST100`; the dotted form is read as the literal `like` pattern
+  `anyof.{…}`, as upstream does.
+
 ## 0.6.2
 
 No public API change. Another pass of fixture-derived conformance on MySQL,
