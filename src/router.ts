@@ -113,17 +113,17 @@ export function createFetch(call: RouterCall): (c: RouterRequest) => Promise<Res
       // Middleware 1: dialect, profile, `authenticate`, claims. A response here
       // (a refused `authenticate`) is final, as `return errorResponse(...)` was
       // in a Hono `use('*')` — and, like every response, it is finished.
-      if (!(await call.before(c))) return call.finish(c, c.response!);
+      if (!(await call.before(c))) return await call.finish(c, c.response!);
       // Every response of a request that got past the first middleware carries
       // the CORS policy, `Vary` and — when negotiated — `Content-Profile`. As
       // Hono's `c.res` write-back did, this also finishes the `PGRST125` an
       // empty route would have answered, because any response replaces it.
-      return call.finish(c, await route(c, call));
+      return await call.finish(c, await route(c, call));
     } catch (error) {
       // A response the middleware already set is final, an error is mapped.
       // An error never reaches `Response.actionResponse`, so it reports no
       // `response` phase (`ServerTimingSpec.hs:157-164`).
-      return call.finish(c, c.response ?? call.error(c, error), { failed: true });
+      return await call.finish(c, c.response ?? call.error(c, error), { failed: true });
     }
   };
 }
@@ -140,6 +140,13 @@ async function route(c: RouterRequest, call: RouterCall): Promise<Response> {
   // 401s or 404s.
   const preflight = await call.preflight(c);
   if (preflight) return preflight;
+
+  // Custom routes (`options.routes`, an anygrest extension) are matched before
+  // the generated ones, so a host can extend the API without shadowing.
+  if (call.route) {
+    const custom = await call.route(c, path);
+    if (custom) return custom;
+  }
 
   const segments = routeSegments(path);
 
@@ -171,6 +178,8 @@ interface RouterCall {
   before: (c: RouterRequest) => Promise<boolean>;
   /** The `use('*')` that answers a CORS preflight; `null` for any other request. */
   preflight: (c: RouterRequest) => Promise<Response | null>;
+  /** Custom routes (`options.routes`): `null` when no route matches, so routing continues. */
+  route?: (c: RouterRequest, path: string) => Promise<Response | null>;
   table: (c: RouterRequest) => Promise<Response>;
   rpc: (c: RouterRequest) => Promise<Response>;
   root: (c: RouterRequest) => Response | Promise<Response>;
@@ -181,5 +190,5 @@ interface RouterCall {
   pathPrefix: string[];
   notFound: (c: RouterRequest) => Response;
   error: (c: RouterRequest, error: unknown) => Response;
-  finish: (c: RouterRequest, response: Response, path?: { failed?: boolean }) => Response;
+  finish: (c: RouterRequest, response: Response, path?: { failed?: boolean }) => Response | Promise<Response>;
 }

@@ -23,6 +23,17 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  compileRoutes,
+  isResponse,
+  matchRoute,
+  type CompiledRoute,
+  type HookContext,
+  type HookRouteContext,
+  type Hooks,
+  type Routes,
+  type Row,
+} from './hooks.js';
+import {
   DEFAULT_SCHEMA,
   deserializeSchemaCaches,
   introspectSchema,
@@ -353,6 +364,20 @@ export interface AnygrestOptions {
    * anygrest extension: PostgREST has no on-disk schema cache.
    */
   schemaCache?: SchemaCacheOptions;
+  /**
+   * Lifecycle hooks in TypeScript (anygrest extension; PostgREST only has the
+   * database-side `db-pre-request`). `beforeRequest` runs before auth and
+   * routing, `afterRead`/`beforeWrite`/`afterWrite` run inside the request's
+   * transaction, `afterResponse` sees the finished response.
+   */
+  hooks?: Hooks;
+  /**
+   * Custom endpoints served beside the generated REST API (anygrest
+   * extension), keyed by `'<METHOD> <path>'` (e.g. `'GET /custom/search'`;
+   * `:param` segments capture parameters). They sit under `pathPrefix` and
+   * share CORS, profiles, JWT and error handling with the generated routes.
+   */
+  routes?: Routes;
 }
 
 /** Where the introspection result is saved and loaded (`AnygrestOptions.schemaCache`). */
@@ -512,6 +537,39 @@ export async function createAnygrest(
   // and `Content-Profile` use.
   let schema = caches.get(declared[0]!)!;
 
+  // `options.routes` is parsed once; a malformed key fails the start.
+  const compiledRoutes: CompiledRoute[] = compileRoutes(options.routes);
+  const hooks = options.hooks ?? {};
+
+  /**
+   * The context a hook sees for this request. `handle` is the transaction a
+   * read/write runs in; outside one it is the plain connection.
+   */
+  const hookContextFor = (
+    state: RequestState,
+    handle: DbHandle,
+    kind?: HookContext['kind'],
+    resource?: string,
+  ): HookContext => {
+    const segments = selectedPathSegments(state.request, pathPrefix);
+    const path = segments.length === 0 ? '/' : `/${segments.join('/')}`;
+    const cache = schemaFor(state);
+    const claims = state.vars.claims;
+    const role = state.vars.role ?? (typeof claims?.role === 'string' ? claims.role : undefined);
+    return {
+      request: state.request,
+      method: state.request.method.toUpperCase(),
+      path,
+      ...(resource !== undefined ? { resource } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      schema: cache.schema,
+      ...(claims !== undefined ? { claims } : {}),
+      ...(role !== undefined ? { role } : {}),
+      database: handle,
+      schemaCache: cache,
+    };
+  };
+
   /** The cache a request's profile names, or the default when it names none. */
   const schemaFor = (state: RequestState): SchemaCache => {
     const requested = state.vars.schemaName;
@@ -614,6 +672,26 @@ export async function createAnygrest(
       // The openapi document (`/`) is not a resource: it carries no table
       // metadata, and the spec suites read it as their first request.
       state.vars.root = new URL(c.request.url).pathname === '/';
+      // `hooks.beforeRequest` runs before auth, profile and routing: it may
+      // answer the request itself (a returned `Response`) or refuse it by
+      // throwing. Its database handle is the plain connection, not a
+      // transaction.
+      if (hooks.beforeRequest) {
+        const plain: DbHandle = { knex: database.knex, dialect: database.dialect };
+        try {
+          const answer = await hooks.beforeRequest(hookContextFor(state, plain));
+          if (isResponse(answer)) {
+            c.response = answer;
+            return false;
+          }
+        } catch (error) {
+          if (isResponse(error)) {
+            c.response = error;
+            return false;
+          }
+          throw error;
+        }
+      }
       // `db-schemas`: a profile header picks the schema, and the answer states
       // it (`ApiRequest.hs:210-227`). With more than one exposed schema the
       // negotiated name is sent even without a profile header, because the
@@ -695,7 +773,7 @@ export async function createAnygrest(
       // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
       // `getResource [table]`), see `requestPathSegments`.
       const table = selected[0]!;
-      return handleRequest(state, database, schemaFor(state), table, options, protocol(state), inTransaction);
+      return handleRequest(state, database, schemaFor(state), table, options, protocol(state), inTransaction, hookContextFor);
     },
     async rpc(c) {
       const state = stateOf(c);
@@ -705,7 +783,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -773,6 +851,24 @@ export async function createAnygrest(
       markPhase(measured, 'transaction');
       return infoResponse(measured.request, 'OPTIONS,GET,HEAD', protocol(measured));
     },
+    // Custom routes (`options.routes`): matched before the generated routes,
+    // inside the request's transaction so the handler runs under the request's
+    // role and its writes roll back with a failed response.
+    route: compiledRoutes.length === 0 ? undefined : async (c, path) => {
+      const state = stateOf(c);
+      const matched = matchRoute(compiledRoutes, state.request.method, path);
+      if (!matched) return null;
+      const search = new URL(state.request.url).searchParams;
+      return inTransaction(state, async (handle) => {
+        const context: HookRouteContext = {
+          ...hookContextFor(state, handle, 'route'),
+          params: matched.params,
+          search,
+        };
+        const response = await matched.route.handler(context);
+        return state.request.method.toUpperCase() === 'HEAD' ? headResponse(response) : response;
+      });
+    },
     // `POST /` is not a route (`_ -> Left InvalidResourcePath`), and without
     // `openapi` the root is not served at all; both are `PGRST125`.
     openapi: options.openapi !== false,
@@ -783,7 +879,7 @@ export async function createAnygrest(
     // it answers `PGRST125` (`Error.hs:124,171,198`).
     notFound: (c) => invalidPathResponse(stateOf(c)),
     error: (c, error) => errorResponse(stateOf(c), error, options.debug === true),
-    finish: (c, response, outcome) => {
+    finish: async (c, response, outcome) => {
       const state = stateOf(c);
       // `response` measures turning the result into a body (`App.hs:266-273`,
       // `Response.actionResponse`). It only exists for a result that got past
@@ -802,10 +898,23 @@ export async function createAnygrest(
       }
       const applied = preferenceApplied(gucd, { tx: state.vars.txApplied, count: state.vars.countApplied });
       if (logger !== null) writeAccessLine(logger, logAt, c.request, state, applied);
-      return finish(c.request, applied, protocol(state), {
+      const finished = finish(c.request, applied, protocol(state), {
         ...(serverTiming.length > 0 ? { serverTiming } : {}),
         ...(options.traceHeader ? { traceHeader: options.traceHeader } : {}),
       });
+      // `hooks.afterResponse` sees the finished response (headers, `Vary`,
+      // `Content-Profile` already applied) and may replace it. A hook that
+      // throws is ignored: the response is already built.
+      if (hooks.afterResponse) {
+        try {
+          const plain: DbHandle = { knex: database.knex, dialect: database.dialect };
+          const hooked = await hooks.afterResponse(hookContextFor(state, plain), finished);
+          if (isResponse(hooked)) return hooked;
+        } catch {
+          // The response is already finished; an observer cannot fail it.
+        }
+      }
+      return finished;
     },
   });
 
@@ -1205,6 +1314,14 @@ type InTransaction = <T>(
   planOptions?: { rollback?: boolean; mode?: TransactionMode },
 ) => Promise<T>;
 
+/** Builds the context a lifecycle hook sees for one request. */
+type HookContextFor = (
+  state: RequestState,
+  handle: DbHandle,
+  kind?: HookContext['kind'],
+  resource?: string,
+) => HookContext;
+
 async function handleRequest(
   state: RequestState,
   database: DbHandle,
@@ -1213,6 +1330,7 @@ async function handleRequest(
   options: AnygrestOptions,
   protocol: ProtocolOptions,
   inTransaction: InTransaction,
+  hookContextFor: HookContextFor,
 ): Promise<Response> {
   const table = schema.table(tableName);
   const method = state.request.method.toUpperCase();
@@ -1283,6 +1401,13 @@ async function handleRequest(
           ...(query.ambientFilters ? { ambientFilters: query.ambientFilters } : {}),
           ...(query.ambientFilterPaths ? { ambientFilterPaths: query.ambientFilterPaths } : {}),
         });
+        // `hooks.afterRead` sees the fetched rows inside the transaction, so it
+        // can mask or reshape them (and read more data under the same role).
+        if (options.hooks?.afterRead) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          const hooked = await options.hooks.afterRead({ ...context, query }, result.rows);
+          result.rows = hooked;
+        }
         return readResponse(
           state,
           result,
@@ -1409,37 +1534,61 @@ async function handleRequest(
 
     if (mutation.kind === 'insert') {
       const prepare = async (handle: DbHandle): Promise<Response> => {
+        let rows: Record<string, unknown>[] = mutation.rows ?? [];
+        if (options.hooks?.beforeWrite) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          const payload = await options.hooks.beforeWrite(
+            { ...context, query, body: mutation.rows ?? [] },
+            { op: mutation.base.onConflict ? 'upsert' : 'insert', rows },
+          );
+          rows = payload.rows ?? rows;
+        }
         const result = await insertRows(
           { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
           table,
-          mutation.rows ?? [],
+          rows,
           query,
           mutation.base.prefer,
         );
+        if (options.hooks?.afterWrite) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          result.rows = await options.hooks.afterWrite({ ...context, query }, result.rows);
+        }
         return insertResponse(result);
       };
       return inTransaction(state, prepare);
     }
 
     if (mutation.kind === 'update') {
-      const result = await write(
-        (handle: DbHandle) => updateRows(
+      let patch: Record<string, unknown> = mutation.patch ?? {};
+      const result = await write(async (handle: DbHandle) => {
+        if (options.hooks?.beforeWrite) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          const payload = await options.hooks.beforeWrite({ ...context, query, body: patch }, { op: 'update', patch });
+          patch = payload.patch ?? patch;
+        }
+        const written = await updateRows(
           { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
           table,
-          mutation.patch ?? {},
+          patch,
           query,
           mutation.base.prefer,
           // `Prefer: handling`/`max-affected` until g6 parses them.
           state.request.headers.get('prefer'),
-          Object.keys(mutation.patch ?? {}),
-        ),
-      );
+          Object.keys(patch),
+        );
+        if (options.hooks?.afterWrite) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
+        }
+        return written;
+      });
       const written = writeResponse({
         kind: 'update',
         table,
         prefer,
         // A patch that names no column selects `WHERE false` (`QueryBuilder.hs:181-196`).
-        ...(Object.keys(mutation.patch ?? {}).length > 0 ? {} : { wroteColumns: false }),
+        ...(Object.keys(patch).length > 0 ? {} : { wroteColumns: false }),
         outcome: { rows: result.rows, count: result.count ?? null },
         dialect: database.dialect,
       });
@@ -1447,30 +1596,53 @@ async function handleRequest(
     }
 
     if (mutation.kind === 'replace') {
-      const result = await write(
-        (handle: DbHandle) => replaceRows(
+      const result = await write(async (handle: DbHandle) => {
+        let rows: Record<string, unknown>[] = mutation.rows ?? [];
+        if (options.hooks?.beforeWrite) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          const payload = await options.hooks.beforeWrite(
+            { ...context, query, body: rows },
+            { op: 'replace', rows },
+          );
+          rows = payload.rows ?? rows;
+        }
+        const written = await replaceRows(
           { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
           table,
-          mutation.rows ?? [],
+          rows,
           query,
           mutation.base.prefer,
-        ),
-      );
+        );
+        if (options.hooks?.afterWrite) {
+          const context = hookContextFor(state, handle, 'table', tableName);
+          written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
+        }
+        return written;
+      });
       // `201` when the row was inserted, `200` when it replaced one
       // (`Response.hs:148-164`, the `PUT` arm).
       return insertResponse(result);
     }
 
-    const result = await write(
-      (handle: DbHandle) => deleteRows(
+    const result = await write(async (handle: DbHandle) => {
+      if (options.hooks?.beforeWrite) {
+        const context = hookContextFor(state, handle, 'table', tableName);
+        await options.hooks.beforeWrite({ ...context, query, body: {} }, { op: 'delete' });
+      }
+      const written = await deleteRows(
         { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
         table,
         query,
         mutation.base.prefer,
         // `Prefer: handling`/`max-affected` until g6 parses them.
         state.request.headers.get('prefer'),
-      ),
-    );
+      );
+      if (options.hooks?.afterWrite) {
+        const context = hookContextFor(state, handle, 'table', tableName);
+        written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
+      }
+      return written;
+    });
     const written = writeResponse({
       kind: 'delete',
       table,
@@ -1643,6 +1815,8 @@ async function handleRpc(
   name: string,
   protocol: ProtocolOptions,
   inTransaction: InTransaction,
+  hookContextFor: HookContextFor,
+  hooks: Hooks | undefined,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
@@ -1725,27 +1899,36 @@ async function handleRpc(
       ...(argumentKeys?.columnKeys !== undefined ? { columnKeys: argumentKeys.columnKeys } : {}),
   });
   const dbgArgs = { schema, name, query: search.toString(), body, method };
-  const result = await inTransaction(state, (handle) => callFunction(
-    handle,
-    schema,
-    name,
-    search,
-    singleObjectBody ? text : body,
-    method,
-    {
-      ...(contentType !== null ? { contentType } : {}),
-      ...(payload !== null ? { text: payload } : {}),
-      ...(preferHeader ? { count: preferHeader.count } : {}),
-      ...(wantsObject ? { object: true } : {}),
-      ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
-      // The `Range` header names the page of a routine call (`qsRanges` is
-      // empty for one, `ApiRequest.hs:230-246`), and `pageWindow` has already
-      // intersected it with any `limit`/`offset`.
-      ...(window.offset !== 0 ? { offset: window.offset } : {}),
-      ...(window.limit !== undefined ? { limit: window.limit } : {}),
-      ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
-    },
-  ), { mode: txMode });
+  const result = await inTransaction(state, async (handle) => {
+    const called = await callFunction(
+      handle,
+      schema,
+      name,
+      search,
+      singleObjectBody ? text : body,
+      method,
+      {
+        ...(contentType !== null ? { contentType } : {}),
+        ...(payload !== null ? { text: payload } : {}),
+        ...(preferHeader ? { count: preferHeader.count } : {}),
+        ...(wantsObject ? { object: true } : {}),
+        ...(preferHeader.singleObject === true ? { singleObject: true } : {}),
+        // The `Range` header names the page of a routine call (`qsRanges` is
+        // empty for one, `ApiRequest.hs:230-246`), and `pageWindow` has already
+        // intersected it with any `limit`/`offset`.
+        ...(window.offset !== 0 ? { offset: window.offset } : {}),
+        ...(window.limit !== undefined ? { limit: window.limit } : {}),
+        ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
+      },
+    );
+    // `hooks.afterRead` also sees the rows a routine call returned, inside the
+    // same transaction.
+    if (hooks?.afterRead && !called.void && !called.scalar) {
+      const context = hookContextFor(state, handle, 'rpc', name);
+      called.rows = await hooks.afterRead({ ...context, query: search, body }, called.rows);
+    }
+    return called;
+  }, { mode: txMode });
   // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
   // its rows under the relation they are read from, a scalar under the domain
   // type it returns. A composite result answers rows, so it only offers JSON,

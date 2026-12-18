@@ -80,6 +80,20 @@ export {
   type SchemaCacheSnapshot,
   type TableMeta,
 } from './db/schema.js';
+export {
+  compileRoutes,
+  hookError,
+  matchRoute,
+  type HookAbort,
+  type HookContext,
+  type HookDialect,
+  type HookRouteContext,
+  type Hooks,
+  type RouteHandler,
+  type Routes,
+  type Row,
+  type WritePayload,
+} from './hooks.js';
 export { createSqliteKnex } from './db/sqlite.js';
 export { AnygrestError, translateDbError } from './errors.js';
 export { contentRangeH, finish, rangeStatus, type CorsOptions } from './http/response.js';
