@@ -46,6 +46,7 @@ export function oracleSqlState(error: { errorNum?: unknown; code?: unknown }): s
     case 942: // ORA-00942 table or view does not exist
       return '42P01';
     case 1031: // ORA-01031 insufficient privileges
+    case 28115: // ORA-28115 policy with check option violation (VPD WITH CHECK)
       return '42501';
     case 8177: // ORA-08177 can't serialize access for this transaction
       return '40001';

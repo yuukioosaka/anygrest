@@ -37,6 +37,7 @@ export function mssqlSqlState(error: { number?: unknown }): string | null {
     case 230: // column-level permission was denied
     case 262: // CREATE permission denied in database
     case 300: // VIEW permission denied
+    case 33504: // security policy block predicate rejects the row (row-level security WITH CHECK)
       return '42501';
     case 1205: // deadlock victim
       return '40P01';

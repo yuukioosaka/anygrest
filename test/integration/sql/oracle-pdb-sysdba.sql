@@ -93,8 +93,60 @@ grant select on app.users to web_user;
 grant select on app.comments to web_user;
 grant select, insert, update, delete on app.posts to web_user;
 
--- The scoped read of oracle.sql.
-grant select on app.posts_scoped to anon, web_user;
+-- 3. Row-level security on app.posts ------------------------------------------
+
+-- Virtual Private Database: two policies on app.posts, one per rule.
+-- `posts_rls_read` (oracle.sql) is the `WHERE` clause Oracle appends to
+-- SELECT: published rows, or the claims `sub`'s own. `posts_rls_write` is the
+-- clause for INSERT/UPDATE/DELETE: the `sub`'s own rows only, and with
+-- `update_check => true` a new row that fails it raises ORA-28115 (the way
+-- PostgreSQL's WITH CHECK does); DELETE silently deletes nothing else, as
+-- PostgreSQL's USING does. The predicate runs with its owner's (`app`)
+-- rights, so the roles need no `EXECUTE` on it. `app` owns the table and is
+-- exempt as the owner; the login is `web_user` (not `app`), so the policy
+-- applies. As on PostgreSQL, the role does not change the predicate — only
+-- the claims do (both roles carry the same table grants, so the role only
+-- decides whether the statement is allowed at all).
+-- Dropped first so a re-run keeps one of each (ORA-28101 otherwise).
+begin
+  dbms_rls.drop_policy(
+    object_schema => 'APP', object_name => 'POSTS', policy_name => 'POSTS_RLS_SELECT');
+exception
+  when others then
+    if sqlcode not in (-28102, -28101) then raise; end if;
+end;
+/
+begin
+  dbms_rls.drop_policy(
+    object_schema => 'APP', object_name => 'POSTS', policy_name => 'POSTS_RLS_WRITE');
+exception
+  when others then
+    if sqlcode not in (-28102, -28101) then raise; end if;
+end;
+/
+begin
+  dbms_rls.add_policy(
+    object_schema => 'APP',
+    object_name => 'POSTS',
+    policy_name => 'POSTS_RLS_SELECT',
+    function_schema => 'APP',
+    policy_function => 'POSTS_RLS_READ',
+    statement_types => 'SELECT',
+    policy_type => dbms_rls.dynamic);
+end;
+/
+begin
+  dbms_rls.add_policy(
+    object_schema => 'APP',
+    object_name => 'POSTS',
+    policy_name => 'POSTS_RLS_WRITE',
+    function_schema => 'APP',
+    policy_function => 'POSTS_RLS_WRITE',
+    statement_types => 'INSERT, UPDATE, DELETE',
+    policy_type => dbms_rls.dynamic,
+    update_check => true);
+end;
+/
 
 -- The routines of oracle.sql. `EXECUTE` on the types is what makes them visible
 -- in `all_coll_types`/`all_type_attrs`, where anygrest reads the pipelined

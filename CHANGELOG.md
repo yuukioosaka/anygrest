@@ -9,19 +9,32 @@ All notable changes to this project are documented here. This file starts at
 
 - **Live integration suite: row-level security per engine.** The live suite
   (`test/integration/live.test.ts`) now has an `RLS` section for every
-  engine. PostgreSQL is the only engine that enforces row-level security in
-  the database, and the tests exercise its policies (`anon` reads published
-  rows or its own rows through the `FOR ALL` write policy; `web_user` reads
-  published rows and its own drafts; writes and `42501` refusals are scoped to
-  the claims `sub`). MySQL, MariaDB, SQL Server and Oracle have no per-row
-  policy here, so the fixtures provide a `posts_scoped` view that applies the
-  same predicate to the request claims (`anygrest_claim` on MySQL/MariaDB,
-  `SESSION_CONTEXT` on SQL Server, `SYS_CONTEXT` on Oracle), and the tests
-  show that the scope covers reads only: a write through the view reaches the
-  base table where the grants allow it. CockroachDB has neither, and the suite
-  records that. The SQL Server and Oracle fixtures drop the old
-  `posts_visible` view (which leaked into the introspection relations) in
-  favour of `posts_scoped`.
+  engine, and the fixtures enforce the same predicate natively where the
+  engine can: published rows or the claims `sub`'s own are visible, and only
+  the `sub`'s own rows are writable (`42501` on a refused insert, silently no
+  rows on another user's update/delete).
+  - **PostgreSQL** — `CREATE POLICY` + `SET LOCAL ROLE` (`anon` reads
+    published rows or its own rows through the `FOR ALL` write policy;
+    `web_user` reads published rows and its own drafts).
+  - **SQL Server** — a security policy on `dbo.posts`: a `FILTER` predicate
+    (`published = 1 or owner = claims.sub`) and three `BLOCK` predicates
+    (`AFTER INSERT`, `AFTER UPDATE`, `BEFORE DELETE`: `owner = claims.sub`),
+    reading the claims from `SESSION_CONTEXT`. anygrest's `EXECUTE AS USER`
+    makes the policy apply although the suite logs in as `sa` (a sysadmin
+    bypasses it). A block predicate violation (error 33504) now maps to
+    `42501`.
+  - **Oracle** — Virtual Private Database (`DBMS_RLS`): a read policy
+    (`posts_rls_read`) and a write policy (`posts_rls_write` with
+    `update_check => true`) on `app.posts`, reading the claims from the
+    `anygrest` context through `SYS_CONTEXT`. A `WITH CHECK` violation
+    (ORA-28115) now maps to `42501`.
+  - **MySQL, MariaDB** — no row policy; the fixture provides a `posts_scoped`
+    view that applies the same predicate to the request claims through
+    `anygrest_claim`, and the tests show the scope covers reads only.
+  - **CockroachDB** — neither, and the suite records that.
+
+  The SQL Server and Oracle fixtures drop the old `posts_visible` /
+  `posts_scoped` views in favour of the native policies.
 
 - **Documentation structure.** The README is now a short entry point with a
   document index; the guides moved to `docs/` (`getting-started.md`,
