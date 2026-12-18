@@ -1,12 +1,14 @@
 # PostgREST 適合状況と残作業 — TODO
 
+> 開発作業用のメモ（旧ルート `todo.md`）。利用者向けドキュメントではありません。
+
 最終更新: 2026-12-06
 対象: PostgREST v17 系（`test/spec` 上流スイート）との比較
 基準コミット: `09b30cb`（PR #56 マージ後）
 バージョン: 0.4.0
 
 利用者向けの非互換一覧は `README.md` の「Limits and PostgREST differences」に、
-機能ごとの実装状況は [`docs/features.md`](docs/features.md) に集約している。
+機能ごとの実装状況は [`features.md`](features.md) に集約している。
 この文書は作業メモ兼、**上流 spec の実測結果表**。
 
 ---
@@ -63,7 +65,7 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 485 失敗するため、**anygrest 固有のギャップは 288**（`PlanSpec` を除けば 204）。
 失敗数の絶対値だけで判断しないこと。
 
-> 網羅的な機能別の実装状況は [`docs/features.md`](docs/features.md) を参照。
+> 網羅的な機能別の実装状況は [`features.md`](features.md) を参照。
 > この文書は作業メモとして、spec 単位の数値と残作業を残す。
 
 ### 2.1 通過済み（失敗 0）
@@ -167,7 +169,7 @@ anygrest の問題ではない。
 
 ## 3. 優先度サマリ（実装すべきもの）
 
-`docs/features.md` の機能表と対応させた、実際に手を入れるべき順。
+`features.md` の機能表と対応させた、実際に手を入れるべき順。
 
 | # | 領域 | ギャップ | 影響 | 規模 | エンジン | 備考 |
 | :-- | :--- | ---: | :--- | :--: | :--- | :--- |
@@ -230,7 +232,7 @@ anygrest の問題ではない。
 
 ## 4. その他の未実装機能（spec 外）
 
-利用者向けの整理は [`docs/features.md`](docs/features.md) にある。
+利用者向けの整理は [`features.md`](features.md) にある。
 ここでは設定オプションだけ列挙する。
 
 ### 4.1 設定オプション

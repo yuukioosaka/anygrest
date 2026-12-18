@@ -13,7 +13,7 @@
  * driver-level error for one it silently emits); `unexpected` means it failed
  * some other way and is worth looking at.
  *
- * Writes to `test/integration/compat-matrix.json`, which
+ * Writes to `docs/development/compat-matrix.json`, which
  * `docs/compatibility.md` is generated from.
  */
 import { writeFileSync } from 'node:fs';
@@ -815,7 +815,7 @@ async function main(): Promise<void> {
     console.error(`  ${engine.name} done`);
   }
 
-  const out = join(here, '..', '..', 'docs', 'compat-matrix.json');
+  const out = join(here, '..', '..', 'docs', 'development', 'compat-matrix.json');
   writeFileSync(out, `${JSON.stringify(matrix, null, 2)}\n`);
   console.error(`wrote ${out}`);
 

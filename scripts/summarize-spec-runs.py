@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarises the saved spec-run logs in `docs/spec-runs/`.
+"""Summarises the saved spec-run logs in `docs/development/spec-runs/`.
 
 The logs come from `test/postgrest-spec/run-spec.ps1` (oracle's spec binary,
 `--match Feature.Query.QuerySpec` or the full suite). Each failure block is
@@ -9,7 +9,7 @@ numbered `N) pipeline mode = off, Feature.Query.QuerySpec, <describe>,
 
 Usage:
   python scripts/summarize-spec-runs.py [--family Feature.Query.QuerySpec]
-  python scripts/summarize-spec-runs.py docs/spec-runs/mysql-QuerySpec-2026-12-16.log
+  python scripts/summarize-spec-runs.py docs/development/spec-runs/mysql-QuerySpec-2026-12-16.log
 """
 import collections
 import re
@@ -51,7 +51,7 @@ def main():
         i = args.index('--family')
         family = args[i + 1]
         del args[i:i + 2]
-    root = Path(__file__).resolve().parent.parent / 'docs' / 'spec-runs'
+    root = Path(__file__).resolve().parent.parent / 'docs' / 'development' / 'spec-runs'
     paths = [Path(a) for a in args] or sorted(root.glob('*.log'))
     if not paths:
         print('no logs in', root)

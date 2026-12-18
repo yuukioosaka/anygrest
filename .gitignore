@@ -2,7 +2,7 @@ node_modules/
 dist/
 .next/
 *.log
-!docs/spec-runs/*.log
+!docs/development/spec-runs/*.log
 *.tsbuildinfo
 test-results/
 nul

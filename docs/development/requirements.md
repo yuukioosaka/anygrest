@@ -1,4 +1,6 @@
 # Project: anygrest
+
+> 初期要件メモ（開発用）。利用者向けドキュメントはリポジトリルートの [README](../../README.md) から。
 PostgREST互換のREST APIをあらゆるSQLデータベース（SQLite, MySQL, PostgreSQL等）から自動生成する、Node.js / TypeScript製の軽量ライブラリを構築してください。
 
 ## ゴール
