@@ -1746,8 +1746,11 @@ function payloadColumnNames(
 ): string[] | null {
   if (columns === null) return null;
   // The list is read like a select's: `*` is every column, and a blank entry is
-  // the parser's error (`field name (* or [a..z0..9_$])`).
-  const items = columns.split(',').map((name) => name.trim());
+  // the parser's error (`field name (* or [a..z0..9_$])`). A name may be a
+  // double-quoted CSV field (`?columns="id","name"`, what `postgrest-js` sends
+  // for a bulk insert): postgrest's `pRequestColumns` unquotes it, with `""`
+  // for a literal quote.
+  const items = splitColumnList(columns);
   if (items.some((name) => name === '')) throw reportColumnsParseError(columns);
   if (items.includes('*')) return null;
   if (!schema) return items;
@@ -1766,6 +1769,31 @@ function payloadColumnNames(
   return items.map((name) => meta.columns.find((column) => column.name.toLowerCase() === name.toLowerCase())?.name ?? name);
 }
 
+/** Splits `?columns=` into field names, unquoting `"..."` CSV fields. */
+function splitColumnList(columns: string): string[] {
+  const items: string[] = [];
+  let index = 0;
+  for (;;) {
+    while (columns[index] === ' ') index += 1;
+    let name = '';
+    if (columns[index] === '"') {
+      index += 1;
+      for (; index < columns.length; index += 1) {
+        if (columns[index] !== '"') name += columns[index];
+        else if (columns[index + 1] === '"') { name += '"'; index += 1; }
+        else { index += 1; break; }
+      }
+    }
+    const end = columns.indexOf(',', index);
+    if (columns[index] !== ',' && index < columns.length) {
+      // an unquoted field runs to the next comma (a quoted one already ended)
+      name += (end === -1 ? columns.slice(index) : columns.slice(index, end)).trim();
+    }
+    items.push(name.trim());
+    if (end === -1) return items;
+    index = end + 1;
+  }
+}
 /**
  * The `PGRST100` of an unreadable `?columns=`, with Haskell's parser message
  * (`ApiRequest.hs` `pRequestColumns` reports the list it read, and the

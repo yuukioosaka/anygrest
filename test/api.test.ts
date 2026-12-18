@@ -796,6 +796,24 @@ describe('mutations', () => {
     );
   });
 
+  it('reads the `?columns=` names a bulk insert quotes (postgrest-js sends `columns="id","name"`)', async () => {
+    const { status } = await request('/users?columns=%22name%22%2C%22email%22&select=name', json([
+      { name: 'Quoted A', email: 'quoted-a@example.com', bio: 'dropped' },
+      { name: 'Quoted B', email: 'quoted-b@example.com', bio: 'dropped too' },
+    ]));
+    assert.equal(status, 201);
+    assert.deepEqual((await request('/users?email=like.quoted-%25&select=name,bio&order=name.asc')).body, [
+      { name: 'Quoted A', bio: null },
+      { name: 'Quoted B', bio: null },
+    ]);
+  });
+
+  it('rejects a quoted `?columns=` name the table lacks with PGRST204', async () => {
+    const { status, body } = await request('/users?columns=%22name%22%2C%22nope%22', json({ name: 'Quoted C', nope: 1 }));
+    assert.equal(status, 400);
+    assert.equal((body as { code: string }).code, 'PGRST204');
+  });
+
   it('rejects duplicate keys with 409', async () => {
     const { status, body } = await request('/users', json({ name: 'Dup', email: 'ada@example.com' }));
     assert.equal(status, 409);

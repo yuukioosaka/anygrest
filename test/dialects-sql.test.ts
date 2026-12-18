@@ -5,7 +5,7 @@ import { dialectCapabilities, dialectFamily, isCockroach, normalizeDialect, type
 import { sessionFor, supportsSessionContext } from '../src/db/session.ts';
 import { parseFilters } from '../src/query/parser.ts';
 import { applyFilters } from '../src/sql/filters.ts';
-import { applyOrderTerms } from '../src/sql/read.ts';
+import { applyOrderTerms, subqueryFrom } from '../src/sql/read.ts';
 import { castExpression, jsonExpression } from '../src/sql/select.ts';
 import type { JsonPath } from '../src/query/ast.ts';
 
@@ -389,5 +389,31 @@ describe('type casts outside PostgreSQL', () => {
 
   it('rejects a type the engine cannot express', () => {
     assert.throws(() => castExpression(client('mssql'), 'id', 'tsvector', 'x', 'mssql'), /does not exist/);
+  });
+});
+
+describe('derived tables', () => {
+  const derived = (dialect: Dialect, alias: string): string => {
+    const db = client(dialect);
+    const source = db('tasks').select('id').where('project_id', '=', 1);
+    return db.select('*').from(subqueryFrom(db, dialect, source, alias)).toSQL().toNative().sql;
+  };
+
+  it('aliases without AS on Oracle, where AS before a table alias is a syntax error', () => {
+    const sql = derived('oracle', 'ANYGREST_WINDOW');
+    assert.match(sql, /^select \* from \(\(select "id" from "tasks" where "project_id" = :1\)\) "ANYGREST_WINDOW"$/);
+    assert.doesNotMatch(sql, /\) as "ANYGREST_WINDOW"/);
+  });
+
+  it('keeps AS on the other engines', () => {
+    assert.match(derived('postgres', 'w'), /^select \* from \(\(select "id" from "tasks" where "project_id" = \$1\)\) as "w"$/);
+    assert.match(derived('mysql', 'w'), /^select \* from \(\(select `id` from `tasks` where `project_id` = \?\)\) as `w`$/);
+    assert.match(derived('mssql', 'w'), /^select \* from \(\(select \[id\] from \[tasks\] where \[project_id\] = @p0\)\) as \[w\]$/);
+  });
+
+  it('wraps a SQL string source with its bindings', () => {
+    const db = client('oracle');
+    const sql = db.select('*').from(subqueryFrom(db, 'oracle', { sql: 'select 1 as id where 1 = ?', bindings: [1] }, 'q')).toSQL().toNative().sql;
+    assert.equal(sql, 'select * from (select 1 as id where 1 = :1) "q"');
   });
 });

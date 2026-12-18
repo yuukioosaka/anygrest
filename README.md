@@ -461,6 +461,15 @@ npm run spec:cross     # replay the engine-independent upstream spec subset on a
 
 `npm run dev` also honours `DATABASE_URL` with `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…` or `mariadb://…`. For MSSQL and Oracle, call `connectDatabase({ client: 'mssql' | 'oracle', connection: {…} })` from your own entry point — their connection objects are richer than a URL.
 
+`test/supabase-js-engines.test.ts` (part of `npm test`) drives the official
+`@supabase/supabase-js` client — reads, embeds, filters, ordering, paging,
+`single`/`maybeSingle`, counts, CSV, inserts, updates, upserts, deletes, error
+codes and RPC — against anygrest serving each of PostgreSQL, MySQL, SQL Server
+and Oracle. It connects to the spec containers' default ports
+(`test/postgrest-spec/docker-compose.yml`); an engine whose database is
+unreachable is reported skipped, so `npm test` stays self-contained. Each URL
+can be overridden with `ANYGREST_SUPABASE_{PG,MYSQL,MSSQL,ORACLE}_URL`.
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
