@@ -3,17 +3,49 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
-## Unreleased
+## 0.7.0
 
-### Removed
+### Breaking
 
-- **The `like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)` pattern
-  lists** and the dotted `like.anyof.{…}` spelling. They were an anygrest-only
-  extension with no PostgREST counterpart; PostgREST's own `(any)` / `(all)`
-  quantifiers (`like(any).{…}`, what postgrest-js's `.likeAnyOf()` sends) are
-  unchanged. The removed spellings now fail as unknown operators with
-  `400 PGRST100`; the dotted form is read as the literal `like` pattern
-  `anyof.{…}`, as upstream does.
+- **The `like(anyof)` / `like(allof)` / `ilike(anyof)` / `ilike(allof)`
+  pattern lists are removed**, along with the dotted `like.anyof.{…}` spelling.
+  They were an anygrest-only extension with no PostgREST counterpart;
+  PostgREST's own `(any)` / `(all)` quantifiers (`like(any).{…}`, what
+  postgrest-js's `.likeAnyOf()` sends) are unchanged. The removed spellings
+  now fail as unknown operators with `400 PGRST100`; the dotted form is read
+  as the literal `like` pattern `anyof.{…}`, as upstream does.
+
+### Fixes
+
+- **`?columns=` accepts quoted CSV fields** (`?columns="id","name"`, what
+  postgrest-js sends for a bulk insert); `""` is a literal quote.
+- **Oracle derived tables alias without `AS`** (`ORA-03048`), fixing embeds
+  with limit / order.
+- **Oracle long claim sets fall back to no SQL-visible claims** when
+  `DBMS_SESSION.SET_IDENTIFIER` hits its 64-byte limit (`ORA-28264`); the
+  request still runs.
+
+### Tests
+
+- **`test/supabase-js-engines.test.ts`**: the official
+  `@supabase/supabase-js` client driven across PostgreSQL, MySQL, SQL Server
+  and Oracle (select, embeds, filters, ordering, paging, single/maybeSingle,
+  counts, csv, insert/update/upsert/delete, error codes, rpc).
+- **`test/supabase-js-coverage.test.ts`**: a branch-coverage sweep calling
+  every postgrest-js client surface once per engine (filters, transforms,
+  mutations, rpc modes, schema / OpenAPI spec).
+
+### Docs
+
+- **README refreshed** against current behaviour: Swagger 2.0 (not OpenAPI
+  3.0), the full options list, `match` / `imatch` on every engine, OpenAPI
+  comments and `/rpc/<name>` paths, `max-affected` / `handling=strict`,
+  Oracle claim notes, and the compatibility matrix.
+- **Compatibility matrix adds `explain` / `explain analyze`** under a new
+  **Explain** group: `no` on every engine because
+  `application/vnd.pgrst.plan` is not implemented (`406 PGRST107`, before any
+  SQL runs). `PGRST107` now renders as "media type not offered (PGRST107)" in
+  the reasons table.
 
 ## 0.6.2
 
