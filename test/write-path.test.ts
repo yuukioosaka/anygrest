@@ -19,6 +19,9 @@ async function setup(): Promise<void> {
   await seedDemo(database.knex);
   await database.knex.raw('CREATE TABLE pairs (a INTEGER NOT NULL, b TEXT NOT NULL, note TEXT, PRIMARY KEY (a, b))');
   await database.knex.raw('CREATE TABLE logs (msg TEXT, level INTEGER)');
+  await database.knex.raw(
+    'CREATE TABLE form_values ("integer" INTEGER NOT NULL, "double" REAL NOT NULL, "boolean" TINYINT NOT NULL)',
+  );
   api = await createAnygrest(database as never);
   app = api.app;
 }
@@ -136,5 +139,26 @@ describe('write representation path', () => {
     assert.deepEqual((body as Array<{ id: number; name: string }>).map((row) => ({ id: row.id, name: row.name })), [
       { id: 99, name: 'New' },
     ]);
+  });
+
+  it('reads a form body\'s text values by column type on MySQL (html form insert)', async () => {
+    await setup();
+    const table = api.schema.table('form_values') as TableMeta;
+    const ctx = { database: { knex: database.knex, dialect: 'mysql' }, schema: api.schema };
+    const query = {
+      table: table.name,
+      select: [{ kind: 'column', column: '*', alias: '*' }],
+      filters: null,
+      orders: [],
+    } as QueryAST;
+    await insertRows(
+      ctx as never,
+      table,
+      [{ integer: '13', double: '3.14159', boolean: 'false' }],
+      query,
+      parsePrefer('return=representation'),
+    );
+    const stored = await database.knex('form_values').first();
+    assert.deepEqual(stored, { integer: 13, double: 3.14159, boolean: 0 });
   });
 });

@@ -2532,6 +2532,47 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
       defineSafeProperty(output, column.name, Number.isNaN(parsed.getTime()) ? value : parsed);
       continue;
     }
+    // A form body carries every value as text (`application/x-www-form-urlencoded`),
+    // which PostgreSQL coerces on its way into the column (`json_to_record`'s
+    // input function) while MySQL, Oracle and SQL Server reject `'false'` for a
+    // boolean-spelled column (`InsertSpec.hs` "from an html form, accepts
+    // disparate json types"): the text is read the way PostgreSQL's `boolin`
+    // reads it.
+    if (
+      (dialect === 'mysql' || dialect === 'mariadb' || dialect === 'mssql' || dialect === 'oracle')
+      && typeof value === 'string'
+      // MySQL's catalogue reports a boolean column's `tinyint(1)` as plain `tinyint`.
+      && /^(bool|boolean|bit|tinyint|number\(1\))$/i.test(column.dataType.trim())
+    ) {
+      const text = value.trim().toLowerCase();
+      const parsed = text === 'true' || text === 't' || text === '1'
+        ? true
+        : text === 'false' || text === 'f' || text === '0' ? false : null;
+      if (parsed !== null) {
+        const numeric = dialect === 'mysql' || dialect === 'mariadb' || dialect === 'oracle';
+        defineSafeProperty(output, column.name, numeric ? (parsed ? 1 : 0) : parsed);
+        continue;
+      }
+    }
+    // The same text coercion for a numeric column: a form body's `integer=13`
+    // is the number `13`, as PostgreSQL's input function reads it. The engine
+    // would store the string all the same, but the key it reports back
+    // (`insertId` 0 for a key the statement named) is taken from a numeric
+    // payload value, so `where integer = '13'` is what reads the written row
+    // back (`InsertSpec.hs` "from an html form, accepts disparate json types").
+    if (
+      (dialect === 'mysql' || dialect === 'mariadb' || dialect === 'mssql' || dialect === 'oracle')
+      && typeof value === 'string'
+      && /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|number|number\([^)]*\)|smallmoney|money|binary_float|binary_double)$/i
+        .test(column.dataType.trim())
+      && /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(value.trim())
+    ) {
+      const parsed = Number(value.trim());
+      if (Number.isFinite(parsed)) {
+        defineSafeProperty(output, column.name, parsed);
+        continue;
+      }
+    }
     // A JSON column takes the document's text on the engines whose driver
     // cannot bind a JavaScript object (Oracle, SQL Server); PostgreSQL and
     // MySQL bind it themselves.
