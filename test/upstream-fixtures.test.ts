@@ -137,6 +137,15 @@ describe('statements the fixture produces but psql never does', () => {
     assert.match(converted, /, link int not null,\n  constraint .*foreign key \(link\) references pages \(`link`\)\n\)/);
   });
 
+  it('maps `jsonb` to Oracle\'s own `json` type and keeps its default', () => {
+    const converted = convert(
+      'oracle',
+      'CREATE TABLE channels (\n  id integer primary key,\n  data jsonb DEFAULT \'{"foo": "bar"}\' NOT NULL\n)',
+    );
+    assert.match(converted, /data json DEFAULT '\{"foo": "bar"\}'/);
+    assert.doesNotMatch(converted, /\bclob\b/i);
+  });
+
   it('gives SQL Server a sequence default in place of an identity column', () => {
     const converted = convert('mssql', 'CREATE TABLE items (\n  id serial primary key\n, name text\n)');
     assert.match(converted, /create sequence \[items_id_seq\] start with 1 increment by 1/);

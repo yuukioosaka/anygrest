@@ -590,3 +590,10 @@ restarted. Failures of the whole family:
   are now lifted to table constraints like trailing-comma ones, with trailing
   `not null` kept on the column. This adds the FKs of many fixture tables.
 - **`default next value for ...`** is treated as a default by `padDefaults`.
+
+### Oracle JSON columns, 18 December 2026
+
+The Oracle fixture maps `json`/`jsonb` to Oracle's own `json` type (with its
+default) instead of `clob`, so reads return the parsed document and a write
+binds the document's text on the drivers that cannot bind a JavaScript object
+(`sanitizeWriteValues`). Oracle `QuerySpec`: 176 → 174 failures.

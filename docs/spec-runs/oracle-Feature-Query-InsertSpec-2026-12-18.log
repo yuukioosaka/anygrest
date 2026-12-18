@@ -248,16 +248,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.119
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.701
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:31 GMT
+         Date: Fri, 18 Dec 2026 00:46:37 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/disparate json types/accepts disparate json types/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/disparate json types/accepts disparate json types/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:46:11: 
   2) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, disparate json types, filters columns in result using &select
@@ -272,16 +272,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.883
+         server-timing: jwt;dur=0.020, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.204
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:31 GMT
+         Date: Fri, 18 Dec 2026 00:46:37 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"integer":14,"varchar":"testing!"}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/disparate json types/filters columns in result using &select/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/disparate json types/filters columns in result using &select/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:65:11: 
   3) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, disparate json types, ignores &select when return not set or using return=minimal
@@ -293,16 +293,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.753
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.680
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:31 GMT
+         Date: Fri, 18 Dec 2026 00:46:37 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/disparate json types/ignores &select when return not set or using return=minimal/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/disparate json types/ignores &select when return not set or using return=minimal/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:161:11: 
   4) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, requesting headers only representation, should not throw and return location header when selecting without PK
@@ -312,13 +312,13 @@ Failures:
          content-length: 0
          content-range: */*
          preference-applied: return=headers-only
-         server-timing: jwt;dur=0.015, parse;dur=0.000, plan;dur=0.000, transaction;dur=26.729, response;dur=0.000
+         server-timing: jwt;dur=0.013, parse;dur=0.000, plan;dur=0.000, transaction;dur=23.872, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:32 GMT
+         Date: Fri, 18 Dec 2026 00:46:37 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header when selecting without PK/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header when selecting without PK/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:178:11: 
   5) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, requesting headers only representation, should not throw and return location header for partitioned tables when selecting without PK
@@ -338,16 +338,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.030, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.958
+         server-timing: jwt;dur=0.014, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.877
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:32 GMT
+         Date: Fri, 18 Dec 2026 00:46:37 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header for partitioned tables when selecting without PK/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header for partitioned tables when selecting without PK/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:214:11: 
   6) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, from an html form, accepts disparate json types
@@ -361,16 +361,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.089
+         server-timing: jwt;dur=0.015, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.848
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:32 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/from an html form/accepts disparate json types/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/from an html form/accepts disparate json types/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:231:13: 
   7) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with auto-incrementing pk, succeeds with 201 and location header
@@ -383,16 +383,16 @@ Failures:
          content-length: 312
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.198
+         server-timing: jwt;dur=0.014, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.886
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:32 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST202\",\"details\":\"Searched for the function UPSTREAM.reset_sequence with parameters name, value or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.\",\"hint\":null,\"message\":\"Could not find the function UPSTREAM.reset_sequence(name, value) in the schema cache\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with auto-incrementing pk/succeeds with 201 and location header/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with auto-incrementing pk/succeeds with 201 and location header/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:257:13: 
   8) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with simple pk, fails with 400 and error
@@ -400,7 +400,7 @@ Failures:
          expected: {"code":"23502","details":"Failing row contains (null, foo).","hint":null,"message":"null value in column \"k\" of relation \"simple_pk\" violates not-null constraint"}
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"SIMPLE_PK\".\"K\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with simple pk/fails with 400 and error/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with simple pk/fails with 400 and error/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:281:13: 
   9) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with no pk, returns full details of inserted record if asked
@@ -408,7 +408,7 @@ Failures:
          expected: [{"a":"bar","b":"baz"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/returns full details of inserted record if asked/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/returns full details of inserted record if asked/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:305:13: 
   10) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with no pk, can post nulls
@@ -416,7 +416,7 @@ Failures:
          expected: [{"a":null,"b":"foo"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/can post nulls/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/can post nulls/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:317:11: 
   11) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with compound pk supplied, builds response location header appropriately
@@ -427,7 +427,7 @@ Failures:
          expected: [{"extra":null,"k1":12,"k2":"Rock & R+ll"}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with compound pk supplied/builds response location header appropriately/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with compound pk supplied/builds response location header appropriately/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:333:11: 
   12) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with bulk insert, returns 201 but no location header
@@ -439,16 +439,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.613
+         server-timing: jwt;dur=0.015, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.879
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:32 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with bulk insert/returns 201 but no location header/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with bulk insert/returns 201 but no location header/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:375:11: 
   13) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, attempting to insert a row with the same primary key, fails returning a 409 Conflict
@@ -456,29 +456,23 @@ Failures:
          expected: {"code":"23505","details":"Key (k)=(xyyx) already exists.","hint":null,"message":"duplicate key value violates unique constraint \"simple_pk_pkey\""}
          but got:  {"code":"23505","details":null,"hint":null,"message":"duplicate key value violates unique constraint"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/attempting to insert a row with the same primary key/fails returning a 409 Conflict/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/attempting to insert a row with the same primary key/fails returning a 409 Conflict/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:391:11: 
   14) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, jsonb, serializes nested object
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":{"foo":"bar"}}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested object/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested object/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:402:11: 
   15) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, jsonb, serializes nested array
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":[1,2,3]}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested array/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested array/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:411:11: 
   16) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts a row with all-default columns
@@ -490,16 +484,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.316
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.732
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:425:11: 
   17) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts two rows with all-default columns
@@ -511,16 +505,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.690
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.495
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts two rows with all-default columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts two rows with all-default columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:437:11: 
   18) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts a row with all-default columns with prefer=rep
@@ -533,16 +527,16 @@ Failures:
          content-length: 312
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.017
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=8.795
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST202\",\"details\":\"Searched for the function UPSTREAM.reset_sequence with parameters name, value or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.\",\"hint\":null,\"message\":\"Could not find the function UPSTREAM.reset_sequence(name, value) in the schema cache\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:461:11: 
   19) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts a row with all-default columns with prefer=rep and &select=
@@ -555,27 +549,24 @@ Failures:
          content-length: 312
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.760
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=9.564
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST202\",\"details\":\"Searched for the function UPSTREAM.reset_sequence with parameters name, value or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.\",\"hint\":null,\"message\":\"Could not find the function UPSTREAM.reset_sequence(name, value) in the schema cache\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep and &select=/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep and &select=/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:485:11: 
   20) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, insignificant whitespace, ignores it and successfuly inserts with json payload
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":{"foo":"bar"}}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/insignificant whitespace/ignores it and successfuly inserts with json payload/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/insignificant whitespace/ignores it and successfuly inserts with json payload/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:506:11: 
   21) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, bit and char columns with length, should insert to a bit column with length
@@ -583,7 +574,7 @@ Failures:
          expected: [{"bit":"10101"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a bit column with length/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a bit column with length/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:516:11: 
   22) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, bit and char columns with length, should insert to a char column with length
@@ -591,7 +582,7 @@ Failures:
          expected: [{"char":"abcde"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a char column with length/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a char column with length/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:527:11: 
   23) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, ignores json keys not included in ?columns
@@ -602,7 +593,7 @@ Failures:
          expected: [{"body":"xxx","id":200,"owner":"postgrest_test_anonymous"}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"ARTICLES\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/ignores json keys not included in ?columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/ignores json keys not included in ?columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:576:11: 
   24) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, returns missing table error even if also has invalid ?columns
@@ -610,7 +601,7 @@ Failures:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.garlic' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.garlic' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:602:13: 
   25) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts table default values(field-with_sep) when json keys are undefined
@@ -623,16 +614,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.270
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.543
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:38 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"arr_data":null,"field-with_sep":1,"id":4,"name":"Vier","settings":null},{"arr_data":null,"field-with_sep":1,"id":5,"name":"Funf","settings":null},{"arr_data":[1,2,3],"field-with_sep":6,"id":6,"name":"Sechs","settings":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"COMPLEX_ITEMS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts table default values(field-with_sep) when json keys are undefined/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts table default values(field-with_sep) when json keys are undefined/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:620:13: 
   26) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts view default values(field-with_sep) when json keys are undefined
@@ -645,16 +636,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.018, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.745
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=23.203
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:39 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"arr_data":null,"field-with_sep":1,"id":7,"name":"Sieben","settings":null},{"arr_data":null,"field-with_sep":1,"id":8,"name":"Default","settings":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"COMPLEX_ITEMS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts view default values(field-with_sep) when json keys are undefined/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts view default values(field-with_sep) when json keys are undefined/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:634:13: 
   27) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, doesn't insert json duplicate keys(since it uses jsonb)
@@ -662,7 +653,7 @@ Failures:
          expected: [{"data":{"a":2},"id":3}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/doesn't insert json duplicate keys(since it uses jsonb)/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/doesn't insert json duplicate keys(since it uses jsonb)/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:645:13: 
   28) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts a default on a generated by default as identity column
@@ -675,16 +666,16 @@ Failures:
          content-length: 203
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.783
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=32.501
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:33 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"data":{"foo":"bar"},"slug":"foo"}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"CHANNELS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a generated by default as identity column/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a generated by default as identity column/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:660:13: 
   29) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, fails with a good error message on generated always columns
@@ -692,7 +683,7 @@ Failures:
          expected: {"code":"428C9","details":"Column \"b\" is a generated column.","hint":null,"message":"cannot insert a non-DEFAULT value into column \"b\""}
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'a' column of 'foo' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/fails with a good error message on generated always columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/fails with a good error message on generated always columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:675:13: 
   30) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts a default on a DOMAIN with default
@@ -700,7 +691,7 @@ Failures:
          expected: [{"id":666,"name":"Lu"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a DOMAIN with default/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a DOMAIN with default/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:686:13: 
   31) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts a COLUMN default before a DOMAIN default with missing=default
@@ -708,29 +699,22 @@ Failures:
          expected: [{"id":420,"name":"Demon"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a COLUMN default before a DOMAIN default with missing=default/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a COLUMN default before a DOMAIN default with missing=default/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:697:9: 
   32) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, inserts json that has duplicate keys
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":{"a":2},"id":3}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/inserts json that has duplicate keys/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/inserts json that has duplicate keys/" --seed 1761778958
 
-  test/spec/Feature/Query/InsertSpec.hs:728:11: 
+  test/spec/Feature/Query/InsertSpec.hs:732:9: 
   33) pipeline mode = off, Feature.Query.InsertSpec, Posting new record, with unicode values, succeeds and returns usable location header
-       status mismatch:
-         expected: 201
-         but got:  409
-       body mismatch:
-         expected: ""
-         but got:  "{\"code\":\"23505\",\"details\":null,\"hint\":null,\"message\":\"duplicate key value violates unique constraint\"}"
+       uncaught exception: IOException of type UserError
+       user error (Pattern match failure in 'do' block at test/spec/Feature/Query/InsertSpec.hs:732:9-21)
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with unicode values/succeeds and returns usable location header/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Posting new record/with unicode values/succeeds and returns usable location header/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:772:11: 
   34) pipeline mode = off, Feature.Query.InsertSpec, CSV insert, requesting full representation, returns full details of inserted record
@@ -738,7 +722,7 @@ Failures:
          expected: "a,b\nbar,baz"
          but got:  "\n"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/CSV insert/requesting full representation/returns full details of inserted record/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/CSV insert/requesting full representation/returns full details of inserted record/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:783:11: 
   35) pipeline mode = off, Feature.Query.InsertSpec, CSV insert, requesting full representation, can post nulls
@@ -746,7 +730,7 @@ Failures:
          expected: "a,b\n,foo"
          but got:  "\n"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/CSV insert/requesting full representation/can post nulls/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/CSV insert/requesting full representation/can post nulls/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:817:9: 
   36) pipeline mode = off, Feature.Query.InsertSpec, Row level permission, set user_id when inserting rows
@@ -757,7 +741,7 @@ Failures:
          expected: [{"owner":"jdoe","secret":"nyancat"}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Row level permission/set user_id when inserting rows/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Row level permission/set user_id when inserting rows/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:838:9: 
   37) pipeline mode = off, Feature.Query.InsertSpec, tables with self reference foreign keys, embeds parent after insert
@@ -765,7 +749,7 @@ Failures:
          expected: [{"id":6,"name":"wot","parent_content":{"name":"wut"}}]
          but got:  [{"id":6,"name":"wot","parent_content":[]}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/tables with self reference foreign keys/embeds parent after insert/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/tables with self reference foreign keys/embeds parent after insert/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:850:9: 
   38) pipeline mode = off, Feature.Query.InsertSpec, table with limited privileges, succeeds inserting if correct select is applied
@@ -776,7 +760,7 @@ Failures:
          expected: [{"article_id":2,"user_id":1}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/table with limited privileges/succeeds inserting if correct select is applied/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/table with limited privileges/succeeds inserting if correct select is applied/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:861:9: 
   39) pipeline mode = off, Feature.Query.InsertSpec, table with limited privileges, fails inserting if more columns are selected
@@ -787,7 +771,7 @@ Failures:
          expected: {"code":"42501","details":null,"hint":null,"message":"permission denied for view limited_article_stars"}
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/table with limited privileges/fails inserting if more columns are selected/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/table with limited privileges/fails inserting if more columns are selected/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:872:9: 
   40) pipeline mode = off, Feature.Query.InsertSpec, table with limited privileges, fails inserting if select is not specified
@@ -798,7 +782,7 @@ Failures:
          expected: {"code":"42501","details":null,"hint":null,"message":"permission denied for view limited_article_stars"}
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/table with limited privileges/fails inserting if select is not specified/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/table with limited privileges/fails inserting if select is not specified/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:898:11: 
   41) pipeline mode = off, Feature.Query.InsertSpec, Inserting into VIEWs, requesting no representation, succeeds with 201
@@ -812,16 +796,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.711
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.856
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/succeeds with 201/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/succeeds with 201/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:913:11: 
   42) pipeline mode = off, Feature.Query.InsertSpec, Inserting into VIEWs, requesting no representation, returns a location header with pks from both tables
@@ -841,16 +825,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.839
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.402
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/returns a location header with pks from both tables/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/returns a location header with pks from both tables/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:931:11: 
   43) pipeline mode = off, Feature.Query.InsertSpec, Inserting into VIEWs, requesting header only representation, returns a location header with a composite PK col
@@ -870,16 +854,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=30.777
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.571
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/returns a location header with a composite PK col/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/returns a location header with a composite PK col/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:948:11: 
   44) pipeline mode = off, Feature.Query.InsertSpec, Inserting into VIEWs, requesting header only representation, should not throw and return location header when a PK is null
@@ -899,16 +883,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.655
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.515
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/should not throw and return location header when a PK is null/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/should not throw and return location header when a PK is null/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:969:11: 
   45) pipeline mode = off, Feature.Query.InsertSpec, Data representations, on regular table, parses values in POST body
@@ -918,13 +902,13 @@ Failures:
          content-length: 0
          content-range: */*
          preference-applied: return=headers-only
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.903, response;dur=0.000
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.851, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1000:11: 
   46) pipeline mode = off, Feature.Query.InsertSpec, Data representations, on regular table, parses values in POST body and formats values in return=representation
@@ -932,7 +916,7 @@ Failures:
          expected: [{"budget":"-100000000000000.13","created_at":-15,"due_at":"2018-01-03T11:00:00Z","icon_image":"3q2+7w==","id":5,"label_color":"#001100","name":"party"}]
          but got:  [{"id":5,"name":"party","label_color":"#001100","due_at":"2018-01-03T11:00:00+00","icon_image":"3q2+7w","created_at":"-15","budget":"-100000000000000.13"}]
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body and formats values in return=representation/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body and formats values in return=representation/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1015:11: 
   47) pipeline mode = off, Feature.Query.InsertSpec, Data representations, with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -945,16 +929,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.360
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.316
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"due_at":"2018-01-01T00:00:00Z","id":5,"label_color":"#001100","name":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"DATAREP_TODOS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1043:11: 
   48) pipeline mode = off, Feature.Query.InsertSpec, Data representations, on updatable view, parses values in POST body
@@ -964,13 +948,13 @@ Failures:
          content-length: 0
          content-range: */*
          preference-applied: return=headers-only
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.727, response;dur=0.000
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=27.467, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1074:11: 
   49) pipeline mode = off, Feature.Query.InsertSpec, Data representations, on updatable view, parses values in POST body and formats values in return=representation
@@ -983,16 +967,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=24.973
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=31.159
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:40 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#000880","due_at":"2018-01-03T11:00:00Z","id":5,"label_color":"#001100","name":"party"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #001100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body and formats values in return=representation/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body and formats values in return=representation/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1089:11: 
   50) pipeline mode = off, Feature.Query.InsertSpec, Data representations, on updatable views with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -1005,16 +989,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.904
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=22.906
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"due_at":"2018-01-01T00:00:00Z","id":5,"label_color":"#001100","name":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"DATAREP_TODOS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on updatable views with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = off/Feature.Query.InsertSpec/Data representations/on updatable views with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:27:11: 
   51) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, disparate json types, accepts disparate json types
@@ -1028,16 +1012,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.812
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.612
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/disparate json types/accepts disparate json types/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/disparate json types/accepts disparate json types/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:46:11: 
   52) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, disparate json types, filters columns in result using &select
@@ -1052,16 +1036,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.389
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.918
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"integer":14,"varchar":"testing!"}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/disparate json types/filters columns in result using &select/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/disparate json types/filters columns in result using &select/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:65:11: 
   53) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, disparate json types, ignores &select when return not set or using return=minimal
@@ -1073,16 +1057,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.880
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.891
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/disparate json types/ignores &select when return not set or using return=minimal/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/disparate json types/ignores &select when return not set or using return=minimal/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:161:11: 
   54) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, requesting headers only representation, should not throw and return location header when selecting without PK
@@ -1092,13 +1076,13 @@ Failures:
          content-length: 0
          content-range: */*
          preference-applied: return=headers-only
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.956, response;dur=0.000
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=27.906, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header when selecting without PK/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header when selecting without PK/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:178:11: 
   55) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, requesting headers only representation, should not throw and return location header for partitioned tables when selecting without PK
@@ -1118,16 +1102,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.173
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.464
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header for partitioned tables when selecting without PK/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/requesting headers only representation/should not throw and return location header for partitioned tables when selecting without PK/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:214:11: 
   56) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, from an html form, accepts disparate json types
@@ -1141,16 +1125,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.720
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.264
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/from an html form/accepts disparate json types/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/from an html form/accepts disparate json types/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:231:13: 
   57) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with auto-incrementing pk, succeeds with 201 and location header
@@ -1163,16 +1147,16 @@ Failures:
          content-length: 312
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.022
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.874
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:34 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST202\",\"details\":\"Searched for the function UPSTREAM.reset_sequence with parameters name, value or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.\",\"hint\":null,\"message\":\"Could not find the function UPSTREAM.reset_sequence(name, value) in the schema cache\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with auto-incrementing pk/succeeds with 201 and location header/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with auto-incrementing pk/succeeds with 201 and location header/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:257:13: 
   58) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with simple pk, fails with 400 and error
@@ -1180,7 +1164,7 @@ Failures:
          expected: {"code":"23502","details":"Failing row contains (null, foo).","hint":null,"message":"null value in column \"k\" of relation \"simple_pk\" violates not-null constraint"}
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"SIMPLE_PK\".\"K\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with simple pk/fails with 400 and error/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with simple pk/fails with 400 and error/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:281:13: 
   59) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with no pk, returns full details of inserted record if asked
@@ -1188,7 +1172,7 @@ Failures:
          expected: [{"a":"bar","b":"baz"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/returns full details of inserted record if asked/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/returns full details of inserted record if asked/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:305:13: 
   60) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with no pk supplied, into a table with no pk, can post nulls
@@ -1196,7 +1180,7 @@ Failures:
          expected: [{"a":null,"b":"foo"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/can post nulls/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with no pk supplied/into a table with no pk/can post nulls/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:317:11: 
   61) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with compound pk supplied, builds response location header appropriately
@@ -1207,7 +1191,7 @@ Failures:
          expected: [{"extra":null,"k1":12,"k2":"Rock & R+ll"}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with compound pk supplied/builds response location header appropriately/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with compound pk supplied/builds response location header appropriately/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:333:11: 
   62) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with bulk insert, returns 201 but no location header
@@ -1219,16 +1203,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.947
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.149
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with bulk insert/returns 201 but no location header/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with bulk insert/returns 201 but no location header/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:375:11: 
   63) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, attempting to insert a row with the same primary key, fails returning a 409 Conflict
@@ -1236,29 +1220,23 @@ Failures:
          expected: {"code":"23505","details":"Key (k)=(xyyx) already exists.","hint":null,"message":"duplicate key value violates unique constraint \"simple_pk_pkey\""}
          but got:  {"code":"23505","details":null,"hint":null,"message":"duplicate key value violates unique constraint"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/attempting to insert a row with the same primary key/fails returning a 409 Conflict/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/attempting to insert a row with the same primary key/fails returning a 409 Conflict/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:391:11: 
   64) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, jsonb, serializes nested object
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":{"foo":"bar"}}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested object/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested object/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:402:11: 
   65) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, jsonb, serializes nested array
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":[1,2,3]}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested array/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/jsonb/serializes nested array/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:411:11: 
   66) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts a row with all-default columns
@@ -1270,16 +1248,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.012
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.901
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:425:11: 
   67) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts two rows with all-default columns
@@ -1291,16 +1269,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.597
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.865
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts two rows with all-default columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts two rows with all-default columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:437:11: 
   68) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts a row with all-default columns with prefer=rep
@@ -1313,16 +1291,16 @@ Failures:
          content-length: 312
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.618
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.894
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST202\",\"details\":\"Searched for the function UPSTREAM.reset_sequence with parameters name, value or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.\",\"hint\":null,\"message\":\"Could not find the function UPSTREAM.reset_sequence(name, value) in the schema cache\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:461:11: 
   69) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, empty objects, successfully inserts a row with all-default columns with prefer=rep and &select=
@@ -1335,27 +1313,24 @@ Failures:
          content-length: 312
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST202
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=12.981
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=13.993
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:41 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST202\",\"details\":\"Searched for the function UPSTREAM.reset_sequence with parameters name, value or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.\",\"hint\":null,\"message\":\"Could not find the function UPSTREAM.reset_sequence(name, value) in the schema cache\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep and &select=/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/empty objects/successfully inserts a row with all-default columns with prefer=rep and &select=/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:485:11: 
   70) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, insignificant whitespace, ignores it and successfuly inserts with json payload
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":{"foo":"bar"}}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/insignificant whitespace/ignores it and successfuly inserts with json payload/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/insignificant whitespace/ignores it and successfuly inserts with json payload/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:506:11: 
   71) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, bit and char columns with length, should insert to a bit column with length
@@ -1363,7 +1338,7 @@ Failures:
          expected: [{"bit":"10101"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a bit column with length/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a bit column with length/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:516:11: 
   72) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, bit and char columns with length, should insert to a char column with length
@@ -1371,7 +1346,7 @@ Failures:
          expected: [{"char":"abcde"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a char column with length/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/bit and char columns with length/should insert to a char column with length/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:527:11: 
   73) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, ignores json keys not included in ?columns
@@ -1382,7 +1357,7 @@ Failures:
          expected: [{"body":"xxx","id":200,"owner":"postgrest_test_anonymous"}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"ARTICLES\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/ignores json keys not included in ?columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/ignores json keys not included in ?columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:576:11: 
   74) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, returns missing table error even if also has invalid ?columns
@@ -1390,7 +1365,7 @@ Failures:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.garlic' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.garlic' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/returns missing table error even if also has invalid ?columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:602:13: 
   75) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts table default values(field-with_sep) when json keys are undefined
@@ -1403,16 +1378,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.754
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.972
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"arr_data":null,"field-with_sep":1,"id":4,"name":"Vier","settings":null},{"arr_data":null,"field-with_sep":1,"id":5,"name":"Funf","settings":null},{"arr_data":[1,2,3],"field-with_sep":6,"id":6,"name":"Sechs","settings":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"COMPLEX_ITEMS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts table default values(field-with_sep) when json keys are undefined/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts table default values(field-with_sep) when json keys are undefined/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:620:13: 
   76) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts view default values(field-with_sep) when json keys are undefined
@@ -1425,16 +1400,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.438
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.673
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"arr_data":null,"field-with_sep":1,"id":7,"name":"Sieben","settings":null},{"arr_data":null,"field-with_sep":1,"id":8,"name":"Default","settings":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"COMPLEX_ITEMS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts view default values(field-with_sep) when json keys are undefined/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts view default values(field-with_sep) when json keys are undefined/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:634:13: 
   77) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, doesn't insert json duplicate keys(since it uses jsonb)
@@ -1442,7 +1417,7 @@ Failures:
          expected: [{"data":{"a":2},"id":3}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/doesn't insert json duplicate keys(since it uses jsonb)/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/doesn't insert json duplicate keys(since it uses jsonb)/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:645:13: 
   78) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts a default on a generated by default as identity column
@@ -1455,16 +1430,16 @@ Failures:
          content-length: 203
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.115
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.103
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:35 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"data":{"foo":"bar"},"slug":"foo"}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"CHANNELS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a generated by default as identity column/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a generated by default as identity column/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:660:13: 
   79) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, fails with a good error message on generated always columns
@@ -1472,7 +1447,7 @@ Failures:
          expected: {"code":"428C9","details":"Column \"b\" is a generated column.","hint":null,"message":"cannot insert a non-DEFAULT value into column \"b\""}
          but got:  {"code":"PGRST204","details":null,"hint":null,"message":"Could not find the 'a' column of 'foo' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/fails with a good error message on generated always columns/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/fails with a good error message on generated always columns/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:675:13: 
   80) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts a default on a DOMAIN with default
@@ -1480,7 +1455,7 @@ Failures:
          expected: [{"id":666,"name":"Lu"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a DOMAIN with default/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a default on a DOMAIN with default/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:686:13: 
   81) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, POST with ?columns parameter, apply defaults on missing values, inserts a COLUMN default before a DOMAIN default with missing=default
@@ -1488,18 +1463,15 @@ Failures:
          expected: [{"id":420,"name":"Demon"}]
          but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a COLUMN default before a DOMAIN default with missing=default/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/POST with ?columns parameter/apply defaults on missing values/inserts a COLUMN default before a DOMAIN default with missing=default/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:697:9: 
   82) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, inserts json that has duplicate keys
-       status mismatch:
-         expected: 201
-         but got:  500
        body mismatch:
          expected: [{"data":{"a":2},"id":3}]
-         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+         but got:  []
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/inserts json that has duplicate keys/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/inserts json that has duplicate keys/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:728:11: 
   83) pipeline mode = on, Feature.Query.InsertSpec, Posting new record, with unicode values, succeeds and returns usable location header
@@ -1510,7 +1482,7 @@ Failures:
          expected: ""
          but got:  "{\"code\":\"23505\",\"details\":null,\"hint\":null,\"message\":\"duplicate key value violates unique constraint\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with unicode values/succeeds and returns usable location header/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Posting new record/with unicode values/succeeds and returns usable location header/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:772:11: 
   84) pipeline mode = on, Feature.Query.InsertSpec, CSV insert, requesting full representation, returns full details of inserted record
@@ -1518,7 +1490,7 @@ Failures:
          expected: "a,b\nbar,baz"
          but got:  "\n"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/CSV insert/requesting full representation/returns full details of inserted record/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/CSV insert/requesting full representation/returns full details of inserted record/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:783:11: 
   85) pipeline mode = on, Feature.Query.InsertSpec, CSV insert, requesting full representation, can post nulls
@@ -1526,7 +1498,7 @@ Failures:
          expected: "a,b\n,foo"
          but got:  "\n"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/CSV insert/requesting full representation/can post nulls/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/CSV insert/requesting full representation/can post nulls/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:817:9: 
   86) pipeline mode = on, Feature.Query.InsertSpec, Row level permission, set user_id when inserting rows
@@ -1537,7 +1509,7 @@ Failures:
          expected: [{"owner":"jdoe","secret":"nyancat"}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Row level permission/set user_id when inserting rows/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Row level permission/set user_id when inserting rows/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:838:9: 
   87) pipeline mode = on, Feature.Query.InsertSpec, tables with self reference foreign keys, embeds parent after insert
@@ -1545,7 +1517,7 @@ Failures:
          expected: [{"id":6,"name":"wot","parent_content":{"name":"wut"}}]
          but got:  [{"id":6,"name":"wot","parent_content":[]}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/tables with self reference foreign keys/embeds parent after insert/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/tables with self reference foreign keys/embeds parent after insert/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:850:9: 
   88) pipeline mode = on, Feature.Query.InsertSpec, table with limited privileges, succeeds inserting if correct select is applied
@@ -1556,7 +1528,7 @@ Failures:
          expected: [{"article_id":2,"user_id":1}]
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/table with limited privileges/succeeds inserting if correct select is applied/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/table with limited privileges/succeeds inserting if correct select is applied/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:861:9: 
   89) pipeline mode = on, Feature.Query.InsertSpec, table with limited privileges, fails inserting if more columns are selected
@@ -1567,7 +1539,7 @@ Failures:
          expected: {"code":"42501","details":null,"hint":null,"message":"permission denied for view limited_article_stars"}
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/table with limited privileges/fails inserting if more columns are selected/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/table with limited privileges/fails inserting if more columns are selected/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:872:9: 
   90) pipeline mode = on, Feature.Query.InsertSpec, table with limited privileges, fails inserting if select is not specified
@@ -1578,7 +1550,7 @@ Failures:
          expected: {"code":"42501","details":null,"hint":null,"message":"permission denied for view limited_article_stars"}
          but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/table with limited privileges/fails inserting if select is not specified/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/table with limited privileges/fails inserting if select is not specified/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:898:11: 
   91) pipeline mode = on, Feature.Query.InsertSpec, Inserting into VIEWs, requesting no representation, succeeds with 201
@@ -1592,16 +1564,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.293
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.458
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/succeeds with 201/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/succeeds with 201/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:913:11: 
   92) pipeline mode = on, Feature.Query.InsertSpec, Inserting into VIEWs, requesting no representation, returns a location header with pks from both tables
@@ -1621,16 +1593,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.708
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.257
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/returns a location header with pks from both tables/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting no representation/returns a location header with pks from both tables/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:931:11: 
   93) pipeline mode = on, Feature.Query.InsertSpec, Inserting into VIEWs, requesting header only representation, returns a location header with a composite PK col
@@ -1650,16 +1622,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.086
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.704
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/returns a location header with a composite PK col/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/returns a location header with a composite PK col/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:948:11: 
   94) pipeline mode = on, Feature.Query.InsertSpec, Inserting into VIEWs, requesting header only representation, should not throw and return location header when a PK is null
@@ -1679,16 +1651,16 @@ Failures:
          content-length: 80
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=PGRST500
-         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=29.586
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.986
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: ""
          but got:  "{\"code\":\"PGRST500\",\"details\":null,\"hint\":null,\"message\":\"Internal server error\"}"
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/should not throw and return location header when a PK is null/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Inserting into VIEWs/requesting header only representation/should not throw and return location header when a PK is null/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:969:11: 
   95) pipeline mode = on, Feature.Query.InsertSpec, Data representations, on regular table, parses values in POST body
@@ -1698,13 +1670,13 @@ Failures:
          content-length: 0
          content-range: */*
          preference-applied: return=headers-only
-         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=47.263, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.958, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1000:11: 
   96) pipeline mode = on, Feature.Query.InsertSpec, Data representations, on regular table, parses values in POST body and formats values in return=representation
@@ -1712,7 +1684,7 @@ Failures:
          expected: [{"budget":"-100000000000000.13","created_at":-15,"due_at":"2018-01-03T11:00:00Z","icon_image":"3q2+7w==","id":5,"label_color":"#001100","name":"party"}]
          but got:  [{"id":5,"name":"party","label_color":"#001100","due_at":"2018-01-03T11:00:00+00","icon_image":"3q2+7w","created_at":"-15","budget":"-100000000000000.13"}]
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body and formats values in return=representation/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on regular table/parses values in POST body and formats values in return=representation/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1015:11: 
   97) pipeline mode = on, Feature.Query.InsertSpec, Data representations, with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -1725,16 +1697,16 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.047, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.896
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.566
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"due_at":"2018-01-01T00:00:00Z","id":5,"label_color":"#001100","name":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"DATAREP_TODOS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1043:11: 
   98) pipeline mode = on, Feature.Query.InsertSpec, Data representations, on updatable view, parses values in POST body
@@ -1744,13 +1716,13 @@ Failures:
          content-length: 0
          content-range: */*
          preference-applied: return=headers-only
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=18.239, response;dur=0.000
+         server-timing: jwt;dur=0.008, parse;dur=0.000, plan;dur=0.000, transaction;dur=15.245, response;dur=0.000
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1074:11: 
   99) pipeline mode = on, Feature.Query.InsertSpec, Data representations, on updatable view, parses values in POST body and formats values in return=representation
@@ -1763,16 +1735,16 @@ Failures:
          content-length: 255
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=22P02
-         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.813
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=19.777
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"dark_color":"#000880","due_at":"2018-01-03T11:00:00Z","id":5,"label_color":"#001100","name":"party"}]
          but got:  {"code":"22P02","details":null,"hint":null,"message":"ORA-01722: unable to convert string value containing '#' to a number: LABEL_COLOR\nORA-03302: (ORA-01722 details) invalid string value: #001100\nHelp: https://docs.oracle.com/error-help/db/ora-01722/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body and formats values in return=representation/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on updatable view/parses values in POST body and formats values in return=representation/" --seed 1761778958
 
   test/spec/Feature/Query/InsertSpec.hs:1089:11: 
   100) pipeline mode = on, Feature.Query.InsertSpec, Data representations, on updatable views with ?columns parameter, ignores json keys not included in ?columns; parses only the ones specified
@@ -1785,20 +1757,20 @@ Failures:
          content-length: 208
          content-type: application/json; charset=utf-8
          proxy-status: PostgREST; error=23502
-         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=16.700
+         server-timing: jwt;dur=0.007, parse;dur=0.000, plan;dur=0.000, transaction;dur=17.702
          vary: Accept, Prefer, Range
-         Date: Fri, 18 Dec 2026 00:34:36 GMT
+         Date: Fri, 18 Dec 2026 00:46:42 GMT
          Connection: keep-alive
          Keep-Alive: timeout=5
        body mismatch:
          expected: [{"due_at":"2018-01-01T00:00:00Z","id":5,"label_color":"#001100","name":null}]
          but got:  {"code":"23502","details":null,"hint":null,"message":"ORA-01400: cannot insert NULL into (\"UPSTREAM\".\"DATAREP_TODOS\".\"ID\")\nORA-06512: at line 1\nHelp: https://docs.oracle.com/error-help/db/ora-01400/"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on updatable views with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1785037445
+  To rerun use: --match "/pipeline mode = on/Feature.Query.InsertSpec/Data representations/on updatable views with ?columns parameter/ignores json keys not included in ?columns; parses only the ones specified/" --seed 1761778958
 
-Randomized with seed 1785037445
+Randomized with seed 1761778958
 
-Finished in 12.7302 seconds
+Finished in 9.1791 seconds
 148 examples, 100 failures, 2 pending
 exit=1
 done-oracle
