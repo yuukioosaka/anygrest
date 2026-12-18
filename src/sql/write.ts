@@ -1055,14 +1055,19 @@ function upsertWithMerge(
     const match = targets
       .map((target) => `target.${wrap(database, target)} = source.${wrap(database, target)}`)
       .join(' and ');
-    const action = prefer.resolution === 'ignore-duplicates' || updates.length === 0
-      ? 'then' // `WHEN NOT MATCHED` only: existing rows are left alone.
-      : `then update set ${updates
-          .map(([key]) => {
+    // `MERGE` rejects an empty `WHEN MATCHED THEN`, and Oracle refuses to
+    // update a column its `ON` clause references (`ORA-38104`), so a payload
+    // carrying only the key columns (or an ignore-duplicates resolution) omits
+    // the matched branch: an existing row is left as it stands.
+    const assigned = updates.length > 0 ? updates.map(([key]) => key) : [];
+    const matched = assigned.length === 0
+      ? ''
+      : `when matched then update set ${assigned
+          .map((key) => {
             const column = wrap(database, key);
             return `target.${column} = source.${column}`;
           })
-          .join(', ')}`;
+          .join(', ')} `;
     // The insert lists the source values plus a placeholder for a generated
     // key it may not write.
     const writeColumns = source.map(([key]) => wrap(database, key)).join(', ');
@@ -1082,7 +1087,7 @@ function upsertWithMerge(
     return {
       sql:
         `merge into ${name}${database.dialect === 'oracle' ? ' target' : ' as target'} using ${sourceAlias} ${condition} ` +
-        `when matched ${action} when not matched then insert (${writeColumns}) values (${writeValues})` +
+        `${matched}when not matched then insert (${writeColumns}) values (${writeValues})` +
         // MSSQL requires the statement to end with a semicolon.
         (database.dialect === 'mssql' ? ';' : ''),
       binds: rowBinds,
@@ -1337,7 +1342,7 @@ export async function replaceRows(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
-  assertReplaceRequest(table, query, rows);
+  assertReplaceRequest(table, query, rows, isCaseInsensitive(ctx.database.dialect));
   if (wantsEmbeddedRepresentation(query, prefer)) return replaceRowsReadBack(ctx, table, rows, query, prefer);
   const request: QueryAST = { ...query, onConflict: primaryKeys(table) };
   const single = rows.slice(0, 1);

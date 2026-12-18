@@ -1,0 +1,86 @@
+
+pipeline mode = off
+  Feature.Query.DeleteSpec
+    Deleting
+      existing record
+        succeeds with 204 and deletion count [✔]
+        returns the deleted item and count if requested [✔]
+        ignores ?select= when return not set or return=minimal [✔]
+        returns the deleted item and shapes the response [✔]
+        can rename and cast the selected columns [✔]
+        can embed (parent) entities [✔]
+        embeds an O2O relationship after delete [✔]
+      known route, no records matched
+        includes [] body if return=rep [✔]
+      totally unknown route
+        fails with 404 [✘]
+      table with limited privileges
+        fails deleting the row when return=representation and selecting all the columns [✘]
+        succeeds deleting the row when return=representation and selecting only the privileged columns [✔]
+        suceeds deleting the row with no explicit select when using return=minimal [✔]
+        suceeds deleting the row with no explicit select by default [✔]
+      with ordering
+        works with request method DELETE and embedded resource [✔]
+pipeline mode = on
+  Feature.Query.DeleteSpec
+    Deleting
+      existing record
+        succeeds with 204 and deletion count [✔]
+        returns the deleted item and count if requested [✔]
+        ignores ?select= when return not set or return=minimal [✔]
+        returns the deleted item and shapes the response [✔]
+        can rename and cast the selected columns [✔]
+        can embed (parent) entities [✔]
+        embeds an O2O relationship after delete [✔]
+      known route, no records matched
+        includes [] body if return=rep [✔]
+      totally unknown route
+        fails with 404 [✘]
+      table with limited privileges
+        fails deleting the row when return=representation and selecting all the columns [✘]
+        succeeds deleting the row when return=representation and selecting only the privileged columns [✔]
+        suceeds deleting the row with no explicit select when using return=minimal [✔]
+        suceeds deleting the row with no explicit select by default [✔]
+      with ordering
+        works with request method DELETE and embedded resource [✔]
+
+Failures:
+
+  test/spec/Feature/Query/DeleteSpec.hs:136:11: 
+  1) pipeline mode = off, Feature.Query.DeleteSpec, Deleting, totally unknown route, fails with 404
+       body mismatch:
+         expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.foozle' in the schema cache"}
+         but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.foozle' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.DeleteSpec/Deleting/totally unknown route/fails with 404/" --seed 1284578233
+
+  test/spec/Feature/Query/DeleteSpec.hs:144:11: 
+  2) pipeline mode = off, Feature.Query.DeleteSpec, Deleting, table with limited privileges, fails deleting the row when return=representation and selecting all the columns
+       status mismatch:
+         expected: 401
+         but got:  200
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.DeleteSpec/Deleting/table with limited privileges/fails deleting the row when return=representation and selecting all the columns/" --seed 1284578233
+
+  test/spec/Feature/Query/DeleteSpec.hs:136:11: 
+  3) pipeline mode = on, Feature.Query.DeleteSpec, Deleting, totally unknown route, fails with 404
+       body mismatch:
+         expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.foozle' in the schema cache"}
+         but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.foozle' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.DeleteSpec/Deleting/totally unknown route/fails with 404/" --seed 1284578233
+
+  test/spec/Feature/Query/DeleteSpec.hs:144:11: 
+  4) pipeline mode = on, Feature.Query.DeleteSpec, Deleting, table with limited privileges, fails deleting the row when return=representation and selecting all the columns
+       status mismatch:
+         expected: 401
+         but got:  200
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.DeleteSpec/Deleting/table with limited privileges/fails deleting the row when return=representation and selecting all the columns/" --seed 1284578233
+
+Randomized with seed 1284578233
+
+Finished in 1.6313 seconds
+28 examples, 4 failures
+exit=1
+done-oracle

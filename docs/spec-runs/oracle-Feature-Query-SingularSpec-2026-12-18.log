@@ -1,0 +1,300 @@
+
+pipeline mode = off
+  Feature.Query.SingularSpec
+    Requesting singular json object
+      with GET request
+        fails for zero rows [✔]
+        will select an existing object [✔]
+        can combine multiple prefer values [✔]
+        can shape plurality singular object routes [✔]
+      when updating rows
+        works for one row with return=rep [✔]
+        works for one row with return=minimal [✔]
+        raises an error for multiple rows [✔]
+        raises an error for multiple rows with return=rep [✘]
+        raises an error for zero rows [✔]
+        raises an error for zero rows with return=rep [✘]
+      when creating rows
+        works for one row with return=rep [✘]
+        works for one row with return=minimal [✔]
+        raises an error when attempting to create multiple entities [✔]
+        raises an error when attempting to create multiple entities with return=rep [✔]
+        raises an error regardless of return=minimal [✔]
+        raises an error when creating zero entities [✔]
+        raises an error when creating zero entities with return=rep [✔]
+      when deleting rows
+        works for one row with return=rep [✔]
+        works for one row with return=minimal [✔]
+        raises an error when attempting to delete multiple entities [✔]
+        raises an error when attempting to delete multiple entities with return=rep [✔]
+        raises an error when deleting zero entities [✔]
+        raises an error when deleting zero entities with return=rep [✔]
+      when calling a stored proc
+        fails for zero rows [✘]
+        succeeds for scalar result [✘]
+        returns a single object for json proc [✘]
+        fails for multiple rows [✘]
+        fails for multiple rows with rolled back changes [✘]
+pipeline mode = on
+  Feature.Query.SingularSpec
+    Requesting singular json object
+      with GET request
+        fails for zero rows [✔]
+        will select an existing object [✔]
+        can combine multiple prefer values [✔]
+        can shape plurality singular object routes [✔]
+      when updating rows
+        works for one row with return=rep [✔]
+        works for one row with return=minimal [✔]
+        raises an error for multiple rows [✘]
+        raises an error for multiple rows with return=rep [✘]
+        raises an error for zero rows [✔]
+        raises an error for zero rows with return=rep [✘]
+      when creating rows
+        works for one row with return=rep [✘]
+        works for one row with return=minimal [✔]
+        raises an error when attempting to create multiple entities [✔]
+        raises an error when attempting to create multiple entities with return=rep [✔]
+        raises an error regardless of return=minimal [✔]
+        raises an error when creating zero entities [✔]
+        raises an error when creating zero entities with return=rep [✔]
+      when deleting rows
+        works for one row with return=rep [✔]
+        works for one row with return=minimal [✔]
+        raises an error when attempting to delete multiple entities [✔]
+        raises an error when attempting to delete multiple entities with return=rep [✔]
+        raises an error when deleting zero entities [✔]
+        raises an error when deleting zero entities with return=rep [✔]
+      when calling a stored proc
+        fails for zero rows [✘]
+        succeeds for scalar result [✘]
+        returns a single object for json proc [✘]
+        fails for multiple rows [✘]
+        fails for multiple rows with rolled back changes [✘]
+
+Failures:
+
+  test/spec/Feature/Query/SingularSpec.hs:95:11: 
+  1) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when updating rows, raises an error for multiple rows with return=rep
+       missing value:application/json; charset=utf-8
+       the actual headers were:
+         content-length: 131
+         content-range: 0-3/*
+         content-type: application/vnd.pgrst.object+json; charset=utf-8
+         preference-applied: return=representation, tx=commit
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.238, response;dur=0.000
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:15:02 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when updating rows/raises an error for multiple rows with return=rep/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:121:11: 
+  2) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when updating rows, raises an error for zero rows with return=rep
+       missing value:application/json; charset=utf-8
+       the actual headers were:
+         content-length: 131
+         content-range: */*
+         content-type: application/vnd.pgrst.object+json; charset=utf-8
+         preference-applied: return=representation
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=20.646, response;dur=0.000
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:15:02 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when updating rows/raises an error for zero rows with return=rep/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:133:11: 
+  3) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when creating rows, works for one row with return=rep
+       status mismatch:
+         expected: 201
+         but got:  406
+       body mismatch:
+         expected: {"address":"xxx","id":102}
+         but got:  {"code":"PGRST116","details":"The result contains 0 rows","hint":null,"message":"Cannot coerce the result to a single JSON object"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when creating rows/works for one row with return=rep/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:304:11: 
+  4) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, fails for zero rows
+       status mismatch:
+         expected: 406
+         but got:  404
+       body mismatch:
+         expected: {"code":"PGRST116","details":"The result contains 0 rows","hint":null,"message":"Cannot coerce the result to a single JSON object"}
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getproject with parameter id or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getproject(id) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/fails for zero rows/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:317:11: 
+  5) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, succeeds for scalar result
+       status mismatch:
+         expected: 200
+         but got:  404
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/succeeds for scalar result/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:325:11: 
+  6) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, returns a single object for json proc
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing value:application/vnd.pgrst.object+json; charset=utf-8
+       the actual headers were:
+         content-length: 285
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=22.273
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:15:03 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"client_id":1,"id":1,"name":"Windows 7"}
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getproject with parameter id or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getproject(id) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/returns a single object for json proc/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:335:11: 
+  7) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, fails for multiple rows
+       status mismatch:
+         expected: 406
+         but got:  404
+       body mismatch:
+         expected: {"code":"PGRST116","details":"The result contains 5 rows","hint":null,"message":"Cannot coerce the result to a single JSON object"}
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getallprojects without parameters or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getallprojects without parameters in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/fails for multiple rows/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:344:11: 
+  8) pipeline mode = off, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, fails for multiple rows with rolled back changes
+       status mismatch:
+         expected: 200
+         but got:  404
+       body mismatch:
+         expected: [{"id":1,"name":"Windows 7"}]
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getproject with parameter id or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getproject(id) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/fails for multiple rows with rolled back changes/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:87:11: 
+  9) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when updating rows, raises an error for multiple rows
+       body mismatch:
+         expected: [{"address":"address 1","id":1}]
+         but got:  [{"id":1,"address":"zzz"}]
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when updating rows/raises an error for multiple rows/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:95:11: 
+  10) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when updating rows, raises an error for multiple rows with return=rep
+       missing value:application/json; charset=utf-8
+       the actual headers were:
+         content-length: 131
+         content-range: 0-3/*
+         content-type: application/vnd.pgrst.object+json; charset=utf-8
+         preference-applied: return=representation, tx=commit
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.705, response;dur=0.000
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:15:03 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when updating rows/raises an error for multiple rows with return=rep/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:121:11: 
+  11) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when updating rows, raises an error for zero rows with return=rep
+       missing value:application/json; charset=utf-8
+       the actual headers were:
+         content-length: 131
+         content-range: */*
+         content-type: application/vnd.pgrst.object+json; charset=utf-8
+         preference-applied: return=representation
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=21.346, response;dur=0.000
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:15:03 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when updating rows/raises an error for zero rows with return=rep/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:133:11: 
+  12) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when creating rows, works for one row with return=rep
+       status mismatch:
+         expected: 201
+         but got:  406
+       body mismatch:
+         expected: {"address":"xxx","id":102}
+         but got:  {"code":"PGRST116","details":"The result contains 0 rows","hint":null,"message":"Cannot coerce the result to a single JSON object"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when creating rows/works for one row with return=rep/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:304:11: 
+  13) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, fails for zero rows
+       status mismatch:
+         expected: 406
+         but got:  404
+       body mismatch:
+         expected: {"code":"PGRST116","details":"The result contains 0 rows","hint":null,"message":"Cannot coerce the result to a single JSON object"}
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getproject with parameter id or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getproject(id) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/fails for zero rows/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:317:11: 
+  14) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, succeeds for scalar result
+       status mismatch:
+         expected: 200
+         but got:  404
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/succeeds for scalar result/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:325:11: 
+  15) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, returns a single object for json proc
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing value:application/vnd.pgrst.object+json; charset=utf-8
+       the actual headers were:
+         content-length: 285
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=14.459
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:15:04 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"client_id":1,"id":1,"name":"Windows 7"}
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getproject with parameter id or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getproject(id) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/returns a single object for json proc/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:335:11: 
+  16) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, fails for multiple rows
+       status mismatch:
+         expected: 406
+         but got:  404
+       body mismatch:
+         expected: {"code":"PGRST116","details":"The result contains 5 rows","hint":null,"message":"Cannot coerce the result to a single JSON object"}
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getallprojects without parameters or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getallprojects without parameters in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/fails for multiple rows/" --seed 1610795364
+
+  test/spec/Feature/Query/SingularSpec.hs:344:11: 
+  17) pipeline mode = on, Feature.Query.SingularSpec, Requesting singular json object, when calling a stored proc, fails for multiple rows with rolled back changes
+       status mismatch:
+         expected: 200
+         but got:  404
+       body mismatch:
+         expected: [{"id":1,"name":"Windows 7"}]
+         but got:  {"code":"PGRST202","details":"Searched for the function UPSTREAM.getproject with parameter id or with a single unnamed json/jsonb parameter, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function UPSTREAM.getproject(id) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.SingularSpec/Requesting singular json object/when calling a stored proc/fails for multiple rows with rolled back changes/" --seed 1610795364
+
+Randomized with seed 1610795364
+
+Finished in 4.0643 seconds
+56 examples, 17 failures
+exit=1
+done-oracle

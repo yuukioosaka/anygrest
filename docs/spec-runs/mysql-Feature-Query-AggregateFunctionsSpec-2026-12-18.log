@@ -1,0 +1,650 @@
+
+pipeline mode = off
+  Feature.Query.AggregateFunctionsSpec.allowed
+    aggregate functions
+      performing a count without specifying a field
+        returns the count of all rows when no other fields are selected [✔]
+        allows you to specify an alias for the count [✔]
+        allows you to cast the result of the count [✔]
+        returns the count grouped by all provided fields when other fields are selected [✘]
+      performing a count by using it as a column (backwards compat)
+        returns the count of all rows when no other fields are selected [✔]
+        returns the embedded count of another resource [✔]
+      performing an aggregation on one or more fields
+        supports sum() [✔]
+        supports avg() [✔]
+        supports min() [✔]
+        supports max() [✔]
+        supports count() [✔]
+        groups by any fields selected that do not have an aggregate applied [✔]
+        supports the use of aliases on fields that will be used in the group by [✔]
+        allows you to specify an alias for the aggregate [✔]
+        allows you to cast the result of the aggregate [✔]
+        allows you to cast the input argument of the aggregate [✘]
+        allows the combination of an alias, a before cast, and an after cast [✘]
+        supports use of aggregates on RPC functions that return table values [✘]
+        allows the use of an JSON-embedded relationship column as part of the group by [✘]
+      performing aggregations that involve JSON-embedded relationships
+        supports sum() [✘]
+        supports max() [✘]
+        supports avg() [✘]
+        supports min() [✘]
+        supports all at once [✘]
+      performing aggregations on spreaded fields from an embedded resource
+        to-one spread relationships
+          supports the use of aggregates on spreaded fields [✘]
+          supports the use of aggregates on spreaded fields when only aggregates are supplied [✘]
+          supports aggregates from a spread relationships grouped by spreaded fields from other relationships [✘]
+          supports aggregates on spreaded fields from nested relationships [✘]
+          supports aggregates on spreaded fields from nested relationships, grouped by a regular nested relationship [✘]
+          supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships [✘]
+          supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships, using a nested relationship as top parent [✘]
+          supports count() aggregate without specifying a field
+            works by itself in the embedded resource [✔]
+            works alongside other columns in the embedded resource [✔]
+            works on nested resources [✘]
+            works on nested resources grouped by spreaded fields [✘]
+            works on different levels of the nested resources at the same time [✘]
+        to-many spread relationships
+          does not support the use of aggregates [✘]
+  Feature.Query.AggregateFunctionsSpec.disallowed
+    attempting to use an aggregate when aggregate functions are disallowed
+      prevents the use of aggregates [✘]
+      prevents the use of aggregates on embedded relationships [✘]
+      prevents the use of aggregates on to-one spread embeds [✘]
+      prevents the use of aggregates on to-many spread embeds [✘]
+pipeline mode = on
+  Feature.Query.AggregateFunctionsSpec.allowed
+    aggregate functions
+      performing a count without specifying a field
+        returns the count of all rows when no other fields are selected [✔]
+        allows you to specify an alias for the count [✔]
+        allows you to cast the result of the count [✔]
+        returns the count grouped by all provided fields when other fields are selected [✘]
+      performing a count by using it as a column (backwards compat)
+        returns the count of all rows when no other fields are selected [✔]
+        returns the embedded count of another resource [✔]
+      performing an aggregation on one or more fields
+        supports sum() [✔]
+        supports avg() [✔]
+        supports min() [✔]
+        supports max() [✔]
+        supports count() [✔]
+        groups by any fields selected that do not have an aggregate applied [✔]
+        supports the use of aliases on fields that will be used in the group by [✔]
+        allows you to specify an alias for the aggregate [✔]
+        allows you to cast the result of the aggregate [✔]
+        allows you to cast the input argument of the aggregate [✘]
+        allows the combination of an alias, a before cast, and an after cast [✘]
+        supports use of aggregates on RPC functions that return table values [✘]
+        allows the use of an JSON-embedded relationship column as part of the group by [✘]
+      performing aggregations that involve JSON-embedded relationships
+        supports sum() [✘]
+        supports max() [✘]
+        supports avg() [✘]
+        supports min() [✘]
+        supports all at once [✘]
+      performing aggregations on spreaded fields from an embedded resource
+        to-one spread relationships
+          supports the use of aggregates on spreaded fields [✘]
+          supports the use of aggregates on spreaded fields when only aggregates are supplied [✘]
+          supports aggregates from a spread relationships grouped by spreaded fields from other relationships [✘]
+          supports aggregates on spreaded fields from nested relationships [✘]
+          supports aggregates on spreaded fields from nested relationships, grouped by a regular nested relationship [✘]
+          supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships [✘]
+          supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships, using a nested relationship as top parent [✘]
+          supports count() aggregate without specifying a field
+            works by itself in the embedded resource [✔]
+            works alongside other columns in the embedded resource [✔]
+            works on nested resources [✘]
+            works on nested resources grouped by spreaded fields [✘]
+            works on different levels of the nested resources at the same time [✘]
+        to-many spread relationships
+          does not support the use of aggregates [✘]
+  Feature.Query.AggregateFunctionsSpec.disallowed
+    attempting to use an aggregate when aggregate functions are disallowed
+      prevents the use of aggregates [✘]
+      prevents the use of aggregates on embedded relationships [✘]
+      prevents the use of aggregates on to-one spread embeds [✘]
+      prevents the use of aggregates on to-many spread embeds [✘]
+
+Failures:
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:26:11: 
+  1) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing a count without specifying a field, returns the count grouped by all provided fields when other fields are selected
+       body mismatch:
+         expected: [{"c":1,"client_id":null},{"c":2,"client_id":2},{"c":2,"client_id":1}]
+         but got:  [{"c":2,"client_id":2},{"c":2,"client_id":1},{"c":1,"client_id":null}]
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing a count without specifying a field/returns the count grouped by all provided fields when other fields are selected/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:90:11: 
+  2) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, allows you to cast the input argument of the aggregate
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"sum":24}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/allows you to cast the input argument of the aggregate/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:93:11: 
+  3) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, allows the combination of an alias, a before cast, and an after cast
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"s":"24"}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/allows the combination of an alias, a before cast, and an after cast/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:96:11: 
+  4) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, supports use of aggregates on RPC functions that return table values
+       status mismatch:
+         expected: 200
+         but got:  404
+       body mismatch:
+         expected: [{"max":5}]
+         but got:  {"code":"PGRST202","details":"Searched for the function upstream.getallprojects without parameters, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.getallprojects without parameters in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/supports use of aggregates on RPC functions that return table values/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:99:11: 
+  5) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, allows the use of an JSON-embedded relationship column as part of the group by
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"project_id":1,"projects":{"name":"Windows 7"},"total":300},{"project_id":2,"projects":{"name":"Windows 10"},"total":1200},{"project_id":3,"projects":{"name":"IOS"},"total":3200},{"project_id":4,"projects":{"name":"OSX"},"total":4100}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'project_invoices' and 'projects' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'project_invoices' and 'projects' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/allows the use of an JSON-embedded relationship column as part of the group by/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:109:11: 
+  6) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports sum()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"sum":300}]},{"name":"Windows 10","project_invoices":[{"sum":1200}]},{"name":"IOS","project_invoices":[{"sum":3200}]},{"name":"OSX","project_invoices":[{"sum":4100}]},{"name":"Orphan","project_invoices":[{"sum":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports sum()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:119:11: 
+  7) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports max()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"max":200}]},{"name":"Windows 10","project_invoices":[{"max":700}]},{"name":"IOS","project_invoices":[{"max":2000}]},{"name":"OSX","project_invoices":[{"max":4000}]},{"name":"Orphan","project_invoices":[{"max":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports max()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:128:11: 
+  8) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports avg()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"avg":150}]},{"name":"Windows 10","project_invoices":[{"avg":600}]},{"name":"IOS","project_invoices":[{"avg":1600}]},{"name":"OSX","project_invoices":[{"avg":2050}]},{"name":"Orphan","project_invoices":[{"avg":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports avg()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:137:11: 
+  9) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports min()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"min":100}]},{"name":"Windows 10","project_invoices":[{"min":500}]},{"name":"IOS","project_invoices":[{"min":1200}]},{"name":"OSX","project_invoices":[{"min":100}]},{"name":"Orphan","project_invoices":[{"min":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports min()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:146:11: 
+  10) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports all at once
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"avg":150,"count":2,"max":200,"min":100,"sum":300}]},{"name":"Windows 10","project_invoices":[{"avg":600,"count":2,"max":700,"min":500,"sum":1200}]},{"name":"IOS","project_invoices":[{"avg":1600,"count":2,"max":2000,"min":1200,"sum":3200}]},{"name":"OSX","project_invoices":[{"avg":2050,"count":2,"max":4000,"min":100,"sum":4100}]},{"name":"Orphan","project_invoices":[{"avg":null,"count":0,"max":null,"min":null,"sum":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports all at once/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:159:13: 
+  11) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports the use of aggregates on spreaded fields
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"budget_owner":"Brian Smith","total_budget":2000.42,"total_expenses":600.52},{"budget_owner":"Jane Clarkson","total_budget":7000.41,"total_expenses":100.22},{"budget_owner":"Sally Hughes","total_budget":500.23,"total_expenses":900.27}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'budget_expenses' and 'budget_categories' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'budget_expenses' and 'budget_categories' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports the use of aggregates on spreaded fields/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:167:13: 
+  12) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports the use of aggregates on spreaded fields when only aggregates are supplied
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"total_budget":9501.06}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'budget_expenses' and 'budget_categories' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'budget_expenses' and 'budget_categories' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports the use of aggregates on spreaded fields when only aggregates are supplied/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:172:13: 
+  13) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates from a spread relationships grouped by spreaded fields from other relationships
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"name":"Batch","sum":400},{"name":"Mass","sum":350}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates from a spread relationships grouped by spreaded fields from other relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:185:13: 
+  14) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"factory_id":3,"sum":110},{"factory_id":2,"sum":500},{"factory_id":1,"sum":350}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:200:13: 
+  15) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships, grouped by a regular nested relationship
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"factories":{"name":"Factory A"},"sum":350},{"factories":{"name":"Factory B"},"sum":500},{"factories":{"name":"Factory C"},"sum":110}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships, grouped by a regular nested relationship/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:215:13: 
+  16) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"name":"Batch","sum":220,"supervisor_id":1},{"name":"Batch","sum":70,"supervisor_id":2},{"name":"Mass","sum":200,"supervisor_id":2},{"name":"Batch","sum":180,"supervisor_id":3},{"name":"Mass","sum":110,"supervisor_id":3},{"name":"Batch","sum":180,"supervisor_id":4}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:236:13: 
+  17) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships, using a nested relationship as top parent
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"name":"Mary","process_supervisor":[{"name":"Batch","sum":220}]},{"name":"John","process_supervisor":[{"name":"Batch","sum":70},{"name":"Mass","sum":200}]},{"name":"Peter","process_supervisor":[{"name":"Batch","sum":180},{"name":"Mass","sum":110}]},{"name":"Sarah","process_supervisor":[{"name":"Batch","sum":180}]},{"name":"Jane","process_supervisor":[]}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships, using a nested relationship as top parent/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:291:15: 
+  18) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports count() aggregate without specifying a field, works on nested resources
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"count":2,"supervisor_id":1},{"count":2,"supervisor_id":2},{"count":3,"supervisor_id":3},{"count":1,"supervisor_id":4}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports count() aggregate without specifying a field/works on nested resources/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:308:15: 
+  19) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports count() aggregate without specifying a field, works on nested resources grouped by spreaded fields
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"count":2,"factory_id":1},{"count":4,"factory_id":2},{"count":2,"factory_id":3}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports count() aggregate without specifying a field/works on nested resources grouped by spreaded fields/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:323:15: 
+  20) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports count() aggregate without specifying a field, works on different levels of the nested resources at the same time
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"factory":1,"process_costs_count":2,"processes_count":2},{"factory":2,"process_costs_count":4,"processes_count":4},{"factory":3,"process_costs_count":2,"processes_count":2}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports count() aggregate without specifying a field/works on different levels of the nested resources at the same time/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:333:13: 
+  21) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-many spread relationships, does not support the use of aggregates
+       status mismatch:
+         expected: 400
+         but got:  500
+       body mismatch:
+         expected: {"code":"PGRST127","details":"Aggregates are not implemented for one-to-many or many-to-many spreads.","hint":null,"message":"Feature not implemented"}
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-many spread relationships/does not support the use of aggregates/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:348:9: 
+  22) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates
+       status mismatch:
+         expected: 400
+         but got:  200
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  [{"sum":8800}]
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:360:9: 
+  23) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates on embedded relationships
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates on embedded relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:372:9: 
+  24) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates on to-one spread embeds
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'project_invoices' and 'projects' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'project_invoices' and 'projects' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates on to-one spread embeds/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:384:9: 
+  25) pipeline mode = off, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates on to-many spread embeds
+       status mismatch:
+         expected: 400
+         but got:  500
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates on to-many spread embeds/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:26:11: 
+  26) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing a count without specifying a field, returns the count grouped by all provided fields when other fields are selected
+       body mismatch:
+         expected: [{"c":1,"client_id":null},{"c":2,"client_id":2},{"c":2,"client_id":1}]
+         but got:  [{"c":2,"client_id":2},{"c":2,"client_id":1},{"c":1,"client_id":null}]
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing a count without specifying a field/returns the count grouped by all provided fields when other fields are selected/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:90:11: 
+  27) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, allows you to cast the input argument of the aggregate
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"sum":24}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/allows you to cast the input argument of the aggregate/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:93:11: 
+  28) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, allows the combination of an alias, a before cast, and an after cast
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"s":"24"}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/allows the combination of an alias, a before cast, and an after cast/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:96:11: 
+  29) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, supports use of aggregates on RPC functions that return table values
+       status mismatch:
+         expected: 200
+         but got:  404
+       body mismatch:
+         expected: [{"max":5}]
+         but got:  {"code":"PGRST202","details":"Searched for the function upstream.getallprojects without parameters, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function upstream.getallprojects without parameters in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/supports use of aggregates on RPC functions that return table values/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:99:11: 
+  30) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing an aggregation on one or more fields, allows the use of an JSON-embedded relationship column as part of the group by
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"project_id":1,"projects":{"name":"Windows 7"},"total":300},{"project_id":2,"projects":{"name":"Windows 10"},"total":1200},{"project_id":3,"projects":{"name":"IOS"},"total":3200},{"project_id":4,"projects":{"name":"OSX"},"total":4100}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'project_invoices' and 'projects' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'project_invoices' and 'projects' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing an aggregation on one or more fields/allows the use of an JSON-embedded relationship column as part of the group by/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:109:11: 
+  31) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports sum()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"sum":300}]},{"name":"Windows 10","project_invoices":[{"sum":1200}]},{"name":"IOS","project_invoices":[{"sum":3200}]},{"name":"OSX","project_invoices":[{"sum":4100}]},{"name":"Orphan","project_invoices":[{"sum":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports sum()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:119:11: 
+  32) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports max()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"max":200}]},{"name":"Windows 10","project_invoices":[{"max":700}]},{"name":"IOS","project_invoices":[{"max":2000}]},{"name":"OSX","project_invoices":[{"max":4000}]},{"name":"Orphan","project_invoices":[{"max":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports max()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:128:11: 
+  33) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports avg()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"avg":150}]},{"name":"Windows 10","project_invoices":[{"avg":600}]},{"name":"IOS","project_invoices":[{"avg":1600}]},{"name":"OSX","project_invoices":[{"avg":2050}]},{"name":"Orphan","project_invoices":[{"avg":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports avg()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:137:11: 
+  34) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports min()
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"min":100}]},{"name":"Windows 10","project_invoices":[{"min":500}]},{"name":"IOS","project_invoices":[{"min":1200}]},{"name":"OSX","project_invoices":[{"min":100}]},{"name":"Orphan","project_invoices":[{"min":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports min()/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:146:11: 
+  35) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations that involve JSON-embedded relationships, supports all at once
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"name":"Windows 7","project_invoices":[{"avg":150,"count":2,"max":200,"min":100,"sum":300}]},{"name":"Windows 10","project_invoices":[{"avg":600,"count":2,"max":700,"min":500,"sum":1200}]},{"name":"IOS","project_invoices":[{"avg":1600,"count":2,"max":2000,"min":1200,"sum":3200}]},{"name":"OSX","project_invoices":[{"avg":2050,"count":2,"max":4000,"min":100,"sum":4100}]},{"name":"Orphan","project_invoices":[{"avg":null,"count":0,"max":null,"min":null,"sum":null}]}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations that involve JSON-embedded relationships/supports all at once/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:159:13: 
+  36) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports the use of aggregates on spreaded fields
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"budget_owner":"Brian Smith","total_budget":2000.42,"total_expenses":600.52},{"budget_owner":"Jane Clarkson","total_budget":7000.41,"total_expenses":100.22},{"budget_owner":"Sally Hughes","total_budget":500.23,"total_expenses":900.27}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'budget_expenses' and 'budget_categories' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'budget_expenses' and 'budget_categories' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports the use of aggregates on spreaded fields/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:167:13: 
+  37) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports the use of aggregates on spreaded fields when only aggregates are supplied
+       status mismatch:
+         expected: 200
+         but got:  400
+       body mismatch:
+         expected: [{"total_budget":9501.06}]
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'budget_expenses' and 'budget_categories' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'budget_expenses' and 'budget_categories' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports the use of aggregates on spreaded fields when only aggregates are supplied/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:172:13: 
+  38) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates from a spread relationships grouped by spreaded fields from other relationships
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"name":"Batch","sum":400},{"name":"Mass","sum":350}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates from a spread relationships grouped by spreaded fields from other relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:185:13: 
+  39) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"factory_id":3,"sum":110},{"factory_id":2,"sum":500},{"factory_id":1,"sum":350}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:200:13: 
+  40) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships, grouped by a regular nested relationship
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"factories":{"name":"Factory A"},"sum":350},{"factories":{"name":"Factory B"},"sum":500},{"factories":{"name":"Factory C"},"sum":110}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships, grouped by a regular nested relationship/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:215:13: 
+  41) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"name":"Batch","sum":220,"supervisor_id":1},{"name":"Batch","sum":70,"supervisor_id":2},{"name":"Mass","sum":200,"supervisor_id":2},{"name":"Batch","sum":180,"supervisor_id":3},{"name":"Mass","sum":110,"supervisor_id":3},{"name":"Batch","sum":180,"supervisor_id":4}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:236:13: 
+  42) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships, using a nested relationship as top parent
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"name":"Mary","process_supervisor":[{"name":"Batch","sum":220}]},{"name":"John","process_supervisor":[{"name":"Batch","sum":70},{"name":"Mass","sum":200}]},{"name":"Peter","process_supervisor":[{"name":"Batch","sum":180},{"name":"Mass","sum":110}]},{"name":"Sarah","process_supervisor":[{"name":"Batch","sum":180}]},{"name":"Jane","process_supervisor":[]}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports aggregates on spreaded fields from nested relationships, grouped by spreaded fields from other nested relationships, using a nested relationship as top parent/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:291:15: 
+  43) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports count() aggregate without specifying a field, works on nested resources
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"count":2,"supervisor_id":1},{"count":2,"supervisor_id":2},{"count":3,"supervisor_id":3},{"count":1,"supervisor_id":4}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports count() aggregate without specifying a field/works on nested resources/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:308:15: 
+  44) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports count() aggregate without specifying a field, works on nested resources grouped by spreaded fields
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"count":2,"factory_id":1},{"count":4,"factory_id":2},{"count":2,"factory_id":3}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports count() aggregate without specifying a field/works on nested resources grouped by spreaded fields/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:323:15: 
+  45) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-one spread relationships, supports count() aggregate without specifying a field, works on different levels of the nested resources at the same time
+       status mismatch:
+         expected: 200
+         but got:  500
+       body mismatch:
+         expected: [{"factory":1,"process_costs_count":2,"processes_count":2},{"factory":2,"process_costs_count":4,"processes_count":4},{"factory":3,"process_costs_count":2,"processes_count":2}]
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-one spread relationships/supports count() aggregate without specifying a field/works on different levels of the nested resources at the same time/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:333:13: 
+  46) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.allowed, aggregate functions, performing aggregations on spreaded fields from an embedded resource, to-many spread relationships, does not support the use of aggregates
+       status mismatch:
+         expected: 400
+         but got:  500
+       body mismatch:
+         expected: {"code":"PGRST127","details":"Aggregates are not implemented for one-to-many or many-to-many spreads.","hint":null,"message":"Feature not implemented"}
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.allowed/aggregate functions/performing aggregations on spreaded fields from an embedded resource/to-many spread relationships/does not support the use of aggregates/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:348:9: 
+  47) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates
+       status mismatch:
+         expected: 400
+         but got:  200
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  [{"sum":8800}]
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:360:9: 
+  48) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates on embedded relationships
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'projects' and 'project_invoices' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'projects' and 'project_invoices' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates on embedded relationships/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:372:9: 
+  49) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates on to-one spread embeds
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  {"code":"PGRST200","details":"Searched for a foreign key relationship between 'project_invoices' and 'projects' in the schema 'upstream', but no matches were found.","hint":null,"message":"Could not find a relationship between 'project_invoices' and 'projects' in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates on to-one spread embeds/" --seed 936881974
+
+  test/spec/Feature/Query/AggregateFunctionsSpec.hs:384:9: 
+  50) pipeline mode = on, Feature.Query.AggregateFunctionsSpec.disallowed, attempting to use an aggregate when aggregate functions are disallowed, prevents the use of aggregates on to-many spread embeds
+       status mismatch:
+         expected: 400
+         but got:  500
+       body mismatch:
+         expected: {"code":"PGRST123","details":null,"hint":null,"message":"Use of aggregate functions is not allowed"}
+         but got:  {"code":"PGRST500","details":null,"hint":null,"message":"Internal server error"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.AggregateFunctionsSpec.disallowed/attempting to use an aggregate when aggregate functions are disallowed/prevents the use of aggregates on to-many spread embeds/" --seed 936881974
+
+Randomized with seed 936881974
+
+Finished in 5.8698 seconds
+82 examples, 50 failures
+exit=1
+done-mysql

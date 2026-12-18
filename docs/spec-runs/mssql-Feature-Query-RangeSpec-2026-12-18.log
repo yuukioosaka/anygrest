@@ -1,0 +1,642 @@
+
+pipeline mode = off
+  Feature.Query.RangeSpec
+    GET /rpc/getitemrange
+      without range headers
+        with response under server size limit
+          returns whole range with status 200 [✘]
+        when I don't want the count
+          returns range Content-Range with */* for empty range [✘]
+          returns range Content-Range with range/* [✘]
+        of invalid range
+          refuses a range with nonzero start when there are no items [✘]
+          refuses a range requesting start past last item [✘]
+      with range headers
+        of acceptable range
+          succeeds with partial content [✘]
+          understands open-ended ranges [✘]
+          returns an empty body when there are no results [✘]
+          allows one-item requests [✘]
+          handles ranges beyond collection length via truncation [✘]
+        of invalid range
+          fails with 416 for offside range [✔]
+          refuses a range with nonzero start when there are no items [✘]
+          refuses a range requesting start past last item [✘]
+    GET /items
+      without range headers
+        with response under server size limit
+          returns whole range with status 200 [✔]
+        count with an empty body
+          returns empty body with Content-Range */0 [✔]
+        when I don't want the count
+          returns range Content-Range with /* [✔]
+          returns range Content-Range with range/* [✔]
+          returns range Content-Range with range/* even using other filters [✔]
+      with limit/offset parameters
+        no parameters return everything [✔]
+        top level limit with parameter [✔]
+        headers override get parameters [✔]
+        limit works on all levels [✔]
+        limit and offset works on first level [✔]
+        works alongside order by with nulls order [✔]
+        succeeds if offset equals 0 as a no-op
+          no items [✔]
+          one or more items [✔]
+        succeeds if offset is negative as a no-op [✔]
+        succeeds and returns an empty array if limit equals 0 [✔]
+        fails if limit is negative [✔]
+        of invalid range
+          refuses a range with nonzero start when there are no items [✔]
+          refuses a range requesting start past last item [✔]
+      when count=planned
+        obtains a filtered range [✘]
+        obtains the full range [✘]
+        ignores limit/offset on the planned count [✘]
+        works with two levels [✔]
+      with range headers
+        of acceptable range
+          succeeds with partial content [✔]
+          understands open-ended ranges [✔]
+          returns an empty body when there are no results [✔]
+          allows one-item requests [✔]
+          handles ranges beyond collection length via truncation [✔]
+        of invalid range
+          fails with 416 for offside range [✔]
+          refuses a range with nonzero start when there are no items [✔]
+          refuses a range requesting start past last item [✔]
+pipeline mode = on
+  Feature.Query.RangeSpec
+    GET /rpc/getitemrange
+      without range headers
+        with response under server size limit
+          returns whole range with status 200 [✘]
+        when I don't want the count
+          returns range Content-Range with */* for empty range [✘]
+          returns range Content-Range with range/* [✘]
+        of invalid range
+          refuses a range with nonzero start when there are no items [✘]
+          refuses a range requesting start past last item [✘]
+      with range headers
+        of acceptable range
+          succeeds with partial content [✘]
+          understands open-ended ranges [✘]
+          returns an empty body when there are no results [✘]
+          allows one-item requests [✘]
+          handles ranges beyond collection length via truncation [✘]
+        of invalid range
+          fails with 416 for offside range [✔]
+          refuses a range with nonzero start when there are no items [✘]
+          refuses a range requesting start past last item [✘]
+    GET /items
+      without range headers
+        with response under server size limit
+          returns whole range with status 200 [✔]
+        count with an empty body
+          returns empty body with Content-Range */0 [✔]
+        when I don't want the count
+          returns range Content-Range with /* [✔]
+          returns range Content-Range with range/* [✔]
+          returns range Content-Range with range/* even using other filters [✔]
+      with limit/offset parameters
+        no parameters return everything [✔]
+        top level limit with parameter [✔]
+        headers override get parameters [✔]
+        limit works on all levels [✔]
+        limit and offset works on first level [✔]
+        works alongside order by with nulls order [✔]
+        succeeds if offset equals 0 as a no-op
+          no items [✔]
+          one or more items [✔]
+        succeeds if offset is negative as a no-op [✔]
+        succeeds and returns an empty array if limit equals 0 [✔]
+        fails if limit is negative [✔]
+        of invalid range
+          refuses a range with nonzero start when there are no items [✔]
+          refuses a range requesting start past last item [✔]
+      when count=planned
+        obtains a filtered range [✘]
+        obtains the full range [✘]
+        ignores limit/offset on the planned count [✘]
+        works with two levels [✔]
+      with range headers
+        of acceptable range
+          succeeds with partial content [✔]
+          understands open-ended ranges [✔]
+          returns an empty body when there are no results [✔]
+          allows one-item requests [✔]
+          handles ranges beyond collection length via truncation [✔]
+        of invalid range
+          fails with 416 for offside range [✔]
+          refuses a range with nonzero start when there are no items [✔]
+          refuses a range requesting start past last item [✔]
+
+Failures:
+
+  test/spec/Feature/Query/RangeSpec.hs:18:48: 
+  1) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, with response under server size limit, returns whole range with status 200
+       status mismatch:
+         expected: 200
+         but got:  404
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/with response under server size limit/returns whole range with status 200/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:23:13: 
+  2) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with */* for empty range
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing header:
+         Content-Range: */*
+       missing header:
+         Content-Length: 2
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=28.917
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: []
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with */* for empty range/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:32:13: 
+  3) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with range/*
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing header:
+         Content-Range: 0-14/*
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=30.345
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: [{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8},{"id":9},{"id":10},{"id":11},{"id":12},{"id":13},{"id":14},{"id":15}]
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with range/*/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:43:13: 
+  4) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range with nonzero start when there are no items
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */0
+       missing header:
+         Content-Length: 144
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=36.222
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:62:13: 
+  5) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range requesting start past last item
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */15
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=36.944
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:48 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range requesting start past last item/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:82:29: 
+  6) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, succeeds with partial content
+       predicate failed on: [("content-length","246"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.752"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:48 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/succeeds with partial content/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:92:13: 
+  7) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, understands open-ended ranges
+       status mismatch:
+         expected: 200
+         but got:  404
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/understands open-ended ranges/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:100:13: 
+  8) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, returns an empty body when there are no results
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing header:
+         Content-Range: */*
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=34.969
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: []
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:114:15: 
+  9) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, allows one-item requests
+       predicate failed on: [("content-length","246"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.012, parse;dur=0.000, plan;dur=0.000, transaction;dur=34.278"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:49 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/allows one-item requests/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:126:15: 
+  10) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, handles ranges beyond collection length via truncation
+       predicate failed on: [("content-length","246"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=36.459"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:49 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/handles ranges beyond collection length via truncation/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:151:13: 
+  11) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range with nonzero start when there are no items
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */0
+       missing header:
+         Content-Length: 144
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.034
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:170:13: 
+  12) pipeline mode = off, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range requesting start past last item
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */15
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=36.785
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:49 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range requesting start past last item/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:375:11: 
+  13) pipeline mode = off, Feature.Query.RangeSpec, GET /items, when count=planned, obtains a filtered range
+       status mismatch:
+         expected: 206
+         but got:  200
+       missing header:
+         Content-Range: 0-6/8
+       the actual headers were:
+         content-length: 70
+         content-location: /items?id=gt.8&select=id
+         content-range: 0-6/7
+         content-type: application/json; charset=utf-8
+         preference-applied: count=planned
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=46.148, response;dur=0.000
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/obtains a filtered range/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:432:11: 
+  14) pipeline mode = off, Feature.Query.RangeSpec, GET /items, when count=planned, obtains the full range
+       status mismatch:
+         expected: 206
+         but got:  404
+       missing header:
+         Content-Range: 0-4/2019
+       the actual headers were:
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST205
+         server-timing: jwt;dur=0.010
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/obtains the full range/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:472:11: 
+  15) pipeline mode = off, Feature.Query.RangeSpec, GET /items, when count=planned, ignores limit/offset on the planned count
+       status mismatch:
+         expected: 206
+         but got:  404
+       missing header:
+         Content-Range: 0-1/2019
+       the actual headers were:
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST205
+         server-timing: jwt;dur=0.020
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:50 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = off/Feature.Query.RangeSpec/GET /items/when count=planned/ignores limit/offset on the planned count/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:18:48: 
+  16) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, with response under server size limit, returns whole range with status 200
+       status mismatch:
+         expected: 200
+         but got:  404
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/with response under server size limit/returns whole range with status 200/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:23:13: 
+  17) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with */* for empty range
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing header:
+         Content-Range: */*
+       missing header:
+         Content-Length: 2
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=45.248
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: []
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with */* for empty range/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:32:13: 
+  18) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, when I don't want the count, returns range Content-Range with range/*
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing header:
+         Content-Range: 0-14/*
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.009, parse;dur=0.000, plan;dur=0.000, transaction;dur=35.410
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: [{"id":1},{"id":2},{"id":3},{"id":4},{"id":5},{"id":6},{"id":7},{"id":8},{"id":9},{"id":10},{"id":11},{"id":12},{"id":13},{"id":14},{"id":15}]
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/when I don't want the count/returns range Content-Range with range/*/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:43:13: 
+  19) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range with nonzero start when there are no items
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */0
+       missing header:
+         Content-Length: 144
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.011, parse;dur=0.000, plan;dur=0.000, transaction;dur=34.983
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:62:13: 
+  20) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, without range headers, of invalid range, refuses a range requesting start past last item
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */15
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=37.493
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/without range headers/of invalid range/refuses a range requesting start past last item/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:82:29: 
+  21) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, succeeds with partial content
+       predicate failed on: [("content-length","246"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.032"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:51 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/succeeds with partial content/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:92:13: 
+  22) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, understands open-ended ranges
+       status mismatch:
+         expected: 200
+         but got:  404
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/understands open-ended ranges/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:100:13: 
+  23) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, returns an empty body when there are no results
+       status mismatch:
+         expected: 200
+         but got:  404
+       missing header:
+         Content-Range: */*
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=38.571
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: []
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/returns an empty body when there are no results/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:114:15: 
+  24) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, allows one-item requests
+       predicate failed on: [("content-length","246"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=39.633"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:51 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/allows one-item requests/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:126:15: 
+  25) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of acceptable range, handles ranges beyond collection length via truncation
+       predicate failed on: [("content-length","246"),("content-type","application/json; charset=utf-8"),("proxy-status","PostgREST; error=PGRST202"),("server-timing","jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=35.006"),("vary","Accept, Prefer, Range"),("Date","Thu, 17 Dec 2026 23:14:51 GMT"),("Connection","keep-alive"),("Keep-Alive","timeout=5")]
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of acceptable range/handles ranges beyond collection length via truncation/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:151:13: 
+  26) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range with nonzero start when there are no items
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */0
+       missing header:
+         Content-Length: 144
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=35.965
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:51 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 1 was requested, but there are only 0 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range with nonzero start when there are no items/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:170:13: 
+  27) pipeline mode = on, Feature.Query.RangeSpec, GET /rpc/getitemrange, with range headers, of invalid range, refuses a range requesting start past last item
+       status mismatch:
+         expected: 416
+         but got:  404
+       missing header:
+         Content-Range: */15
+       the actual headers were:
+         content-length: 246
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST202
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=36.445
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:52 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+       body mismatch:
+         expected: {"code":"PGRST103","details":"An offset of 100 was requested, but there are only 15 rows.","hint":null,"message":"Requested range not satisfiable"}
+         but got:  {"code":"PGRST202","details":"Searched for the function dbo.getitemrange with parameters max, min, but no matches were found in the schema cache.","hint":null,"message":"Could not find the function dbo.getitemrange(max, min) in the schema cache"}
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /rpc/getitemrange/with range headers/of invalid range/refuses a range requesting start past last item/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:375:11: 
+  28) pipeline mode = on, Feature.Query.RangeSpec, GET /items, when count=planned, obtains a filtered range
+       status mismatch:
+         expected: 206
+         but got:  200
+       missing header:
+         Content-Range: 0-6/8
+       the actual headers were:
+         content-length: 70
+         content-location: /items?id=gt.8&select=id
+         content-range: 0-6/7
+         content-type: application/json; charset=utf-8
+         preference-applied: count=planned
+         server-timing: jwt;dur=0.010, parse;dur=0.000, plan;dur=0.000, transaction;dur=42.761, response;dur=0.000
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:53 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/obtains a filtered range/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:432:11: 
+  29) pipeline mode = on, Feature.Query.RangeSpec, GET /items, when count=planned, obtains the full range
+       status mismatch:
+         expected: 206
+         but got:  404
+       missing header:
+         Content-Range: 0-4/2019
+       the actual headers were:
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST205
+         server-timing: jwt;dur=0.009
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:53 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/obtains the full range/" --seed 760148241
+
+  test/spec/Feature/Query/RangeSpec.hs:472:11: 
+  30) pipeline mode = on, Feature.Query.RangeSpec, GET /items, when count=planned, ignores limit/offset on the planned count
+       status mismatch:
+         expected: 206
+         but got:  404
+       missing header:
+         Content-Range: 0-1/2019
+       the actual headers were:
+         content-type: application/json; charset=utf-8
+         proxy-status: PostgREST; error=PGRST205
+         server-timing: jwt;dur=0.009
+         vary: Accept, Prefer, Range
+         Date: Thu, 17 Dec 2026 23:14:53 GMT
+         Connection: keep-alive
+         Keep-Alive: timeout=5
+
+  To rerun use: --match "/pipeline mode = on/Feature.Query.RangeSpec/GET /items/when count=planned/ignores limit/offset on the planned count/" --seed 760148241
+
+Randomized with seed 760148241
+
+Finished in 7.7812 seconds
+86 examples, 30 failures
+exit=1
+done-mssql
