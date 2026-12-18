@@ -12,7 +12,8 @@ All notable changes to this project are documented here. This file starts at
   (`CREATE POLICY`), SQL Server (security policy: FILTER + BLOCK predicates
   over `SESSION_CONTEXT`), Oracle (VPD / `DBMS_RLS` with two policies and
   `update_check`), MySQL/MariaDB (claims-reading view with `WITH CHECK
-  OPTION` + grants) and CockroachDB. Linked from the docs index and from
+  OPTION` + grants), SQLite (view over an application-defined function +
+  `INSTEAD OF` triggers) and CockroachDB. Linked from the docs index and from
   `docs/authentication.md`.
 
 ### Changed

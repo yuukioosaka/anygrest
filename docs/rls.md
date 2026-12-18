@@ -7,9 +7,10 @@ write the same rule: **a user sees published rows and their own rows, and can
 only write their own rows**.
 
 If you come from PostgREST, the PostgreSQL section is the identical setup —
-existing policies work unchanged. The other engines have their own mechanisms,
-and the sections below are exercised by the live integration suite
-(`test/integration/live.test.ts`, `RLS` section).
+existing policies work unchanged. The other engines have their own mechanisms:
+the PostgreSQL, SQL Server, Oracle, MySQL/MariaDB and CockroachDB sections are
+exercised by the live integration suite (`test/integration/live.test.ts`,
+`RLS` section); the SQLite recipe is checked against SQLite directly.
 
 | Engine | Native row policy | Mechanism | Write check | Refusal code |
 | --- | --- | --- | --- | --- |
@@ -17,16 +18,21 @@ and the sections below are exercised by the live integration suite
 | SQL Server (2016+) | yes | security policy: predicate functions + `SESSION_CONTEXT` | `BLOCK PREDICATE` | error 33504 → `42501` |
 | Oracle (Enterprise) | yes | VPD / `DBMS_RLS` + application context | `update_check => true` | ORA-28115 → `42501` |
 | MySQL / MariaDB | no | claims-reading view + grants | view `WITH CHECK OPTION` | refused by the view |
+| SQLite | no | view calling an application-defined function + `INSTEAD OF` triggers | `RAISE(ABORT)` in the trigger | `forbidden` error |
 | CockroachDB | no | none (write it in a view / the app) | — | — |
 
 ## Common setup: the claims and the role
 
-Every engine gets the same two things from anygrest per request, inside the
-request's transaction:
+Every engine except SQLite gets the same two things from anygrest per request,
+inside the request's transaction:
 
 1. the JWT claims as JSON — `${claim}` is the `sub` used below;
 2. the database role from the token's `role` claim (`SET [LOCAL] ROLE`,
    `EXECUTE AS USER`, `SET ROLE`).
+
+SQLite has neither: no session variables and no role switch. There the
+application supplies the identity itself (see the [SQLite](#sqlite-view--application-defined-function)
+section).
 
 The helper names differ per engine (they live in [`sql/`](../sql)):
 
@@ -36,6 +42,7 @@ The helper names differ per engine (they live in [`sql/`](../sql)):
 | MSSQL | `dbo.anygrest_claim(N'sub')` or `json_value(session_context(N'jwt_claims'), '$.sub')` |
 | Oracle | `json_value(sys_context('anygrest', 'jwt_claims'), '$.sub')` |
 | MySQL / MariaDB | `anygrest_claim('sub')` (an `SQL SECURITY DEFINER` function over `@jwt_claims`) |
+| SQLite | none from anygrest: the app registers its own function (e.g. `app_user()`) and feeds it the `sub` |
 
 With `anonymousRole` (`db-anon-role`) the token may have no `sub`: decide what
 "no subject" means. The examples below treat it as "published rows only, and
@@ -271,6 +278,85 @@ CockroachDB (like MySQL) has no row policy mechanism. The scope must be
 written by the application or through a view that reads the session settings
 (`extensions.anygrest_claim('sub')` from
 [`sql/cockroachdb.sql`](../sql/cockroachdb.sql)).
+
+## SQLite (view + application-defined function)
+
+SQLite has no row policy and no session variables, and a view's `SELECT`
+cannot take a parameter (`parameters are not allowed in views` — `@jwt_claims`
+would be a named parameter, not a variable). The closest equivalent is the
+MySQL view approach — a view whose `WHERE` calls an **application-defined
+function** that returns the current user for the connection. Reads go through
+the view; writes need `INSTEAD OF` triggers, because SQLite views have no
+`WITH CHECK OPTION`.
+
+The function and the view (run as the database owner):
+
+```sql
+CREATE TABLE orders (
+  order_id  INTEGER PRIMARY KEY,
+  sales_rep TEXT NOT NULL,
+  amount    REAL
+);
+
+CREATE VIEW v_orders AS
+SELECT order_id, sales_rep, amount
+FROM orders
+WHERE sales_rep = app_user();
+
+-- INSERT: only your own rows (the view predicate does not guard writes).
+CREATE TRIGGER v_orders_ins INSTEAD OF INSERT ON v_orders
+BEGIN
+  SELECT RAISE(ABORT, 'forbidden') WHERE NEW.sales_rep <> app_user();
+  INSERT INTO orders (order_id, sales_rep, amount)
+  VALUES (NEW.order_id, NEW.sales_rep, NEW.amount);
+END;
+
+-- UPDATE: your own rows only, and the sales_rep cannot be reassigned.
+CREATE TRIGGER v_orders_upd INSTEAD OF UPDATE ON v_orders
+BEGIN
+  SELECT RAISE(ABORT, 'forbidden') WHERE NEW.sales_rep <> app_user();
+  UPDATE orders SET amount = NEW.amount
+  WHERE order_id = OLD.order_id AND sales_rep = app_user();
+END;
+
+-- DELETE: your own rows only (another user's row matches nothing → no-op).
+CREATE TRIGGER v_orders_del INSTEAD OF DELETE ON v_orders
+BEGIN
+  DELETE FROM orders
+  WHERE order_id = OLD.order_id AND sales_rep = app_user();
+END;
+```
+
+The application registers `app_user()` on each connection. The driver must
+support user-defined functions — `node:sqlite`'s `DatabaseSync` (`db.function`)
+or `better-sqlite3` (`db.function`); the `sqlite3` npm package does not.
+
+```ts
+import { DatabaseSync } from 'node:sqlite';
+
+const db = new DatabaseSync('app.db');
+let currentUser: string | null = null;
+db.function('app_user', () => currentUser);   // 0-argument function
+
+currentUser = 'tanaka';
+db.prepare('SELECT * FROM v_orders').all();
+```
+
+- **The rule lives in the application**: nothing stops a caller from using the
+  `orders` table directly; the view is the contract the app must use. Do not
+  expose `orders` through anygrest — serve `v_orders` instead (or both, but
+  remember the base table has no filter).
+- **The connection is the identity boundary**: `app_user()` reads a value
+  bound to the connection, so never share one connection between users and set
+  the value before the statement. With SQLite there is only one connection
+  anyway (Knex's pool is a single connection), so set `currentUser` per request
+  (for anygrest, from the verified JWT `sub` in a hook) and clear it after.
+- **anygrest does not set SQLite variables** ([authentication](authentication.md)):
+  `jwt` verifies the token on SQLite, but no claims reach SQL — the hook has
+  to hand them to the function itself.
+- `RAISE(ABORT, 'forbidden')` surfaces as a SQLite error; `v_orders` only
+  sees your rows, so an `UPDATE`/`DELETE` by another user's id changes 0 rows
+  rather than raising.
 
 ## Checking the policy yourself
 
