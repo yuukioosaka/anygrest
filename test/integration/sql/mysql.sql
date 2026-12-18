@@ -71,6 +71,20 @@ end$$
 
 delimiter ;
 
+-- Row scope: the PostgreSQL policy's predicate (own rows or published ones
+-- with claims; every row without claims). MySQL forbids user variables in
+-- views (ERROR 1351), so the predicate goes through the helper function above,
+-- which returns NULL when `@jwt_claims` is unset.
+create or replace view posts_scoped as
+  select p.*
+  from posts p
+  where p.owner = anygrest_claim('$.sub')
+     or (p.published = true and coalesce(anygrest_claim('$.sub'), '') <> '')
+     or anygrest_claim('$') is null;
+
+grant select on app.posts_scoped to 'web_user'@'%';
+grant select on app.posts_scoped to app_reader;
+
 -- A scalar routine for `/rpc/add`. MySQL/MariaDB functions cannot return a
 -- result set, so there is no set-returning counterpart here.
 drop function if exists `add`;

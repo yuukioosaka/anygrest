@@ -84,14 +84,20 @@ go
 -- `sa` is a sysadmin, so it can already impersonate database users; no extra
 -- `IMPERSONATE` grant is needed (that permission only applies to non-admins).
 
--- The claims are read like a PostgreSQL policy would read `request.jwt.claims`.
--- (The login is `sa`, so a policy is not enforceable here; the view documents
--- the read side.)
-create or alter view posts_visible as
+-- Row scope (the PostgreSQL RLS policies' closest equivalent): the claims are
+-- read like a policy would read `request.jwt.claims`. The view is the policy's
+-- predicate for a user role (own rows or published ones; every row while no
+-- claims were set) and is granted to both database users.
+create or alter view posts_scoped as
   select p.*
   from posts p
-  where p.published = 1
-     or p.owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub');
+  where p.owner = json_value(cast(session_context(N'jwt_claims') as nvarchar(max)), '$.sub')
+     or p.published = 1
+     or cast(session_context(N'jwt_claims') as nvarchar(max)) is null;
+go
+
+grant select on dbo.posts_scoped to web_user;
+grant select on dbo.posts_scoped to anon;
 go
 
 -- Routines for `/rpc`: a scalar function and an inline table-valued function
