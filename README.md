@@ -470,6 +470,15 @@ and Oracle. It connects to the spec containers' default ports
 unreachable is reported skipped, so `npm test` stays self-contained. Each URL
 can be overridden with `ANYGREST_SUPABASE_{PG,MYSQL,MSSQL,ORACLE}_URL`.
 
+`test/supabase-js-coverage.test.ts` is the branch-coverage sweep of the same
+client: every postgrest-js query-builder method, filter operator, modifier,
+mutation, RPC and schema entry point is called once per engine and its answer
+is recorded (`ANYGREST_SUPABASE_REPORT=<file>` writes the list:
+`branch <engine> <name> -> <status> <data|error>`). Branches an engine cannot
+serve (PostgreSQL-only operators such as full-text search, `explain()`, …)
+are allowed to fail with a PostgREST error rather than fail the run; a 5xx
+still fails.
+
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull request:
