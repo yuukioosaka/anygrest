@@ -3,6 +3,52 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.6.2
+
+No public API change. Another pass of fixture-derived conformance on MySQL,
+MSSQL and Oracle: the write, range and singular families were re-run and their
+fixture gaps fixed.
+
+| Spec | Examples | MySQL | MSSQL | Oracle |
+| :--- | ---: | ---: | ---: | ---: |
+| `InsertSpec` | 148 | 84 | 84 | 92 (100) |
+| `UpdateSpec` | 108 | 38 | 34 | 34 (38) |
+| `UpsertSpec` | 90 | 8 (20) | 8 (20) | 10 (20) |
+| `DeleteSpec` | 28 | 4 | 4 | 4 |
+| `RangeSpec` | 86 | 30 | 30 | 34 (42) |
+| `SingularSpec` | 56 | 14 | 16 | 15 (16) |
+| `AggregateFunctionsSpec` | 82 | 38 | 34 | 28 |
+
+### Fixes
+
+- **Surrogate-key `missing=default` upserts.** A row that omits a generated key
+  has no target value to match or read back. On MSSQL and Oracle it is now a
+  plain insert (its key returned by `OUTPUT` / a PL/SQL block) while rows that
+  carry the targets still go through `MERGE`; the lookup rows use the payload
+  before defaults are resolved, and the `MERGE` `ON` clause no longer binds a
+  column the source lacks. On MySQL the statement's `insertId` supplies the
+  generated key. `targetsExisting` probes per row instead of abandoning the
+  whole set when one row omits a target.
+- **`ignore-duplicates` on `MERGE`** omits the matched branch for any payload,
+  not only for a key-only one.
+- **`?columns=` with folded names.** The written columns were compared exactly,
+  so an Oracle payload (`id`, `name`) against catalogue names (`ID`, `NAME`)
+  was filtered out and every column took a default; the comparison is now
+  case-insensitive.
+- **Oracle `menagerie` fixture.** Reserved quoted column names (`"integer"`,
+  `"varchar"`, `"date"`) are upper-cased in the converted fixture, matching
+  Oracle's own folding of the identifier.
+- **HTML form bodies.** An `application/x-www-form-urlencoded` body's text
+  values are read by column type (`"true"`/`"false"`, numeric text) on the
+  engines without PostgreSQL's implicit text coercion.
+- **PATCH moving the primary key.** On engines without `RETURNING` the
+  representation is read back by the new key, not the old one.
+- **Singular `406`** is answered as `application/json` whatever the accepted
+  media type.
+- **Oracle JSON columns** use Oracle's `json` type and bind the document's text.
+- **MERGE upsert representation** reads back by the conflict target and skips
+  `ignore-duplicates` rows that matched beforehand.
+
 ## 0.6.1
 
 No public API change. The work is PostgREST conformance on the non-PostgreSQL
