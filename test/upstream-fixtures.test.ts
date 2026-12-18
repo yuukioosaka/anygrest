@@ -513,7 +513,10 @@ describe('converting the fixture for Oracle', () => {
       "INSERT INTO app_users (id, email, password) VALUES (1, 'a@b','pass')",
     );
     const create = convert('oracle', 'CREATE TABLE menagerie (\n  "integer" integer NOT NULL,\n  date date NOT NULL\n)');
-    assert.match(create, /"integer" number NOT NULL/);
+    // A reserved word's quotes stay, upper-cased like the schema's own
+    // (`"DATE"`): a lower-case quoted identifier is a column anygrest (and an
+    // unquoted reference) reads as `"INTEGER"`.
+    assert.match(create, /"INTEGER" number NOT NULL/);
     assert.match(create, /"DATE" varchar2\(255\) NOT NULL/);
   });
 

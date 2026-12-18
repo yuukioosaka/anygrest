@@ -138,8 +138,12 @@ export function fillPayloadColumns(
   if (missing !== 'default') return null;
   return rows.map((row) => {
     const filled = { ...row };
+    // The payload's key is compared without regard to case: `?columns=` names
+    // the column as the catalogue spells it (`ID` on Oracle), the body writes
+    // it the way a request does (`id`).
+    const written = new Set(Object.keys(filled).map((key) => key.toLowerCase()));
     for (const name of columns) {
-      if (!Object.hasOwn(filled, name)) defineSafeProperty(filled, name, DEFAULT_VALUE);
+      if (!written.has(name.toLowerCase())) defineSafeProperty(filled, name, DEFAULT_VALUE);
     }
     return filled;
   });
@@ -190,7 +194,8 @@ export async function insertRows(
   // statement renders the `DEFAULT` it binds as the keyword (see
   // `fillPayloadColumns`). The engines without a `RETURNING` write the
   // constant default as the value instead (`resolveDefaults`).
-  const prepared = rows.map((row) => resolveDefaults(database, table, sanitizeWriteValues(table, row, database.dialect)));
+  const sanitized = rows.map((row) => sanitizeWriteValues(table, row, database.dialect));
+  const prepared = sanitized.map((row) => resolveDefaults(database, table, row));
   // `Prefer: missing=` decides what a row omitting a column writes. The default
   // (`default`) leaves it out so the engine's `DEFAULT` applies (the constant
   // defaults are filled in for an upsert, which needs its target columns);
@@ -246,7 +251,18 @@ export async function insertRows(
       // `resolveDefaults` applies on the engines without `RETURNING`). A column
       // whose default is an expression (`nextval`) has no constant: it is left
       // out, so the engine applies its own default.
-      const resolutionRows = written.map((row) => {
+      // On the engines without `RETURNING`, `resolveDefaults` has replaced the
+      // `DEFAULT` of a column with an expression default (`nextval`, an
+      // identity) by `null` before this point — a value bound into `MERGE`
+      // fails the identity column (`cannot insert NULL`), where the column
+      // has to be left out so the engine generates the key (`UpsertSpec.hs`
+      // "INSERTs and UPDATEs rows with SERIAL surrogate primary keys using
+      // Prefer: missing=default"). The resolution reads the rows before that
+      // substitution.
+      const resolutionSource = supportsReturning(database)
+        ? written
+        : sanitized.map((row) => withMissing(table, row, missing));
+      const resolutionRows = resolutionSource.map((row) => {
         if (!Object.values(row).some(isDefaultValue)) return row;
         const values: Record<string, unknown> = {};
         for (const [name, value] of Object.entries(row)) {
@@ -792,8 +808,11 @@ async function targetsExisting(
   const existing: boolean[] = [];
   for (const row of rows) {
     const values = targets.map((target) => row[target]);
+    // A row without a target value matches nothing: a `missing=default` row
+    // leaves its key to the engine (a generated key never conflicts — see
+    // `upsertWithMerge`) and a `missing=null` row sets `NULL`, which a unique
+    // index never matches. The other rows are still probed.
     if (values.some((value) => value === undefined || value === null)) {
-      if (missing === 'default') return null;
       existing.push(false);
       continue;
     }
@@ -1049,11 +1068,28 @@ function upsertWithMysql(
     const written = rows.filter((_, index) => counts[index]! > 0);
     // Neither MySQL nor MariaDB returns a row: the representation is read back
     // by the conflict target, of the rows the engine reported written (a
-    // skipped `insert ignore` row is still read back, as it stands).
+    // skipped `insert ignore` row is still read back, as it stands). A row
+    // that leaves its key to the engine (`missing=default` omits a serial or
+    // identity column) has no target value to read back by: the statement
+    // reports the key it generated as `insertId` (`UpsertSpec.hs` "INSERTs and
+    // UPDATEs rows with SERIAL surrogate primary keys using Prefer:
+    // missing=default").
+    const insertIds = results.map((result) => {
+      const first = Array.isArray(result) ? (result as unknown[])[0] : result;
+      const row = Array.isArray(first) ? (first as unknown[])[0] : first;
+      return Number((row as { insertId?: unknown } | undefined)?.insertId ?? 0);
+    });
+    const tuples = rows.map((row, index) => {
+      const tuple = targets.map((target) => valueOf(row, target));
+      if (tuple.every((value) => value !== undefined && value !== null)) return tuple;
+      const generated = insertIds[index] ?? 0;
+      return targets.length === 1 && generated > 0 ? [generated] : tuple;
+    });
+    const writtenTuples = tuples.filter((_, index) => counts[index]! > 0);
     return {
       targets,
       keys: [],
-      tuples: tuplesOf(written.length > 0 ? written : rows, targets),
+      tuples: writtenTuples.length > 0 ? writtenTuples : tuples,
       values: [],
       written: written.length,
     };
@@ -1070,8 +1106,17 @@ function upsertWithMerge(
   existing: boolean[] | null,
 ): Promise<UpsertWritten> {
   const name = wrap(database, table.name);
+  // A row that omits a target column (`missing=default` leaves a generated
+  // key to the engine) can match no stored row — a NULL key never conflicts —
+  // so it is a plain insert. `MERGE` reports no key on either engine, so the
+  // plain insert is the one statement that does (`RETURNING`/`OUTPUT`, and
+  // Oracle's `returning … into` inside the PL/SQL block).
+  const omitsTarget = (row: Record<string, unknown>): boolean =>
+    targets.some((target) => valueOf(row, target) === undefined);
+  const mergeRows = rows.filter((row) => !omitsTarget(row));
+  const insertOnly = rows.filter(omitsTarget);
 
-  return runPerRow(database, rows, (row) => {
+  return runPerRow(database, mergeRows, (row) => {
     const entry = Object.entries(row);
     const generated = table.columns.find((column) => column.isGenerated)?.name;
     // MSSQL cannot write an `IDENTITY` column. The key still identifies the
@@ -1081,14 +1126,23 @@ function upsertWithMerge(
     const columns = entry.map(([key]) => wrap(database, key)).join(', ');
     const values = entry.map(() => '?').join(', ');
     const updates = source.filter(([key]) => !targets.includes(key));
+    // A row that leaves its key to the engine (`missing=default` omits an
+    // identity column) carries no target value to match: the source has no
+    // such column, and the row is an insert that matches nothing — the
+    // `ON CONFLICT` rule of a NULL key (`UpsertSpec.hs` "INSERTs and UPDATEs
+    // rows with SERIAL surrogate primary keys using Prefer: missing=default").
     const match = targets
-      .map((target) => `target.${wrap(database, target)} = source.${wrap(database, target)}`)
+      .map((target) => (entry.some(([key]) => key === target)
+        ? `target.${wrap(database, target)} = source.${wrap(database, target)}`
+        : '1 = 0'))
       .join(' and ');
     // `MERGE` rejects an empty `WHEN MATCHED THEN`, and Oracle refuses to
     // update a column its `ON` clause references (`ORA-38104`), so a payload
     // carrying only the key columns (or an ignore-duplicates resolution) omits
     // the matched branch: an existing row is left as it stands.
-    const assigned = updates.length > 0 ? updates.map(([key]) => key) : [];
+    const assigned = updates.length > 0 && prefer.resolution !== 'ignore-duplicates'
+      ? updates.map(([key]) => key)
+      : [];
     const matched = assigned.length === 0
       ? ''
       : `when matched then update set ${assigned
@@ -1121,19 +1175,48 @@ function upsertWithMerge(
         (database.dialect === 'mssql' ? ';' : ''),
       binds: rowBinds,
     };
-  }).then((written): UpsertWritten => {
+  }).then(async (written): Promise<UpsertWritten> => {
+    // The keys of the plainly inserted rows (one key tuple per row, in the
+    // payload order of `insertOnly`), paired back to the payload rows below.
+    const generated: unknown[][] = [];
+    if (insertOnly.length > 0) {
+      if (database.dialect === 'oracle') {
+        const inserted = (await oracleInserts(database, table, insertOnly, targets)) as Record<string, unknown>[];
+        const key = targets[0]!;
+        for (const row of inserted) generated.push([valueOf(row, key)]);
+      } else {
+        for (const row of insertOnly) {
+          const result = await database.knex(table.name).insert(row).returning(targets);
+          const rowsBack = Array.isArray(result) ? result : [result];
+          const first = rowsBack[0] as Record<string, unknown> | undefined;
+          generated.push(targets.map((target) => valueOf(first ?? {}, target)));
+        }
+      }
+    }
     // `MERGE` reports no row: an `ignore-duplicates` row the conflict matched
     // was skipped (the matched branch is omitted), which the targets say
     // before the statement runs; every other payload row was written.
+    const tuples: unknown[][] = [];
+    let insertedIndex = 0;
+    for (let index = 0; index < rows.length; index += 1) {
+      const row = rows[index]!;
+      if (omitsTarget(row)) {
+        tuples.push(generated[insertedIndex] ?? []);
+        insertedIndex += 1;
+        continue;
+      }
+      if (prefer.resolution === 'ignore-duplicates' && existing !== null && existing[index] === true) continue;
+      tuples.push(targets.map((target) => valueOf(row, target)));
+    }
     const writtenRows = prefer.resolution === 'ignore-duplicates' && existing !== null
       ? rows.filter((_, index) => existing[index] !== true)
       : rows;
     return {
       targets,
       keys: [],
-      tuples: tuplesOf(writtenRows, targets),
+      tuples,
       values: [],
-      written: written.length === 0 ? 0 : writtenRows.length,
+      written: written.length === 0 && insertOnly.length === 0 ? 0 : writtenRows.length,
     };
   });
 }

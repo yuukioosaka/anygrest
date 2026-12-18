@@ -653,3 +653,38 @@ InsertSpec on MySQL: 88 → 84 (the four examples of the `menagerie` html-form
 section). MSSQL and Oracle are unchanged (84, 100; Oracle's `menagerie` fixture
 still has the mixed-case columns of the oracle conversion). The other write
 and read families were re-run with no change.
+
+### Surrogate-key upserts and the Oracle `menagerie` fixture, 18 December 2026
+
+- **Oracle `menagerie` mixed-case fixture**: the PostgreSQL fixture quotes
+  reserved lower-case column names (`"integer"`, `"varchar"`, `"date"`), and
+  the oracle conversion left the quotes lowercase while anygrest's Oracle
+  identifier folding upper-cases an unquoted all-lower name (`"INTEGER"`), so
+  every `menagerie` request answered `42703` (`ORA-00904`). Reserved quoted
+  names are now upper-cased on Oracle; the fixture was regenerated and
+  reloaded. InsertSpec Oracle: 100 → 92, RangeSpec 42 → 34, SingularSpec
+  16 → 15.
+- **`missing=default` upsert on a surrogate key** (MSSQL, Oracle, MySQL): a
+  payload row that omits a generated key has no target value to match or read
+  back. On MSSQL/Oracle the row is now a plain insert (`insert … returning` /
+  Oracle's PL/SQL block), because `MERGE` cannot report the generated key and
+  its `ON` clause cannot bind a column the source does not have; rows that
+  carry the targets still go through `MERGE`, and the lookup rows use the
+  payload before defaults are resolved (an identity `DEFAULT` placeholder had
+  become `NULL`, failing with `ORA-01400`). On MySQL the statement's
+  `insertId` supplies the generated key. `targetsExisting` no longer gives up
+  on the whole row set when one row omits a target — that row matches nothing,
+  the others are still probed.
+- **`ignore-duplicates` on MERGE**: the matched branch is now omitted whenever
+  the resolution is `ignore-duplicates` (previously only for a key-only
+  payload), so a matched row is left as it stands.
+- **`?columns=` with folded names**: the written columns were compared exactly,
+  so an Oracle payload (`id`, `name`) against catalogue names (`ID`, `NAME`)
+  was filtered out and every column got a default. `pickWriteColumns` and
+  `fillPayloadColumns` now compare case-insensitively.
+
+UpsertSpec: MySQL 20 → 8, MSSQL 20 → 8, Oracle 20 → 10 (the rest are the
+`money`/`char` representation of the composite-key upserts). InsertSpec is
+unchanged where it was (MySQL 84, MSSQL 84, Oracle 92); Update, Delete,
+Singular, Range, Query were re-run with no regression (MySQL QuerySpec
+162 vs 156 is the reverted computed-columns feature, not this change).
