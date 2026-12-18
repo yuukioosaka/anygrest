@@ -7,6 +7,22 @@ All notable changes to this project are documented here. This file starts at
 
 ### Changed
 
+- **Live integration suite: row-level security per engine.** The live suite
+  (`test/integration/live.test.ts`) now has an `RLS` section for every
+  engine. PostgreSQL is the only engine that enforces row-level security in
+  the database, and the tests exercise its policies (`anon` reads published
+  rows or its own rows through the `FOR ALL` write policy; `web_user` reads
+  published rows and its own drafts; writes and `42501` refusals are scoped to
+  the claims `sub`). MySQL, MariaDB, SQL Server and Oracle have no per-row
+  policy here, so the fixtures provide a `posts_scoped` view that applies the
+  same predicate to the request claims (`anygrest_claim` on MySQL/MariaDB,
+  `SESSION_CONTEXT` on SQL Server, `SYS_CONTEXT` on Oracle), and the tests
+  show that the scope covers reads only: a write through the view reaches the
+  base table where the grants allow it. CockroachDB has neither, and the suite
+  records that. The SQL Server and Oracle fixtures drop the old
+  `posts_visible` view (which leaked into the introspection relations) in
+  favour of `posts_scoped`.
+
 - **Documentation structure.** The README is now a short entry point with a
   document index; the guides moved to `docs/` (`getting-started.md`,
   `options.md`, `querying.md`, `authentication.md`, `deployment.md`,

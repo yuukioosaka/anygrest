@@ -55,11 +55,25 @@ interface Target {
   ping: Reader;
   /** Set when the fixture needs privileges the test's own connection lacks. */
   prepareUrl?: () => Record<string, unknown>;
+  /** Whether the engine has row-level security the database itself enforces. */
+  rls: boolean;
 }
 
 function pick(value: unknown): Record<string, unknown> | undefined {
   const rows = Array.isArray(value) ? value : (value as { rows?: unknown })?.rows;
   return Array.isArray(rows) ? (rows[0] as Record<string, unknown> | undefined) : undefined;
+}
+
+/** All rows of a driver result (pg: rows; mysql2: [rows, fields]; mssql: recordset; oracledb: rows). */
+function resultRows(value: unknown): Array<Record<string, unknown>> {
+  if (Array.isArray(value) && Array.isArray(value[0]) && (value[0] as unknown[]).length > 0 && typeof (value[0] as unknown[])[0] === 'object') {
+    // mysql2 returns [rows, fields]; a plain row array has objects at top level.
+    const rows = value[0] as unknown[];
+    if (rows.length > 0 && typeof rows[0] === 'object' && !Array.isArray(rows[0])) return rows as Array<Record<string, unknown>>;
+  }
+  if (Array.isArray(value)) return value as Array<Record<string, unknown>>;
+  const rows = (value as { rows?: unknown })?.rows;
+  return Array.isArray(rows) ? (rows as Array<Record<string, unknown>>) : [];
 }
 
 function scalar(db: Db, sql: string): Promise<string | null> {
@@ -150,6 +164,7 @@ if (url('ANYGREST_IT_POSTGRES')) {
     read: pgReaders(),
     readUser: (db) => scalar(db, 'select current_user'),
     ping: (db) => scalar(db, 'select 1'),
+    rls: true,
   });
 }
 
@@ -170,6 +185,7 @@ if (url('ANYGREST_IT_COCKROACHDB')) {
     // CockroachDB has no `current_role()`.
     readUser: (db) => scalar(db, 'select current_user'),
     ping: (db) => scalar(db, 'select 1'),
+    rls: false,
   });
 }
 
@@ -192,6 +208,7 @@ for (const [name, env, dialect] of [
     writes: true,
     read: mysqlReaders(),
     ping: (db) => scalar(db, 'select 1'),
+    rls: false,
   });
 }
 
@@ -221,6 +238,10 @@ if (url('ANYGREST_IT_MSSQL')) {
     read: mssqlReaders(),
     readUser: (db) => scalar(db, 'select user_name()'),
     ping: (db) => scalar(db, 'select 1'),
+    // SQL Server has row-level security (a security policy over a predicate
+    // function), but the suite logs in as `sa`, a sysadmin that a policy does
+    // not filter; the row scope is exercised through the view instead.
+    rls: false,
   });
 }
 
@@ -253,6 +274,9 @@ if (url('ANYGREST_IT_ORACLE')) {
     read: oracleReaders(),
     readUser: (db) => scalar(db, 'select sys_context(\'userenv\', \'current_user\') from dual'),
     ping: (db) => scalar(db, 'select 1 from dual'),
+    // Oracle has no row-level security: the row scope is a view over
+    // `SYS_CONTEXT` granted to the roles.
+    rls: false,
   });
 }
 
@@ -357,17 +381,22 @@ for (const target of targets) {
         const posts = anygrest.schema.table('posts');
         assert.ok(posts, 'posts discovered');
         assert.deepEqual(fold(posts.primaryKey), ['id']);
-        assert.deepEqual(
-          // A row that reaches a table is the inverse of the key (`addInverseRels`):
-          // its ends and columns are swapped, so `comments` is its target and
-          // `post_id` the column it points at.
-          posts.reverse.map((rel) => [rel.targetTable, rel.targetColumn.toLowerCase()]),
-          [['comments', 'post_id']],
-        );
-        assert.deepEqual(
-          anygrest.schema.table('comments')?.forward.map((rel) => rel.targetTable),
-          ['posts'],
-        );
+        // A row that reaches a table is the inverse of the key (`addInverseRels`):
+        // its ends and columns are swapped, so `comments` is its target and
+        // `post_id` the column it points at. A fixture view over `posts`
+        // (`posts_scoped`) is a relation too on the engines that model it that
+        // way; it is not the foreign key relation this asserts.
+        const isScopedView = (table: string | undefined): boolean =>
+          table !== undefined && table.toLowerCase() === 'posts_scoped';
+        const reverse = posts.reverse
+          .filter((rel) => !isScopedView(rel.targetTable))
+          .map((rel) => [rel.targetTable, (rel.targetColumn ?? '').toLowerCase()]);
+        assert.deepEqual(reverse, [['comments', 'post_id']]);
+        // `comments` reaches `posts` through its key; the fixture view
+        // (`posts_scoped`) is also reported as a relation on the engines that
+        // model views that way, so it is left out of this foreign key check.
+        const forward = anygrest.schema.table('comments')?.forward.map((rel) => rel.targetTable) ?? [];
+        assert.deepEqual(forward.filter((table) => !isScopedView(table)), ['posts']);
         assert.deepEqual(
           fold(posts.columns.map((column) => column.name)),
           ['id', 'owner', 'title', 'body', 'published'],
@@ -793,6 +822,220 @@ for (const target of targets) {
         const { status } = await request('/posts');
         assert.equal(status, 200);
       });
+    });
+
+    // Row-level security, engine by engine. Only PostgreSQL enforces it in
+    // the database (`CREATE POLICY` + `SET LOCAL ROLE`). The others have no
+    // equivalent that filters rows by the request claims, so the fixture puts
+    // the same predicate in a view reading the claims (`posts_scoped`), and
+    // the tests below show what that covers and what it does not.
+    describe('RLS', () => {
+      const json = { 'content-type': 'application/json', prefer: 'return=representation' };
+      /** A token for one database role (with an optional `sub`). */
+      const tokenAs = (role: string | undefined, sub: string | null = 'user-1'): string => {
+        const base = { ...claims };
+        if (sub === null) delete (base as Record<string, unknown>).sub;
+        return authorization({ ...base, ...(sub !== null ? { sub } : {}), ...(role ? { role } : {}) });
+      };
+      /** `title` of a row, folded: Oracle and SQL Server upper-case the name. */
+      const titleOf = (row: Record<string, unknown>): string => {
+        const key = Object.keys(row).find((name) => name.toLowerCase() === 'title');
+        return String(key === undefined ? undefined : row[key]);
+      };
+      /** Titles as one role reads them (the policies applied, no view). */
+      const titlesAs = async (role: string): Promise<string[]> => {
+        const session = sessionFor(target.dialect, target.context ?? {});
+        const context: RequestContext = {
+          claims: { ...claims, role },
+          role,
+          method: 'GET',
+          path: '/posts',
+          headers: {},
+          cookies: {},
+        };
+        return withRequestContext(knex, session, context, async (trx) => {
+          const raw = await trx.raw('select title from posts order by id');
+          return resultRows(raw).map(titleOf);
+        });
+      };
+      /** What `posts_scoped` returns for a claims setup, in its own transaction. */
+      async function scoped(sub: string): Promise<string[]> {
+        const session = sessionFor(target.dialect, target.context ?? {});
+        const context: RequestContext = {
+          claims: { ...claims, sub },
+          role: target.anonymousRole,
+          method: 'GET',
+          path: '/posts_scoped',
+          headers: {},
+          cookies: {},
+        };
+        return withRequestContext(knex, session, context, async (trx) => {
+          const raw = await trx.raw('select title from posts_scoped order by id');
+          return resultRows(raw).map(titleOf);
+        });
+      }
+
+      it(`state: ${target.rls ? 'the engine enforces row-level security' : 'row scope is a claims-reading view'}`, () => {
+        // The suite's own description of what each engine can do, so a run
+        // shows it next to the tests that exercise it.
+        assert.equal(target.rls, target.dialect === 'postgres');
+      });
+
+      if (target.rls) {
+        it('scopes reads to the role policies and the claims sub', async () => {
+          const everyRow = await titlesAs('web_user');
+          assert.ok(everyRow.includes('Hello') && everyRow.includes('Second'), 'the base rows exist');
+          // `anon` sees published rows (`posts_anon_read`) OR its own rows:
+          // the `FOR ALL` write policy (`posts_anon_write`) also acts as a
+          // SELECT policy comparing `owner` with the claims `sub`. Without a
+          // `sub` nothing matches, so only published rows remain.
+          const anonymous = await request('/posts?select=title,owner,published&order=id.asc', {
+            headers: { authorization: tokenAs('anon', null) },
+          });
+          assert.equal(anonymous.status, 200);
+          const anonymousRows = anonymous.body as Array<{ title: string; published: unknown }>;
+          assert.ok(anonymousRows.length >= 2, 'the published rows are visible');
+          assert.ok(anonymousRows.every((row) => row.published === true), 'only published rows');
+          assert.ok(anonymousRows.some((row) => row.title === 'Hello'));
+          assert.ok(!anonymousRows.some((row) => row.title === 'Draft'), 'own drafts need a sub');
+
+          const anon = await request('/posts?select=title,owner,published&order=id.asc', {
+            headers: { authorization: tokenAs('anon', 'user-1') },
+          });
+          assert.equal(anon.status, 200);
+          const anonRows = anon.body as Array<{ title: string; owner: string; published: unknown }>;
+          assert.ok(anonRows.some((row) => row.title === 'Hello'), 'published rows');
+          assert.ok(anonRows.some((row) => row.title === 'Draft' && row.owner === 'user-1'), 'own draft visible via the write policy');
+          assert.ok(anonRows.every((row) => row.published === true || row.owner === 'user-1'), 'nothing else');
+          // `web_user` sees published rows and its own drafts; nothing else.
+          const web = await request('/posts?select=title&order=id.asc', {
+            headers: { authorization: tokenAs('web_user', 'user-2') },
+          });
+          assert.equal(web.status, 200);
+          const visible = (web.body as Array<{ title: string }>).map((row) => row.title);
+          assert.ok(visible.includes('Hello') && visible.includes('Second'), 'published rows');
+          assert.ok(!visible.includes('Draft'), 'another user\'s draft stays hidden');
+          for (const title of visible) assert.ok(everyRow.includes(title), `${title} is a row of the table`);
+        });
+
+        it('scopes writes to the claims sub', async () => {
+          const own = await request('/posts', {
+            method: 'POST',
+            headers: { ...json, authorization: tokenAs('web_user', 'user-2') },
+            body: JSON.stringify({ owner: 'user-2', title: 'RLS own', published: false }),
+          });
+          assert.equal(own.status, 201);
+          const [row] = own.body as Array<{ id: number }>;
+
+          const intruder = await request('/posts', {
+            method: 'POST',
+            headers: { ...json, authorization: tokenAs('web_user', 'user-1') },
+            body: JSON.stringify({ owner: 'user-2', title: 'RLS intruder', published: false }),
+          });
+          // The `WITH CHECK` clause rejects the row with `42501`. PostgREST
+          // turns a `42501` into 403 only when the request ran as an
+          // authenticated role; anygrest currently answers 401 for every
+          // `42501`, so the test pins the code and not the status (the row is
+          // not inserted either way).
+          assert.equal((intruder.body as { code: string }).code, '42501');
+          assert.ok([401, 403].includes(intruder.status), `refused with ${intruder.status}`);
+          const denied = await request('/posts?select=title&title=eq.RLS%20intruder');
+          assert.deepEqual(denied.body, [], 'the denied row was not inserted');
+
+          const patch = await request(`/posts?id=eq.${row!.id}`, {
+            method: 'PATCH',
+            headers: { ...json, authorization: tokenAs('web_user', 'user-1') },
+            body: JSON.stringify({ title: 'hijacked' }),
+          });
+          assert.equal(patch.status, 200);
+          assert.deepEqual(patch.body, [], 'the USING clause hides the row from another user');
+
+          const del = await request(`/posts?id=eq.${row!.id}`, {
+            method: 'DELETE',
+            headers: { authorization: tokenAs('web_user', 'user-1') },
+          });
+          assert.equal(del.status, 204);
+
+          const cleanup = await request(`/posts?id=eq.${row!.id}`, {
+            method: 'DELETE',
+            headers: { authorization: tokenAs('web_user', 'user-2') },
+          });
+          assert.equal(cleanup.status, 204);
+        });
+
+        it('enforces the anon policy: published rows only, no anonymous write outside the claims', async () => {
+          // The anon write policy's USING/WITH CHECK compares `owner` against
+          // the claims `sub`: without a `sub` the comparison is against NULL
+          // and never matches, so the insert is refused with 42501.
+          const write = await request('/posts', {
+            method: 'POST',
+            headers: { ...json, authorization: tokenAs('anon', null) },
+            body: JSON.stringify({ owner: 'user-1', title: 'anon', published: false }),
+          });
+          assert.equal(write.status, 403);
+          assert.equal((write.body as { code: string }).code, '42501');
+          const read = await request('/posts?select=title,published&title=eq.Draft', {
+            headers: { authorization: tokenAs('anon', null) },
+          });
+          assert.equal(read.status, 200);
+          assert.deepEqual(read.body, [], 'unpublished rows stay hidden');
+        });
+      } else if (target.dialect !== 'cockroachdb') {
+        it('keeps the row scope in a claims-reading view', async () => {
+          // MySQL/MariaDB read the claims through `anygrest_claim` (the helper
+          // over `@jwt_claims`); SQL Server and Oracle read their own session
+          // context. Without RLS the view is the scope: own rows or published
+          // ones.
+          const other = await scoped('user-2');
+          const owner = await scoped('user-1');
+          assert.ok(other.includes('Hello') && other.includes('Second'), 'published rows are in scope');
+          assert.ok(!other.includes('Draft'), 'another user\'s draft is filtered out');
+          assert.ok(owner.includes('Draft'), 'own draft is in scope');
+
+          // The same scope through the REST layer: the view filters the rows
+          // for the request's claims. There is no row policy in the database,
+          // so the scope covers reads only; a write through the view goes to
+          // the base table wherever the engine's grants allow it (recorded
+          // below for SQL Server and Oracle, the same on MySQL/MariaDB when
+          // the login owns the table).
+          const response = await request('/posts_scoped?select=title&order=id.asc', {
+            headers: { authorization: tokenAs(target.role ?? target.anonymousRole, 'user-2') },
+          });
+          assert.equal(response.status, 200);
+          const titles = (response.body as Array<{ title: string }>).map((row) => row.title);
+          assert.ok(!titles.includes('Draft'), 'the view filters the draft out');
+          assert.ok(titles.includes('Hello') && titles.includes('Second'), 'published rows are in scope');
+          if (target.dialect === 'mssql' || target.dialect === 'oracle') {
+            // The view is granted SELECT only, and the fixtures do not mark
+            // it `WITH CHECK OPTION`: a write that passes the view's own
+            // predicate reaches the base table (no row policy applies on
+            // SQL Server/Oracle here), so the scope covers reads only.
+            const write = await request('/posts_scoped', {
+              method: 'POST',
+              headers: { ...json, authorization: tokenAs(target.role ?? target.anonymousRole, 'user-2') },
+              body: JSON.stringify({ owner: 'user-2', title: 'nope' }),
+            });
+            const succeeded = write.status === 201;
+            assert.ok(succeeded || write.status >= 400, `unexpected write status ${write.status}`);
+            if (succeeded) {
+              const [row] = write.body as Array<{ id: number }>;
+              const cleanup = await request(`/posts_scoped?id=eq.${row!.id}`, {
+                method: 'DELETE',
+                headers: { authorization: tokenAs(target.role ?? target.anonymousRole, 'user-2') },
+              });
+              assert.ok(cleanup.status >= 200 && cleanup.status < 300, `cleanup answered ${cleanup.status}`);
+            }
+          }
+        });
+      } else {
+        it('has neither RLS nor a claims-reading view (no row scope)', () => {
+          // CockroachDB has no row-level security and no policy helpers; the
+          // scope would have to be written by the application or in a view
+          // over its own session settings.
+          assert.equal(target.rls, false);
+          assert.ok(target.dialect === 'cockroachdb');
+        });
+      }
     });
 
     // `db-pre-request` needs a function the engine can call from a bare

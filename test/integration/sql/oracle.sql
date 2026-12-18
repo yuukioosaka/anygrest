@@ -77,11 +77,17 @@ commit;
 
 -- 4. Read the request claims like a PostgreSQL policy would -------------------
 
-create or replace view posts_visible as
+-- Row scope (the PostgreSQL RLS policies' closest equivalent): the view reads
+-- the request claims with `SYS_CONTEXT` and is granted to the roles, which is
+-- what Oracle uses instead of a per-row policy. `posts_scoped` is the policy's
+-- predicate for a user role (own rows or published ones; every row while no
+-- claims were set).
+create or replace view posts_scoped as
   select p.*
   from posts p
   where p.published = 1
-     or p.owner = json_value(sys_context('anygrest', 'jwt_claims'), '$.sub');
+     or p.owner = json_value(sys_context('anygrest', 'jwt_claims'), '$.sub')
+     or coalesce(sys_context('anygrest', 'jwt_claims'), '') = '';
 
 -- 5. Routines (/rpc) --------------------------------------------------------
 

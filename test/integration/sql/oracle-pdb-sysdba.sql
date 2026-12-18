@@ -93,6 +93,9 @@ grant select on app.users to web_user;
 grant select on app.comments to web_user;
 grant select, insert, update, delete on app.posts to web_user;
 
+-- The scoped read of oracle.sql.
+grant select on app.posts_scoped to anon, web_user;
+
 -- The routines of oracle.sql. `EXECUTE` on the types is what makes them visible
 -- in `all_coll_types`/`all_type_attrs`, where anygrest reads the pipelined
 -- function's output columns; `"add"` is quoted because it is a keyword.
