@@ -631,3 +631,25 @@ read the representation back by the key selected before the statement (the old
 key), which no longer matched the row. The new key from the payload is used
 when it names a single-column primary key. UpdateSpec: MySQL 42 → 38,
 MSSQL 38 → 34, Oracle 38 → 34.
+
+### HTML form body values, 18 December 2026
+
+An `application/x-www-form-urlencoded` body carries one row of text values
+(`InsertSpec.hs` "from an html form, accepts disparate json types"). PostgreSQL
+coerces each text on its way into the column via the type's input function, so
+`boolean=false` and `integer=13` land as `false` and `13`; MySQL (strict mode)
+and Oracle refused `'false'` in a boolean column with `22P02`/500. On the
+engines without PostgreSQL's implicit text coercion (`mysql`, `mariadb`,
+`mssql`, `oracle`), `sanitizeWriteValues` now reads a text value by the
+column's type: `'true'`/`'t'`/`'1'` and `'false'`/`'f'`/`'0'` in a
+boolean-spelled column become `1`/`0` (a real boolean on SQL Server's `bit`,
+which accepts the word), and a numeric text in a numeric column becomes the
+number. The numeric conversion also lets the MySQL insert identify the written
+row: the payload names the key as text (`'13'`), the driver reports `insertId`
+`0` for an explicitly keyed insert, and only a numeric payload key is taken as
+the key to read the representation back by.
+
+InsertSpec on MySQL: 88 → 84 (the four examples of the `menagerie` html-form
+section). MSSQL and Oracle are unchanged (84, 100; Oracle's `menagerie` fixture
+still has the mixed-case columns of the oracle conversion). The other write
+and read families were re-run with no change.
