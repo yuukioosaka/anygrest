@@ -1784,7 +1784,10 @@ function reportColumnsParseError(text: string): QueryParseError {
 /** The payload rows kept to the `?columns=` names (`null` keeps everything). */
 function pickWriteColumns(rows: Record<string, unknown>[], columns: string[] | null): Record<string, unknown>[] {
   if (!columns) return rows;
-  return rows.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => columns.includes(key))));
+  // `columns` names the catalogue's spelling (`ID` on Oracle) while the body
+  // writes the request's (`id`): the key is matched without regard to case.
+  const allowed = new Set(columns.map((name) => name.toLowerCase()));
+  return rows.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => allowed.has(key.toLowerCase()))));
 }
 
 /** A `PATCH` body kept to the `?columns=` names (`null` keeps everything). */

@@ -774,10 +774,15 @@ export function requote(target: Target, text: string): string {
     // A PG-quoted plain lower-case word (`"password"`) reaches the same column
     // the schema spells bare (`password`, which Oracle folds to upper case):
     // the quoted spelling would be a different, lower-case identifier. A
-    // reserved word (`"user"`, `"integer"`) keeps its quotes.
+    // reserved word (`"user"`, `"integer"`) needs its quotes, and is quoted the
+    // way the rest of the schema says it (`"DATE"`, `"INTEGER"`): a lower-case
+    // quoted identifier is such a column, while anygrest (like Oracle's own
+    // unquoted rule) reads and writes names upper-cased (`menagerie`'s
+    // `"integer"`/`"varchar"` failed every insert and select: the statement
+    // asked for `"INTEGER"`).
     const reserved = RESERVED.oracle ?? [];
     return text.replace(/'(?:[^']|'')*'|"([a-z][a-z0-9_$#]*)"/g, (whole: string, name: string | undefined) =>
-      name === undefined || reserved.includes(name) ? whole : name);
+      name === undefined ? whole : reserved.includes(name) ? `"${name.toUpperCase()}"` : name);
   }
   // Every quoted run outside a string literal is an identifier; the fixture's
   // JSON bodies live inside `'...'` and are left untouched.
