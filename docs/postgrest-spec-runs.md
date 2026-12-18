@@ -604,3 +604,22 @@ The 406 of a singular request with no or several rows answered with the
 request's `application/vnd.pgrst.object+json` media type; an error body is
 always `application/json`, as the write-negative paths already did.
 SingularSpec: MySQL 15 → 14, MSSQL 17 → 16, Oracle 17 → 16.
+
+### MERGE upsert representation, 18 December 2026
+
+On MSSQL and Oracle (which use `MERGE`), an upsert on a conflict target that is
+not the primary key (`?on_conflict=unique_key` on a table with no PK) answered
+an empty representation, and an `ignore-duplicates` upsert returned the skipped
+rows too:
+
+- `insertRows` took the "PK-less resolution without a target" path whenever the
+  table had no PK, even with a conflict target, and `upsert.values` was empty
+  for engines that return no row. The read-back by the conflict target now
+  applies whenever a target exists and the engine returned no rows.
+- `upsertWithMerge` filters `ignore-duplicates` rows the targets matched before
+  the statement ran (they are skipped, the matched branch is omitted), so the
+  representation and count cover the inserted rows only.
+
+UpsertSpec: MSSQL 38 → 20, Oracle 38 → 20 (the remaining ten are shared with
+MySQL: PostgreSQL `money` formatting and generated surrogate keys without a
+supplied key).

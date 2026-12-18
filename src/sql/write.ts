@@ -268,7 +268,13 @@ export async function insertRows(
       targetTuples = upsert.tuples;
       writtenCount = upsert.written;
       upsertWithoutTargetQuery = upsert.targets.length === 0;
-      if (primaryKeys(table).length === 0) upsertRowsReturned = upsert.values;
+      // A resolution with a conflict target on a PK-less table (`on_conflict=`
+      // on a unique column) is read back by that target like any other; only a
+      // resolution without one (the payload is the written rows) or one whose
+      // engine returned the rows (`RETURNING`) has no read-back.
+      if (primaryKeys(table).length === 0 && (upsert.targets.length === 0 || upsert.values.length > 0)) {
+        upsertRowsReturned = upsert.values;
+      }
       const resolutionCreated: boolean = upsert.created !== undefined ? upsert.created : false;
       upsertCreated = resolutionCreated;
     } else if (supportsReturning(database)) {
@@ -668,7 +674,8 @@ async function upsertRows(
   // row the resolution just wrote. The targets are probed first, on the same
   // transaction, so the two cannot straddle a concurrent write either.
   const absent = rows.length;
-  const stored = await probeTargets(prefer, database, table, rows, targets, missing);
+  const existing = await probeTargets(prefer, database, table, rows, targets, missing);
+  const stored = existing === null ? null : existing.filter(Boolean).length;
   const result = await (async () => {
     switch (database.dialect) {
       case 'postgres':
@@ -680,7 +687,7 @@ async function upsertRows(
       case 'mariadb':
         return upsertWithMysql(database, table, rows, prefer, targets, missing);
       default:
-        return upsertWithMerge(database, table, rows, prefer, targets, missing);
+        return upsertWithMerge(database, table, rows, prefer, targets, missing, existing);
     }
   })();
   const answer: UpsertWritten & { created: boolean } = { ...result } as UpsertWritten & { created: boolean };
@@ -690,7 +697,11 @@ async function upsertRows(
   return answer;
 }
 
-/** Counts the rows a resolution finds stored, or `null` when it cannot tell. */
+/**
+ * Which rows a resolution finds stored before it runs (one flag per payload
+ * row), or `null` when the targets cannot be compared (a `missing=null` row set
+ * `NULL`, which a unique index never matches).
+ */
 async function probeTargets(
   prefer: PreferOptions,
   database: DatabaseClient,
@@ -698,9 +709,9 @@ async function probeTargets(
   rows: Record<string, unknown>[],
   targets: string[],
   missing: Missing,
-): Promise<number | null> {
+): Promise<boolean[] | null> {
   if (prefer.resolution === null) return null;
-  return countsTargets(database, table, rows, targets, missing);
+  return targetsExisting(database, table, rows, targets, missing);
 }
 
 /** PostgREST answers `201` for a create and `200` for an update. */
@@ -766,22 +777,24 @@ async function upsertWithoutTarget(
 }
 
 /**
- * How many rows of an upsert exist now (the match the engine resolved the
- * conflict with). `null` when the target values cannot be compared (a
- * `missing=null` row set `NULL`, which a unique index never matches).
+ * Which rows of an upsert exist now (the match the engine resolves the conflict
+ * with), one flag per payload row. `null` when the target values cannot be
+ * compared (a `missing=null` row set `NULL`, which a unique index never
+ * matches).
  */
-async function countsTargets(
+async function targetsExisting(
   database: DatabaseClient,
   table: TableMeta,
   rows: Record<string, unknown>[],
   targets: string[],
   missing: Missing,
-): Promise<number | null> {
-  let matched = 0;
+): Promise<boolean[] | null> {
+  const existing: boolean[] = [];
   for (const row of rows) {
     const values = targets.map((target) => row[target]);
     if (values.some((value) => value === undefined || value === null)) {
       if (missing === 'default') return null;
+      existing.push(false);
       continue;
     }
     const where = targets.map((target) => [wrap(database, target), ' = ?'].join('')).join(' and ');
@@ -791,12 +804,9 @@ async function countsTargets(
     const found = (await probe) as unknown;
     const first = Array.isArray(found) ? (found as Array<Record<string, unknown>>)[0] : (found as Record<string, unknown>);
     const count = first ? (caseInsensitiveKeys(first) as { cnt?: number | string }) : undefined;
-    const seen = Number(count?.cnt ?? 0);
-    if (seen > 0) {
-      matched = matched + 1;
-    }
+    existing.push(Number(count?.cnt ?? 0) > 0);
   }
-  return matched;
+  return existing;
 }
 
 /**
@@ -1057,6 +1067,7 @@ function upsertWithMerge(
   prefer: PreferOptions,
   targets: string[],
   missing: Missing,
+  existing: boolean[] | null,
 ): Promise<UpsertWritten> {
   const name = wrap(database, table.name);
 
@@ -1110,15 +1121,21 @@ function upsertWithMerge(
         (database.dialect === 'mssql' ? ';' : ''),
       binds: rowBinds,
     };
-  }).then((written): UpsertWritten => ({
-    targets,
-    keys: [],
-    tuples: tuplesOf(rows, targets),
-    values: [],
-    // `MERGE` reports no row: every payload row was written (or skipped, which
-    // the statement no longer tells apart).
-    written: written.length === 0 ? 0 : rows.length,
-  }));
+  }).then((written): UpsertWritten => {
+    // `MERGE` reports no row: an `ignore-duplicates` row the conflict matched
+    // was skipped (the matched branch is omitted), which the targets say
+    // before the statement runs; every other payload row was written.
+    const writtenRows = prefer.resolution === 'ignore-duplicates' && existing !== null
+      ? rows.filter((_, index) => existing[index] !== true)
+      : rows;
+    return {
+      targets,
+      keys: [],
+      tuples: tuplesOf(writtenRows, targets),
+      values: [],
+      written: written.length === 0 ? 0 : writtenRows.length,
+    };
+  });
 }
 
 /**
