@@ -156,7 +156,7 @@ const anygrest = await createAnygrest(database, {
   cors: { allowedOrigins: ['https://app.example.com'] }, // default: any origin (`*`)
   jwt: { secret: process.env.JWT_SECRET, anonymousRole: 'anon' }, // see below
   context: { /* per-engine names for the request context */ },
-  schemaCache: { path: 'schema-cache.json', load: true, save: false }, // anygrest extension: snapshot of the introspection result
+  schemaCache: { path: 'schema-cache.json', load: true, save: false, bundled: false }, // anygrest extension: snapshot of the introspection result
 });
 
 anygrest.schema;     // introspected tables, columns, keys, relations
@@ -181,15 +181,30 @@ const anygrest = await createAnygrest(database, { schemaCache: { path: 'schema-c
 ```
 
 The file is JSON (`format: "anygrest.schema-cache"`, `formatVersion`,
-`version`, `dialect`, `schema`, tables, functions and relations). When the
-snapshot cannot be used — the file is missing or unparsable, it was written for
-another dialect, another `formatVersion`, another anygrest `version`, or another
-schema than the one served — anygrest logs the reason to stderr and falls back
-to introspecting the database. `reload()` always introspects and does not
-rewrite the file. A snapshot holds one schema: with `schemas: ['a', 'b']` the
-other schemas fall back to introspection. `serializeSchemaCache` and
-`deserializeSchemaCache` are exported for hosts that manage the file
-themselves.
+`version`, `dialect`, and a `schemas` list with one snapshot — `schema`,
+tables, functions, relations — per served schema). A single-schema snapshot
+whose tables sit at the top level (the first format) is still accepted.
+When a snapshot cannot be used — the file is missing or unparsable, it was
+written for another dialect, another `formatVersion`, another anygrest
+`version`, or a schema that is not one of the served schemas — anygrest logs
+the reason to stderr and falls back to introspecting that schema (the other
+schemas still come from the snapshot). `reload()` always introspects and does
+not rewrite the file. `schemas: ['a', 'b']` is served from one document that
+holds both.
+
+`path` is a file path or a `URL`; `bundled: true` looks for
+`schemaCache.json` (then `schema-cache.json`) beside the module that called
+`createAnygrest`, which is where a build puts its output, so a package can
+ship the snapshot without the host naming it:
+
+```ts
+const anygrest = await createAnygrest(database, { schemaCache: { bundled: true } });
+```
+
+When `path` is unset and `load` or `save` is set, the file is
+`schema-cache.json` in the working directory. `serializeSchemaCache`,
+`deserializeSchemaCache`, `serializeSchemaCaches`, `deserializeSchemaCaches`
+and `snapshotEntries` are exported for hosts that manage the file themselves.
 
 ## Databases
 

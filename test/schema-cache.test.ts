@@ -1,11 +1,19 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createAnygrest } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
-import { deserializeSchemaCache, SCHEMA_CACHE_FORMAT_VERSION, serializeSchemaCache } from '../src/db/schema.ts';
+import {
+  deserializeSchemaCache,
+  deserializeSchemaCaches,
+  SCHEMA_CACHE_FORMAT_VERSION,
+  serializeSchemaCache,
+  serializeSchemaCaches,
+} from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 
@@ -14,9 +22,10 @@ import { seedDemo } from '../src/demo.ts';
  * each app gets its own connection (as two server processes would) while
  * seeing the same rows. `cleanup` removes the directory.
  */
-function workspace(): { file: string; cachePath: string; cleanup: () => void } {
+function workspace(): { dir: string; file: string; cachePath: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), 'anygrest-schema-cache-'));
   return {
+    dir,
     file: join(dir, 'data.sqlite'),
     cachePath: join(dir, 'schema-cache.json'),
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
@@ -48,8 +57,10 @@ describe('schema cache snapshot', () => {
       assert.equal(doc.format, 'anygrest.schema-cache');
       assert.equal(doc.formatVersion, SCHEMA_CACHE_FORMAT_VERSION);
       assert.equal(doc.dialect, 'sqlite');
-      assert.equal(doc.schema, 'public');
-      const tables = doc.tables as Array<{ name: string; forward: unknown[] }>;
+      const schemas = doc.schemas as Array<Record<string, unknown>>;
+      assert.equal(schemas.length, 1);
+      assert.equal(schemas[0]!.schema, 'public');
+      const tables = schemas[0]!.tables as Array<{ name: string; forward: unknown[] }>;
       assert.deepEqual(
         tables.map((table) => table.name).sort(),
         ['comments', 'posts', 'users'],
@@ -213,6 +224,158 @@ describe('schema cache snapshot', () => {
       });
       await loader.close();
       assert.equal(readFileSync(ws.cachePath, 'utf8'), before);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('accepts a file URL as path', async () => {
+    const ws = workspace();
+    try {
+      const seed = openDatabase(ws.file);
+      await seedDemo(seed.knex);
+      await seed.knex.destroy();
+      await saveSnapshot(ws.file, ws.cachePath);
+
+      const writer = openDatabase(ws.file);
+      await writer.knex.raw('CREATE TABLE later (id INTEGER PRIMARY KEY, label TEXT)');
+      await writer.knex.destroy();
+
+      const database = openDatabase(ws.file);
+      const loader = await createAnygrest(database, {
+        logLevel: 'crit',
+        schemaCache: { path: pathToFileURL(ws.cachePath), load: true },
+      });
+      try {
+        assert.equal(loader.schema.table('later'), undefined);
+        assert.equal((await loader.fetch(new Request('http://localhost/posts?select=title'))).status, 200);
+      } finally {
+        await loader.close();
+      }
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('loads a single-schema snapshot of the first format from its top level', async () => {
+    const ws = workspace();
+    try {
+      const seed = openDatabase(ws.file);
+      await seedDemo(seed.knex);
+      const app = await createAnygrest(seed, { logLevel: 'crit' });
+      const legacy = serializeSchemaCache(app.schema);
+      await app.close();
+
+      // The format before multi-schema documents: one snapshot at the top level.
+      writeFileSync(ws.cachePath, JSON.stringify(legacy));
+      const writer = openDatabase(ws.file);
+      await writer.knex.raw('CREATE TABLE later (id INTEGER PRIMARY KEY, label TEXT)');
+      await writer.knex.destroy();
+
+      const database = openDatabase(ws.file);
+      const loader = await createAnygrest(database, { logLevel: 'crit', schemaCache: { path: ws.cachePath, load: true } });
+      try {
+        assert.equal(loader.schema.table('later'), undefined);
+        assert.equal((await loader.fetch(new Request('http://localhost/posts?select=title'))).status, 200);
+      } finally {
+        await loader.close();
+      }
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('serves every schema of a multi-schema document', async () => {
+    const ws = workspace();
+    try {
+      const seed = openDatabase(ws.file);
+      await seedDemo(seed.knex);
+      const app = await createAnygrest(seed, { logLevel: 'crit' });
+      const publicSnapshot = serializeSchemaCache(app.schema);
+      await app.close();
+      const apiSnapshot = { ...publicSnapshot, schema: 'api' };
+      const document = { ...serializeSchemaCaches([app.schema]), schemas: [publicSnapshot, apiSnapshot] };
+      writeFileSync(ws.cachePath, JSON.stringify(document));
+
+      const database = openDatabase(ws.file);
+      const loader = await createAnygrest(database, {
+        logLevel: 'crit',
+        schemas: ['public', 'api'],
+        schemaCache: { path: ws.cachePath, load: true },
+      });
+      try {
+        const publicResponse = await loader.fetch(new Request('http://localhost/posts?select=title'));
+        assert.equal(publicResponse.status, 200);
+        const apiResponse = await loader.fetch(
+          new Request('http://localhost/posts?select=title', { headers: { 'Accept-Profile': 'api' } }),
+        );
+        assert.equal(apiResponse.status, 200);
+        assert.ok(Array.isArray(await apiResponse.json()));
+      } finally {
+        await loader.close();
+      }
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('reports a snapshot entry that is not one of the served schemas', async () => {
+    const ws = workspace();
+    try {
+      const seed = openDatabase(ws.file);
+      await seedDemo(seed.knex);
+      const app = await createAnygrest(seed, { logLevel: 'crit' });
+      const snapshot = serializeSchemaCache(app.schema);
+      await app.close();
+
+      const result = deserializeSchemaCaches(
+        { ...serializeSchemaCaches([]), schemas: [snapshot, { ...snapshot, schema: 'other' }] },
+        'sqlite',
+        ['public'],
+      );
+      assert.ok(result.caches.has('public'));
+      assert.match(result.problems.join(';'), /other/);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it('finds a snapshot bundled beside the module that calls createAnygrest', async () => {
+    const ws = workspace();
+    try {
+      const seed = openDatabase(ws.file);
+      await seedDemo(seed.knex);
+      await seed.knex.destroy();
+      await saveSnapshot(ws.file, ws.cachePath);
+
+      // The module a bundler would emit, beside the snapshot it ships with.
+      const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+      const entry = join(ws.dir, 'server.mjs');
+      writeFileSync(join(ws.dir, 'schemaCache.json'), readFileSync(ws.cachePath));
+      writeFileSync(
+        entry,
+        [
+          'import { createAnygrest } from ' + JSON.stringify(pathToFileURL(join(root, 'src', 'app.ts')).href) + ';',
+          'import { createSqliteKnex } from ' + JSON.stringify(pathToFileURL(join(root, 'src', 'db', 'sqlite.ts')).href) + ';',
+          'const anygrest = await createAnygrest(',
+          '  { knex: createSqliteKnex(process.env.ANYGREST_TEST_DB), dialect: "sqlite" },',
+          '  { logLevel: "crit", schemaCache: { bundled: true } },',
+          ');',
+          'console.log(JSON.stringify([...anygrest.schema.tables.values()].map((table) => table.name).sort()));',
+          'await anygrest.close();',
+        ].join('\n'),
+      );
+
+      const database = openDatabase(ws.file);
+      await database.knex.raw('CREATE TABLE later (id INTEGER PRIMARY KEY, label TEXT)');
+      await database.knex.destroy();
+
+      const result = spawnSync(process.execPath, ['--import', 'tsx', entry], {
+        encoding: 'utf8',
+        env: { ...process.env, ANYGREST_TEST_DB: ws.file },
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)!), ['comments', 'posts', 'users']);
     } finally {
       ws.cleanup();
     }

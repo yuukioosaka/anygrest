@@ -1263,10 +1263,13 @@ export interface IntrospectOptions {
 }
 
 /**
- * On-disk shape of a saved schema cache (`schemaCache.path`). A JSON document
- * so it can be inspected, diffed and shipped like any other build artifact.
+ * One saved cache, whether it describes the single schema of the first
+ * format (tables, functions and relations at the top level) or one schema of
+ * a multi-schema document (`schemas[].<field>`).
+ *
  * `format` names this document's own shape; `version` is the anygrest release
- * that wrote it and only speaks to the warning a mismatched load leaves.
+ * that wrote it and a mismatch is only reported to the caller, so a host that
+ * pins the release can still load it.
  */
 export interface SchemaCacheSnapshot {
   format: 'anygrest.schema-cache';
@@ -1286,8 +1289,18 @@ export interface SchemaCacheSnapshot {
 /** Shape of the documents this module writes and reads (`SchemaCacheSnapshot.formatVersion`). */
 export const SCHEMA_CACHE_FORMAT_VERSION = 1;
 
+/** One schema of the document `serializeSchemaCaches` writes: a snapshot per served schema. */
+export interface SchemaCacheSnapshotDocument {
+  format: 'anygrest.schema-cache';
+  formatVersion: number;
+  version: string;
+  dialect: string;
+  /** One entry per served schema (`db-schemas`), in declaration order. */
+  schemas: SchemaCacheSnapshot[];
+}
+
 /**
- * The package release that wrote a snapshot: `package.json`'s version, read
+ * The package release that wrote a snapshot: `package.json`'s version. Read
  * lazily so a host without `node:fs` falls back to a placeholder instead of
  * failing to load the module.
  */
@@ -1378,6 +1391,76 @@ export function deserializeSchemaCache(
   );
   for (const relation of doc.computedRelations ?? []) cache.addComputedRelation(relation);
   return { cache, problems: [] };
+}
+
+/**
+ * Every served schema as one JSON document. Two shapes are accepted back by
+ * `deserializeSchemaCaches`: a single-schema snapshot (the top level is the
+ * document) and this multi-schema document (`schemas`, one snapshot per
+ * schema). `serializeSchemaCaches` always writes the latter, so a declaration
+ * of one schema and a declaration of several round-trip the same way.
+ */
+export function serializeSchemaCaches(caches: readonly SchemaCache[]): SchemaCacheSnapshotDocument {
+  const first = caches[0];
+  return {
+    format: 'anygrest.schema-cache',
+    formatVersion: SCHEMA_CACHE_FORMAT_VERSION,
+    version: packageVersion(),
+    dialect: first === undefined ? '' : String(first.dialectName ?? first.dialect),
+    schemas: caches.map(serializeSchemaCache),
+  };
+}
+
+/**
+ * The schemas a stored document describes. A bare snapshot (`format`, with
+ * tables at the top level) is one schema; a document is its `schemas` list.
+ */
+export function snapshotEntries(snapshot: unknown): unknown[] {
+  if (snapshot === null || typeof snapshot !== 'object') return [];
+  const doc = snapshot as { schemas?: unknown };
+  return Array.isArray(doc.schemas) ? doc.schemas : [snapshot];
+}
+
+/** The schema name a snapshot describes, when it can be read (`undefined` otherwise). */
+export function snapshotSchemaName(snapshot: unknown): string | undefined {
+  if (snapshot === null || typeof snapshot !== 'object') return undefined;
+  const schema = (snapshot as { schema?: unknown }).schema;
+  return typeof schema === 'string' ? schema : undefined;
+}
+
+/**
+ * Rebuilds every schema in a stored document, pairing each with the declared
+ * name it was introspected for. A snapshot goes to the declared schema whose
+ * `schema` matches it (Oracle names are upper-case, so that comparison folds
+ * case); one that names no served schema is reported and dropped, which makes
+ * the caller introspect that schema instead.
+ */
+export function deserializeSchemaCaches(
+  snapshot: unknown,
+  dialect: string,
+  declared: readonly string[],
+  db: Knex | null = null,
+): { caches: Map<string, SchemaCache>; problems: string[] } {
+  const caches = new Map<string, SchemaCache>();
+  const problems: string[] = [];
+  const entries = snapshotEntries(snapshot);
+  const remaining = new Set(declared);
+  for (const entry of entries) {
+    const { cache, problems: entryProblems } = deserializeSchemaCache(entry, dialect, db);
+    if (!cache) {
+      problems.push(...entryProblems);
+      continue;
+    }
+    const wanted = cache.schema.toLowerCase();
+    const match = [...remaining].find((name) => name.toLowerCase() === wanted);
+    if (match === undefined) {
+      problems.push(`the snapshot holds schema ${cache.schema}, which is not one of the served schemas (${declared.join(', ')})`);
+      continue;
+    }
+    remaining.delete(match);
+    caches.set(match, cache);
+  }
+  return { caches, problems };
 }
 
 export async function introspectSchema(db: Knex, dialect: Dialect, options: IntrospectOptions = {}): Promise<SchemaCache> {
