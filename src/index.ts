@@ -4,6 +4,7 @@ export {
   type AnygrestApp,
   type AnygrestOptions,
   type JwtOptions,
+  type SchemaCacheOptions,
 } from './app.js';
 export type { RequestListener } from './router.js';
 export {
@@ -70,9 +71,13 @@ export {
 } from './db/session.js';
 export {
   introspectSchema,
+  serializeSchemaCache,
+  deserializeSchemaCache,
+  SCHEMA_CACHE_FORMAT_VERSION,
   SchemaCache,
   type ColumnMeta,
   type RelationMeta,
+  type SchemaCacheSnapshot,
   type TableMeta,
 } from './db/schema.js';
 export { createSqliteKnex } from './db/sqlite.js';

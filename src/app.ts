@@ -19,9 +19,13 @@ import {
 } from './auth/jwt.js';
 import { defineSafeProperty, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import {
   DEFAULT_SCHEMA,
+  deserializeSchemaCache,
   introspectSchema,
+  serializeSchemaCache,
   type LegacyHandler,
   type SchemaCache,
   type TableMeta,
@@ -342,6 +346,30 @@ export interface AnygrestOptions {
    * correlate its own id with the logs. Unset by default.
    */
   traceHeader?: string;
+  /**
+   * Save the introspection result to a JSON file at build time and serve
+   * requests from it without introspecting the database again. This is an
+   * anygrest extension: PostgREST has no on-disk schema cache.
+   */
+  schemaCache?: SchemaCacheOptions;
+}
+
+/** Where the introspection result is saved and loaded (`AnygrestOptions.schemaCache`). */
+export interface SchemaCacheOptions {
+  /** JSON file the snapshot is written to and read from. */
+  path: string;
+  /**
+   * Read the snapshot from `path` instead of introspecting the database.
+   * Default: `false`. A missing file, a different dialect, another format
+   * version or a snapshot written by another anygrest release leaves a
+   * warning and falls back to introspection. `reload()` always introspects.
+   */
+  load?: boolean;
+  /**
+   * Write the snapshot to `path` after introspection. Default: `false`.
+   * Applied to the startup introspection only; `reload()` does not write.
+   */
+  save?: boolean;
 }
 
 /**
@@ -436,7 +464,21 @@ export async function createAnygrest(
   // answered from the list. `context.schema` is the first, `public` otherwise.
   const declared = exposedSchemas(options);
   const caches = new Map<string, SchemaCache>();
-  for (const name of declared) caches.set(name, await loadSchema(database, options, name));
+  const snapshot = options.schemaCache?.load ? readSchemaCacheSnapshot(options.schemaCache.path) : undefined;
+  const startupIntrospected: string[] = [];
+  for (const name of declared) {
+    const loaded = snapshot !== undefined ? loadFromSnapshot(database, options, name, snapshot) : undefined;
+    if (loaded) {
+      caches.set(name, loaded);
+    } else {
+      caches.set(name, await loadSchema(database, options, name));
+      startupIntrospected.push(name);
+    }
+  }
+  if (options.schemaCache?.save && startupIntrospected.length > 0) {
+    const first = caches.get(declared[0]!);
+    if (first && startupIntrospected.includes(declared[0]!)) writeSchemaCacheSnapshot(options.schemaCache.path, first);
+  }
   // An engine may name the schema it introspected differently from the option
   // (`main` on SQLite, the default on others); the exposed list stays what the
   // caller asked for, so a profile header is matched against that.
@@ -1014,6 +1056,11 @@ async function loadSchema(
     schema: schemaName ?? options.context?.schema,
     extraSearchPath: options.context?.extraSearchPath,
   });
+  return applyTableFilter(schema, options);
+}
+
+/** Applies `options.tables` to a freshly introspected or loaded cache. */
+function applyTableFilter(schema: SchemaCache, options: AnygrestOptions): SchemaCache {
   if (!options.tables) return schema;
 
   const predicate =
@@ -1029,6 +1076,58 @@ async function loadSchema(
     table.reverse = table.reverse.filter((relation) => schema.tables.has(relation.sourceTable));
   }
   return schema;
+}
+
+/** Reads a saved snapshot, or `undefined` when unreadable; the warning is written to stderr. */
+function readSchemaCacheSnapshot(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`anygrest: schemaCache: cannot read ${path}: ${detail}\n`);
+    return undefined;
+  }
+}
+
+/**
+ * A cache restored from a snapshot, or `undefined` when the snapshot does not
+ * match this connection (a message on stderr names the reason). The caller then
+ * introspects instead.
+ */
+function loadFromSnapshot(
+  database: DatabaseClient,
+  options: AnygrestOptions,
+  schemaName: string | undefined,
+  snapshot: unknown,
+): SchemaCache | undefined {
+  const dialectName: string = database.dialect;
+  const { cache, problems } = deserializeSchemaCache(snapshot, dialectName, database.knex);
+  if (!cache) {
+    process.stderr.write(`anygrest: schemaCache: ignoring the snapshot (${problems.join('; ')})\n`);
+    return undefined;
+  }
+  const wanted = schemaName ?? options.context?.schema;
+  // Oracle stores unquoted names upper-case, so the served schema is folded
+  // the same way introspection folds it.
+  const expectedSchema = wanted === undefined ? undefined : dialectName === 'oracle' ? wanted.toUpperCase() : wanted;
+  if (expectedSchema !== undefined && cache.schema !== expectedSchema) {
+    process.stderr.write(
+      `anygrest: schemaCache: ignoring the snapshot (it holds schema ${cache.schema}, this connection wants ${expectedSchema})\n`,
+    );
+    return undefined;
+  }
+  return applyTableFilter(cache, options);
+}
+
+/** Writes the snapshot to `path`, creating the parent directory; a write failure warns. */
+function writeSchemaCacheSnapshot(path: string, cache: SchemaCache): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify(serializeSchemaCache(cache), null, 2)}\n`);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`anygrest: schemaCache: cannot write ${path}: ${detail}\n`);
+  }
 }
 
 /**

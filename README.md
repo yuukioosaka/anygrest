@@ -156,6 +156,7 @@ const anygrest = await createAnygrest(database, {
   cors: { allowedOrigins: ['https://app.example.com'] }, // default: any origin (`*`)
   jwt: { secret: process.env.JWT_SECRET, anonymousRole: 'anon' }, // see below
   context: { /* per-engine names for the request context */ },
+  schemaCache: { path: 'schema-cache.json', load: true, save: false }, // anygrest extension: snapshot of the introspection result
 });
 
 anygrest.schema;     // introspected tables, columns, keys, relations
@@ -164,6 +165,31 @@ anygrest.openapi;    // the OpenAPI document, or null when `openapi: false`
 await anygrest.reload(); // re-introspect after DDL changes
 await anygrest.close();  // destroy the pool
 ```
+
+### Saving and loading the introspection result
+
+This is an anygrest extension: PostgREST has no on-disk schema cache. At build
+time, introspect once and write the result to a JSON file; at runtime, serve
+requests from the file without introspecting the database again.
+
+```ts
+// build step (needs a reachable database)
+await createAnygrest(database, { schemaCache: { path: 'schema-cache.json', save: true } });
+
+// runtime (no schema queries at startup)
+const anygrest = await createAnygrest(database, { schemaCache: { path: 'schema-cache.json', load: true } });
+```
+
+The file is JSON (`format: "anygrest.schema-cache"`, `formatVersion`,
+`version`, `dialect`, `schema`, tables, functions and relations). When the
+snapshot cannot be used — the file is missing or unparsable, it was written for
+another dialect, another `formatVersion`, another anygrest `version`, or another
+schema than the one served — anygrest logs the reason to stderr and falls back
+to introspecting the database. `reload()` always introspects and does not
+rewrite the file. A snapshot holds one schema: with `schemas: ['a', 'b']` the
+other schemas fall back to introspection. `serializeSchemaCache` and
+`deserializeSchemaCache` are exported for hosts that manage the file
+themselves.
 
 ## Databases
 

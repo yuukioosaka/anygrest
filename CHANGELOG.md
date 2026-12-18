@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## Unreleased
+
+### Added
+
+- **`schemaCache` option: save and load the introspection result.** An anygrest
+  extension with no PostgREST counterpart. `schemaCache: { path, save: true }`
+  writes the introspected schema (tables, columns, keys, relations, functions,
+  representations) to a JSON snapshot at startup; `schemaCache: { path,
+  load: true }` serves requests from that file without introspecting the
+  database. A missing or unusable snapshot (other dialect, `formatVersion`,
+  anygrest version or schema) logs the reason to stderr and falls back to
+  introspection. `reload()` always introspects. `serializeSchemaCache` and
+  `deserializeSchemaCache` are exported alongside `SchemaCacheSnapshot`.
+
 ## 0.7.0
 
 ### Breaking

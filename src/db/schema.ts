@@ -1,4 +1,7 @@
 import type { Knex } from 'knex';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { AnygrestError } from '../errors.js';
 import type { Dialect, DialectInfo } from './knex.js';
 import {
@@ -325,7 +328,11 @@ export class SchemaCache {
   readonly tables: Map<string, TableMeta>;
 
   constructor(
-    readonly db: Knex,
+    /**
+     * The connection the cache was read from. A cache restored from a saved
+     * snapshot has none (`null`): it is already built and never introspects.
+     */
+    readonly db: Knex | null,
     readonly dialect: Dialect,
     /** The relations, keyed by any spelling; they are re-keyed with `key()`. */
     tables: ReadonlyMap<string, TableMeta>,
@@ -384,6 +391,11 @@ export class SchemaCache {
   /** The computed relationships of a relation, keyed by its name. */
   computedRelations(tableName: string): ComputedRelationMeta[] {
     return this.computedEntries.filter(([entryTable]) => entryTable === tableName).map(([, relation]) => relation);
+  }
+
+  /** Every computed relationship the cache holds, in registration order (for snapshots). */
+  allComputedRelations(): ComputedRelationMeta[] {
+    return this.computedEntries.map(([, relation]) => relation);
   }
 
   /**
@@ -1248,6 +1260,124 @@ export interface IntrospectOptions {
   extraSearchPath?: readonly string[] | undefined;
   /** Read the `/rpc` functions as well. Default: `true` for PostgreSQL only. */
   functions?: boolean;
+}
+
+/**
+ * On-disk shape of a saved schema cache (`schemaCache.path`). A JSON document
+ * so it can be inspected, diffed and shipped like any other build artifact.
+ * `format` names this document's own shape; `version` is the anygrest release
+ * that wrote it and only speaks to the warning a mismatched load leaves.
+ */
+export interface SchemaCacheSnapshot {
+  format: 'anygrest.schema-cache';
+  formatVersion: number;
+  version: string;
+  dialect: string;
+  schema: string;
+  tables: TableMeta[];
+  functions: Array<[string, FunctionMeta[]]>;
+  representations: Array<[string, DataRepresentation]>;
+  mediaHandlers: MediaHandlerMeta[];
+  returnedRelations: Array<[string, string]>;
+  computedRelations: ComputedRelationMeta[];
+  caseSensitiveNames: boolean;
+}
+
+/** Shape of the documents this module writes and reads (`SchemaCacheSnapshot.formatVersion`). */
+export const SCHEMA_CACHE_FORMAT_VERSION = 1;
+
+/**
+ * The package release that wrote a snapshot: `package.json`'s version, read
+ * lazily so a host without `node:fs` falls back to a placeholder instead of
+ * failing to load the module.
+ */
+function packageVersion(): string {
+  try {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const pkg = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')) as { version?: string };
+    return String(pkg.version ?? '0.0.0');
+  } catch {
+    return '0.0.0';
+  }
+}
+
+/**
+ * The cache as a plain JSON-safe object. It is the same metadata introspection
+ * produced, minus the live connections and index structures the constructor
+ * rebuilds: tables in their insertion order, functions and the other maps as
+ * `[key, value]` pairs so a key that is not a string survives.
+ */
+export function serializeSchemaCache(cache: SchemaCache): SchemaCacheSnapshot {
+  return {
+    format: 'anygrest.schema-cache',
+    formatVersion: SCHEMA_CACHE_FORMAT_VERSION,
+    version: packageVersion(),
+    dialect: String(cache.dialectName ?? cache.dialect),
+    schema: cache.schema,
+    tables: [...cache.tables.values()],
+    functions: [...cache.functions],
+    representations: [...cache.representations],
+    mediaHandlers: [...cache.mediaHandlers],
+    returnedRelations: [...cache.returnedRelations],
+    computedRelations: cache.allComputedRelations(),
+    caseSensitiveNames: cache.caseSensitiveNames,
+  };
+}
+
+/**
+ * Rebuilds a cache from its snapshot, checked against the connection it will
+ * serve. Every reason the document cannot be trusted is returned as a message
+ * rather than thrown so the caller can warn and fall back to introspection
+ * (`schemaCache.load`). An empty list means the snapshot is usable.
+ */
+export function deserializeSchemaCache(
+  snapshot: unknown,
+  dialect: string,
+  db: Knex | null = null,
+): { cache?: SchemaCache; problems: string[] } {
+  const problems: string[] = [];
+  if (snapshot === null || typeof snapshot !== 'object') {
+    return { problems: ['the file is not a JSON object'] };
+  }
+  const doc = snapshot as Partial<SchemaCacheSnapshot>;
+  if (doc.format !== 'anygrest.schema-cache') {
+    problems.push(`the file is not a anygrest schema cache (format ${JSON.stringify(doc.format)})`);
+  }
+  if (doc.formatVersion !== SCHEMA_CACHE_FORMAT_VERSION) {
+    problems.push(`formatVersion ${String(doc.formatVersion)} is not ${SCHEMA_CACHE_FORMAT_VERSION}`);
+  }
+  if (doc.version !== packageVersion()) {
+    problems.push(`the snapshot was written by anygrest ${String(doc.version)}, this is ${packageVersion()}`);
+  }
+  if (doc.dialect !== dialect) {
+    problems.push(`the snapshot is for ${String(doc.dialect)}, this connection is ${dialect}`);
+  }
+  if (typeof doc.schema !== 'string' || !Array.isArray(doc.tables) || !Array.isArray(doc.functions)) {
+    problems.push('the snapshot is missing schema, tables or functions');
+  }
+  if (problems.length > 0) return { problems };
+
+  const tables = new Map<string, TableMeta>();
+  for (const table of doc.tables as TableMeta[]) {
+    if (table && typeof table.name === 'string' && Array.isArray(table.columns)) tables.set(table.name, table);
+  }
+  const functions = new Map<string, FunctionMeta[]>(doc.functions as Array<[string, FunctionMeta[]]>);
+  const representations = new Map<string, DataRepresentation>(doc.representations ?? []);
+  const returnedRelations = new Map<string, string>(doc.returnedRelations ?? []);
+  const cache = new SchemaCache(
+    db,
+    doc.dialect as Dialect,
+    tables,
+    functions,
+    doc.schema as string,
+    representations,
+    doc.dialect as Dialect,
+    doc.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
+    returnedRelations,
+    doc.caseSensitiveNames === true,
+  );
+  for (const relation of doc.computedRelations ?? []) cache.addComputedRelation(relation);
+  return { cache, problems: [] };
 }
 
 export async function introspectSchema(db: Knex, dialect: Dialect, options: IntrospectOptions = {}): Promise<SchemaCache> {
