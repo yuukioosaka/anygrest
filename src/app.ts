@@ -1137,7 +1137,7 @@ function bundledSnapshotPath(): string | undefined {
   const frames = new Error('anygrest: schemaCache').stack ?? '';
   const ours = new Set([fileURLToPath(import.meta.url), fileURLToPath(import.meta.url).replace(/\.[mc]?js$/, '.ts')]);
   for (const line of frames.split(/\r?\n/)) {
-    const match = /^(?:at\s+)?(?:\(?)((?:file:\/\/\/)?(?:\/|[A-Za-z]:[\\/])[^)]+\.(?:m?js|cjs|ts))(?::\d+:\d+)?\)?$/.exec(line.trim());
+    const match = /^(?:at\s+)?(?:[^(]+\(|\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^)]+\.(?:m?js|cjs|ts))(?::\d+:\d+)?\)?$/.exec(line.trim());
     if (!match) continue;
     const raw = match[1] ?? '';
     const file = raw.startsWith('file://') ? fileURLToPath(raw) : raw;
