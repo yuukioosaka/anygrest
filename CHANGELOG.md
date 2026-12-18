@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
-## Unreleased
+## 0.8.0
 
 ### Added
 
