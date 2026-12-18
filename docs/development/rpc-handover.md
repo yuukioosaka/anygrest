@@ -1,7 +1,7 @@
 # RpcSpec ハンドオーバー — 現状・上流の実装・失敗の記録
 
 最終更新: 2026-12-08
-対象: `docs/features.md` §9.3 の `RpcSpec` 行（ギャップ 62、最大の残件）
+対象: `features.md` §9.3 の `RpcSpec` 行（ギャップ 62、最大の残件）
 
 ---
 
@@ -13,7 +13,7 @@
 | upstream PostgREST v12.2.3 `RpcSpec` | 306 | 40 |
 | 真のギャップ | | **62**（distinct ケース 43） |
 
-`docs/features.md` のギャップ値と一致。**この 83 が退行ゲート。**
+`features.md` のギャップ値と一致。**この 83 が退行ゲート。**
 
 ### 失敗グループの内訳（distinct ケース、`--match` で切り出して計測）
 

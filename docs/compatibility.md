@@ -117,7 +117,7 @@ on MySQL, where the schema is the database). The status code and the code
   created per engine in that engine's own spelling, so a `no` there reflects the type
   system rather than the fixture.
 - SQLite is covered by the unit suite rather than this probe, because it needs no
-  server; see `README.md` for its per-feature behaviour.
+  server; see `development/features.md` for its per-feature behaviour.
 - ``refused by name (PGRST100)`` is a deliberate refusal: the operator is rejected
   before a statement is built, so the answer names what the engine cannot express.
   Its opposite is a 500, which this page never records as a limitation.

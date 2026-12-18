@@ -900,7 +900,7 @@ async function main(): Promise<void> {
     console.error(`  ${engine.name}: ${counts.pass} pass, ${counts.fail} fail, ${counts.unavailable} unavailable`);
   }
 
-  const out = join(here, '..', '..', 'docs', 'cross-spec-results.json');
+  const out = join(here, '..', '..', 'docs', 'development', 'cross-spec-results.json');
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(out, `${JSON.stringify({ generatedAt: new Date().toISOString(), cases: cases.map((c) => ({ id: c.id, spec: c.spec })), results }, null, 2)}\n`);
   console.error(`wrote ${out}`);

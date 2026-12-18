@@ -15,8 +15,8 @@ default `C:\repo\postgrest`). It talks to an anygrest server over HTTP:
 makes every write spec roll back, so the fixture stays pristine between runs.
 
 The engines run in parallel, each writing to
-`docs/spec-runs/<engine>[-<match>]-<date>.log`; a one-line summary per engine is
-appended to `docs/spec-runs/SUMMARY.txt`. Pass `-Engines mysql,mssql,oracle`
+`docs/development/spec-runs/<engine>[-<match>]-<date>.log`; a one-line summary per engine is
+appended to `docs/development/spec-runs/SUMMARY.txt`. Pass `-Engines mysql,mssql,oracle`
 to run a subset, and `-Match` to run one spec family (e.g. QuerySpec).
 
 Each engine's server must be up (and its fixture loaded) before the run; this
@@ -35,7 +35,7 @@ param(
   [string[]]$Engines = @('postgres', 'mysql', 'mariadb', 'mssql', 'oracle', 'cockroachdb'),
   [string]$Match,
   [string]$PostgrestDir = $(if ($env:POSTGREST_DIR) { $env:POSTGREST_DIR } else { 'C:\repo\postgrest' }),
-  [string]$LogDir = (Join-Path $PSScriptRoot '..\..\docs\spec-runs'),
+  [string]$LogDir = (Join-Path $PSScriptRoot '..\..\docs\development\spec-runs'),
   [int]$TimeoutSeconds = 7200,
   [switch]$Sequential,
   [switch]$Restart

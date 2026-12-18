@@ -1,0 +1,82 @@
+# Options
+
+`createAnygrest(database, options)` returns an `Anygrest` instance:
+
+```ts
+const anygrest = await createAnygrest(database, options);
+```
+
+| Member | Description |
+| --- | --- |
+| `anygrest.fetch` | `(Request) => Promise<Response>` — the handler to mount anywhere |
+| `anygrest.app` | Same function as `fetch` |
+| `anygrest.schema` | The introspected schema cache (tables, columns, keys, relations) |
+| `anygrest.schemaName` | The default schema this instance serves |
+| `anygrest.openapi` | The OpenAPI document, or `null` when `openapi: false`; call `await anygrest.openapiAsync()` to get it with comments before the first request |
+| `await anygrest.reload()` | Re-introspect after DDL changes (always introspects; never writes a snapshot) |
+| `await anygrest.close()` | Destroy the Knex pool (graceful shutdown, tests) |
+
+## `AnygrestOptions`
+
+All options are optional. "PostgREST" names the setting that means the same
+thing upstream.
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `maxRows` | `number` | — | Hard cap on `limit` (`db-max-rows`). |
+| `dbAggregates` | `boolean` | `false` | Serve aggregate selects (`count()`, `col.sum()`, …) (`db-aggregates-enabled`). Off: `400 PGRST123`. |
+| `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). |
+| `schemas` | `string[]` | `['public']` | Serve several schemas (`db-schemas`); the first is the default. `Accept-Profile` (reads) / `Content-Profile` (writes) picks one; an unexposed name is `406 PGRST106`. |
+| `readOnly` | `boolean` | `false` | Refuse every write with `405 PGRST117` (`db-read-only`). A runtime layer, not a DB grant: a `STABLE` routine that writes still writes. |
+| `jwt` | `JwtOptions` | — | JWT authentication and request context; see [authentication.md](authentication.md). |
+| `context` | `ContextOptions` | — | Per-engine names and extras for the request context; see below and [authentication.md](authentication.md). |
+| `authenticate` | `(req: Request) => boolean \| Promise<boolean>` | — | Called for every request; return `false` for `401 PGRST302` (`WWW-Authenticate: Bearer`). |
+| `preRequest` | `string` | — | SQL routine run inside every request's transaction before the request (`db-pre-request`). |
+| `serverTiming` | `boolean` | `true` | Send `Server-Timing` (`server-timing-enabled`). |
+| `openapi` | `boolean` | `true` | Serve the OpenAPI (Swagger 2.0) document at `GET /`. |
+| `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists; `disabled` is `404 PGRST126`. |
+| `openApiTitle` | `string` | schema comment, else capitalized table name | `info.title` of `GET /`. |
+| `openApiVersion` | `string` | package version | `info.version` of `GET /`. |
+| `openApiServerProxyUri` | `string` | — | Describe a proxy host in the document instead of this server (`PGRST_OPENAPI_SERVER_PROXY_URI`). |
+| `openApiSecurityActive` | `boolean` | — | Add `securityDefinitions` for the JWT header. |
+| `rootSpec` | `string` | — | Routine whose single-row result replaces the generated document at `/` (`db-root-spec`). |
+| `clientErrorVerbosity` | `'minimal' \| 'normal' \| 'verbose'` | `'verbose'` | `minimal` sends only `code` and `message`; `normal`/`verbose` add `details` and `hint` (`client-error-verbosity`). |
+| `txRollbackAll` | `boolean` | `false` | Roll every request's transaction back unless it asked for `Prefer: tx=commit` (`db-tx-rollback-all`). |
+| `txAllowOverride` | `boolean` | `true` | Honour `Prefer: tx=commit\|rollback` in the request (`db-tx-allow-override`). Off: only `txRollbackAll` decides. |
+| `urlUseLegacyTargetNames` | `boolean` | `true` | Allow `tasks.order` on `the_tasks:tasks` with `Warning: 299` (`url-use-legacy-target-names`); off is `400 PGRST108`. |
+| `trustForwardedFor` | `boolean` | `false` | Derive `x-real-ip` from the leftmost `X-Forwarded-For` entry (`server-trusted-proxies`). |
+| `pathPrefix` | `string[]` | — | Serve under a prefix, e.g. `['rest', 'v1']` serves `/rest/v1/posts`. Requests without the prefix are not routed. For `supabase-js`, which always asks for `/rest/v1/...`. |
+| `cors` | `CorsOptions` | any origin (`*`) | `{ allowedOrigins?: string[]; maxAge?: number }` (`server-cors-allowed-origins`). `[]` or `['*']` reflects any origin; `maxAge` defaults to 86400 s. |
+| `logLevel` | `'crit' \| 'error' \| 'warn' \| 'info' \| 'debug'` | `'error'` | Lowest level logged (`log-level`); `crit` logs nothing. |
+| `logger` | `(line: string) => void` | `process.stderr.write` | Where access lines go. |
+| `traceHeader` | `string` | — | Echo this request header back as `X-Request-Id` (`server-trace-header`). |
+| `debug` | `boolean` | `false` | `console.error` unexpected failures. |
+| `schemaCache` | `SchemaCacheOptions` | — | **anygrest extension**: save/load the introspection result; see [extensions/schema-cache.md](extensions/schema-cache.md). |
+| `hooks` | `Hooks` | — | **anygrest extension**: TypeScript lifecycle hooks; see [extensions/hooks.md](extensions/hooks.md). |
+| `routes` | `Routes` | — | **anygrest extension**: your own endpoints beside the generated API; see [extensions/hooks.md](extensions/hooks.md). |
+
+### `ContextOptions`
+
+Per-engine names and extras for the request context (see
+[authentication.md](authentication.md)):
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `appSettings` | `Record<string, string>` | `app.settings.*` written on every request (`app.settings`). |
+| `schema` | `string` | Exposed schema (`db-schemas`); on PostgreSQL applied as transaction-local `search_path`. |
+| `extraSearchPath` | `string[]` | Extra schemas appended to `search_path` (`db-extra-search-path`). |
+| `contextTable` | `string` | Temp table name on Redshift. |
+| `namespace` | `string` | Oracle context namespace (`CREATE CONTEXT`). |
+| `package` | `string` | Oracle trusted package exposing the context setters. |
+
+### `JwtOptions`
+
+See [authentication.md](authentication.md#options) for the full table
+(`secret`, `publicKey`, `algorithms`, `audience`, `anonymousRole`, `roles`,
+`roleClaimKey`, `required`, `verifier`, `cacheMaxEntries`).
+
+## Engine capabilities
+
+`dialectCapabilities(dialect)` and `dialectFamily(dialect)` are exported for
+callers that need to know what a connection can express. The measured
+per-engine feature table is in [compatibility.md](compatibility.md).

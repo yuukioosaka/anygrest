@@ -3,6 +3,21 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## Unreleased
+
+### Changed
+
+- **Documentation structure.** The README is now a short entry point with a
+  document index; the guides moved to `docs/` (`getting-started.md`,
+  `options.md`, `querying.md`, `authentication.md`, `deployment.md`,
+  `errors.md`, `openapi.md`, `postgrest-differences.md`) and the two
+  anygrest extensions to `docs/extensions/` (`schema-cache.md`, `hooks.md`).
+  Developer material moved to `docs/development/` (feature status, spec runs,
+  measurements, handover notes, requirements, todo), and the test/CI/release
+  notes to `CONTRIBUTING.md`. The feature matrix no longer lives in the README;
+  see `docs/compatibility.md`. `compat:doc` and `spec:cross` now write their
+  outputs to `docs/development/`.
+
 ## 0.8.0
 
 ### Added

@@ -1,5 +1,5 @@
 /**
- * Renders `docs/compatibility.md` from `docs/compat-matrix.json`.
+ * Renders `docs/compatibility.md` from `docs/development/compat-matrix.json`.
  *
  *   npm run compat:probe     # measures the engines, rewrites the JSON
  *   npm run compat:doc       # this: renders the page from that JSON
@@ -27,7 +27,8 @@ interface Matrix {
 
 const here = dirname(fileURLToPath(import.meta.url));
 const docs = join(here, '..', '..', 'docs');
-const matrix: Matrix = JSON.parse(readFileSync(join(docs, 'compat-matrix.json'), 'utf8'));
+const development = join(docs, 'development');
+const matrix: Matrix = JSON.parse(readFileSync(join(development, 'compat-matrix.json'), 'utf8'));
 
 const key = (group: string, feature: string): string => `${group}\u0000${feature}`;
 const cell = (feature: string, engine: string): Cell | undefined => {
@@ -185,7 +186,7 @@ lines.push(
   '  created per engine in that engine\'s own spelling, so a `no` there reflects the type',
   '  system rather than the fixture.',
   '- SQLite is covered by the unit suite rather than this probe, because it needs no',
-  '  server; see `README.md` for its per-feature behaviour.',
+  '  server; see `development/features.md` for its per-feature behaviour.',
   '- ``refused by name (PGRST100)`` is a deliberate refusal: the operator is rejected',
   '  before a statement is built, so the answer names what the engine cannot express.',
   '  Its opposite is a 500, which this page never records as a limitation.',
@@ -204,7 +205,7 @@ function cellText(value: string): string {
 // `npm run spec:cross` replays the engine-independent subset of the upstream
 // PostgREST spec. Portability is the whole point, so a failure here is a
 // conformance bug rather than an engine limitation.
-const resultsPath = join(docs, 'cross-spec-results.json');
+const resultsPath = join(development, 'cross-spec-results.json');
 if (existsSync(resultsPath)) {
   const cross = JSON.parse(readFileSync(resultsPath, 'utf8')) as {
     generatedAt: string;

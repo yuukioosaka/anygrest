@@ -1,5 +1,8 @@
 # 実装状況一覧
 
+> 開発者向けの計測記録です。利用者向けの「どのエンジンで何が動くか」は
+> [Database compatibility](../compatibility.md) を参照してください。
+
 anygrest が PostgREST v17 のどの機能を実装しているかの一覧です。
 **2026-12-12 時点の `main` (`15b4895`) を実測して作成**しています。
 
@@ -193,7 +196,7 @@ spec 再実行」（エンジン非依存なサブセットを 6 エンジンで
 
 ## 8. エンジン別の対応
 
-詳細は [Database compatibility](compatibility.md)（自動生成）を参照してください。
+詳細は [Database compatibility](../compatibility.md)（自動生成）を参照してください。
 クエリ言語のエンジン差の要点は次のとおりです。
 
 | 機能 | PG | CockroachDB | MySQL | MariaDB | MSSQL | Oracle | SQLite |
@@ -461,4 +464,4 @@ bash /mnt/c/repo/measure.sh <label>
 | `PGRST_TEST_REMOTE` を忘れると全件落ちる | 上流を測るとき必須。無いと spec がローカル DB を見に行き、FatalError で全件失敗する |
 | 既知の対応不要ケースは除外して読む | `test/postgrest-spec/KNOWN-NON-ISSUES.md` |
 
-作業メモと経緯は [`todo.md`](../todo.md) を参照してください。
+作業メモと経緯は [`todo.md`](todo.md) を参照してください。

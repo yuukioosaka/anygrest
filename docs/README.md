@@ -1,5 +1,8 @@
 # anygrest ドキュメント構造
 
+> **状態**: この設計は反映済み。利用者向け文書は `docs/*.md`、開発者向けは `docs/development/`、
+> テスト・CI・リリース手順はリポジトリルートの [CONTRIBUTING.md](../CONTRIBUTING.md) にあります。
+
 このファイルは「利用者向けドキュメント」と「開発・計測向けドキュメント」を分け、
 どこに何を書くかを定める設計書です。新しい文書を足すときはまずここの
 「文書の割り当て」に従ってください。
@@ -40,7 +43,7 @@ docs/
   postgrest-differences.md      比較: PostgREST との差分・未実装・独自機能
   errors.md                     リファレンス: エラーコードとレスポンス形式
   openapi.md                    リファレンス: GET / の OpenAPI ドキュメント
-  development/                  内部・開発者向け（利用者には見せない）
+  development/                  内部・開発者向け（利用者には見せない。索引は development/README.md）
     spec-runs/                  PostgREST spec スイートの生ログ（現 docs/spec-runs）
     postgrest-spec-runs.md      上流 spec の実行手順と結果
     cross-spec-results.json     6 エンジン横断テストの結果
@@ -67,19 +70,19 @@ docs/
 | `docs/openapi.md` | リファレンス | 利用者 | `GET /` の Swagger 2.0 文書、`openapi-mode`、`db-root-spec`、コメントの詳細度 |
 | `docs/development/*` | 開発 | メンテナ | spec ログ、計測 JSON、実装状況表、引き継ぎメモ。**利用者向け文書からはリンクしない**（README の「開発」欄からのみ） |
 
-## 3. 現状の課題（整理前の棚卸し）
+## 3. 整理前の課題と移行結果
 
-| 現状パス | 問題 | 整理案 |
+| 整理前のパス | 問題 | 対応結果 |
 | --- | --- | --- |
-| `README.md`（47KB） | 利用者向けと開発者向けが混在。機能一覧・検証手順・仕組みの説明が長い | 入口 15KB に絞り、詳細を `docs/*.md` へ分割。残す: 概要 / 最短 Quick start / 機能 3 行要約 / ドキュメント索引 / ライセンス |
-| `docs/features.md`（27KB、日本語・2026-12-12 時点で古い） | 計測値の生表で、利用者向けではない。❌ の中に既に修正済みの項目があり陳腐化 | `docs/development/features.md` へ移動し、冒頭に「開発用の計測記録。利用者向けの可否は compatibility.md」と明記。更新日を毎回記す |
+| `README.md`（47KB） | 利用者向けと開発者向けが混在。機能一覧・検証手順・仕組みの説明が長い | 13KB の入口に縮小。概要 / Quick start / 機能一覧 / ドキュメント索引 / データベース / 仕組み / プロジェクト構成 / ライセンス。テスト・CI・リリース手順は `CONTRIBUTING.md` へ |
+| `docs/features.md`（27KB、2026-12-12 時点） | 計測値の生表で、利用者向けではない | `docs/development/features.md` へ移動し、冒頭に開発者向けの注記を追加 |
 | `docs/rpc-handover.md` | 作業引き継ぎメモ | `docs/development/rpc-handover.md` へ移動 |
 | `docs/postgrest-spec-runs.md` | 検証手順。利用者には不要 | `docs/development/` へ移動 |
-| `docs/spec-runs/`（40 ファイル・数 MB） | 生ログ | `docs/development/spec-runs/` へ移動（`.gitignore` の例外パスも更新） |
-| `docs/cross-spec-results.json` / `compat-matrix.json` | 自動生成の生データ | `docs/development/` へ移動。生成スクリプトの出力先も更新 |
-| `docs/compatibility.md` | 利用者にも見せたい比較資料 | `docs/` 直下に残す |
-| `REQUIREMENTS.md` / `todo.md` | 初期要件と TODO。ルートにあると利用者が混乱 | `docs/development/` へ移動（または削除） |
-| オプション・クエリ構文・JWT・エラーが README にだけある | 参照しづらい・リンクできない | 上記の `docs/*.md` へ切り出して README からリンク |
+| `docs/spec-runs/`（40 ファイル・数 MB） | 生ログ | `docs/development/spec-runs/` へ移動（`.gitignore` と `run-spec.ps1` のパスも更新） |
+| `docs/cross-spec-results.json` / `compat-matrix.json` | 自動生成の生データ | `docs/development/` へ移動（生成スクリプトの出力先を更新） |
+| `docs/compatibility.md` | 利用者にも見せたい比較資料 | `docs/` 直下に残す（README のマトリクスは概要に置換し、本文は compat-doc が再生成） |
+| `REQUIREMENTS.md` / `todo.md` | 初期要件と TODO。ルートにあると利用者が混乱 | `docs/development/requirements.md` / `todo.md` へ移動 |
+| オプション・クエリ構文・JWT・エラーが README にだけある | 参照しづらい・リンクできない | `docs/options.md` / `querying.md` / `authentication.md` / `errors.md` / `openapi.md` / `deployment.md` へ切り出して README からリンク |
 
 ## 4. 書き方のルール
 
@@ -119,7 +122,7 @@ anygrest
 └─ 開発（コントリビュート・テスト・spec 計測）→ docs/development/*
 ```
 
-## 6. 移行手順（この設計を適用するとき）
+## 6. 移行手順（実施済み）
 
 1. `docs/development/` を作り、`features.md` / `rpc-handover.md` / `postgrest-spec-runs.md` /
    `spec-runs/` / `*.json` / `REQUIREMENTS.md` / `todo.md` を `git mv` で移す。

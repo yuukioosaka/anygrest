@@ -1,0 +1,129 @@
+# Getting started
+
+This guide takes you from an empty project to a working PostgREST-compatible
+API on your own database. Every step has runnable code. For the full option
+list see [options.md](options.md); for the supported engines see the table in
+the [README](../README.md#databases) and [compatibility.md](compatibility.md).
+
+## 1. Install
+
+anygrest is a TypeScript library and a `(Request) => Response` handler; it
+brings no web framework. Pick a Node HTTP adapter and your database driver.
+
+```bash
+# SQLite (easiest to try)
+npm install anygrest knex sqlite3 @hono/node-server
+
+# PostgreSQL
+npm install anygrest knex pg @hono/node-server
+
+# MySQL / MariaDB: mysql2 · MSSQL: tedious · Oracle: oracledb
+```
+
+Node 22 or newer is required. The examples below use `tsx` to run TypeScript
+directly, or you can compile with `tsc` / your bundler.
+
+## 2. Connect a database
+
+`createAnygrest` accepts a `Database`: `{ knex, dialect }`. Either build a Knex
+instance yourself or let `connectDatabase()` (exported from anygrest) choose a
+driver from the `client` name:
+
+```ts
+import { connectDatabase } from 'anygrest';
+
+const database = connectDatabase({
+  client: 'postgres',                       // 'sqlite' | 'postgres' | 'cockroachdb' | 'mysql' | 'mariadb' | 'mssql' | 'oracle' | 'redshift'
+  connection: process.env.DATABASE_URL,
+});
+// database is { knex, dialect: 'postgres' }
+```
+
+`client` is the PostgREST-style name, not the Knex one; `postgrespg`-style
+aliases are normalised for you. For MSSQL and Oracle, pass a connection object
+instead of a URL (their drivers take richer options, e.g.
+`options: { trustServerCertificate: true }`).
+
+SQLite needs no server at all; `createSqliteKnex('./app.db')` (also exported)
+opens a file and creates it on first write. For a zero-config demo,
+`npm run dev` starts a seeded in-memory SQLite server on port 3000.
+
+## 3. Create the handler
+
+```ts
+import { serve } from '@hono/node-server';
+import { createAnygrest } from 'anygrest';
+
+const anygrest = await createAnygrest(database, {
+  maxRows: 1000,
+});
+
+serve({ fetch: anygrest.fetch, port: 3000 });
+```
+
+`anygrest.fetch` is a plain `(Request) => Response`; `anygrest.app` is the same
+function. Nothing is tied to a framework, so the handler mounts in Express,
+Fastify, Next.js, Hono, Bun, Deno, Lambda, Workers or a bare `node:http` server
+(see [deployment.md](deployment.md)).
+
+At construction anygrest introspects the schema once (tables, columns, primary
+keys, foreign keys, routines) and keeps it in memory. `anygrest.schema` is that
+cache; `await anygrest.reload()` re-reads it after DDL changes.
+
+## 4. Make the first request
+
+```bash
+# list rows
+curl "http://localhost:3000/posts?select=id,title"
+
+# embed a related table (many-to-one) and its children (one-to-many)
+curl "http://localhost:3000/posts?select=id,title,users(name),comments(author_name)&order=id.asc"
+
+# insert, with the created row returned
+curl -X POST "http://localhost:3000/posts" \
+  -H 'Content-Type: application/json' -H 'Prefer: return=representation' \
+  -d '{"title":"hello","user_id":1}'
+
+# call a stored procedure
+curl -X POST "http://localhost:3000/rpc/add" -H 'Content-Type: application/json' -d '{"a":1,"b":2}'
+```
+
+Every response carries `Content-Range`; a `Range: 0-9` header pages like
+`limit`/`offset`, and `Prefer: count=exact` makes the total known. See
+[querying.md](querying.md) for the full syntax.
+
+## 5. Serve a Supabase client
+
+`@supabase/supabase-js` always appends `/rest/v1` to the origin you give it, so
+either serve the API under that prefix (`pathPrefix`) or sit behind a proxy
+that strips it:
+
+```ts
+const anygrest = await createAnygrest(database, { pathPrefix: ['rest', 'v1'] });
+```
+
+```ts
+import { createClient } from '@supabase/supabase-js';
+
+const supabase = createClient('http://localhost:3000', 'unused-anon-key');
+const { data } = await supabase.from('posts').select('id, title, users(name)').eq('published', true);
+```
+
+## 6. Add authentication
+
+With `jwt`, anygrest authenticates tokens exactly as PostgREST v14 does and
+runs each request as the token's `role`; on PostgreSQL the PostgREST variables
+(`request.jwt.claims`, `request.method`, `request.path`, `request.headers`,
+`request.cookies`) are exposed inside the request transaction, so existing RLS
+policies work unchanged. See [authentication.md](authentication.md).
+
+## 7. Next steps
+
+- [Options](options.md) — every option, its default, and the PostgREST setting it mirrors
+- [Querying](querying.md) — select, filters, embeds, paging, `Prefer` headers
+- [Schema cache snapshots](extensions/schema-cache.md) — build-time introspection, no DB at startup
+- [Hooks and custom routes](extensions/hooks.md) — TypeScript hooks and your own endpoints (anygrest extensions)
+- [Deployment](deployment.md) — mount it in your framework or platform
+- [Errors](errors.md) — error codes and the response shape
+- [Compatibility](compatibility.md) — what each engine can do
+- [`examples/`](../examples) — one runnable setup per framework

@@ -1,5 +1,5 @@
 """
-Renders docs/compat-matrix.json (written by test/integration/compat-probe.ts)
+Renders docs/development/compat-matrix.json (written by test/integration/compat-probe.ts)
 into docs/compatibility.md. The table is never hand-edited: re-run the probe and
 re-render so the document cannot drift away from what the servers actually do.
 """
@@ -8,11 +8,8 @@ import json
 import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MATRIX = os.path.join(ROOT, "docs", "compat-matrix.json")
+MATRIX = os.path.join(ROOT, "docs", "development", "compat-matrix.json")
 OUT = os.path.join(ROOT, "docs", "compatibility.md")
-README = os.path.join(ROOT, "README.md")
-START = "<!-- compat-matrix:start -->"
-END = "<!-- compat-matrix:end -->"
 
 
 def cell(c):
@@ -57,32 +54,6 @@ def table(data, engines, features):
     return lines
 
 
-def write_readme(data):
-    """
-    Splices the matrix into README.md between its markers. The block is
-    generated so the summary a reader sees first cannot drift from the probe.
-    """
-    if not os.path.exists(README):
-        return
-    text = io.open(README, encoding="utf-8").read()
-    start = text.find(START)
-    end = text.find(END)
-    if start < 0 or end < 0 or end < start:
-        print("README.md has no compat-matrix markers; skipping")
-        return
-
-    body = [
-        "",
-        "Measured on " + data["generatedAt"][:10] + "; `yes` means a real request returned a successful response.",
-        "The reasons behind every `no`, and how to regenerate this table, are in",
-        "[docs/compatibility.md](docs/compatibility.md).",
-        "",
-    ]
-    body.extend(table(data, data["engines"], data["features"]))
-    body.append("")
-    block = START + "\n" + "\n".join(body) + "\n" + END
-    io.open(README, "w", encoding="utf-8", newline="\n").write(text[:start] + block + text[end + len(END):])
-    print("wrote", README)
 
 
 def main():
@@ -145,12 +116,11 @@ def main():
     out.append("  created per engine in that engine's own spelling, so a `no` there reflects the type")
     out.append("  system rather than the fixture.")
     out.append("- SQLite is covered by the unit suite rather than this probe, because it needs no")
-    out.append("  server; see `README.md` for its per-feature behaviour.")
+    out.append("  server; see `development/features.md` (a dated record, not the current feature list) for its per-feature behaviour.")
     out.append("")
 
     io.open(OUT, "w", encoding="utf-8", newline="\n").write("\n".join(out) + "\n")
     print("wrote", OUT)
-    write_readme(data)
 
 
 main()
