@@ -135,6 +135,16 @@
       "group": "Metadata",
       "feature": "set-returning routine",
       "note": "PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function"
+    },
+    {
+      "group": "Explain",
+      "feature": "explain (Accept: application/vnd.pgrst.plan)",
+      "note": "not implemented: anygrest answers 406 PGRST107 (the media type is not offered) on every engine"
+    },
+    {
+      "group": "Explain",
+      "feature": "explain analyze (options=analyze)",
+      "note": "not implemented: EXPLAIN ANALYZE; the same 406 PGRST107 as explain"
     }
   ],
   "engines": [
@@ -944,6 +954,70 @@
       "Oracle": {
         "outcome": "ok",
         "status": 200
+      }
+    },
+    "Explain\u0000explain (Accept: application/vnd.pgrst.plan)": {
+      "PostgreSQL": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=;"
+      },
+      "CockroachDB": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=;"
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=;"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=;"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=;"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=;"
+      }
+    },
+    "Explain\u0000explain analyze (options=analyze)": {
+      "PostgreSQL": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=anal"
+      },
+      "CockroachDB": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=anal"
+      },
+      "MySQL": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=anal"
+      },
+      "MariaDB": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=anal"
+      },
+      "MSSQL": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=anal"
+      },
+      "Oracle": {
+        "outcome": "unsupported",
+        "status": 406,
+        "detail": "PGRST107: None of these media types are available: application/vnd.pgrst.plan+text; for=\"application/json\"; options=anal"
       }
     }
   }
