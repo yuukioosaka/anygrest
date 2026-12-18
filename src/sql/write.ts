@@ -1329,7 +1329,16 @@ export async function updateRows(
     // own filter instead, the way a `DELETE` without `RETURNING` reports its
     // rows (`UpdateSpec.hs` "with ordering on top-level resource" reads the
     // updated `no_pk` rows with the request's `order=`).
-    const written = await readReturnedRows(ctx, table, query, keys.length > 0 ? affectedKeys : undefined);
+    // A payload that writes the primary key itself moves the row to a new key:
+    // reading back by the old key finds nothing (`UpdateSpec.hs` "can provide a
+    // representation" patches `id=1` to `id=99`), so the new key is read back.
+    const writtenKey = keys.length === 1 && keys[0] !== undefined
+      && Object.prototype.hasOwnProperty.call(values, keys[0])
+      && (typeof values[keys[0]] === 'string' || typeof values[keys[0]] === 'number')
+      ? [values[keys[0]] as string | number]
+      : null;
+    const readKeys = writtenKey ?? (keys.length > 0 ? affectedKeys : undefined);
+    const written = await readReturnedRows(ctx, table, query, readKeys);
     return { rows: written.rows, count: affected };
   } catch (error) {
     throw translateWriteError(error, database.dialect);

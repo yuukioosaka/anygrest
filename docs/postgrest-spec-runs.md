@@ -623,3 +623,11 @@ rows too:
 UpsertSpec: MSSQL 38 → 20, Oracle 38 → 20 (the remaining ten are shared with
 MySQL: PostgreSQL `money` formatting and generated surrogate keys without a
 supplied key).
+
+### PATCH that moves the primary key, 18 December 2026
+
+On the engines without `RETURNING`, a `PATCH` writing the primary key itself
+read the representation back by the key selected before the statement (the old
+key), which no longer matched the row. The new key from the payload is used
+when it names a single-column primary key. UpdateSpec: MySQL 42 → 38,
+MSSQL 38 → 34, Oracle 38 → 34.
