@@ -1,4 +1,4 @@
-import { caseInsensitiveKeys, defineSafeProperty, type DbHandle, type Database as DatabaseClient } from '../db/knex.js';
+import { caseInsensitiveKeys, defineSafeProperty, type DbHandle, type Dialect, type Database as DatabaseClient } from '../db/knex.js';
 import { isCaseInsensitive, type SchemaCache, type TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
@@ -190,7 +190,7 @@ export async function insertRows(
   // statement renders the `DEFAULT` it binds as the keyword (see
   // `fillPayloadColumns`). The engines without a `RETURNING` write the
   // constant default as the value instead (`resolveDefaults`).
-  const prepared = rows.map((row) => resolveDefaults(database, table, sanitizeWriteValues(table, row)));
+  const prepared = rows.map((row) => resolveDefaults(database, table, sanitizeWriteValues(table, row, database.dialect)));
   // `Prefer: missing=` decides what a row omitting a column writes. The default
   // (`default`) leaves it out so the engine's `DEFAULT` applies (the constant
   // defaults are filled in for an upsert, which needs its target columns);
@@ -519,8 +519,9 @@ function withPlannedDefaults(
   query: QueryAST,
   patch: Record<string, unknown>,
   prefer: PreferOptions,
+  dialect?: Dialect,
 ): Record<string, unknown> {
-  const values = sanitizeWriteValues(table, patch);
+  const values = sanitizeWriteValues(table, patch, dialect);
   if (!query.columns?.length || prefer.missing !== 'default') return values;
   const filled = { ...values };
   for (const column of table.columns) {
@@ -1165,7 +1166,7 @@ export async function updateRows(
   // `?columns=` with `Prefer: missing=default` applies the defaults of the
   // named columns the payload leaves out (`applyDefs`, `Plan.hs:1150-1151`);
   // they join the SET clause with their own default value.
-  const values = withPlannedDefaults(table, query, patch, prefer);
+  const values = withPlannedDefaults(table, query, patch, prefer, database.dialect);
   // A domain column with a `json -> <domain>` representation is parsed by that
   // function on the payload's JSON, exactly as an insert's payload is
   // (`withJsonParse` + `fromJsonBodyF`, `Plan.hs:374-386`,
@@ -2451,7 +2452,7 @@ async function readReturnedRows(
  * - drops generated/identity columns,
  * - converts ISO date strings to `Date` objects for date columns so MySQL works.
  */
-function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Record<string, unknown> {
+function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dialect?: Dialect): Record<string, unknown> {
   const output: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) {
     // A column the row leaves to its default (`fillPayloadColumns`) stays in
@@ -2503,6 +2504,24 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>): Re
       // representations" sends `2018-01-03T11:00:00+00`).
       const parsed = new Date(value);
       defineSafeProperty(output, column.name, Number.isNaN(parsed.getTime()) ? value : parsed);
+      continue;
+    }
+    // A JSON column takes the document's text on the engines whose driver
+    // cannot bind a JavaScript object (Oracle, SQL Server); PostgreSQL and
+    // MySQL bind it themselves.
+    if (
+      dialect !== undefined
+      && dialect !== 'postgres'
+      && dialect !== 'cockroachdb'
+      && dialect !== 'redshift'
+      && dialect !== 'sqlite'
+      && dialect !== 'mysql'
+      && dialect !== 'mariadb'
+      && isJsonColumn(column)
+      && typeof value === 'object'
+      && value !== null
+    ) {
+      defineSafeProperty(output, column.name, JSON.stringify(value));
       continue;
     }
     defineSafeProperty(output, column.name, value);

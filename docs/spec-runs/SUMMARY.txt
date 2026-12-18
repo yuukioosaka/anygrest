@@ -84,3 +84,15 @@ oracle: 56 examples, 17 failures, 0 pending (10s) -> C:\repo\anygrest\docs\spec-
 mysql: 82 examples, 38 failures, 0 pending (12s) -> C:\repo\anygrest\docs\spec-runs\mysql-Feature-Query-AggregateFunctionsSpec-2026-12-18.log
 mssql: 82 examples, 34 failures, 0 pending (12s) -> C:\repo\anygrest\docs\spec-runs\mssql-Feature-Query-AggregateFunctionsSpec-2026-12-18.log
 oracle: 82 examples, 28 failures, 0 pending (11s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-AggregateFunctionsSpec-2026-12-18.log
+oracle: 148 examples, 100 failures, 2 pending (10s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-InsertSpec-2026-12-18.log
+oracle: 108 examples, 38 failures, 0 pending (8s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-UpdateSpec-2026-12-18.log
+oracle: 90 examples, 38 failures, 0 pending (7s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-UpsertSpec-2026-12-18.log
+oracle: 430 examples, 176 failures, 0 pending (26s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-QuerySpec-2026-12-18.log
+oracle: 148 examples, 100 failures, 2 pending (11s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-InsertSpec-2026-12-18.log
+oracle: 108 examples, 38 failures, 0 pending (13s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-UpdateSpec-2026-12-18.log
+oracle: 90 examples, 38 failures, 0 pending (7s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-UpsertSpec-2026-12-18.log
+oracle: 430 examples, 174 failures, 0 pending (31s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-QuerySpec-2026-12-18.log
+oracle: 28 examples, 4 failures, 0 pending (4s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-DeleteSpec-2026-12-18.log
+oracle: 86 examples, 42 failures, 0 pending (6s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-RangeSpec-2026-12-18.log
+oracle: 56 examples, 17 failures, 0 pending (4s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-SingularSpec-2026-12-18.log
+oracle: 82 examples, 28 failures, 0 pending (6s) -> C:\repo\anygrest\docs\spec-runs\oracle-Feature-Query-AggregateFunctionsSpec-2026-12-18.log

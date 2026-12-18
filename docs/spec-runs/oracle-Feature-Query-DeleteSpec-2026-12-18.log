@@ -52,7 +52,7 @@ Failures:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.foozle' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.foozle' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.DeleteSpec/Deleting/totally unknown route/fails with 404/" --seed 1200394888
+  To rerun use: --match "/pipeline mode = off/Feature.Query.DeleteSpec/Deleting/totally unknown route/fails with 404/" --seed 1675167262
 
   test/spec/Feature/Query/DeleteSpec.hs:144:11: 
   2) pipeline mode = off, Feature.Query.DeleteSpec, Deleting, table with limited privileges, fails deleting the row when return=representation and selecting all the columns
@@ -60,7 +60,7 @@ Failures:
          expected: 401
          but got:  200
 
-  To rerun use: --match "/pipeline mode = off/Feature.Query.DeleteSpec/Deleting/table with limited privileges/fails deleting the row when return=representation and selecting all the columns/" --seed 1200394888
+  To rerun use: --match "/pipeline mode = off/Feature.Query.DeleteSpec/Deleting/table with limited privileges/fails deleting the row when return=representation and selecting all the columns/" --seed 1675167262
 
   test/spec/Feature/Query/DeleteSpec.hs:136:11: 
   3) pipeline mode = on, Feature.Query.DeleteSpec, Deleting, totally unknown route, fails with 404
@@ -68,7 +68,7 @@ Failures:
          expected: {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'test.foozle' in the schema cache"}
          but got:  {"code":"PGRST205","details":null,"hint":null,"message":"Could not find the table 'UPSTREAM.foozle' in the schema cache"}
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.DeleteSpec/Deleting/totally unknown route/fails with 404/" --seed 1200394888
+  To rerun use: --match "/pipeline mode = on/Feature.Query.DeleteSpec/Deleting/totally unknown route/fails with 404/" --seed 1675167262
 
   test/spec/Feature/Query/DeleteSpec.hs:144:11: 
   4) pipeline mode = on, Feature.Query.DeleteSpec, Deleting, table with limited privileges, fails deleting the row when return=representation and selecting all the columns
@@ -76,11 +76,11 @@ Failures:
          expected: 401
          but got:  200
 
-  To rerun use: --match "/pipeline mode = on/Feature.Query.DeleteSpec/Deleting/table with limited privileges/fails deleting the row when return=representation and selecting all the columns/" --seed 1200394888
+  To rerun use: --match "/pipeline mode = on/Feature.Query.DeleteSpec/Deleting/table with limited privileges/fails deleting the row when return=representation and selecting all the columns/" --seed 1675167262
 
-Randomized with seed 1200394888
+Randomized with seed 1675167262
 
-Finished in 1.7279 seconds
+Finished in 1.1508 seconds
 28 examples, 4 failures
 exit=1
 done-oracle
