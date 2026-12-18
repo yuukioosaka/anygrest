@@ -80,7 +80,7 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 | `PUT /:table?…` | Upsert one row, addressed by primary key. |
 | `DELETE /:table?…` | Delete rows matching the filters (`return=representation` returns them). |
 | `OPTIONS /:table` | `200` with an `Allow` header built from what that table can do (an auto-updatable view gets `PUT`, a read-only one does not). CORS preflights are answered for any path with a `200`, never 401/404. |
-| `GET /` | OpenAPI 3.0 document generated from the schema cache. |
+| `GET /` | OpenAPI (Swagger 2.0) document generated from the schema cache. |
 
 ### Query syntax
 
@@ -115,9 +115,11 @@ differences](#limits-and-postgrest-differences) for the per-engine gaps.
 
 `Prefer` headers: `return=representation|minimal|headers-only`, `count=exact|planned|estimated`
 (sets `Content-Range`, works on reads too), `resolution=merge-duplicates|ignore-duplicates`
-(upsert, with `?on_conflict=`), `missing=default|nulls`, `tx=commit|rollback`, and
-`handling=strict|lenient`. A preference the server does not know is rejected with
-`400 PGRST122` unless `handling=lenient` was sent.
+(upsert, with `?on_conflict=`), `missing=default|nulls`, `tx=commit|rollback`,
+`max-affected=N` (with `handling=strict`, a write touching more rows is
+`400 PGRST124`), and `handling=strict|lenient`. A preference the server does not
+know is rejected with `400 PGRST122` unless `handling=lenient` was sent, and
+`handling=strict` additionally rejects unknown preference tokens.
 
 Writes with `Prefer: return=representation` honour `?select=` (columns and aliases; a `PATCH` cannot return embedded relations). `Accept-Profile` / `Content-Profile` naming any schema but the one served (`public` unless configured) are rejected with `406 PGRST106`.
 
@@ -146,6 +148,20 @@ const anygrest = await createAnygrest(database, {
   readOnly: false,                     // refuse writes with 405 PGRST117 (PostgREST db-read-only)
   trustForwardedFor: true,             // derive `x-real-ip` from the leftmost `X-Forwarded-For` entry
   openapi: true,                       // serve OpenAPI at `/`
+  openApiMode: 'follow-privileges',    // follow-privileges | ignore-privileges | disabled
+  openApiTitle: 'My API',              // OpenAPI info.title (default: schema comment)
+  openApiVersion: '1.0.0',             // OpenAPI info.version (default: package.json version)
+  openApiServerProxyUri: 'https://api.example.com', // describe a proxy host instead of this server
+  openApiSecurityActive: true,         // add securityDefinitions for the JWT header
+  rootSpec: 'my_root_spec',            // routine whose row replaces `GET /` (db-root-spec)
+  serverTiming: true,                  // send Server-Timing (default: on)
+  clientErrorVerbosity: 'verbose',     // minimal | normal | verbose
+  txRollbackAll: false,                // roll every transaction back unless tx=commit
+  txAllowOverride: true,               // honour `Prefer: tx=commit|rollback`
+  logLevel: 'error',                   // crit | error | warn | info | debug
+  logger: process.stderr.write,        // where access lines go (default: stderr)
+  traceHeader: 'x-request-id',         // echo this header back as X-Request-Id
+  pathPrefix: ['rest', 'v1'],          // serve under `/rest/v1/...` (for supabase-js's own prefix)
   debug: true,                         // log unexpected errors
   preRequest: 'auth.check',            // SQL function run before each request (db-pre-request)
   urlUseLegacyTargetNames: true,       // allow `tasks.order` on `the_tasks:tasks` (Warning: 299)
@@ -179,7 +195,7 @@ Every engine is driven through Knex; pass the driver name from `connectDatabase(
 
 <!-- compat-matrix:start -->
 
-Measured on 2026-12-05; `yes` means a real request returned a successful response.
+Measured on 2026-12-13; `yes` means a real request returned a successful response.
 The reasons behind every `no`, and how to regenerate this table, are in
 [docs/compatibility.md](docs/compatibility.md).
 
@@ -193,6 +209,13 @@ The reasons behind every `no`, and how to regenerate this table, are in
 | ilike (case-insensitive LIKE) | yes | yes | yes | yes | yes | yes |
 | is null | yes | yes | yes | yes | yes | yes |
 | in list | yes | yes | yes | yes | yes | yes |
+| is.true / is.false (boolean literal) | yes | yes | yes | yes | yes | yes |
+| count=exact | yes | yes | yes | yes | yes | yes |
+| count=planned / estimated | yes | yes | yes | yes | yes | yes |
+| order by a nested embed | yes | yes | yes | yes | yes | yes |
+| inner join embed | yes | yes | yes | yes | yes | yes |
+| spread embed (...) | yes | yes | yes | yes | yes | yes |
+| Range header (partial content) | yes | yes | yes | yes | yes | yes |
 | (any) / (all) quantifier | yes | yes | no | no | no | no |
 | JSON path filter | yes | yes | yes | yes | yes | yes |
 | type cast (::text) | yes | yes | yes | yes | yes | yes |
@@ -203,6 +226,8 @@ The reasons behind every `no`, and how to regenerate this table, are in
 | adj (range adjacent) | yes | no | no | no | no | no |
 | **Writes** |  |  |  |  |  |  |
 | insert with representation | yes | yes | yes | yes | yes | yes |
+| insert with return=minimal | yes | yes | yes | yes | yes | yes |
+| insert a row id is generated for | yes | yes | yes | yes | yes | yes |
 | patch with filters | yes | yes | yes | yes | yes | yes |
 | upsert (merge-duplicates) | yes | yes | yes | yes | yes | yes |
 | delete with filters | yes | yes | yes | yes | yes | yes |
@@ -267,6 +292,7 @@ Other engines cannot store arbitrary JSON in session variables, so each gets the
 Operational notes:
 
 - Only PostgreSQL holds the claims transaction-locally (`set_config(…, true)`). MySQL, MSSQL and Oracle keep them on the connection/session, so anygrest clears them before the transaction commits and the connection returns to the pool. Enable roles per connection (`SET ROLE`) rather than per user where possible.
+- Oracle sets the client identifier through `DBMS_SESSION.SET_IDENTIFIER`, whose value is capped at 64 bytes. When the trusted package (`context.package`) cannot be resolved and the claims exceed that limit, the identifier is skipped rather than failing the request — the request still runs, but `sys_context('userenv', 'client_identifier')` holds nothing.
 - MSSQL impersonates with `EXECUTE AS USER`, which requires `IMPERSONATE` on the target user; Oracle `SET ROLE` needs the role granted to the pool user.
 - Redshift `SET SESSION AUTHORIZATION` requires a superuser; for least privilege, grant roles instead.
 - SQLite has no variables, so `jwt` only performs authentication there — nothing is exposed to SQL.
@@ -413,6 +439,8 @@ src/
 ├── router.ts           the dependency-free router: 3 routes + 2 middleware (`app.fetch`)
 ├── errors.ts           AnygrestError + driver error → PGRST/SQLSTATE translation
 ├── server.ts, demo.ts  demo server + seed data
+├── log.ts              log levels, access log, logger sinks
+├── openapi.ts          Swagger 2.0 document built from the schema cache
 ├── auth/
 │   └── jwt.ts          token verification, claim validation, role JSON paths
 ├── db/
@@ -434,7 +462,7 @@ src/
 │   └── request.ts      HTTP request → AST
 └── sql/
     ├── filters.ts      filter AST → WHERE
-    ├── matcher.ts      in-memory match for the operators the engine cannot express
+    ├── matcher.ts      in-memory filter evaluation for rows already loaded (junction filters)
     ├── select.ts       SELECT list building (auto join keys)
     ├── read.ts         GET execution (batched relation loading)
     ├── rowselect.ts    reading a routine's result rows
@@ -453,10 +481,12 @@ npm test               # parser, dialect, JWT, session-context and API integrati
 npm run typecheck      # tsc (strict, unused checks)
 npm run build          # emit dist/
 npm run test:examples  # end-to-end checks against the example servers
-npm run test:all       # both of the above
+npm run test:all       # npm test + npm run test:examples
 npm run test:integration # live databases from test/integration/docker-compose.yml
 npm run dev:postgrest-spec # the server the upstream PostgREST spec suite runs against
 npm run spec:cross     # replay the engine-independent upstream spec subset on all six engines
+npm run compat:probe   # measure the per-engine feature matrix
+npm run compat:doc     # regenerate docs/compatibility.md from that measurement
 ```
 
 `npm run dev` also honours `DATABASE_URL` with `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…` or `mariadb://…`. For MSSQL and Oracle, call `connectDatabase({ client: 'mssql' | 'oracle', connection: {…} })` from your own entry point — their connection objects are richer than a URL.
@@ -587,19 +617,22 @@ runs on PostgreSQL.
   `nxl`, `adj`) are PostgreSQL / CockroachDB only.** The operand is bound
   exactly as written — `tags=cs.{a,b}` becomes an array literal and
   `span=adj.[1,5)` a range literal — which is what upstream does. **ENGINE**:
-  there is no dialect guard, so on MySQL, MSSQL, Oracle or SQLite the operator is
-  emitted as written and the engine rejects the statement (a driver error, not a
-  translated `PGRST`). Those engines have no array/range types, and the closest
+  MySQL, MariaDB, MSSQL and Oracle answer `400 PGRST100` naming the operator
+  (`the 'cs' operator is not supported by mysql`) before a statement is built;
+  SQLite still emits the operator and lets the engine reject it (its tests pin
+  that). Those engines have no array/range types, and the closest
   equivalent — a `JSON_CONTAINS`-style check — differs in ordering, duplicates
   and empty-array handling.
 - **Full-text search (`fts` / `plfts` / `phfts` / `wfts`) is PostgreSQL and
-  CockroachDB only.** Other engines answer `400`. **ENGINE**: MySQL's
+  CockroachDB only.** Other engines answer `400 PGRST100`. **ENGINE**: MySQL's
   `MATCH … AGAINST` and MSSQL's `CONTAINS` use different indexing, tokenisation
   and relevance; a query cannot be translated without changing its results.
   CockroachDB also lacks `phfts` / `wfts` and the `(config)` form.
-- **`match` / `imatch` are PostgreSQL (`~` / `~*`) and MySQL/MariaDB
-  (`REGEXP`).** **ENGINE**: SQLite, MSSQL and Oracle have no equivalent operator
-  in the spelling PostgREST emits, so they answer `400`.
+- **`match` / `imatch` work on every engine that has a regex operator**:
+  PostgreSQL (`~` / `~*`), MySQL (`REGEXP_LIKE(..., 'c' / 'i')`), MariaDB
+  (`REGEXP BINARY` / inline `(?i)`), SQL Server 2025 and Oracle 23
+  (`REGEXP_LIKE`, with `'i'` for `imatch`). **ENGINE**: SQLite has no regex at
+  all and answers `400 PGRST100`.
 - **Text ordering follows the database's collation.** PostgREST's own suite runs on
   `initdb --no-locale` (the `C` collation, `nix/tools/withTools.nix:85`), where
   `README.md` sorts before `autoexec.bat` and `xyyx` before `xYYx`. On a
@@ -622,10 +655,14 @@ runs on PostgreSQL.
   as *targets*: they are introspected with their kind and their `INSERT` /
   `UPDATE` / `DELETE` capability, and an auto-updatable view is addressed by
   `PUT` using the payload's columns where it has no primary key.
-- **OpenAPI lacks column-level detail** — descriptions (column comments),
-  `format` and `enum` are not emitted.
-- **RPC metadata is not in OpenAPI.** Functions themselves are served and
-  `PGRST202` / `PGRST203` (overload resolution by parameter name) work.
+- **OpenAPI is Swagger 2.0 and mirrors upstream's document**: schema, table
+  and column comments, column `format` and `enum` labels, and the `/rpc/<name>`
+  paths are all emitted. `openApiMode` selects `follow-privileges` (default),
+  `ignore-privileges` or `disabled` (`404 PGRST126`), and a `rootSpec` routine
+  can replace the generated document.
+- **RPC is served and documented**: `PGRST202` / `PGRST203` (overload
+  resolution by parameter name) work, and each routine appears as a
+  `POST /rpc/<name>` path with its arguments.
 
 ### Authentication
 
