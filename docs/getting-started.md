@@ -3,7 +3,7 @@
 This guide takes you from an empty project to a working PostgREST-compatible
 API on your own database. Every step has runnable code. For the full option
 list see [options.md](options.md); for the supported engines see the table in
-the [README](../README.md#databases) and [compatibility.md](compatibility.md).
+the README and [compatibility.md](compatibility.md).
 
 ## 1. Install
 

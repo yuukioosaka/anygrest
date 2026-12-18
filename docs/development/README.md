@@ -3,7 +3,7 @@
 Maintainer-facing material: measurements, spec runs, handover notes and the
 original requirements. These are records of how anygrest was built and checked,
 not user documentation. The user-facing docs start at the
-[README](../../README.md) and are indexed in [docs/README.md](../README.md).
+[README](../README.md) and are indexed in [docs/README.md](../README.md).
 
 | File | What it is |
 | --- | --- |
@@ -33,5 +33,5 @@ Logs are written by `test/postgrest-spec/run-spec.ps1` to
 
 ## Related
 
-- [Project layout](../../README.md#project-layout) — where the code lives
-- [Development](../../README.md#development) — tests, CI and releases
+- [Project layout](../README.md#project-layout) — where the code lives
+- [Development guide](../../CONTRIBUTING.md) — tests, CI and releases
