@@ -42,9 +42,22 @@ create or replace package body app.anygrest_ctx as
     dbms_session.set_context(p_namespace, p_key, p_value);
   end set_value;
 
+  -- `DBMS_SESSION.CLEAR_CONTEXT(ns, null, null)` only clears the default
+  -- attribute; the named keys `set_value` writes need `CLEAR_ALL_CONTEXT(ns)`
+  -- (12c+), with the 11g fallback that clears each key explicitly. Mirrors
+  -- `sql/oracle.sql`.
   procedure clear_namespace(p_namespace in varchar2) is
   begin
-    dbms_session.clear_context(p_namespace);
+    begin
+      dbms_session.clear_all_context(p_namespace);
+    exception
+      when pls-00302 or pls-00201 or ora-06576 then
+        dbms_session.clear_context(p_namespace, 'jwt_claims', null);
+        dbms_session.clear_context(p_namespace, 'request_method', null);
+        dbms_session.clear_context(p_namespace, 'request_path', null);
+        dbms_session.clear_context(p_namespace, 'request_headers', null);
+        dbms_session.clear_context(p_namespace, 'request_cookies', null);
+    end;
   end clear_namespace;
 end anygrest_ctx;
 /
