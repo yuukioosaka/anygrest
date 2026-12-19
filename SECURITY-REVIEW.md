@@ -89,6 +89,10 @@ The four follow-up MEDIUM findings (#8–#11) are fixed:
 - #10 The `OPTIONS`/preflight `Access-Control-Allow-Origin: *` is sent only when the request carries an `Origin`; a configured `cors.allowedOrigins` policy replaces it, so an unlisted origin gets no CORS headers at all.
 - #11 A preflight advertises `Allow` only for a path that is a known table (its own method list, `OPTIONS,GET,HEAD` in read-only mode); an unknown table or deeper path gets no `Allow` instead of every method. `/rpc/:name` keeps its routine's `Allow`.
 
+The remaining document-generation MEDIUM (#7) is fixed:
+
+- #7 The generated OpenAPI document is cached (`OpenApiCache` in `src/openapi.ts`): `GET /` and `openapiAsync()` return a stored serialization on a hit without querying the database. The key is `[openApiMode, schema, schema-cache content digest, role]`, so a `follow-privileges` document is never shared across roles, `reload()` installs a fresh key and clears the cache, and the cache is bounded (`openApiCacheMaxEntries`, default 32, `0` disables). The document is still served without authentication, as PostgREST does; use `openapi: false` / `openApiMode: 'disabled'` or a proxy rule to hide it.
+
 ## Verified protections (summary)
 
 - SQL identifiers resolved from schema cache or dialect-aware quoting; values bound as parameters; RPC args bound and types validated; JSON paths validated.

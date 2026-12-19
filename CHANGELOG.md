@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.4 (2026-12-19)
+
+### Security
+
+- **The generated OpenAPI document is cached.** `GET /` and `openapiAsync()`
+  no longer rebuild the document (and run the privilege/comment queries) on
+  every request: the serialized document is cached per schema-cache content
+  digest, `openApiMode` and role, so a `follow-privileges` document is never
+  shared across roles. `await anygrest.reload()` clears the cache. The new
+  `openApiCacheMaxEntries` option bounds the cache (default `32`, `0`
+  disables it), and `anygrest.openapiCacheSize` reports the entries held.
+
+### Documentation
+
+- `docs/openapi.md`: the document cache and its options.
+
 ## 0.8.3 (2026-12-19)
 
 ### Security

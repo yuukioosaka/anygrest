@@ -59,6 +59,21 @@ it is an **empty** document; use `await anygrest.openapiAsync()`, which applies
 the same privilege filtering and comments as `GET /` (there is no request role,
 so the privilege lookup runs as the connection's role).
 
+## Caching
+
+`GET /` (and `openapiAsync()`) caches the generated document instead of
+rebuilding it on every request (an anygrest extension; PostgREST rebuilds it
+each time). The cache is keyed by the schema cache's content digest, the
+`openApiMode`, and the role the document was filtered for — under
+`follow-privileges` a document lists only what that role may reach, so it is
+never shared across roles. `await anygrest.reload()` clears the cache, and a
+cache hit issues no database query.
+
+`openApiCacheMaxEntries` sets the number of entries (default `32`, one per
+role; the oldest entry is evicted when full). `0` disables the cache and
+restores the per-request rebuild. `anygrest.openapiCacheSize` reports the
+entries currently held.
+
 ## Which schema
 
 With several schemas (`schemas: ['a', 'b']`), `GET /` is built from the

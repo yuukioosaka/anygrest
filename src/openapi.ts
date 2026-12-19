@@ -16,7 +16,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AnygrestOptions } from './app.js';
 import type { Dialect } from './db/knex.js';
-import { SchemaCache, type ColumnMeta, type FunctionMeta, type TableMeta } from './db/schema.js';
+import {
+  SchemaCache,
+  schemaCacheChecksum,
+  serializeSchemaCache,
+  type ColumnMeta,
+  type FunctionMeta,
+  type TableMeta,
+} from './db/schema.js';
 import { AnygrestError } from './errors.js';
 
 /** `Config.hs:158-165` `OpenAPIMode`. */
@@ -24,6 +31,83 @@ export type OpenApiMode = 'follow-privileges' | 'ignore-privileges' | 'disabled'
 
 /** `MediaType.toContentType MTOpenAPI` (`Response.hs:217`). */
 export const OPENAPI_CONTENT_TYPE = 'application/openapi+json; charset=utf-8';
+
+/**
+ * Default entries of the per-role OpenAPI document cache (anygrest extension).
+ * Each entry is one serialized document keyed by the schema cache it was built
+ * from and the role it was filtered for, so a cache full of roles falls back
+ * to rebuilding rather than growing without bound.
+ */
+export const DEFAULT_OPENAPI_CACHE_MAX_ENTRIES = 32;
+
+/**
+ * A bounded cache of generated OpenAPI documents. The key names the schema
+ * cache (and the role the document was filtered for), the value is the
+ * serialized document — the same JSON `GET /` sends — so a hit costs a
+ * `JSON.parse` and no database query. The oldest entry is evicted when the
+ * cache is full; an `undefined` max (or one below 1) turns the cache off.
+ */
+export class OpenApiCache {
+  private readonly entries = new Map<string, string>();
+  private readonly maxEntries: number | undefined;
+
+  constructor(maxEntries: number | undefined) {
+    this.maxEntries = maxEntries;
+  }
+
+  get enabled(): boolean {
+    return this.maxEntries !== undefined && this.maxEntries >= 1;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: string): Record<string, unknown> | undefined {
+    if (!this.enabled) return undefined;
+    const serialized = this.entries.get(key);
+    if (serialized === undefined) return undefined;
+    // Refresh recency (a Map iterates in insertion order).
+    this.entries.delete(key);
+    this.entries.set(key, serialized);
+    return JSON.parse(serialized) as Record<string, unknown>;
+  }
+
+  set(key: string, document: Record<string, unknown>): void {
+    if (!this.enabled) return;
+    const serialized = JSON.stringify(document);
+    this.entries.delete(key);
+    while (this.entries.size >= this.maxEntries!) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+    this.entries.set(key, serialized);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+/**
+ * The cache key of a generated document: the schema cache it was built from
+ * (its content digest, so `reload()` — which installs a fresh cache — never
+ * reads a stale document) and the role its privileges were checked for (a
+ * `follow-privileges` document lists only what that role may reach, so it
+ * cannot be shared across roles). The `tables` allowlist and the document
+ * options are fixed for the life of the instance and need no key.
+ */
+export function openApiCacheKey(
+  cache: SchemaCache,
+  role: string | null,
+  mode: OpenApiMode,
+): string {
+  // The cache's own Maps do not survive JSON.stringify (they serialize as
+  // `{}`), so the digest is taken over its serialized snapshot.
+  const content = schemaCacheChecksum(serializeSchemaCache(cache));
+  return JSON.stringify([mode, cache.schema, content, role]);
+}
 
 /** `Error.hs:125,172,199` `OpenAPIDisabled`: the root is not served. */
 export function openApiDisabled(): AnygrestError {
