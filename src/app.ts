@@ -113,11 +113,14 @@ import {
 } from './http/response.js';
 import { createFetch, stripRoutePrefix, type RequestListener, type RouterRequest } from './router.js';
 import {
+  DEFAULT_OPENAPI_CACHE_MAX_ENTRIES,
   OPENAPI_CONTENT_TYPE,
+  OpenApiCache,
   buildOpenApi,
   emptySchema,
   loadOpenApiMeta,
   normalizedRootSpec,
+  openApiCacheKey,
   openApiDisabled,
   openApiModeOf,
   openApiRoute,
@@ -207,6 +210,15 @@ export interface AnygrestOptions {
    * `disabled` answers the root with `404 PGRST126`.
    */
   openApiMode?: OpenApiMode;
+  /**
+   * Entries of the generated-OpenAPI-document cache (anygrest extension;
+   * PostgREST rebuilds the document on every `GET /`). The cache is keyed by
+   * the schema cache's content digest and the role the document was filtered
+   * for, so `reload()` and a different role's request rebuild rather than
+   * read a stale or over-broad document. Default: 32 entries; `0` (or a
+   * negative value) disables the cache and restores the per-request rebuild.
+   */
+  openApiCacheMaxEntries?: number;
   /**
    * Serve `GET /` with `security` / `securityDefinitions` pointing at the JWT
    * header (`Config.hs` `configOpenApiSecurityActive`, `PGRST_OPENAPI_SECURITY_ACTIVE`).
@@ -541,6 +553,11 @@ export interface Anygrest {
    * loaded, so a host that needs the document up front awaits this.
    */
   openapiAsync(): Promise<Record<string, unknown> | null>;
+  /**
+   * Entries currently held by the generated-OpenAPI-document cache (anygrest
+   * extension). Each entry is one serialized document per (schema cache, role).
+   */
+  readonly openapiCacheSize: number;
   /** Destroys the Knex pool so the process can exit (tests, graceful shutdown). */
   close(): Promise<void>;
 }
@@ -612,6 +629,14 @@ export async function createAnygrest(
   ) {
     throw new Error(`anygrest: maxInsertRows must be a positive integer (got ${String(options.maxInsertRows)})`);
   }
+  if (
+    options.openApiCacheMaxEntries !== undefined &&
+    !Number.isInteger(options.openApiCacheMaxEntries)
+  ) {
+    throw new Error(
+      `anygrest: openApiCacheMaxEntries must be an integer (got ${String(options.openApiCacheMaxEntries)})`,
+    );
+  }
 
   /**
    * The context a hook sees for this request. `handle` is the transaction a
@@ -669,11 +694,33 @@ export async function createAnygrest(
   // the generated document. Normalised like a config value, so a blank env var
   // is "unset".
   const rootSpec = normalizedRootSpec(options.rootSpec);
-  // The document is built per request: its `follow-privileges` mode lists what
-  // *this* request's role may reach (`MainTx.hs:286-300` runs the privilege
-  // queries inside the request's transaction), so it cannot be cached across
-  // roles.
-  const openApiFor = async (state: RequestState, cache: SchemaCache): Promise<Record<string, unknown>> => {
+  // The generated document is cached per role (anygrest extension; PostgREST
+  // rebuilds it on every `GET /`). `follow-privileges` lists what *this*
+  // request's role may reach (`MainTx.hs:286-300` runs the privilege queries
+  // inside the request's transaction), so the role is part of the key and a
+  // document is never shared across roles. The key also carries the schema
+  // cache's content digest, so `reload()` installs a fresh key.
+  const openApiCache = new OpenApiCache(
+    options.openApiCacheMaxEntries === undefined
+      ? DEFAULT_OPENAPI_CACHE_MAX_ENTRIES
+      : options.openApiCacheMaxEntries,
+  );
+  // The role a request runs as, from its verified claims: the role claim
+  // (`jwt.roles` mapping applied) or `db-anon-role`; `null` without a role
+  // (a server without `jwt` runs as the connecting role).
+  const requestRoleOf = (state: RequestState): string | null => {
+    const claims = state.vars.claims;
+    if (!options.jwt || claims === undefined) return null;
+    const claimed = typeof claims.role === 'string' ? claims.role : undefined;
+    return claimed ? (options.jwt.roles?.[claimed] ?? claimed) : null;
+  };
+  const openApiFor = async (
+    state: RequestState,
+    cache: SchemaCache,
+    key: string,
+  ): Promise<Record<string, unknown>> => {
+    const cached = openApiCache.get(key);
+    if (cached !== undefined) return cached;
     const meta = await loadOpenApiMeta(database, cache);
     const visible = await visibleSchema(
       database,
@@ -682,7 +729,9 @@ export async function createAnygrest(
       (work) => inTransaction(state, (handle) => work(handle)),
       { tables: options.tables, debug: options.debug === true },
     );
-    return buildOpenApi(visible, meta, options);
+    const document = buildOpenApi(visible, meta, options);
+    openApiCache.set(key, document);
+    return document;
   };
 
   const protocol = (state: RequestState): ProtocolOptions =>
@@ -929,6 +978,7 @@ export async function createAnygrest(
         // `db-root-spec`: the routine answers the document instead of the
         // generated one (`getResource []` is `ResourceRoutine qi`, and
         // `MainTx.hs`'s `openApiBody` runs it like any other `/rpc` read).
+        const mode = openApiModeOf(options.openApiMode);
         const body = route.rootSpec
           ? await runRootSpec(
               route.rootSpec,
@@ -937,7 +987,7 @@ export async function createAnygrest(
               (work) => inTransaction(measured, (handle) => work(handle)),
               cache,
             )
-          : await openApiFor(measured, cache);
+          : await openApiFor(measured, cache, openApiCacheKey(cache, requestRoleOf(measured), mode));
         return jsonResponse(body, {
           status: 200,
           headers: {
@@ -1067,13 +1117,20 @@ export async function createAnygrest(
       }
       return buildOpenApi(schema, null, options);
     },
+    get openapiCacheSize() {
+      return openApiCache.size;
+    },
     async openapiAsync() {
       if (options.openapi === false) return null;
-      const meta = await loadOpenApiMeta(database, schema);
       const mode = openApiModeOf(options.openApiMode);
       // No request is in scope here, so the privilege checks run as the
       // connection's role (and fail closed if the query errors). `tables`
-      // applies in both modes.
+      // applies in both modes. Cached under the same key `GET /` uses for a
+      // request without a role.
+      const key = openApiCacheKey(schema, null, mode);
+      const cached = openApiCache.get(key);
+      if (cached !== undefined) return cached;
+      const meta = await loadOpenApiMeta(database, schema);
       const visible = await visibleSchema(
         database,
         schema,
@@ -1081,7 +1138,9 @@ export async function createAnygrest(
         (work) => work({ knex: database.knex }),
         { tables: options.tables, debug: options.debug === true },
       );
-      return buildOpenApi(visible, meta, options);
+      const document = buildOpenApi(visible, meta, options);
+      openApiCache.set(key, document);
+      return document;
     },
     async reload() {
       // Every exposed schema is re-read, so `db-schemas` reloads as one unit.
@@ -1090,6 +1149,9 @@ export async function createAnygrest(
         caches.set(name, fresh);
         if (cache === schema) schema = fresh;
       }
+      // The cache keys carry the schema digest, so the old documents are
+      // unreachable; clear them so the memory is released as well.
+      openApiCache.clear();
     },
     async close() {
       await database.knex.destroy();

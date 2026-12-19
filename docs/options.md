@@ -35,6 +35,7 @@ thing upstream.
 | `serverTiming` | `boolean` | `true` | Send `Server-Timing` (`server-timing-enabled`). |
 | `openapi` | `boolean` | `true` | Serve the OpenAPI (Swagger 2.0) document at `GET /`. |
 | `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists. `follow-privileges` lists only what the request's role may use (fails closed — an error or an engine that cannot filter lists nothing); `ignore-privileges` lists every relation of the served schema with its column types and comments, anonymously; `disabled` is `404 PGRST126`. `tables` applies in both modes. |
+| `openApiCacheMaxEntries` | `number` | `32` | **anygrest extension**: entries of the generated-document cache for `GET /` / `openapiAsync()`, keyed by schema-cache content digest, `openApiMode` and role (never shared across roles); `reload()` clears it. `0` disables the cache. See [openapi.md](openapi.md#caching). |
 | `openApiTitle` | `string` | schema comment, else `PostgREST API` | `info.title` of `GET /`. |
 | `openApiVersion` | `string` | package version | `info.version` of `GET /`. |
 | `openApiServerProxyUri` | `string` | — | Describe a proxy host in the document instead of this server (`PGRST_OPENAPI_SERVER_PROXY_URI`). |
