@@ -41,6 +41,7 @@ thing upstream.
 | `openApiSecurityActive` | `boolean` | — | Add `securityDefinitions` for the JWT header. |
 | `rootSpec` | `string` | — | Routine whose single-row result replaces the generated document at `/` (`db-root-spec`). |
 | `clientErrorVerbosity` | `'minimal' \| 'normal' \| 'verbose'` | `'verbose'` | `minimal` sends only `code` and `message`; `normal`/`verbose` add `details` and `hint` (`client-error-verbosity`). |
+| `maxBodyBytes` | `number` | `10485760` (10 MiB) | **anygrest extension**: largest request body accepted, in bytes. A `Content-Length` over the limit is refused before the body is read; a body without one (chunked) is read up to the limit and no further. Either way the answer is `413 PGRST113 "Request body is too large"`, on every route (table writes, `/rpc/<name>`, custom routes, `beforeRequest`). `0` or `Infinity` disables the limit. The dev server reads `MAX_BODY_BYTES`. |
 | `txRollbackAll` | `boolean` | `false` | Roll every request's transaction back unless it asked for `Prefer: tx=commit` (`db-tx-rollback-all`). |
 | `txAllowOverride` | `boolean` | `true` | Honour `Prefer: tx=commit\|rollback` in the request (`db-tx-allow-override`). Off: only `txRollbackAll` decides. |
 | `urlUseLegacyTargetNames` | `boolean` | `true` | Allow `tasks.order` on `the_tasks:tasks` with `Warning: 299` (`url-use-legacy-target-names`); off is `400 PGRST108`. |

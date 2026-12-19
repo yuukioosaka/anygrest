@@ -3,7 +3,11 @@
  *
  *   createdb app && psql -d app -f examples/postgres/schema.sql
  *   DATABASE_URL=postgres://authenticator:authenticator@localhost/app \
- *   JWT_SECRET=potato npm run dev:postgres
+ *   JWT_SECRET="$(openssl rand -hex 32)" npm run dev:postgres
+ *
+ * `JWT_SECRET` is required. There is deliberately no default: a well-known
+ * fallback would let anyone mint tokens (e.g. `role: 'web_user'`). Generate a
+ * random dev secret as shown above and never reuse it in production.
  *
  * Every request runs as the role from the JWT (`set local role`), with
  * `request.jwt.claims` available to policies, exactly like PostgREST.
@@ -15,13 +19,21 @@ import { connectDatabase } from '../../src/db/knex.ts';
 const url =
   process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 
+const secret = process.env.JWT_SECRET;
+if (!secret) {
+  throw new Error(
+    'JWT_SECRET is required (e.g. JWT_SECRET="$(openssl rand -hex 32)" npm run dev:postgres). ' +
+      'There is no default: a well-known secret lets anyone forge tokens.',
+  );
+}
+
 const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url });
 
 const anygrest: Anygrest = await createAnygrest(
   { knex, dialect },
   {
     jwt: {
-      secret: process.env.JWT_SECRET ?? 'potato',
+      secret,
       anonymousRole: 'anon',
       roleClaimKey: '$.role',
       // Like PostgREST, a token is optional: without one the request runs as

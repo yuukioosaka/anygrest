@@ -270,7 +270,20 @@ revoke all on app.posts from 'web_user'@'%';
   run its own SQL could set the variable. The `SQL SECURITY DEFINER` function
   pins the API, and the connection account must not hold `UPDATE` on tables
   that users should not modify.
-- MariaDB: `10.0.5+` supports roles and `SET ROLE` the same way.
+- Roles: anygrest switches the session to the token's `role` with
+  `SET ROLE <role>` on every request and back to no role with `SET ROLE NONE`
+  afterwards (MySQL 8.0+ / MariaDB 10.0.5+). Create the roles with
+  `CREATE ROLE`, grant each its table/view privileges, grant the roles to the
+  login (`GRANT anon, web_user TO 'authenticator'@'%'`) and give the login no
+  grants of its own — MySQL adds the active role's privileges to the login's
+  own, so a direct grant cannot be removed by `SET ROLE`. The login needs
+  `SHOW VIEW` on the schema to connect with it as its default database, and a
+  default role (`SET DEFAULT ROLE`) so introspection sees the tables; on
+  MySQL 8.0.20+ the roles also need `GRANT SHOW_ROUTINE ON *.*` for `/rpc`
+  introspection to list the functions.
+- MariaDB 10.0.5+ supports roles and `SET ROLE` the same way; its
+  `information_schema` honours the active role's `EXECUTE` for routines, and
+  `SET DEFAULT ROLE ... FOR` is its spelling.
 
 ## CockroachDB
 

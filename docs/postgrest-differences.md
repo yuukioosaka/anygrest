@@ -30,6 +30,10 @@ PostgREST has no equivalent of:
   (`beforeRequest`, `afterRead`, `beforeWrite`, `afterWrite`, `afterResponse`)
   and `routes` (`'GET /custom/...'`).
 - `pathPrefix` — serve the API under a prefix such as `/rest/v1`.
+- `maxBodyBytes` — the request body size limit, 10 MiB by default. A body over
+  it is refused with `413 PGRST113` (from `Content-Length` before reading, or
+  while streaming a chunked body). PostgREST relies on a reverse proxy for
+  this; anygrest enforces it in the handler itself.
 
 ## Not implemented
 

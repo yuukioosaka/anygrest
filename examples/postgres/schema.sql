@@ -8,7 +8,7 @@
 -- Then run the server against it (see server.ts in this folder):
 --
 --   DATABASE_URL=postgres://authenticator:authenticator@localhost/app \
---   JWT_SECRET=potato node dist/src/server.js
+--   JWT_SECRET="$(openssl rand -hex 32)" node dist/src/server.js
 --
 --   TOKEN=$(node -e "…")  # any HS256 token, see server.ts
 --   curl -H "Authorization: Bearer $TOKEN" "http://localhost:3000/posts?select=id,title"

@@ -108,13 +108,16 @@ function pgReaders(): Record<string, Reader> {
 }
 
 function mysqlReaders(): Record<string, Reader> {
+  // MySQL's `current_role()` spells a role as `` `web_user`@`%` `` (MariaDB
+  // as `web_user`); read the bare name so both match the token's role.
+  const roleName = `substring_index(replace(current_role(), '\`', ''), '@', 1)`;
   return {
     claims: (db) => scalar(db, 'select @jwt_claims'),
     method: (db) => scalar(db, 'select @request_method'),
     path: (db) => scalar(db, 'select @request_path'),
     headers: (db) => scalar(db, 'select @request_headers'),
     cookies: (db) => scalar(db, 'select @request_cookies'),
-    roleGuc: (db) => scalar(db, 'select current_role()'),
+    roleGuc: (db) => scalar(db, `select ${roleName}`),
     jsonSub: (db) => scalar(db, `select anygrest_claim('$.sub')`),
   };
 }
@@ -200,13 +203,16 @@ for (const [name, env, dialect] of [
     dialect,
     client: dialect,
     connection: () => ({ connectionString: url(env) }),
-    role: 'app_reader',
-    anonymousRole: 'app_reader',
-    // MySQL roles are granted `@'%'`, so a bare role name is not a role: no
-    // `SET ROLE`, and the grants are on the connecting user.
-    claims: { sub: 'user-1', email: 'ada@example.com', role: 'app_reader' },
+    // `web_user` is a role (`CREATE ROLE`, granted to the `authenticator`
+    // login), switched per request with `SET ROLE web_user`; the login owns
+    // nothing. `app_reader` (SELECT only) is the cross-spec suite's read role.
+    role: 'web_user',
+    anonymousRole: 'web_user',
+    claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
     writes: true,
+    roleSwitch: true,
     read: mysqlReaders(),
+    readUser: (db) => scalar(db, "select substring_index(replace(current_role(), '`', ''), '@', 1)"),
     ping: (db) => scalar(db, 'select 1'),
     rls: false,
   });

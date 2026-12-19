@@ -1,6 +1,7 @@
 import knex, { type Knex } from 'knex';
 import { createRequire } from 'node:module';
 import { Pool } from 'pg';
+import { guardDisposedConnections } from './session.js';
 
 /**
  * Database engines anygrest can talk to through Knex.
@@ -209,6 +210,7 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
   const instance = knex(base as Knex.Config);
   if (poolConnections) patchPoolConnections(instance);
   if (dialect === 'cockroachdb') neutralizeVersionCheck(instance);
+  guardPool(instance);
   return { knex: instance, dialect };
 }
 
@@ -305,6 +307,17 @@ function applyPostgresTextParsers(base: Record<string, unknown>): boolean {
     return false;
   }
   return true;
+}
+
+/**
+ * Makes the Knex pool destroy a connection marked `__knex__disposed` on its
+ * next acquire (see `guardDisposedConnections`). A connection is marked when
+ * the request session could not revert its role/session state, so it must not
+ * serve another request.
+ */
+function guardPool(instance: Knex): void {
+  const pool = (instance.client as unknown as { pool?: Parameters<typeof guardDisposedConnections>[0] }).pool;
+  if (pool) guardDisposedConnections(pool);
 }
 
 /** Wraps the Knex pool so each new `pg` connection reads the raw-text types. */

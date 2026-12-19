@@ -21,16 +21,26 @@ CREATE DATABASE IF NOT EXISTS app;
 USE app;
 
 -- 1. Roles --------------------------------------------------------------------
--- MySQL `SET ROLE` switches between granted roles; it does not change the
--- session user the way PostgreSQL's `SET LOCAL ROLE` does. anygrest still
--- applies the role from the JWT before the request and reverts afterwards, so
--- privileges can be granted per role.
+-- anygrest switches the session to the JWT's `role` claim with `SET ROLE` on
+-- every request (`SET ROLE \`anon\`` or `SET ROLE \`web_user\``) and resets it
+-- with `SET ROLE NONE` afterwards (MySQL 8.0+ / MariaDB 10.0.5+). The login
+-- `authenticator` owns nothing: its privileges come from the role the token
+-- asks for, so `anon` and `web_user` are isolated.
 
 CREATE ROLE IF NOT EXISTS 'anon';
 CREATE ROLE IF NOT EXISTS 'web_user';
 CREATE USER IF NOT EXISTS 'authenticator'@'%' IDENTIFIED BY 'authenticator';
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'authenticator'@'%';
+-- `SHOW VIEW` is the smallest schema-level privilege that lets the login
+-- connect with `app` as its default database; it reads no table data.
+GRANT SHOW VIEW ON app.* TO 'authenticator'@'%';
 GRANT 'anon', 'web_user' TO 'authenticator'@'%';
-SET DEFAULT ROLE ALL TO 'authenticator'@'%';
+-- MySQL's `information_schema` hides what the current user cannot access,
+-- and anygrest introspects the schema as the login. `anon` is the default role
+-- so new connections can see the tables; each request's `SET ROLE` replaces it.
+-- MySQL spells it `TO`, MariaDB `FOR` (each skips the other's comment).
+/*!80000 SET DEFAULT ROLE 'anon' TO 'authenticator'@'%' */;
+/*M! SET DEFAULT ROLE 'anon' FOR 'authenticator'@'%' */;
 
 -- 2. Tables -------------------------------------------------------------------
 
@@ -103,8 +113,21 @@ CREATE VIEW my_posts AS
   FROM posts
   WHERE owner = anygrest_claim('sub');
 
+-- Both roles read the base tables; `web_user` additionally reads its own rows
+-- through the view (the claims-reading scope) and writes the base table. Each
+-- set is enabled only while the session runs as that role (`SET ROLE`).
 GRANT SELECT ON app.posts TO 'anon';
 GRANT SELECT ON app.comments TO 'anon';
 GRANT SELECT ON app.users TO 'anon';
 GRANT SELECT ON app.my_posts TO 'web_user';
 GRANT INSERT, UPDATE, DELETE ON app.posts TO 'web_user';
+GRANT SELECT ON app.posts TO 'web_user';
+GRANT SELECT ON app.comments TO 'web_user';
+GRANT SELECT ON app.users TO 'web_user';
+
+-- Routines: the request-context helper is a function, and `/rpc` needs to see
+-- the schema's functions. Callers get `EXECUTE` on the helper; MySQL 8.0.20+
+-- needs the global `SHOW_ROUTINE` privilege (here on the roles, active with
+-- `SET ROLE`) to list routines during introspection.
+GRANT EXECUTE ON FUNCTION app.anygrest_claim TO 'anon', 'web_user';
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO 'anon', 'web_user' */;

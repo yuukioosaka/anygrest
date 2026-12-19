@@ -32,8 +32,13 @@ export const ENV: Record<string, string> = {
   ANYGREST_IT_POSTGRES: `postgres://authenticator:authenticator@localhost:${PORTS.postgres}/app`,
   ANYGREST_IT_COCKROACHDB: `postgres://root@localhost:${PORTS.cockroachdb}/app?sslmode=disable`,
   // The fixture fixes each id explicitly so the suites can refer to them.
-  ANYGREST_IT_MYSQL: `mysql://web_user:web_user@localhost:${PORTS.mysql}/app`,
-  ANYGREST_IT_MARIADB: `mysql://web_user:web_user@localhost:${PORTS.mariadb}/app`,
+  ANYGREST_IT_MYSQL: `mysql://authenticator:authenticator@localhost:${PORTS.mysql}/app`,
+  ANYGREST_IT_MARIADB: `mysql://authenticator:authenticator@localhost:${PORTS.mariadb}/app`,
+  // Root only runs the fixtures (`sql/mysql.sql`, `sql/cross-spec-mysql.sql`):
+  // the test login `authenticator` owns nothing, its privileges come from the
+  // `SET ROLE` `app_reader`/`web_user` the tokens ask for.
+  ANYGREST_IT_MYSQL_ADMIN: `mysql://root:root@localhost:${PORTS.mysql}/app`,
+  ANYGREST_IT_MARIADB_ADMIN: `mysql://root:root@localhost:${PORTS.mariadb}/app`,
   ANYGREST_IT_MSSQL: `sqlserver://sa:${encodeURIComponent(SA_PASSWORD)}@localhost:${PORTS.mssql}/app`,
   ANYGREST_IT_ORACLE: `oracle://web_user:web_user@localhost:${PORTS.oracle}/FREEPDB1`,
   // The reference PostgREST (`test/integration/docker-compose.yml`, port

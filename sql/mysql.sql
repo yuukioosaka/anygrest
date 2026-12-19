@@ -10,8 +10,13 @@
 --   SET @request_cookies = '<cookies JSON>';
 --   SET ROLE `app_user`;          -- MySQL 8.0+ / MariaDB 10.0.5+ (grants, not identity)
 --
--- The values are cleared when the request finishes because the connection goes
--- back to the pool.
+-- The values are cleared and the role reset (`SET ROLE NONE`) when the request
+-- finishes because the connection goes back to the pool.
+--
+-- Roles: `CREATE ROLE app_user; GRANT ... TO app_user; GRANT app_user TO
+-- '<login>'@'%';` — the login owns nothing, and `SET ROLE app_user` turns the
+-- role's grants on and the login's own grants off for the session (the role
+-- name is a bare identifier, not a `user@host` account).
 --
 -- Read them with JSON functions:
 --

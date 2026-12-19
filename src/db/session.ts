@@ -12,7 +12,7 @@
  * | ------------- | ------------------------------------ | -------------------------------------------- | ----- |
  * | PostgreSQL    | `SET LOCAL ROLE`                     | `set_config('request.jwt.claims', $1, true)` | tx    |
  * | CockroachDB   | `SET LOCAL ROLE`                     | `set_config(…, true)`, GUC fallback          | tx    |
- * | MySQL/MariaDB | `SET ROLE` (session, 8.0 / 10.0.5+)  | `SET @jwt_claims = ?` (cleared after)        | conn  |
+ * | MySQL/MariaDB | `SET ROLE` / `SET ROLE NONE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` (cleared after) | conn  |
  * | MSSQL         | `EXECUTE AS USER` / `REVERT`         | `sp_set_session_context @read_only = 1`      | conn  |
  * | Oracle        | `SET ROLE` (or proxy auth)           | `DBMS_SESSION.SET_CONTEXT` (trusted package) | sess  |
  * | Redshift      | `SET SESSION AUTHORIZATION` (super)  | temp table `anygrest_ctx`                    | sess  |
@@ -103,7 +103,11 @@ export interface DialectSession {
    * instead of taking effect. Only PostgreSQL and CockroachDB have the mode.
    */
   begin?(trx: Knex.Transaction, mode: TransactionMode): Promise<void>;
-  /** Clears connection/session state. Only for non-transactional engines. */
+  /**
+   * Clears connection/session state. Only for non-transactional engines.
+   * Throws when the state could not be cleared; `withRequestContext` then
+   * discards the connection instead of returning it to the pool.
+   */
   reset?(trx: Knex.Transaction): Promise<void>;
   /**
    * Reads the response overrides a `db-pre-request` hook wrote with `SET LOCAL`
@@ -155,6 +159,11 @@ export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): 
  * GUCs keep their values on the *connection*. Those are cleared before the
  * transaction commits/releases the connection, so a pooled connection never
  * carries the previous request's claims into the next one.
+ *
+ * `reset` is attempted again when the commit (or the deferred constraint
+ * check) fails, and a reset that throws marks the connection `__knex__disposed`
+ * instead of releasing it for reuse: a role or session variable that could not
+ * be reverted must never reach another request.
  */
 export async function withRequestContext<T>(
   knex: Knex,
@@ -178,6 +187,10 @@ export async function withRequestContext<T>(
     // end after it has finished: a deferred constraint is checked then, and a
     // rollback discards what the work wrote (`MainTx.hs` `applySteps`, `dbBody`).
     const connection = await knex.client.acquireConnection();
+    // A connection whose role switch or session state could not be reverted
+    // must never serve another request: it is marked disposed and destroyed on
+    // its next acquire instead of being handed to another request.
+    let discard = false;
     let transaction: Knex.Transaction | undefined;
     try {
       transaction = await (knex as unknown as {
@@ -200,8 +213,10 @@ export async function withRequestContext<T>(
         });
         options.capture(overrides);
       }
-      // Connection-scoped engines: clear before the connection is released.
-      if (session.reset) await session.reset(transaction).catch(() => undefined);
+      // Connection-scoped engines: clear before the connection is released. A
+      // reset that did not succeed leaves the request's role or state on the
+      // connection, so the connection is discarded rather than reused.
+      if (session.reset && !(await revert(session, transaction))) discard = true;
       // A deferred constraint is checked when the transaction ends, which is
       // what `COMMIT AND CHAIN` does in PostgREST (`Hasql.Transaction.Sessions`,
       // `MainTx.hs`). Checking it first leaves the request's abort to the failed
@@ -213,14 +228,76 @@ export async function withRequestContext<T>(
       else await transaction.commit();
       return result;
     } catch (error) {
-      if (session.reset && transaction) await session.reset(transaction).catch(() => undefined);
+      // The reset is repeated on the error path (a commit that failed may have
+      // ended the transaction); it is skipped only when the reset already ran
+      // and failed, since it must not be attempted twice on one request.
+      if (session.reset && transaction && !discard && !(await revert(session, transaction))) discard = true;
       if (transaction && !transaction.isCompleted()) await transaction.rollback().catch(() => undefined);
-      if (attempt < attempts && isAbortedTransaction(error)) continue;
+      // An attempt the loop may retry must not reuse a connection that carries
+      // the previous attempt's role; a connection that must be discarded is
+      // dropped and the error is reported instead of retried on it.
+      if (attempt < attempts && isAbortedTransaction(error)) {
+        if (!discard) continue;
+        discard = false;
+      }
       throw error;
     } finally {
-      await knex.client.releaseConnection(connection as never);
+      if (discard) await discardConnection(knex, connection);
+      else await knex.client.releaseConnection(connection as never);
     }
   }
+}
+
+/**
+ * Clears connection/session-scoped state. `true` when the state is gone (or
+ * there was nothing to clear); `false` when the reset threw, so the caller
+ * must discard the connection instead of returning it to the pool.
+ */
+async function revert(session: DialectSession, transaction: Knex.Transaction): Promise<boolean> {
+  if (!session.reset) return true;
+  try {
+    await session.reset(transaction);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Marks a connection whose session state could not be reverted as unusable
+ * and returns it to the pool. The pool's `validate` rejects a marked
+ * connection on its next acquire, so tarn destroys it instead of handing it to
+ * another request; the wrapper is shared with `src/db/knex.ts`, where the
+ * pool is set up, so every connection the pool creates is covered.
+ */
+async function discardConnection(knex: Knex, connection: unknown): Promise<void> {
+  const client = knex.client as unknown as {
+    releaseConnection?: (connection: never) => Promise<unknown> | unknown;
+    pool?: DisposablePool;
+  };
+  if (connection && typeof connection === 'object') {
+    (connection as { __knex__disposed?: unknown }).__knex__disposed = true;
+  }
+  if (client.pool) guardDisposedConnections(client.pool);
+  await (client.releaseConnection?.(connection as never) ?? Promise.resolve());
+}
+
+/** The parts of the Knex/tarn pool this module touches. */
+interface DisposablePool {
+  validate?: (connection: unknown) => boolean;
+  __anygrestDisposedValidation?: boolean;
+}
+
+/**
+ * Makes the pool's `validate` reject connections marked `__knex__disposed`, so
+ * they are destroyed instead of handed to another request. Idempotent.
+ */
+export function guardDisposedConnections(pool: DisposablePool): void {
+  if (pool.__anygrestDisposedValidation || typeof pool.validate !== 'function') return;
+  const validate = pool.validate.bind(pool);
+  pool.validate = (connection: unknown) =>
+    !(connection as { __knex__disposed?: unknown } | undefined)?.__knex__disposed && validate(connection);
+  pool.__anygrestDisposedValidation = true;
 }
 
 /** True when the statement ran inside an already-aborted transaction. */
@@ -377,11 +454,25 @@ function isUnknownSettingError(error: unknown): boolean {
 /**
  * Redshift accepts session variables through temporary tables only.
  * `sql/redshift.sql` documents the read side.
+ *
+ * `SET SESSION AUTHORIZATION` changes the session user for the rest of the
+ * session, and Redshift does not guarantee it rolls back with the transaction,
+ * so `reset` restores the original session user with `RESET SESSION
+ * AUTHORIZATION` before the connection returns to the pool.
  */
 export class RedshiftSession implements DialectSession {
   readonly scope = 'session';
+  private switchRole = false;
 
   constructor(private readonly options: ContextOptions = {}) {}
+
+  async reset(trx: Knex.Transaction): Promise<void> {
+    if (!this.switchRole) return;
+    // Kept set on failure so the error path retries the reset after the
+    // failed commit; cleared once the statement ran.
+    await trx.raw('RESET SESSION AUTHORIZATION');
+    this.switchRole = false;
+  }
 
   async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
     const table = this.options.contextTable ?? DEFAULT_CONTEXT_TABLE;
@@ -401,6 +492,7 @@ export class RedshiftSession implements DialectSession {
     if (context.role) {
       // Requires a superuser; otherwise grant roles through GRANT instead.
       await trx.raw(`SET SESSION AUTHORIZATION ${quotePostgres(context.role)}`);
+      this.switchRole = true;
     }
   }
 }
@@ -416,12 +508,26 @@ function quotePostgres(name: string): string {
 /**
  * MySQL has no custom GUCs, but connection-scoped user variables
  * (`SET @jwt_claims = ?`) are available everywhere. Connections return to the
- * pool, so `reset` clears them; `SET ROLE` (MySQL 8 / MariaDB 10.0.5+) grants
- * roles for the session but cannot switch identity.
+ * pool, so `reset` clears them and returns the session to its default roles.
+ *
+ * MySQL 8.0+ / MariaDB 10.0.5+ roles are switched with `SET ROLE <role>`: a
+ * role is created with `CREATE ROLE`, granted to the login (`GRANT <role> TO
+ * <login>`) and then enabled for the session, which turns its grants on. `SET
+ * ROLE` names a bare role, never a `user@host` account, and works with
+ * backquoted names (`'web_user'` created by `CREATE ROLE` is the role
+ * `web_user`). The login should hold no direct table grants: in MySQL those
+ * always apply, so only a role-less login is isolated by `SET ROLE`.
+ *
+ * The claims come first: `SET ROLE` does not clear user variables, and the
+ * order keeps `@jwt_claims` visible to the role's `anygrest_claim` helper. The
+ * reset uses `SET ROLE NONE` (both MySQL 8.0 and MariaDB 11.4 accept it;
+ * `SET ROLE DEFAULT` is a MySQL-only spelling kept as a fallback if `NONE` is
+ * rejected), so a pooled connection never keeps the previous request's role.
  */
 export class MysqlSession implements DialectSession {
   readonly scope = 'connection';
   private resetNeeded = false;
+  private roleSwitched = false;
 
   async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
     await trx.raw(
@@ -435,18 +541,28 @@ export class MysqlSession implements DialectSession {
       ],
     );
     this.resetNeeded = true;
-    // No `SET ROLE`: MySQL/MariaDB accounts are `user@host`, and a role such as
-    // `app_reader` resolves to an account name, not a grantable role, so the
-    // switch fails (ER_ROLE_NOT_GRANTED / 1959). The privileges are on the
-    // connecting user; the requested role only travels in the claims.
+    if (context.role !== undefined) {
+      assertPlainIdentifier(context.role, 'MySQL role');
+      await trx.raw(`SET ROLE ${quoteMysql(context.role)}`);
+      this.roleSwitched = true;
+    }
   }
 
   async reset(trx: Knex.Transaction): Promise<void> {
     if (!this.resetNeeded) return;
+    if (this.roleSwitched) {
+      await resetMysqlRole(trx);
+      this.roleSwitched = false;
+    }
     await trx.raw(
       'SET @jwt_claims = NULL, @request_method = NULL, @request_path = NULL, @request_headers = NULL, @request_cookies = NULL',
     );
   }
+}
+
+/** Returns the connection to its default roles (`SET ROLE DEFAULT` is the MySQL-only spelling of `NONE`). */
+async function resetMysqlRole(trx: Knex.Transaction): Promise<void> {
+  await trx.raw('SET ROLE NONE').catch(() => trx.raw('SET ROLE DEFAULT'));
 }
 
 function quoteMysql(name: string): string {
@@ -469,6 +585,7 @@ function quoteMysql(name: string): string {
 export class MssqlSession implements DialectSession {
   readonly scope = 'connection';
   private keys: string[] = [];
+  private impersonating = false;
 
   async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
     const values: Array<[string, string]> = [
@@ -485,19 +602,42 @@ export class MssqlSession implements DialectSession {
     if (context.role) {
       assertPlainIdentifier(context.role, 'MSSQL user');
       await trx.raw(`EXECUTE AS USER = ${quoteMssqlString(context.role)}`);
+      this.impersonating = true;
     }
   }
 
+  /**
+   * `REVERT` is attempted whenever impersonation was started (also when the
+   * `IF ORIGINAL_LOGIN() <> USER_NAME()` guard would skip it) and a failure is
+   * thrown rather than swallowed: `withRequestContext` then discards the
+   * connection instead of returning an impersonated one to the pool.
+   */
   async reset(trx: Knex.Transaction): Promise<void> {
-    await trx.raw('IF ORIGINAL_LOGIN() <> USER_NAME() REVERT').catch(() => undefined);
-    for (const key of this.keys) {
-      await trx.raw('EXEC sp_set_session_context @key = ?, @value = NULL', [key]);
+    const errors: unknown[] = [];
+    if (this.impersonating) {
+      try {
+        await trx.raw('IF ORIGINAL_LOGIN() <> USER_NAME() REVERT');
+        // Cleared only once the REVERT ran: a failure keeps the flag so the
+        // error path retries and, if that also fails, discards the connection.
+        this.impersonating = false;
+      } catch (error) {
+        errors.push(error);
+      }
     }
+    const keys = this.keys;
     this.keys = [];
+    for (const key of keys) {
+      try {
+        await trx.raw('EXEC sp_set_session_context @key = ?, @value = NULL', [key]);
+      } catch (error) {
+        errors.push(error);
+      }
+    }
     // No `sp_reset_connection`: it aborts the open transaction, so the request's
     // own writes would be rolled back before anygrest commits them. The session
     // context keys and the impersonation are cleared above, which is what leaks
     // across pooled requests.
+    if (errors.length > 0) throw errors[0];
   }
 }
 

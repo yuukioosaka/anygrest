@@ -7,6 +7,18 @@ All notable changes to this project are documented here. This file starts at
 
 ### Added
 
+- **Request body size limit (`maxBodyBytes`, 10 MiB by default).** Every
+  request body is bounded — table writes (JSON, CSV, form-urlencoded),
+  `/rpc/<name>` (JSON, form, bare text, `application/octet-stream`) and the
+  `Request` a `beforeRequest` hook or a custom route receives. A
+  `Content-Length` over the limit is refused before the body is read; a body
+  without one (chunked) is read up to the limit and no further. Either way the
+  answer is `413 PGRST113 "Request body is too large"`. Set `maxBodyBytes` to
+  a byte count, or `0` / `Infinity` to disable it (the dev server reads
+  `MAX_BODY_BYTES`). Previously `request.text()` / `request.arrayBuffer()`
+  materialised an unbounded body, so a few anonymous chunked uploads could
+  exhaust the process. Documented in `docs/options.md` and `docs/errors.md`.
+
 - **Row-level security guide per engine (`docs/rls.md`).** A setup guide with
   copy-paste examples for the same rule on every engine: PostgreSQL
   (`CREATE POLICY`), SQL Server (security policy: FILTER + BLOCK predicates
@@ -17,6 +29,29 @@ All notable changes to this project are documented here. This file starts at
   `docs/authentication.md`.
 
 ### Changed
+
+- **Security: a JSON body object shaped like an expression default is no
+  longer rendered as SQL.** The write path treats a value as a raw SQL
+  expression only when it was produced by the server from a column's database
+  `DEFAULT` (`plannedDefault`); previously the check was only the object's
+  shape (`{ sql: string }`), so a client sending
+  `{"col":{"sql":"pg_sleep(10)"}}` in a `PATCH` with `Prefer: missing=default`
+  on a column with a default could get the string inlined into the
+  `UPDATE`/`INSERT` statement. Server-side default expressions are now
+  branded (identity-checked, not shape-checked). Also fixes the `true`/`false`
+  literal regex used for defaults (`/^true|false$/i` matched any string
+  starting with `true` or ending with `false`).
+
+- **Redshift / SQL Server: a role switch that cannot be reverted discards
+  the connection.** Redshift's `SET SESSION AUTHORIZATION` now has a `reset`
+  (`RESET SESSION AUTHORIZATION`); SQL Server impersonation (`EXECUTE AS
+  USER`) is always reverted, and a failed `REVERT`/`sp_set_session_context`
+  clear is reported. When `session.reset` fails (or a commit fails after a
+  successful switch), `withRequestContext` marks the connection disposed
+  (`__knex__disposed`, checked by the pool's `validate`) and does not hand it
+  to the next request, instead of swallowing the error and returning an
+  impersonated connection to the pool. The same retry-and-discard rule applies
+  to MySQL/MariaDB (`SET ROLE NONE`).
 
 - **Live integration suite: row-level security per engine.** The live suite
   (`test/integration/live.test.ts`) now has an `RLS` section for every
@@ -46,6 +81,25 @@ All notable changes to this project are documented here. This file starts at
 
   The SQL Server and Oracle fixtures drop the old `posts_visible` /
   `posts_scoped` views in favour of the native policies.
+
+- **MySQL/MariaDB: the JWT `role` claim now switches the session role.**
+  `MysqlSession` sets `SET ROLE <role>` after the request variables, from the
+  token's `role` claim, and resets it with `SET ROLE NONE` (falling back to
+  `SET ROLE DEFAULT` if the server rejects `NONE`) before the connection is
+  released or rolled back — previously the claim was only stored in
+  `@jwt_claims`, so every MySQL/MariaDB request ran with the connecting user's
+  own privileges whatever role the token named. The role must exist and be
+  granted to the login (`CREATE ROLE <role>; GRANT ... TO <role>; GRANT <role>
+  TO '<login>'@'%'`), and the login should hold no grants of its own: MySQL
+  adds the active role's privileges to direct grants, so isolation needs a
+  role-less login (the `examples/mysql` schema and the integration fixtures
+  now log in as `authenticator` and grant on the roles). The role name is
+  validated as a plain identifier and backquoted; an invalid name fails the
+  request rather than being interpolated. `docs/authentication.md`,
+  `docs/rls.md` and `sql/mysql.sql` document the setup; the fixtures also
+  grant `SHOW_ROUTINE` to the roles on MySQL 8.0.20+, because its
+  `information_schema.ROUTINES` only lists routines with direct `EXECUTE` or
+  that privilege.
 
 - **Documentation structure.** The README is now a short entry point with a
   document index; the guides moved to `docs/` (`getting-started.md`,

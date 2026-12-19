@@ -82,22 +82,72 @@ create or replace view posts_scoped as
      or (p.published = true and coalesce(anygrest_claim('$.sub'), '') <> '')
      or anygrest_claim('$') is null;
 
-grant select on app.posts_scoped to 'web_user'@'%';
-grant select on app.posts_scoped to app_reader;
-
 -- A scalar routine for `/rpc/add`. MySQL/MariaDB functions cannot return a
 -- result set, so there is no set-returning counterpart here.
 drop function if exists `add`;
 create function `add`(a int, b int) returns int deterministic no sql return a + b;
 
-create user if not exists 'web_user'@'%' identified by 'web_user';
-grant select, insert, update, delete on app.* to 'web_user'@'%';
-grant execute on app.* to 'web_user'@'%';
+-- The application login. The grants are on the roles below, and the login
+-- owns nothing: anygrest's per-request `SET ROLE` (from the token's `role`
+-- claim, `app_reader` here) turns the role's grants on and the login's own
+-- grants off. The login is `authenticator` (the PostgREST model), not
+-- `web_user`: MySQL refuses to grant a role to an account with the same name
+-- (it would create a loop).
+create user if not exists 'authenticator'@'%' identified by 'authenticator';
+revoke all privileges, grant option from 'authenticator'@'%';
+-- `SHOW VIEW` is the smallest database-level privilege that lets the login
+-- connect with `app` as its default database; it reads no table data, so the
+-- table privileges still come only from the role `SET ROLE` enables.
+grant show view on app.* to 'authenticator'@'%';
 
--- The read role. `SET ROLE` cannot be used here: a role is a `user@host`
--- account, so `SET ROLE app_reader` fails with "not granted"/"invalid role
--- specification". The grants therefore both go to `web_user`; the role is
--- kept for the claim mapping (`jwt.roles`) and documentation.
+-- `app_reader` is the SELECT-only role the cross-spec suite's tokens ask for.
+-- A role is a bare name (`CREATE ROLE`), not a `user@host` account, and it
+-- becomes the session's privileges with `SET ROLE app_reader` when it is
+-- granted to the login.
 create role if not exists app_reader;
-grant select on app.* to app_reader;
-grant app_reader to web_user;
+grant select on app.posts to app_reader;
+grant select on app.comments to app_reader;
+grant select on app.users to app_reader;
+grant select on app.posts_scoped to app_reader;
+-- The claims helper (`anygrest_claim`) and the scalar RPC (`add`) are
+-- routines: call them through EXECUTE on the routine (`anygrest_claim` only
+-- reads `@jwt_claims`; `add` reads no table).
+grant execute on function app.anygrest_claim to app_reader;
+grant execute on function app.`add` to app_reader;
+
+-- `authenticator` needs to read claims through `anygrest_claim` even outside a
+-- request's role (the live suite's connection-reuse check); EXECUTE on the
+-- helper reads `@jwt_claims` and touches no table.
+grant execute on function app.anygrest_claim to 'authenticator'@'%';
+
+-- `web_user` is the write role (the live suite's default token and the
+-- cross-spec suite run as it). It reads and writes, through the view as well.
+create role if not exists web_user;
+grant select, insert, update, delete on app.posts to web_user;
+grant select, insert, update, delete on app.comments to web_user;
+grant select, insert, update, delete on app.users to web_user;
+grant select on app.posts_scoped to web_user;
+grant execute on function app.anygrest_claim to web_user;
+grant execute on function app.`add` to web_user;
+
+grant app_reader to 'authenticator'@'%';
+grant web_user to 'authenticator'@'%';
+
+-- MySQL's `information_schema` hides tables and columns the current user has
+-- no privilege on, and anygrest introspects the schema as the login (outside
+-- any request's `SET ROLE`). A default role gives new connections the read
+-- role's visibility; each request's `SET ROLE <role>` replaces it, so the
+-- request still runs with exactly the token's role.
+-- The syntax differs per engine: MySQL takes `TO`, MariaDB `FOR` (MySQL skips
+-- the `/*M! ... */` block, MariaDB skips the versioned `/*!80000 ... */` one).
+/*!80000 SET DEFAULT ROLE app_reader TO 'authenticator'@'%' */;
+/*M! SET DEFAULT ROLE app_reader FOR 'authenticator'@'%' */;
+
+-- MySQL 8 only lists a routine in `information_schema.ROUTINES` when the
+-- login has a direct EXECUTE on it or the global `SHOW_ROUTINE` privilege
+-- (8.0.20+); EXECUTE through an active role is not enough for visibility
+-- (MariaDB does count the role's EXECUTE, so its block is MySQL-only). The
+-- privilege only exposes routine metadata: calling a routine still needs the
+-- active role's EXECUTE.
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO app_reader */;
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO web_user */;

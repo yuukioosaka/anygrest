@@ -41,6 +41,14 @@ const anygrest = await createAnygrest(database, {
 });
 ```
 
+Always read `secret` from the environment or a secret manager — never hardcode
+a default in code. A commit-able placeholder (like the examples' old `potato`)
+is public, so anyone can sign a token with `role: 'web_user'` and have it
+accepted. If `secret` is `undefined`, a token-bearing request answers
+`500 PGRST300 "Server lacks JWT secret"` instead of granting access; that is
+also why `required: false` — which keeps the connecting role when no token is
+sent and no `anonymousRole` is set — should stay off in production.
+
 | `JwtOptions` field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `secret` | `string` | — | HS* shared secret (`jwt-secret`). Not base64-decoded: pass the raw key. |
@@ -103,7 +111,14 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
   (`set_config(…, true)`). MySQL, MSSQL and Oracle keep them on the
   connection/session, so anygrest clears them before the transaction commits
   and the connection returns to the pool. Enable roles per connection
-  (`SET ROLE`) rather than per user where possible.
+  (`SET ROLE`) rather than per user where possible. On MySQL/MariaDB the
+  token's role is applied with `SET ROLE <role>` (the role must be created
+  with `CREATE ROLE` and granted to the login) and reset with `SET ROLE NONE`
+  (`SET ROLE DEFAULT` is only a fallback when the server rejects `NONE`);
+  the login should hold no grants of its own, because MySQL adds the active
+  role's privileges to the login's direct grants. The login also needs
+  `SHOW VIEW` on the schema (to connect to it without table access) and a
+  default role so introspection sees the tables; see [rls.md](rls.md#mysql--mariadb-no-native-rls).
 - Oracle sets the client identifier through `DBMS_SESSION.SET_IDENTIFIER`,
   whose value is capped at 64 bytes. When the trusted package
   (`context.package`) cannot be resolved and the claims exceed that limit, the
@@ -132,7 +147,7 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
 | --- | --- | --- | --- |
 | PostgreSQL | `SET LOCAL ROLE` | `set_config('request.jwt.claims', …, true)` | full PostgREST behaviour |
 | CockroachDB | `SET LOCAL ROLE` | `set_config(…, true)`, `anygrest.*` fallback | [`sql/cockroachdb.sql`](../sql/cockroachdb.sql) |
-| MySQL / MariaDB | `SET ROLE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` | [`sql/mysql.sql`](../sql/mysql.sql) |
+| MySQL / MariaDB | `SET ROLE` / `SET ROLE NONE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` | [`sql/mysql.sql`](../sql/mysql.sql) |
 | MSSQL | `EXECUTE AS USER` / `REVERT` | `sp_set_session_context @read_only = 1` | [`sql/mssql.sql`](../sql/mssql.sql) |
 | Oracle | `SET ROLE` | `DBMS_SESSION.SET_CONTEXT` | [`sql/oracle.sql`](../sql/oracle.sql) (context must be created by a DBA) |
 | Amazon Redshift | `SET SESSION AUTHORIZATION` (superuser) | temp table `anygrest_ctx` | [`sql/redshift.sql`](../sql/redshift.sql) |
@@ -140,5 +155,5 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
 
 ## Ready-made auth examples
 
-- [`examples/postgres`](../examples/postgres) — `DATABASE_URL=… JWT_SECRET=… npm run dev:postgres` (roles, policies and `request.jwt.claims`)
-- [`examples/mysql`](../examples/mysql) — `DATABASE_URL=… JWT_SECRET=… npm run dev:mysql` (roles, `@jwt_claims` and an ownership view)
+- [`examples/postgres`](../examples/postgres) — `DATABASE_URL=… JWT_SECRET="$(openssl rand -hex 32)" npm run dev:postgres` (roles, policies and `request.jwt.claims`). `JWT_SECRET` has no default, so the server refuses to start without it.
+- [`examples/mysql`](../examples/mysql) — `DATABASE_URL=… JWT_SECRET="$(openssl rand -hex 32)" npm run dev:mysql` (roles, `@jwt_claims` and an ownership view). `JWT_SECRET` has no default, so the server refuses to start without it.

@@ -17,6 +17,7 @@ import {
   OracleSession,
   PostgresSession,
   RedshiftSession,
+  guardDisposedConnections,
   parseCookies,
   withRequestContext,
   type DialectSession,
@@ -95,10 +96,9 @@ describe('CockroachDB session', () => {
 });
 
 describe('MySQL / MariaDB session', () => {
-  it('stores the claims and request metadata in user variables, without SET ROLE', async () => {
+  it('stores the claims and request metadata in user variables, then switches role with SET ROLE', async () => {
     const calls = await apply(new MysqlSession());
-    // MySQL roles are `user@host` accounts, so no role switch is attempted.
-    assert.equal(calls.length, 1);
+    assert.equal(calls.length, 2);
     assert.equal(
       calls[0]!.sql,
       'SET @jwt_claims = ?, @request_method = ?, @request_path = ?, @request_headers = ?, @request_cookies = ?',
@@ -110,15 +110,51 @@ describe('MySQL / MariaDB session', () => {
       JSON.stringify({ 'user-agent': 'curl/8', cookie: 'sessionId=abc' }),
       JSON.stringify({ sessionId: 'abc' }),
     ]);
+    assert.equal(calls[1]!.sql, 'SET ROLE `web_user`');
   });
 
-  it('clears the connection-scoped values after the request', async () => {
+  it('clears the connection-scoped values and resets the role after the request', async () => {
     const session = new MysqlSession();
     await apply(session);
     const { trx, calls } = recorder();
     await session.reset!(trx);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0]!.sql, 'SET ROLE NONE');
+    assert.match(calls[1]!.sql, /SET @jwt_claims = NULL/);
+  });
+
+  it('falls back to SET ROLE DEFAULT when a server rejects SET ROLE NONE', async () => {
+    const calls: Call[] = [];
+    const trx = {
+      raw(sql: string, bindings?: unknown[]) {
+        calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), bindings: bindings ?? [] });
+        if (/SET ROLE NONE/.test(sql)) return Promise.reject(new Error('ERROR: syntax error near NONE'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    const session = new MysqlSession();
+    await session.apply(trx, CONTEXT);
+    await session.reset!(trx);
+    assert.deepEqual(calls.map((call) => call.sql).slice(-3), ['SET ROLE NONE', 'SET ROLE DEFAULT', "SET @jwt_claims = NULL, @request_method = NULL, @request_path = NULL, @request_headers = NULL, @request_cookies = NULL"]);
+  });
+
+  it('skips SET ROLE and the role reset when no role is resolved (legacy required: false)', async () => {
+    const session = new MysqlSession();
+    const calls = await apply(session, { ...CONTEXT, role: undefined });
     assert.equal(calls.length, 1);
-    assert.match(calls[0]!.sql, /SET @jwt_claims = NULL/);
+    assert.match(calls[0]!.sql, /^SET @jwt_claims/);
+    const { trx, calls: reset } = recorder();
+    await session.reset!(trx);
+    assert.equal(reset.length, 1);
+    assert.match(reset[0]!.sql, /SET @jwt_claims = NULL/);
+  });
+
+  it('rejects a role name that is not a plain identifier and issues no SET ROLE', async () => {
+    for (const role of ['web_user`; DROP TABLE posts; --', 'web user', 'web_user@%', '', 'role`']) {
+      const { trx, calls } = recorder();
+      await assert.rejects(() => new MysqlSession().apply(trx, { ...CONTEXT, role }), /invalid MySQL role name/);
+      assert.ok(calls.every((call) => !/SET ROLE/.test(call.sql)), `no SET ROLE for ${role}`);
+    }
   });
 });
 
@@ -223,21 +259,45 @@ describe('Redshift session', () => {
     assert.match(calls[2]!.sql, /INSERT INTO anygrest_ctx \(key, value\) VALUES \(\?, \?\)/);
     assert.equal(calls[calls.length - 1]!.sql, 'SET SESSION AUTHORIZATION "web_user"');
   });
+
+  it('restores the session user with RESET SESSION AUTHORIZATION after a role switch', async () => {
+    const session = new RedshiftSession();
+    await apply(session);
+    const { trx, calls } = recorder();
+    await session.reset!(trx);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.sql, 'RESET SESSION AUTHORIZATION');
+  });
+
+  it('does not reset when no role was applied (no-op)', async () => {
+    const session = new RedshiftSession();
+    await apply(session, { ...CONTEXT, role: undefined });
+    const { trx, calls } = recorder();
+    await session.reset!(trx);
+    assert.equal(calls.length, 0);
+  });
 });
 
 describe('withRequestContext', () => {
   class FakeTransaction {
     readonly calls: string[] = [];
     completed = false;
+    /** When set, `raw()` rejects for statements matching the pattern. */
+    failRaw?: RegExp;
+    /** When set, `commit()` fails with this error instead of completing. */
+    commitError?: Error;
     /** Present on real transactions; its absence makes Knex bypass `raw`. */
     readonly transaction = async () => this;
     async raw(sql: string): Promise<unknown[]> {
-      this.calls.push(sql.replace(/\s+/g, ' ').trim());
+      const statement = sql.replace(/\s+/g, ' ').trim();
+      this.calls.push(statement);
+      if (this.failRaw && this.failRaw.test(statement)) throw new Error(`raw failed: ${statement}`);
       return [];
     }
     async commit(): Promise<void> {
-      this.completed = true;
       this.calls.push('COMMIT');
+      if (this.commitError) throw this.commitError;
+      this.completed = true;
     }
     async rollback(): Promise<void> {
       this.completed = true;
@@ -250,11 +310,13 @@ describe('withRequestContext', () => {
 
   /**
    * The request opens a connection of its own and runs its transaction on it,
-   * so the driver states the `BEGIN` and the end there.
+   * so the driver states the `BEGIN` and the end there. `connection` is the
+   * object handed to the pool on release, so tests can inspect its disposal
+   * mark.
    */
-  function fakeKnex(trx: FakeTransaction): Knex {
+  function fakeKnex(trx: FakeTransaction, connection: Record<string, unknown> = { connection: true }): Knex {
     const client = {
-      acquireConnection: async () => ({ connection: true }),
+      acquireConnection: async () => connection,
       releaseConnection: async () => undefined,
     };
     const transaction = async (_container: undefined, config: { connection: unknown }) => {
@@ -272,12 +334,27 @@ describe('withRequestContext', () => {
       return 42;
     });
     assert.equal(result, 42);
-    // The variables must be cleared before the connection returns to the pool,
-    // and the transaction ends after that.
+    // The variables are cleared and the role reset before the connection
+    // returns to the pool, and the transaction ends after that.
     const lines = trx.calls;
-    assert.match(lines[0] ?? '', /SET @jwt_claims/);
-    assert.match(lines[1] ?? '', /SET @jwt_claims = NULL/);
-    assert.equal(lines[2], "COMMIT");
+    assert.match(lines[0] ?? '', /^SET @jwt_claims = \?/);
+    assert.equal(lines[1], 'SET ROLE `web_user`');
+    assert.equal(lines[2], 'SET ROLE NONE');
+    assert.match(lines[3] ?? '', /SET @jwt_claims = NULL/);
+    assert.equal(lines[4], "COMMIT");
+  });
+
+  it('resets the MySQL role when the handler throws', async () => {
+    const trx = new FakeTransaction();
+    const session = new MysqlSession();
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx), session, CONTEXT, async () => {
+        throw new Error('boom');
+      }),
+      /boom/,
+    );
+    assert.ok(trx.calls.some((call) => call === 'SET ROLE NONE'), 'the role must be reset');
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
   });
 
   it('rolls back and still clears connection state when the handler throws', async () => {
@@ -291,6 +368,97 @@ describe('withRequestContext', () => {
     );
     assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
     assert.ok(trx.calls.some((call) => /REVERT/.test(call)), 'impersonation must be reverted');
+  });
+
+  it('resets the Redshift session user before commit, and re-runs reset when the handler fails', async () => {
+    const trx = new FakeTransaction();
+    trx.commitError = new Error('deferred constraint violated');
+    const session = new RedshiftSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /deferred constraint violated/,
+    );
+    // The reset runs before the commit attempt and the commit failure is
+    // surfaced; the connection is only discarded if reset itself failed.
+    assert.equal(trx.calls.filter((call) => call === 'RESET SESSION AUTHORIZATION').length, 1);
+    assert.ok(trx.calls.indexOf('RESET SESSION AUTHORIZATION') < trx.calls.indexOf('COMMIT'));
+    assert.equal(connection.__knex__disposed, undefined, 'successful reset keeps the connection');
+
+    // Now a request whose reset fails: the failure marks the connection for
+    // destruction instead of handing a role-switched connection to the pool.
+    const trx2 = new FakeTransaction();
+    trx2.failRaw = /RESET SESSION AUTHORIZATION/;
+    const session2 = new RedshiftSession();
+    const connection2: Record<string, unknown> = { connection: true };
+    await withRequestContext(fakeKnex(trx2, connection2), session2, CONTEXT, async () => 1);
+    assert.equal(trx2.calls.filter((call) => /RESET SESSION AUTHORIZATION/.test(call)).length, 1);
+    assert.equal(connection2.__knex__disposed, true);
+  });
+
+  it('marks the connection disposed when the Redshift reset fails', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /RESET SESSION AUTHORIZATION/;
+    const session = new RedshiftSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    assert.equal(connection.__knex__disposed, true, 'a connection with an un-reverted role must be discarded');
+  });
+
+  it('marks the connection disposed when the MSSQL REVERT fails', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /REVERT/;
+    const session = new MssqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    assert.equal(connection.__knex__disposed, true, 'a connection with an un-reverted impersonation must be discarded');
+  });
+
+  it('marks the connection disposed when the MSSQL session-context reset fails', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /sp_set_session_context @key = \?, @value = NULL/;
+    const session = new MssqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    assert.equal(connection.__knex__disposed, true, 'a connection with stale session context must be discarded');
+  });
+
+  it('discards the connection when reset fails and the handler also throws', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /REVERT/;
+    const session = new MssqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => {
+        throw new Error('boom');
+      }),
+      /boom/,
+    );
+    assert.equal(connection.__knex__disposed, true);
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('wraps the pool validate so a disposed connection is destroyed on next acquire', async () => {
+    const checked: unknown[] = [];
+    const pool = {
+      validate: (connection: unknown) => {
+        checked.push(connection);
+        return true;
+      },
+    };
+    guardDisposedConnections(pool);
+    const bad = { __knex__disposed: true };
+    const good = {};
+    assert.equal(pool.validate(bad), false, 'disposed connections are rejected by the pool');
+    assert.equal(pool.validate(good), true, 'healthy connections keep the original answer');
+    assert.deepEqual(checked, [good], 'original validate is only asked about healthy connections');
+    // Idempotent: wrapping twice does not double the original validation.
+    guardDisposedConnections(pool);
+    assert.equal(pool.validate(good), true);
+    assert.equal(checked.length, 2);
   });
 });
 
