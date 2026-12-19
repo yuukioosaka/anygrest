@@ -52,10 +52,23 @@ const anygrest: Anygrest = await createAnygrest(
     jwt: {
       // `PGRST_JWT_SECRET=` (empty) is PostgREST started without a secret: an
       // attempted auth then answers 500 PGRST300 and everything else works.
-      // `baseCfg`'s `secret` (`SpecHelper.hs:152`: `reallyreallyreallyreallyverysafe`).
+      // `baseCfg`'s `secret` (`SpecHelper.hs:152`: `reallyreallyreallyreallyverysafe`)
+      // is test-harness material: the scripts under `test/postgrest-spec/`
+      // (`start-worker.ps1`, `serve-spec.ps1`) and the README set `JWT_SECRET`
+      // explicitly. There is no fallback here: an unset secret would otherwise
+      // be the upstream suite's published key, which anyone could sign with.
       ...(process.env.PGRST_JWT_SECRET === ''
         ? {}
-        : { secret: process.env.JWT_SECRET ?? 'reallyreallyreallyreallyverysafe' }),
+        : {
+            secret:
+              process.env.JWT_SECRET ||
+              (() => {
+                throw new Error(
+                  'JWT_SECRET is required for the PostgREST spec server (set it to the ' +
+                    "upstream suite's secret, e.g. JWT_SECRET='reallyreallyreallyreallyverysafe').",
+                );
+              })(),
+          }),
       // `jwt-aud` (`PGRST_JWT_AUD`); a configured audience is matched against
       // the `aud` claim (`Auth/Jwt.hs:75-81`), an absent one ignores it.
       ...(process.env.JWT_AUD ? { audience: process.env.JWT_AUD } : {}),

@@ -205,6 +205,22 @@ export class AnygrestError extends Error {
       `None of these media types are available: ${available.join(', ')}`,
     );
   }
+
+  /**
+   * A request body over the server's size limit (anygrest extension, enforced
+   * from `Content-Length` and while streaming: `413 PGRST113`). `PGRST113` is
+   * not a code PostgREST itself assigns — it is the next unassigned code in
+   * its `PGRST1xx` request-error family.
+   */
+  static payloadTooLarge(maxBytes: number): AnygrestError {
+    const limit = Number.isFinite(maxBytes) ? `${maxBytes} bytes` : 'unlimited';
+    return new AnygrestError(
+      413,
+      'PGRST113',
+      'Request body is too large',
+      `The request body exceeds the maximum size of ${limit}.`,
+    );
+  }
 }
 
 /**

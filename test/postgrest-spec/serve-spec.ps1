@@ -90,9 +90,11 @@ foreach ($name in $Engine) {
   $env:PORT = "$($target.Port)"
   # `PGRST_DB_TX_ROLLBACK_ALL=true` is what keeps a run from writing to the
   # fixture (`test/postgrest-spec/run-spec.ps1` passes the same setting to the
-  # spec binary). The rest of the spec settings come from the server's defaults
-  # (`JWT_SECRET` = SpecHelper's `reallyreallyreallyreallyverysafe`,
-  # `db-anon-role` = `postgrest_test_anonymous`, `app.settings.*`).
+  # spec binary). `JWT_SECRET` is the spec suite's own test secret
+  # (`SpecHelper.hs`'s `reallyreallyreallyreallyverysafe`), test-only material;
+  # the rest of the spec settings come from the server's defaults
+  # (`db-anon-role` = `postgrest_test_anonymous`, `app.settings.*`).
+  $env:JWT_SECRET = 'reallyreallyreallyreallyverysafe'
   $env:PGRST_DB_TX_ROLLBACK_ALL = 'true'
   $env:PGRST_DB_TX_ALLOW_OVERRIDE = 'true'
 

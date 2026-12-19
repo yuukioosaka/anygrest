@@ -32,6 +32,9 @@ if (isMemorySqlite) {
 const anygrest = await createAnygrest(database, {
   debug: true,
   maxRows: Number(process.env.MAX_ROWS ?? 1000),
+  // The request body size limit (`maxBodyBytes`, anygrest extension). Unset
+  // leaves the 10 MiB default; `MAX_BODY_BYTES=0` or `Infinity` lifts it.
+  ...(process.env.MAX_BODY_BYTES ? { maxBodyBytes: Number(process.env.MAX_BODY_BYTES) } : {}),
   // PostgREST's `db-schemas`: the schema `/` addresses and the transaction's
   // `search_path`. `ANYGREST_SCHEMA` matches `examples/postgrest-spec`, which
   // is what points a run at a fixture schema other than `public`.

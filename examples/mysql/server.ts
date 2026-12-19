@@ -3,7 +3,11 @@
  *
  *   mysql -u root -p < examples/mysql/schema.sql
  *   DATABASE_URL=mysql://authenticator:authenticator@localhost/app \
- *   JWT_SECRET=potato npm run dev:mysql
+ *   JWT_SECRET="$(openssl rand -hex 32)" npm run dev:mysql
+ *
+ * `JWT_SECRET` is required. There is deliberately no default: a well-known
+ * fallback would let anyone mint tokens (e.g. `role: 'web_user'`). Generate a
+ * random dev secret as shown above and never reuse it in production.
  *
  * The query syntax is the same as on PostgreSQL. What differs is where the
  * request state lives: MySQL has no custom GUCs, so anygrest sets
@@ -22,6 +26,14 @@ import { connectDatabase } from '../../src/db/knex.ts';
 const url =
   process.env.DATABASE_URL ?? 'mysql://authenticator:authenticator@localhost/app';
 
+const secret = process.env.JWT_SECRET;
+if (!secret) {
+  throw new Error(
+    'JWT_SECRET is required (e.g. JWT_SECRET="$(openssl rand -hex 32)" npm run dev:mysql). ' +
+      'There is no default: a well-known secret lets anyone forge tokens.',
+  );
+}
+
 // The database is the schema on MySQL (`PGRST_DB_SCHEMAS` equivalent).
 const database = new URL(url).pathname.replace(/^\//, '') || 'app';
 
@@ -32,7 +44,7 @@ const anygrest: Anygrest = await createAnygrest(
   {
     context: { schema: database },
     jwt: {
-      secret: process.env.JWT_SECRET ?? 'potato',
+      secret,
       anonymousRole: 'anon',
       roleClaimKey: '$.role',
       // Like PostgREST, a token is optional: without one the request runs as

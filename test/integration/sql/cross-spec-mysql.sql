@@ -52,16 +52,22 @@ create table authors_only (
   secret varchar(100) not null
 );
 
-grant select, insert, update, delete on items to 'web_user'@'%';
-grant select, insert, update, delete on organizations to 'web_user'@'%';
-grant select on projects to 'web_user'@'%';
-grant select, insert, update, delete on authors_only to 'web_user'@'%';
-grant select on entities to 'web_user'@'%';
-grant select on project_invoices to 'web_user'@'%';
+-- The grants go to the roles the tokens ask for (`app_reader` for reads,
+-- `web_user` for writes), not to the `web_user` login: anygrest switches the
+-- session with `SET ROLE` per request, and the roles are granted to the login
+-- in `mysql.sql`.
+grant select, insert, update, delete on items to app_reader, web_user;
+grant select, insert, update, delete on organizations to app_reader, web_user;
+grant select on projects to app_reader, web_user;
+grant select, insert, update, delete on authors_only to app_reader, web_user;
 
--- AggregateFunctionsSpec: `entities` and `project_invoices`.
+-- AggregateFunctionsSpec: `entities` and `project_invoices`. The grants come
+-- after the tables exist: MySQL rejects a grant on a table that is not there
+-- (`Table 'app.entities' doesn't exist`), and the runner skips such a
+-- statement like a failed drop.
 create table entities (id int primary key, name varchar(100));
 insert into entities (id, name) values (1, 'entity 1'), (2, 'entity 2'), (3, 'entity 3'), (4, null);
+grant select on entities to app_reader, web_user;
 
 create table project_invoices (
   id            int primary key,
@@ -73,6 +79,7 @@ create table project_invoices (
 insert into project_invoices (id, invoice_total, project_id) values
   (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
   (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
+grant select on project_invoices to app_reader, web_user;
 
 -- CRUD fixture: the same shape as `crud_items` in the PostgreSQL file.
 create table crud_items (
@@ -95,6 +102,13 @@ create table auto_items (
 drop function if exists add_them;
 create function add_them(a int, b int) returns int deterministic return a + b;
 
-grant select, insert, update, delete on crud_items to 'web_user'@'%';
-grant select, insert, update, delete on auto_items to 'web_user'@'%';
-grant execute on function add_them to 'web_user'@'%';
+grant select, insert, update, delete on crud_items to app_reader, web_user;
+grant select, insert, update, delete on auto_items to app_reader, web_user;
+-- `app_reader` is the read role, but the spec suite calls RPCs with it (a
+-- function grant does not widen table access, so it stays the read role).
+grant execute on function add_them to app_reader, web_user;
+-- MySQL 8's `information_schema.ROUTINES` needs the global `SHOW_ROUTINE`
+-- privilege (8.0.20+) to list a routine the login reaches through a role;
+-- MariaDB shows it from the role's EXECUTE, so this line is MySQL-only.
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO app_reader */;
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO web_user */;

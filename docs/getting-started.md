@@ -61,6 +61,13 @@ const anygrest = await createAnygrest(database, {
 serve({ fetch: anygrest.fetch, port: 3000 });
 ```
 
+> **Without `jwt`, every request runs with the database role of the
+> connection** (`DATABASE_URL`), with full access to whatever that role can
+> read or write. That is fine for a local demo, but do not expose such a server
+> to others: any client gets the connecting role's privileges. To enforce
+> roles and row-level security, configure `jwt` (see
+> [Add authentication](#6-add-authentication)).
+
 `anygrest.fetch` is a plain `(Request) => Response`; `anygrest.app` is the same
 function. Nothing is tied to a framework, so the handler mounts in Express,
 Fastify, Next.js, Hono, Bun, Deno, Lambda, Workers or a bare `node:http` server
@@ -116,6 +123,19 @@ runs each request as the token's `role`; on PostgreSQL the PostgREST variables
 (`request.jwt.claims`, `request.method`, `request.path`, `request.headers`,
 `request.cookies`) are exposed inside the request transaction, so existing RLS
 policies work unchanged. See [authentication.md](authentication.md).
+
+```ts
+const anygrest = await createAnygrest(database, {
+  jwt: {
+    secret: process.env.JWT_SECRET, // HS* shared secret; required — never hardcode a default
+    anonymousRole: 'anon',          // role for requests without a token
+  },
+});
+```
+
+`secret` / `publicKey` has no fallback value: read it from the environment (or
+a secret manager) and start without it rather than shipping a placeholder that
+anyone could copy to forge tokens.
 
 ## 7. Next steps
 

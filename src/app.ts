@@ -54,6 +54,14 @@ import {
   type TransactionMode,
 } from './db/session.js';
 import { AnygrestError, errorResponseInit, errorVerbosity, translateDbError, type ErrorVerbosity } from './errors.js';
+import {
+  drainRequestBody,
+  limitRequestBody,
+  readRequestBody,
+  refuseOversizedBody,
+  resolveBodyLimit,
+  type BodyLimit,
+} from './http/body-limit.js';
 import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus } from './http/guc.js';
 import {
   apacheTimestamp,
@@ -240,6 +248,18 @@ export interface AnygrestOptions {
    * with `details` and `hint` as well.
    */
   clientErrorVerbosity?: ErrorVerbosity;
+  /**
+   * Largest request body accepted, in bytes (anygrest extension; PostgREST has
+   * no body limit). Default: 10 MiB (`DEFAULT_MAX_BODY_BYTES`), the size a
+   * common reverse proxy allows by default. A `Content-Length` over the limit
+   * is refused before the body is read; a body without one (chunked) is read
+   * up to the limit and no further. Either way the answer is
+   * `413 PGRST113 "Request body is too large"`, and it applies to every route:
+   * table writes (JSON, CSV, form-urlencoded), `/rpc/<name>` (JSON, form, bare
+   * text, `application/octet-stream`) and the `Request` a `beforeRequest` hook
+   * or a custom route receives. `0` or `Infinity` disables the limit.
+   */
+  maxBodyBytes?: number;
   /**
    * Roll every request's transaction back unless it asked for `Prefer:
    * tx=commit` (PostgREST `db-tx-rollback-all`). The suite runs its write
@@ -540,6 +560,9 @@ export async function createAnygrest(
   // `options.routes` is parsed once; a malformed key fails the start.
   const compiledRoutes: CompiledRoute[] = compileRoutes(options.routes);
   const hooks = options.hooks ?? {};
+  // The request body limit: a misconfigured value fails the start rather than
+  // quietly leaving bodies unbounded.
+  const bodyLimit: BodyLimit = resolveBodyLimit(options.maxBodyBytes);
 
   /**
    * The context a hook sees for this request. `handle` is the transaction a
@@ -672,6 +695,22 @@ export async function createAnygrest(
       // The openapi document (`/`) is not a resource: it carries no table
       // metadata, and the spec suites read it as their first request.
       state.vars.root = new URL(c.request.url).pathname === '/';
+      // The request body limit (anygrest extension) runs before anything else
+      // reads the request: a `Content-Length` over the limit is refused here,
+      // before a byte is read and before auth, profile or routing looks at it.
+      // A body without a length (or an understated one) is held to the limit
+      // by every reader (`readRequestBody` for the app's own routes) and, for
+      // the `Request` a hook or a custom route receives, by the lazy wrapper
+      // installed next. `c.request` becomes that wrapped copy so the router,
+      // every handler and the `finish` code that reads the method see it.
+      try {
+        refuseOversizedBody(c.request, bodyLimit);
+      } catch (error) {
+        c.response = errorResponse(state, error, options.debug === true);
+        return false;
+      }
+      c.request = limitRequestBody(c.request, bodyLimit, true);
+      state.request = c.request;
       // `hooks.beforeRequest` runs before auth, profile and routing: it may
       // answer the request itself (a returned `Response`) or refuse it by
       // throwing. Its database handle is the plain connection, not a
@@ -773,7 +812,7 @@ export async function createAnygrest(
       // The table is the first segment of the request path (`ApiRequest.hs:177-185`,
       // `getResource [table]`), see `requestPathSegments`.
       const table = selected[0]!;
-      return handleRequest(state, database, schemaFor(state), table, options, protocol(state), inTransaction, hookContextFor);
+      return handleRequest(state, database, schemaFor(state), table, options, protocol(state), inTransaction, hookContextFor, bodyLimit);
     },
     async rpc(c) {
       const state = stateOf(c);
@@ -783,7 +822,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -919,7 +958,19 @@ export async function createAnygrest(
   });
 
   const app: AnygrestApp = {
-    fetch: async (request) => dispatch({ request }),
+    fetch: async (request) => {
+      const response = await dispatch({ request });
+      // A refused request (an oversized body, a 401 that arrived with one) may
+      // still have an unread body: consume and discard it before answering, so
+      // the response can be written and a proxy in between does not reset the
+      // connection. The app's own readers already consumed what they read; a
+      // request that was refused before reading (the `Content-Length` check,
+      // auth, routing) is the one this drains.
+      if (response.status >= 400 && request.body !== null && !request.bodyUsed) {
+        await drainRequestBody(request);
+      }
+      return response;
+    },
   };
 
   return {
@@ -1331,6 +1382,7 @@ async function handleRequest(
   protocol: ProtocolOptions,
   inTransaction: InTransaction,
   hookContextFor: HookContextFor,
+  bodyLimit: BodyLimit,
 ): Promise<Response> {
   const table = schema.table(tableName);
   const method = state.request.method.toUpperCase();
@@ -1423,7 +1475,7 @@ async function handleRequest(
       });
     }
 
-    const body = await readJsonBody(state);
+    const body = await readJsonBody(state, bodyLimit);
     const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema, preferOptions);
     if (!mutation) {
       throw methodNotAllowed(state.request, tableAllow(schema, tableName));
@@ -1817,6 +1869,7 @@ async function handleRpc(
   inTransaction: InTransaction,
   hookContextFor: HookContextFor,
   hooks: Hooks | undefined,
+  bodyLimit: BodyLimit,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
@@ -1856,8 +1909,8 @@ async function handleRpc(
     method !== 'POST'
       ? null
       : mediaOf(contentType ?? null) === 'bytea'
-        ? new Uint8Array(await state.request.arrayBuffer())
-        : await state.request.text();
+        ? await readRequestBody(state.request, bodyLimit, 'bytes')
+        : await readRequestBody(state.request, bodyLimit);
   const text = typeof payload === 'string' ? payload : null;
   const body = method === 'POST' ? await rpcBody(contentType, text) : null;
   // `Payload.hs:41-63`: with `Prefer: params=single-object` the body is the
@@ -2423,10 +2476,12 @@ function readTimezone(prefer: string | null): string | undefined {
   return undefined;
 }
 
-async function readJsonBody(state: RequestState): Promise<unknown> {
+async function readJsonBody(state: RequestState, bodyLimit: BodyLimit): Promise<unknown> {
   const method = state.request.method.toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'DELETE' || method === 'OPTIONS') return null;
-  const text = await state.request.text();
+  // Read through the body limit (anygrest extension), never `request.text()`
+  // directly: that would materialise an unbounded body first.
+  const text = await readRequestBody(state.request, bodyLimit);
   // An empty body is no JSON document (`ApiRequest.hs` `pRequestJson`:
   // `Empty or invalid json`), for every write.
   if (text.trim() === '') throw invalidJson();

@@ -117,7 +117,7 @@ Start that server on its own port and run only
 ```powershell
 $env:DATABASE_URL='postgres://Postgrest_Test_Authenticator:postgres@127.0.0.1:5432/postgres'
 $env:ANYGREST_SCHEMA='test'
-$env:JWT_SECRET='secret'
+$env:JWT_SECRET='reallyreallyreallyreallyverysafe'   # test-only: the spec suite's own secret
 $env:PORT='4300'
 $env:ANYGREST_PRE_REQUEST='test.load_safeupdate'
 npm run dev:postgrest-spec
@@ -138,9 +138,9 @@ pwsh -NoProfile -File .\test\postgrest-spec\serve-spec.ps1 -Engine mysql -Stop
 ```
 
 The fixture has to hold the anonymous role the suite uses
-(`postgrest_test_anonymous`); `reload-fixtures.ps1` creates it on MSSQL and
-Oracle. Without it every anonymous request is a 500 (`SET ROLE` / `EXECUTE AS
-USER` on a role that does not exist).
+(`postgrest_test_anonymous`); `reload-fixtures.ps1` creates it on MySQL,
+MariaDB, MSSQL and Oracle. Without it every anonymous request is a 500
+(`SET ROLE` / `EXECUTE AS USER` on a role that does not exist).
 
 Statements must not quote the schema into the relation name: the request runs
 as the anonymous role through the transaction's `search_path`, and

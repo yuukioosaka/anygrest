@@ -21,6 +21,9 @@ anygrest answers errors in PostgREST's shape: a JSON object with `code`,
 - `401` errors carry `WWW-Authenticate: Bearer` (with
   `error="invalid_token", error_description="…"` for token errors).
 - `405` answers carry `Allow`; `416` carries `Content-Range`.
+- `413` answers (`PGRST113`, body over `maxBodyBytes`) carry the same JSON
+  shape: `{ "code": "PGRST113", "message": "Request body is too large",
+  "details": "The request body exceeds the maximum size of <N> bytes.", "hint": null }`.
 - Every error carries `Proxy-Status: PostgREST; error=<code>`.
 - Every response (success, error or 404) carries `Vary: Accept, Prefer, Range`
   and the CORS headers when the request has an `Origin`.
@@ -42,6 +45,7 @@ anygrest answers errors in PostgREST's shape: a JSON object with `code`,
 | `PGRST108` | 400 | Legacy target name when `urlUseLegacyTargetNames` is off |
 | `PGRST111` | 500 | Invalid response status override |
 | `PGRST112` | 500 | `response.status` GUC is not a valid status code |
+| `PGRST113` | 413 | Request body exceeds `maxBodyBytes` (anygrest extension, not a PostgREST code) |
 | `PGRST114` | 400 | `limit` / `offset` are not allowed on `PUT` |
 | `PGRST115` | 400 | `PUT` payload does not match the URL's primary key |
 | `PGRST116` | 406 | Cannot coerce the result to a single JSON object |

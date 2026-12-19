@@ -557,17 +557,21 @@ function withPlannedDefaults(
  * A column default that is an expression (`now()`, `nextval(…)`) rather than a
  * constant. It cannot be bound as a value, so it is written into the statement
  * as SQL — the same way `UNBOUND_DEFAULT` becomes the `DEFAULT` keyword.
+ *
+ * The expression is server-created: `expressionDefaults` holds every instance
+ * `plannedDefault` produced, so a client-supplied object of the same shape
+ * (`{"sql":"pg_sleep(10)"}` in a JSON body) is never mistaken for one and is
+ * always bound (or JSON-encoded) as a value instead.
  */
-interface ExpressionDefault {
-  sql: string;
+class ExpressionDefault {
+  constructor(readonly sql: string) {}
 }
 
-/** `true` when `value` is an expression default rather than a client value. */
+const expressionDefaults = new WeakSet<ExpressionDefault>();
+
+/** `true` when `value` is a server-created expression default, not client input. */
 function isExpressionDefault(value: unknown): value is ExpressionDefault {
-  return typeof value === 'object'
-    && value !== null
-    && Object.keys(value).length === 1
-    && typeof (value as ExpressionDefault).sql === 'string';
+  return typeof value === 'object' && value !== null && expressionDefaults.has(value as ExpressionDefault);
 }
 
 /** The default a missing column takes (`NULL` when it declares none). */
@@ -580,7 +584,10 @@ function plannedDefault(column: TableMeta['columns'][number]): unknown {
   // (`Query/SqlFragment.hs:107-112` `pgFmtColumnDefaultValue`'s `removePgTypeCasts`).
   const text = String(declared).trim().replace(/::(?:\w+\.)?\w+(?:\s+varying)?(?:\[\])?/g, '');
   const literal = defaultLiteral(text);
-  return literal === undefined ? { sql: text } : literal;
+  if (literal !== undefined) return literal;
+  const expression = new ExpressionDefault(text);
+  expressionDefaults.add(expression);
+  return expression;
 }
 
 /**
@@ -603,7 +610,7 @@ async function fillPlannedDefaults(
     const column = table.columns.find((candidate) => candidate.name === name);
     if (!column) continue;
     const value = plannedDefault(column);
-    if (value !== null && typeof value === 'object' && 'sql' in value) {
+    if (isExpressionDefault(value)) {
       throw new Error('expression defaults are not supported by fillPlannedDefaults');
     }
     defineSafeProperty(values, column.name, value);
@@ -917,12 +924,12 @@ function withDefaultLiterals(
 }
 
 /** A literal default (`0`, `'x'`), or `undefined` for an expression or none. */
-function defaultLiteral(value: unknown): string | number | boolean | null | undefined {
+export function defaultLiteral(value: unknown): string | number | boolean | null | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   const text = String(value).trim();
   if (/^-?\d+(\.\d+)?$/.test(text)) return Number(text);
-  if (/^true|false$/i.test(text)) return /^true$/i.test(text);
+  if (/^(?:true|false)$/i.test(text)) return /^true$/i.test(text);
   const quoted = /^'(?:[^']|'')*'$/.test(text) ? text.slice(1, -1).replace(/''/g, "'") : undefined;
   return quoted;
 }
@@ -2112,7 +2119,10 @@ async function updateStatement(
   // The statement keeps its `set` list, its `where` and its `returning`. The
   // payload is joined beside the target rather than to it: PostgreSQL refuses a
   // joined `UPDATE` whose `WHERE` names the update's own table.
-  qb.update({ ...bound, ...assignments });
+  // `Object.assign` (not a spread) so a `ExpressionDefault` class instance
+  // stays a class instance (a spread copies it into a plain `{ sql }` object,
+  // which `isExpressionDefault` would no longer recognize).
+  qb.update(Object.assign(bound, assignments));
   const { sql, bindings } = qb.toSQL();
   const payload = ` (SELECT ?::json AS json_data) pgrst_payload, LATERAL (SELECT ${loaders.select} FROM ${loaders.record}) pgrst_body`;
   const quote = (value: string): string =>

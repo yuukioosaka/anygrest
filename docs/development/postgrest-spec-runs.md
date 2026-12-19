@@ -12,7 +12,7 @@ pwsh test/postgrest-spec/load-fixtures.ps1      # pristine fixtures
 
 $env:DATABASE_URL='postgres://Postgrest_Test_Authenticator:postgres@127.0.0.1:5432/app'
 $env:ANYGREST_SCHEMA='test'
-$env:JWT_SECRET='secret'
+$env:JWT_SECRET='reallyreallyreallyreallyverysafe'   # test-only: the spec suite's own secret
 $env:PORT='4300'
 $env:PGRST_DB_TX_ROLLBACK_ALL='true'            # else writes drift the fixtures
 npm run dev:postgrest-spec

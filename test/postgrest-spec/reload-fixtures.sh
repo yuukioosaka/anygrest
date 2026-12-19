@@ -41,6 +41,13 @@ case "$engine" in
     cat "$tmp/head.sql" "$data" | docker exec -i "$container" mysql --binary-mode -uroot -proot "$db" > "$tmp/data.log" 2>&1 \
       || fail "data load failed: $(grep -v 'Using a password' "$tmp/data.log" | tail -1)"
     counts=$(docker exec "$container" mysql -uroot -proot -N -e "select (select count(*) from information_schema.tables where table_schema='$db'), (select count(*) from $db.items), (select count(*) from $db.authors)" 2>/dev/null | tr -d '\r')
+    # The suite's anonymous role: anygrest issues `SET ROLE <role>` on MySQL
+    # and MariaDB like on the other engines, and an ungranted role is an error
+    # on every anonymous request. The test's login is the container's `root`,
+    # which keeps its superuser privileges (the suite checks query behaviour,
+    # not isolation), so the role only has to exist and be granted to it.
+    docker exec "$container" mysql -uroot -proot -e "CREATE ROLE IF NOT EXISTS postgrest_test_anonymous; GRANT postgrest_test_anonymous TO 'root'@'localhost'; GRANT postgrest_test_anonymous TO 'root'@'%';" > "$tmp/anon.log" 2>&1 \
+      || fail "cannot create the anonymous role: $(grep -v 'Using a password' "$tmp/anon.log" | tail -1)"
     echo "$engine: tables rows items authors = $counts"
     ;;
   mssql)
