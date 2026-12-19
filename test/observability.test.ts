@@ -13,7 +13,7 @@ import { createAnygrest } from '../src/app.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { AnygrestError } from '../src/errors.ts';
-import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus } from '../src/http/guc.ts';
+import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus, sanitizeRaiseHeaders } from '../src/http/guc.ts';
 import {
   apacheLogLine,
   apacheTimestamp,
@@ -217,6 +217,29 @@ describe('response.headers guc (Response.hs:241-258)', () => {
     assert.equal(merged.headers.get('cache-control'), 'no-store');
     assert.equal(merged.headers.get('x-custom-header'), 'mykey=myval');
     assert.deepEqual(merged.headers.getSetCookie(), ['a=1; Path=/', 'b=2; Path=/']);
+  });
+
+  it('sanitizes RAISE PGRST headers with the same policy, dropping what it cannot send', () => {
+    const { headers, dropped } = sanitizeRaiseHeaders({
+      'X-Custom': 'ok',
+      'Set-Cookie': 'a=1; Path=/',
+      'WWW-Authenticate': 'Bearer realm="x"',
+      'Content-Type': 'text/html',
+      'Content-Length': '9999',
+      'X-Accel-Redirect': '/x',
+      Connection: 'close',
+      'X-Bad Name': 'v',
+      'X-CR': 'a\r\nX-Injected: 1',
+    });
+    assert.deepEqual(headers, {
+      'X-Custom': 'ok',
+      'Set-Cookie': 'a=1; Path=/',
+      'WWW-Authenticate': 'Bearer realm="x"',
+    });
+    assert.deepEqual(
+      dropped.map((entry) => entry.reason),
+      ['refused', 'refused', 'refused', 'refused', 'invalid-name', 'invalid-value'],
+    );
   });
 
   it('decodes response.status with a leading integer and rejects the rest', () => {
