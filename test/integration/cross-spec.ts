@@ -608,6 +608,13 @@ interface EngineRun {
   /** Fixture statements, in order. */
   fixture: () => string[];
   /**
+  * Statements run once the fixture's tables exist and before its rows are
+  * inserted. SQL Server's `CREATE TABLE` permission does not give the creator
+  * DML on the table it creates, and the login cannot grant itself — the
+  * fixture splits here so the admin (or the login itself) can grant it.
+  */
+  afterCreate?: () => string[];
+  /**
   * A login that may create the schema, when the test login may not (the
   * PostgreSQL fixture is `drop schema` + `create schema`).
   */
@@ -671,7 +678,13 @@ function engines(): EngineRun[] {
       anonymousRole: 'web_user',
       schema: 'public',
       setReturningRoutine: true,
+      admin: url('ANYGREST_IT_MSSQL_ADMIN'),
       fixture: () => statementsOf(section(sqlFile('cross-spec-other.sql'), 'mssql')),
+      // The fixture creates its tables as `authenticator`; `CREATE TABLE`
+      // permission does not grant DML on them, and the login cannot grant
+      // itself, so the admin (or the login when no admin is configured)
+      // grants it here, before the fixture's rows are inserted.
+      afterCreate: () => mssqlSelfGrants(),
     });
   }
   if (url('ANYGREST_IT_ORACLE')) {
@@ -752,25 +765,50 @@ function connectionFor(engine: EngineRun): Record<string, unknown> {
   return { connectionString: engine.connection };
 }
 
+/**
+ * DML for the login that created the MSSQL cross-spec tables. The fixture's
+ * `create table` statements run as `authenticator`, and SQL Server's
+ * `CREATE TABLE` permission does not give the creator DML on the table it
+ * creates; the login cannot grant itself, so this runs as the admin when one
+ * is configured (the same statement is a no-op error as `authenticator`,
+ * which the runner ignores).
+ */
+function mssqlSelfGrants(): string[] {
+  const tables = ['auto_items', 'items', 'organizations', 'authors_only', 'projects', 'entities', 'project_invoices', 'crud_items'];
+  return tables.map((table) => `grant select, insert, update, delete on dbo.${table} to authenticator`);
+}
+
 /** Applies the fixture as the login the tests use. */
 async function loadFixture(engine: EngineRun): Promise<void> {
-  const asAdmin = engine.admin !== undefined;
   // The admin login is the same engine, so it takes the same connection
   // shape (`oracledb` needs a connect string, not a `connectionString`).
   const connected = connectDatabase({
     client: engine.client as never,
     connection: connectionFor({ ...engine, connection: engine.admin ?? engine.connection }) as never,
   });
+  // `afterCreate` runs once the tables exist and before the fixture's rows
+  // are inserted: the statements are split at the first `insert`, and the
+  // hook's grants run between the two halves (as the admin, which is the
+  // connection above when one is configured).
+  let afterCreate = engine.afterCreate?.();
+  const statements = engine.fixture();
+  const run = async (statement: string): Promise<void> => {
+    try {
+      await connected.knex.raw(statement);
+    } catch (error) {
+      // The drops at the top of a fixture fail the first time (nothing to
+      // drop) and on Oracle (a PL/SQL block that throws). Both are expected.
+      if (/does not exist|doesn't exist|Unknown table|ORA-00942|ORA-01418|no such table/i.test(String(error))) return;
+      throw error;
+    }
+  };
   try {
-    for (const statement of engine.fixture()) {
-      try {
-        await connected.knex.raw(statement);
-      } catch (error) {
-        // The drops at the top of a fixture fail the first time (nothing to
-        // drop) and on Oracle (a PL/SQL block that throws). Both are expected.
-        if (/does not exist|doesn't exist|Unknown table|ORA-00942|ORA-01418|no such table/i.test(String(error))) continue;
-        throw error;
+    for (const statement of statements) {
+      if (afterCreate && /^\s*insert\b/i.test(statement)) {
+        for (const grant of afterCreate) await run(grant);
+        afterCreate = undefined;
       }
+      await run(statement);
     }
   } finally {
     await connected.knex.destroy();

@@ -15,12 +15,16 @@ if object_id('dbo.auto_items', 'U') is not null drop table dbo.auto_items;
 if object_id('dbo.entities', 'U') is not null drop table dbo.entities;
 if object_id('dbo.project_invoices', 'U') is not null drop table dbo.project_invoices;
 
+-- All DDL first, then the rows, then the routines and grants. The runner
+-- stops at the first `insert` (`afterCreate` in cross-spec.ts) to grant the
+-- creating login DML on the tables it just made: `CREATE TABLE` permission
+-- does not carry it in SQL Server, and the login cannot grant itself.
+
 -- An insert that names no key. `OUTPUT INSERTED.id` reports one per row, so a
 -- multi-row write keeps every key.
 create table dbo.auto_items (id int identity(1,1) not null primary key, name nvarchar(100) not null);
 
 create table dbo.items (id int not null primary key);
-insert into dbo.items (id) values (1), (2), (3), (4), (5);
 
 create table dbo.organizations (
   id         int not null primary key,
@@ -29,13 +33,6 @@ create table dbo.organizations (
   auditor    int null,
   manager_id int not null
 );
-insert into dbo.organizations (id, name, referee, auditor, manager_id) values
-  (1, N'Referee Org', null, null, 1),
-  (2, N'Auditor Org', null, null, 2),
-  (3, N'Acme', 1, 2, 3),
-  (4, N'Umbrella', 1, 2, 4),
-  (5, N'Cyberdyne', 3, 4, 5),
-  (6, N'Oscorp', 3, 4, 6);
 
 create table dbo.authors_only (
   owner  nvarchar(100) not null,
@@ -47,23 +44,9 @@ create table dbo.projects (
   name      nvarchar(100) not null,
   client_id int not null
 );
-insert into dbo.projects (id, name, client_id) values
-  (1, N'Windows 7', 1),
-  (2, N'Windows 10', 1),
-  (3, N'IOS', 1),
-  (4, N'OSX', 2);
-
--- A table-valued function is SQL Server's set-returning routine (the same
--- shape anygrest's probe already covers). `get_projects_below` is what
--- RawOutputTypesSpec calls.
-create or alter function dbo.get_projects_below(@id int) returns table as return (
-  select id, name, client_id from dbo.projects where id < @id
-);
-
 
 -- AggregateFunctionsSpec: `entities` and `project_invoices`.
 create table dbo.entities (id int primary key, name nvarchar(100));
-insert into dbo.entities (id, name) values (1, N'entity 1'), (2, N'entity 2'), (3, N'entity 3'), (4, NULL);
 
 create table dbo.project_invoices (
   id            int primary key,
@@ -72,26 +55,56 @@ create table dbo.project_invoices (
   invoice_total numeric,
   project_id    int
 );
-insert into dbo.project_invoices (id, invoice_total, project_id) values
-  (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
-  (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
 
--- CRUD fixture, plus the scalar routine RpcSpec calls.
+-- CRUD fixture.
 create table dbo.crud_items (
   id   int primary key,
   name nvarchar(100) not null,
   done bit not null default 0
 );
+
+insert into dbo.items (id) values (1), (2), (3), (4), (5);
+
+insert into dbo.organizations (id, name, referee, auditor, manager_id) values
+  (1, N'Referee Org', null, null, 1),
+  (2, N'Auditor Org', null, null, 2),
+  (3, N'Acme', 1, 2, 3),
+  (4, N'Umbrella', 1, 2, 4),
+  (5, N'Cyberdyne', 3, 4, 5),
+  (6, N'Oscorp', 3, 4, 6);
+
+insert into dbo.projects (id, name, client_id) values
+  (1, N'Windows 7', 1),
+  (2, N'Windows 10', 1),
+  (3, N'IOS', 1),
+  (4, N'OSX', 2);
+
+insert into dbo.entities (id, name) values (1, N'entity 1'), (2, N'entity 2'), (3, N'entity 3'), (4, NULL);
+
+insert into dbo.project_invoices (id, invoice_total, project_id) values
+  (1, 100, 1), (2, 200, 1), (3, 500, 2), (4, 700, 2),
+  (5, 1200, 3), (6, 2000, 3), (7, 100, 4), (8, 4000, 4);
+
 insert into dbo.crud_items (id, name, done) values (1, N'first', 0), (2, N'second', 0), (3, N'third', 1);
 
+-- A table-valued function is SQL Server's set-returning routine (the same
+-- shape anygrest's probe already covers). `get_projects_below` is what
+-- RawOutputTypesSpec calls.
+create or alter function dbo.get_projects_below(@id int) returns table as return (
+  select id, name, client_id from dbo.projects where id < @id
+);
+
+-- The scalar routine RpcSpec calls.
 create or alter function dbo.add_them(@a int, @b int) returns int as begin return @a + @b; end;
 
 -- The fixture runs as the non-sysadmin test login (`authenticator`, see
 -- test/integration/sql/mssql.sql), which owns the tables it creates; requests
 -- impersonate `web_user`, which needs the grants on them. The RPC routines are
--- granted by name below (the login must not hold database-wide EXECUTE);
--- these are the tables.
-grant execute on dbo.get_projects_below to web_user;
+-- granted by name below (the login must not hold database-wide EXECUTE):
+-- `add_them` is a scalar function (`EXECUTE`); `get_projects_below` is an
+-- inline table-valued function, which is queried with `SELECT` and refuses an
+-- object-level `GRANT EXECUTE` ("not compatible with object").
+grant select on dbo.get_projects_below to web_user;
 grant execute on dbo.add_them to web_user;
 grant select, insert, update, delete on dbo.auto_items to web_user;
 grant select, insert, update, delete on dbo.items to web_user;
@@ -104,11 +117,20 @@ grant select, insert, update, delete on dbo.crud_items to web_user;
 -- ==== oracle
 -- Every statement ends with `/` on its own line, which is how the runner splits
 -- this block: a PL/SQL body carries its own `;`.
--- The grants below go to `web_user` and `anon` by name; new objects are
--- executable by PUBLIC by default, so the fixture revokes that first.
+-- The grants below go to `web_user` and `anon` by name. (Oracle makes new
+-- objects executable by PUBLIC by default; the schema owner cannot revoke
+-- that — ORA-01927 — so this fixture leaves PUBLIC alone and grants the
+-- application roles explicitly.)
 begin
-  for t in (select table_name from user_tables where table_name in ('ORGANIZATIONS', 'PROJECTS', 'ITEMS', 'AUTHORS_ONLY', 'ENTITIES', 'PROJECT_INVOICES', 'CRUD_ITEMS', 'AUTO_ITEMS', 'ADD_THEM')) loop
+  for t in (select table_name from user_tables where table_name in ('ORGANIZATIONS', 'PROJECTS', 'ITEMS', 'AUTHORS_ONLY', 'ENTITIES', 'PROJECT_INVOICES', 'CRUD_ITEMS', 'AUTO_ITEMS')) loop
     execute immediate 'drop table "' || t.table_name || '" cascade constraints';
+  end loop;
+end;
+/
+
+begin
+  for f in (select object_name from user_objects where object_type in ('FUNCTION', 'PROCEDURE') and object_name in ('GET_PROJECTS_BELOW', 'ADD_THEM')) loop
+    execute immediate 'drop function "' || f.object_name || '"';
   end loop;
 end;
 /
@@ -272,16 +294,10 @@ end;
 /
 grant select, insert, update, delete on crud_items to web_user, anon
 /
--- New routines and types are executable by PUBLIC by default: revoke that
--- before granting them to the application roles by name.
-revoke execute on get_projects_below from public
-/
-revoke execute on add_them from public
-/
-revoke execute on project_row from public
-/
-revoke execute on project_table from public
-/
+-- New routines and types are executable by PUBLIC by default. The owner
+-- cannot revoke that (ORA-01927 — only the grantor, the database, can), so
+-- this fixture only grants them to the application roles by name; the
+-- cross-spec suite connects as `web_user`/`anon`, not PUBLIC.
 grant execute on add_them to web_user, anon
 /
 commit

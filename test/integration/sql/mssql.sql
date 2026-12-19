@@ -50,17 +50,27 @@ grant select on schema::dbo to anon;
 grant select on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to anon;
+-- EXECUTE on the schema is what lets the request users call a scalar
+-- function; a table-valued function is queried with SELECT (above) and
+-- refuses an object-level `GRANT EXECUTE` ("not compatible with object").
+grant execute on schema::dbo to web_user;
+grant execute on schema::dbo to anon;
 go
 
 -- `authenticator` reads the catalogue with `SELECT` on the schema (schema
 -- metadata and object names; it is not a `db_datareader`, which would also
 -- read every user table's rows) and nothing else: no write grant and no
--- `db_owner`, which would bypass the security policy. `IMPERSONATE` is what
--- `EXECUTE AS USER` checks. `CREATE TABLE` lets the cross-spec fixture run as
--- this login (it then owns the tables it creates; the owner is only exempt
--- from a security policy, and those tables have none).
+-- `db_owner`, which would bypass the security policy. `EXECUTE` on the schema
+-- lets it list the routines it introspects (`sys.objects` hides a function
+-- the login holds no EXECUTE/SELECT on). `IMPERSONATE` is what
+-- `EXECUTE AS USER` checks. `CREATE TABLE` plus `ALTER` on the schema lets
+-- the cross-spec fixture create and drop tables in `dbo` as this login (it
+-- then owns the tables it creates; the owner is only exempt from a security
+-- policy, and those tables have none).
 grant select on schema::dbo to authenticator;
+grant execute on schema::dbo to authenticator;
 grant create table to authenticator;
+grant alter on schema::dbo to authenticator;
 grant impersonate on user::web_user to authenticator;
 grant impersonate on user::anon to authenticator;
 go
@@ -144,16 +154,15 @@ go
 
 -- Routines for `/rpc`: a scalar function and an inline table-valued function
 -- (SQL Server's set-returning routine). `add` is a reserved word, so the
--- routine is created and called bracketed. Each is granted to the request
--- users by name: the test login `authenticator` impersonates them, and the
--- impersonated user's EXECUTE is what the call checks.
+-- routine is created and called bracketed. The scalar function is called
+-- through the schema-level `EXECUTE` grant to `web_user` and `anon` above; the
+-- inline table-valued function is queried, so its `SELECT` comes from the
+-- schema `SELECT` grant. Neither takes an object-level `grant execute`: SQL
+-- Server refuses it on a table-valued function ("Granted or revoked privilege
+-- EXECUTE is not compatible with object").
 create or alter function dbo.[add](@a int, @b int) returns int as begin return @a + @b; end;
 go
 
 create or alter function dbo.published_posts() returns table as
   return (select id, title from dbo.posts where published = 1);
-go
-
-grant execute on dbo.[add] to web_user, anon;
-grant execute on dbo.published_posts to web_user, anon;
 go

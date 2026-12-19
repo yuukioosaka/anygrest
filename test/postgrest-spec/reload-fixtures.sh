@@ -28,25 +28,28 @@ fail() { echo "reload $engine: $*" >&2; exit 1; }
 case "$engine" in
   mysql|mariadb)
     db=upstream
+    # The MariaDB image ships the client as `mariadb`, not `mysql`.
+    cli=$(docker exec "$container" sh -c 'command -v mysql || command -v mariadb' 2>/dev/null | tr -d '\r')
+    [ -n "$cli" ] || fail "no mysql/mariadb client in $container"
     # The fixture's literals are PostgreSQL's, where a backslash is one
     # character (`'\'`). MySQL's client reads `\` as its own command escape
     # (`/\Slash/\Beast/\` -> `Unknown command '\S'`) and its default sql_mode
     # reads it as a string escape, so the load runs with NO_BACKSLASH_ESCAPES
     # and --binary-mode.
-    docker exec "$container" sh -c "mysql -uroot -proot -e 'DROP DATABASE IF EXISTS $db; CREATE DATABASE $db CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;'" > "$tmp/setup.log" 2>&1 \
+    docker exec "$container" "$cli" -uroot -proot -e "DROP DATABASE IF EXISTS $db; CREATE DATABASE $db CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;" > "$tmp/setup.log" 2>&1 \
       || fail "cannot create database $db in $container (is the container running?)"
     printf "SET SESSION sql_mode='NO_BACKSLASH_ESCAPES';\n" > "$tmp/head.sql"
-    cat "$tmp/head.sql" "$schema" | docker exec -i "$container" mysql --binary-mode -uroot -proot "$db" > "$tmp/schema.log" 2>&1 \
+    cat "$tmp/head.sql" "$schema" | docker exec -i "$container" "$cli" --binary-mode -uroot -proot "$db" > "$tmp/schema.log" 2>&1 \
       || fail "schema load failed: $(grep -v 'Using a password' "$tmp/schema.log" | tail -1)"
-    cat "$tmp/head.sql" "$data" | docker exec -i "$container" mysql --binary-mode -uroot -proot "$db" > "$tmp/data.log" 2>&1 \
+    cat "$tmp/head.sql" "$data" | docker exec -i "$container" "$cli" --binary-mode -uroot -proot "$db" > "$tmp/data.log" 2>&1 \
       || fail "data load failed: $(grep -v 'Using a password' "$tmp/data.log" | tail -1)"
-    counts=$(docker exec "$container" mysql -uroot -proot -N -e "select (select count(*) from information_schema.tables where table_schema='$db'), (select count(*) from $db.items), (select count(*) from $db.authors)" 2>/dev/null | tr -d '\r')
+    counts=$(docker exec "$container" "$cli" -uroot -proot -N -e "select (select count(*) from information_schema.tables where table_schema='$db'), (select count(*) from $db.items), (select count(*) from $db.authors)" 2>/dev/null | tr -d '\r')
     # The suite's anonymous role: anygrest issues `SET ROLE <role>` on MySQL
     # and MariaDB like on the other engines, and an ungranted role is an error
     # on every anonymous request. The test's login is the container's `root`,
     # which keeps its superuser privileges (the suite checks query behaviour,
     # not isolation), so the role only has to exist and be granted to it.
-    docker exec "$container" mysql -uroot -proot -e "CREATE ROLE IF NOT EXISTS postgrest_test_anonymous; GRANT postgrest_test_anonymous TO 'root'@'localhost'; GRANT postgrest_test_anonymous TO 'root'@'%';" > "$tmp/anon.log" 2>&1 \
+    docker exec "$container" "$cli" -uroot -proot -e "CREATE ROLE IF NOT EXISTS postgrest_test_anonymous; GRANT postgrest_test_anonymous TO 'root'@'localhost'; GRANT postgrest_test_anonymous TO 'root'@'%';" > "$tmp/anon.log" 2>&1 \
       || fail "cannot create the anonymous role: $(grep -v 'Using a password' "$tmp/anon.log" | tail -1)"
     echo "$engine: tables rows items authors = $counts"
     ;;
