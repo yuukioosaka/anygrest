@@ -13,20 +13,51 @@ curl http://localhost:3000/
 | Option | Default | Effect |
 | --- | --- | --- |
 | `openapi` | `true` | Serve the document at `GET /`. `false` makes the root `404 PGRST126`. |
-| `openApiMode` | `'follow-privileges'` | `follow-privileges` lists only what the request's role may use; `ignore-privileges` lists every relation of the served schema; `disabled` answers the root with `404 PGRST126`. |
-| `openApiTitle` | schema comment, else capitalized table name | `info.title`. |
+| `openApiMode` | `'follow-privileges'` | `follow-privileges` lists only what the request's role may use; `ignore-privileges` lists every relation of the served schema (see the warning below); `disabled` answers the root with `404 PGRST126`. |
+| `openApiTitle` | schema comment, else `PostgREST API` | `info.title`. |
 | `openApiDescription` | schema comment, else a default sentence | `info.description`. |
 | `openApiVersion` | package version | `info.version` (and the documentation URL). |
 | `openApiServerProxyUri` | — | Describe a proxy host (`host` / `basePath` / `schemes`) instead of this server (`PGRST_OPENAPI_SERVER_PROXY_URI`). |
 | `openApiSecurityActive` | — | Add `security` / `securityDefinitions` for the JWT header. |
 | `rootSpec` | — | A routine whose single-row result replaces the generated document at `/` (`db-root-spec`). Resolved like `db-pre-request` through `search_path`. |
 
+## Privileges and `openApiMode`
+
+`GET /` is served without authentication: the document it returns is the one
+for the request's role (`db-anon-role` when the request carries no token, or the
+token's role).
+
+- **`follow-privileges` (default)** runs the privilege lookup as the request's
+  role inside the request's transaction. PostgreSQL checks the relation owner,
+  table/column privileges and routine `EXECUTE` (`pg_has_role`,
+  `has_table_privilege`, `has_any_column_privilege`, `has_function_privilege`);
+  MySQL/MariaDB, MSSQL and Oracle read their privilege catalogs
+  (`information_schema.TABLE_PRIVILEGES` / `COLUMN_PRIVILEGES` /
+  `ROUTINE_PRIVILEGES`, `USER_TAB_PRIVS` / `USER_COL_PRIVS`); SQLite has no roles
+  or grants.
+  - Only the tables and routines the role may use are listed, with their
+    columns, types and comments.
+  - **Fails closed.** If the privilege query errors, the role switch is refused,
+    or the engine cannot answer the privilege question, the document is
+    **empty** (no tables, no routines — only `/`). It never falls back to the
+    full schema cache. Set `debug: true` to log the failure.
+- **`ignore-privileges`** lists every relation and routine of the served schema
+  for every caller. That includes table and column names, types, defaults (and
+  their literals), enum labels and **SQL comments** (`COMMENT ON SCHEMA` /
+  `TABLE` / `COLUMN` / `FUNCTION`), which often describe internal systems. Only
+  choose it when the document is itself public or is served behind
+  authentication of its own. It is an explicit opt-in, never the default.
+
+`options.tables` applies in **both** modes: a table excluded from the API is
+never listed in the document, not even with `ignore-privileges`.
+
 ## Reading the document from code
 
-`anygrest.openapi` is the document as loaded so far, or `null` when
-`openapi: false`. The synchronous getter can only read what the first request
-loaded; a host that needs the document up front awaits
-`await anygrest.openapiAsync()`.
+`anygrest.openapi` is the synchronous document, or `null` when `openapi: false`.
+Because it cannot run privilege queries, in the default `follow-privileges` mode
+it is an **empty** document; use `await anygrest.openapiAsync()`, which applies
+the same privilege filtering and comments as `GET /` (there is no request role,
+so the privilege lookup runs as the connection's role).
 
 ## Which schema
 
