@@ -24,7 +24,7 @@ app.all('/api/*', (c) => {
   url.pathname = url.pathname.slice('/api'.length) || '/';
   return anygrest.app.fetch(new Request(url, c.req.raw));
 });
-app.get('/api', (c) => c.json(anygrest.openapi));
+app.get('/api', async (c) => c.json(await anygrest.openapiAsync()));
 ```
 
 Alternatively, `pathPrefix` serves the API under a prefix inside the handler:

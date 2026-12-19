@@ -12,7 +12,7 @@ const anygrest = await createAnygrest(database, options);
 | `anygrest.app` | Same function as `fetch` |
 | `anygrest.schema` | The introspected schema cache (tables, columns, keys, relations) |
 | `anygrest.schemaName` | The default schema this instance serves |
-| `anygrest.openapi` | The OpenAPI document, or `null` when `openapi: false`; call `await anygrest.openapiAsync()` to get it with comments before the first request |
+| `anygrest.openapi` | The OpenAPI document, or `null` when `openapi: false`. It is synchronous: under the default `openApiMode: 'follow-privileges'` it is an **empty** document (privileges cannot be checked synchronously); call `await anygrest.openapiAsync()` for the filtered document with comments |
 | `await anygrest.reload()` | Re-introspect after DDL changes (always introspects; never writes a snapshot) |
 | `await anygrest.close()` | Destroy the Knex pool (graceful shutdown, tests) |
 
@@ -25,7 +25,7 @@ thing upstream.
 | --- | --- | --- | --- |
 | `maxRows` | `number` | — | Hard cap on `limit` (`db-max-rows`). |
 | `dbAggregates` | `boolean` | `false` | Serve aggregate selects (`count()`, `col.sum()`, …) (`db-aggregates-enabled`). Off: `400 PGRST123`. |
-| `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). |
+| `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). Excluded tables are never served at `/<table>` and never listed by the OpenAPI document (`GET /`), whatever `openApiMode` is. |
 | `schemas` | `string[]` | `['public']` | Serve several schemas (`db-schemas`); the first is the default. `Accept-Profile` (reads) / `Content-Profile` (writes) picks one; an unexposed name is `406 PGRST106`. Schema names are bound as query parameters, not spliced into SQL, so on PostgreSQL any schema name (mixed case, quotes, spaces) is accepted. On Oracle a name must be a plain identifier (`[A-Za-z_$][A-Za-z0-9_$]*`), since Oracle cannot bind identifiers; a bad name fails `createAnygrest` with `invalid Oracle schema name`. |
 | `readOnly` | `boolean` | `false` | Refuse every write with `405 PGRST117` (`db-read-only`). A runtime layer, not a DB grant: a `STABLE` routine that writes still writes. |
 | `jwt` | `JwtOptions` | — | JWT authentication and request context; see [authentication.md](authentication.md). |
@@ -34,8 +34,8 @@ thing upstream.
 | `preRequest` | `string` | — | SQL routine run inside every request's transaction before the request (`db-pre-request`). |
 | `serverTiming` | `boolean` | `true` | Send `Server-Timing` (`server-timing-enabled`). |
 | `openapi` | `boolean` | `true` | Serve the OpenAPI (Swagger 2.0) document at `GET /`. |
-| `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists; `disabled` is `404 PGRST126`. |
-| `openApiTitle` | `string` | schema comment, else capitalized table name | `info.title` of `GET /`. |
+| `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists. `follow-privileges` lists only what the request's role may use (fails closed — an error or an engine that cannot filter lists nothing); `ignore-privileges` lists every relation of the served schema with its column types and comments, anonymously; `disabled` is `404 PGRST126`. `tables` applies in both modes. |
+| `openApiTitle` | `string` | schema comment, else `PostgREST API` | `info.title` of `GET /`. |
 | `openApiVersion` | `string` | package version | `info.version` of `GET /`. |
 | `openApiServerProxyUri` | `string` | — | Describe a proxy host in the document instead of this server (`PGRST_OPENAPI_SERVER_PROXY_URI`). |
 | `openApiSecurityActive` | `boolean` | — | Add `securityDefinitions` for the JWT header. |
