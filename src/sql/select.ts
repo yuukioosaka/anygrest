@@ -575,9 +575,29 @@ export function jsonExpression(
   let expression = base;
   path.operations.forEach((operation, index) => {
     const last = index === path.operations.length - 1;
-    expression = jsonStep(knex, dialect, expression, operation.kind, jsonOperand(dialect, operation.operand), last);
+    expression = jsonStep(knex, dialect, expression, operation, jsonOperand(dialect, operation.operand), last);
   });
   return expression;
+}
+
+/**
+ * One SQL string literal holding `value`, escaped for `dialect`.
+ *
+ * `'` is doubled everywhere. Backslash is an escape character inside a plain
+ * string literal on MySQL and MariaDB (unless `NO_BACKSLASH_ESCAPES` is set),
+ * so there it is doubled as well: without that a key ending in `\` escapes the
+ * closing quote and the rest of the query is read as SQL. The engines that
+ * treat backslash literally (PostgreSQL, SQLite, SQL Server, Oracle) get it
+ * unchanged, where doubling would change the key.
+ */
+export function sqlStringLiteral(dialect: string, value: string): string {
+  const escaped = mysqlFamily(dialect) ? value.replace(/\\/g, '\\\\').replace(/'/g, "''") : value.replace(/'/g, "''");
+  return `'${escaped}'`;
+}
+
+/** True for the engines whose plain string literals take backslash escapes. */
+function mysqlFamily(dialect: string): boolean {
+  return dialect === 'mysql' || dialect === 'mariadb';
 }
 
 /**
@@ -597,11 +617,11 @@ export function jsonColumnToJson(column: Pick<ColumnMeta, 'dataType'> | undefine
  * from the end of an array, which its positive key would not.
  */
 function jsonOperand(dialect: string, operand: JsonOperand): string {
-  if (!operand.index) return `'${operand.key.replace(/'/g, "''")}'`;
+  if (!operand.index) return sqlStringLiteral(dialect, operand.key);
   // `pJIdx` drops the sign it reads, but the operand PostgreSQL gets is the
   // whole signed number (`pgFmtJsonOperand`, `SqlFragment.hs`), so `->>-1`
   // counts from the end of the array.
-  return `'${operand.negative ? '-' : ''}${operand.key}'::int`;
+  return `${sqlStringLiteral(dialect, `${operand.negative ? '-' : ''}${operand.key}`)}::int`;
 }
 
 /**
@@ -642,35 +662,61 @@ function jsonStep(
   knex: KnexInstance,
   dialect: string,
   expression: string,
-  kind: JsonPath['operations'][number]['kind'],
+  operation: JsonPath['operations'][number],
   operand: string,
   last: boolean,
 ): string {
+  const kind = operation.kind;
+  // The path form of each operation is built from the key itself (`jsonPathOf`)
+  // and then written once as a SQL string literal for the engine, never sliced
+  // out of the operand `jsonOperand` already quoted: that is what let a `\` in
+  // a key escape the closing quote on MySQL/MariaDB.
+  const path = jsonPathOf(operation.operand);
   if (isSqlite(knex)) {
-    // SQLite's `json_extract` yields JSON, so the text form unwraps it last.
-    const stepped = `json_extract(${expression}, '${jsonPathOf(operand)}')`;
-    return kind === 'text' ? `json_extract(${expression}, '${jsonPathOf(operand)}')` : stepped;
+    // SQLite reads the path as the JSON path syntax, `$.key` or `$."quoted key"`.
+    return `json_extract(${expression}, ${sqlStringLiteral(dialect, path)})`;
   }
   if (dialect === 'mariadb') {
-    return kind === 'text' ? `json_unquote(json_extract(${expression}, '${jsonPathOf(operand)}'))` : `json_extract(${expression}, '${jsonPathOf(operand)}')`;
+    const extracted = `json_extract(${expression}, ${sqlStringLiteral(dialect, path)})`;
+    return kind === 'text' ? `json_unquote(${extracted})` : extracted;
   }
   if (dialect === 'mssql' || dialect === 'oracle') {
     // `JSON_VALUE` takes the whole path in one string, `'$.key'` for a key and
     // `'$[0]'` for an index, so the path is built once here rather than per
     // step; each step of the path above is already read as JSON.
     const reader = kind === 'text' ? 'JSON_VALUE' : 'JSON_QUERY';
-    return `${reader}(${expression}, '${jsonPathOf(operand)}')`;
+    return `${reader}(${expression}, ${sqlStringLiteral(dialect, path)})`;
   }
   const arrow = kind === 'text' || dialect !== 'postgres' ? '->>' : '->';
   return `${expression} ${arrow} ${operand}`;
 }
 
-/** `$.key` / `$[0]`, the path syntax of the engines without the arrow operators. */
-function jsonPathOf(operand: string): string {
-  const indexed = operand.endsWith('::int');
-  const key = operand.slice(1, indexed ? operand.length - 6 : operand.length - 1);
-  var prefix = '$';
-  return indexed ? `[${key}]` : `${prefix}.${key}`;
+/**
+ * The `$`-rooted path one operation reads: `$.key`, `$."key with space"` or
+ * `$[0]`.
+ *
+ * The path is returned unquoted; the caller writes it with `sqlStringLiteral`
+ * for the engine. A key is written bare when it is a plain identifier
+ * (`[A-Za-z_][A-Za-z0-9_-]*`), as before, and as a double-quoted segment
+ * otherwise (`SQL/JSON path language`, also SQLite's JSON path): a key holding
+ * a space, a quote, a backslash or an operator does not become path syntax of
+ * its own. `"` and `\` inside a quoted segment are backslash-escaped, which is
+ * how SQL/JSON and SQLite read them.
+ */
+function jsonPathOf(operand: JsonOperand): string {
+  if (operand.index) return `$[${operand.negative ? '-' : ''}${operand.key}]`;
+  const key = operand.key;
+  // A control character cannot be written in a path string on every engine
+  // (SQL Server and Oracle refuse it), so the key is refused like an identifier.
+  if (/[\u0000-\u001f]/.test(key)) {
+    throw AnygrestError.badRequest(
+      `invalid JSON path key '${key}'`,
+      'JSON path keys must not hold control characters',
+    );
+  }
+  if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key)) return `$.${key}`;
+  const segment = key.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `$."${segment}"`;
 }
 
 function isSqlite(knex: KnexInstance): boolean {
