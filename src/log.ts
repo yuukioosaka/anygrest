@@ -104,13 +104,34 @@ export function shouldLogResponse(level: LogLevel, status: number): boolean {
   }
 }
 
+/**
+ * One field of the access line with control characters escaped. The path,
+ * Referer, User-Agent and (with `trusted-proxy`) the forwarded client address
+ * come from the request, so a bare CR/LF would inject a second log line
+ * (CWE-117). `\r`/`\n` become `\r`/`\n`, every other C0 control `\xNN`.
+ */
+function logField(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, (char) => {
+    switch (char) {
+      case '\r':
+        return '\\r';
+      case '\n':
+        return '\\n';
+      case '\t':
+        return '\\t';
+      default:
+        return `\\x${char.charCodeAt(0).toString(16).padStart(2, '0')}`;
+    }
+  });
+}
+
 /** `apacheFormat` (`Logger/Apache.hs:16-48`), as one line without the newline. */
 export function apacheLogLine(record: AccessLogRecord): string {
   const size = record.contentLength === null ? '-' : String(record.contentLength);
   return (
-    `${record.remoteAddress} - ${record.role ?? '-'} [${record.timestamp}] ` +
-    `"${record.method} ${record.path} ${record.httpVersion}" ${record.status} ${size} ` +
-    `"${record.referer ?? ''}" "${record.userAgent ?? ''}"`
+    `${logField(record.remoteAddress)} - ${logField(record.role ?? '-')} [${record.timestamp}] ` +
+    `"${logField(record.method)} ${logField(record.path)} ${logField(record.httpVersion)}" ${record.status} ${size} ` +
+    `"${logField(record.referer ?? '')}" "${logField(record.userAgent ?? '')}"`
   );
 }
 

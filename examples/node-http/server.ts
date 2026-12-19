@@ -15,7 +15,8 @@ export const dispose = (): Promise<void> => anygrest.close();
 
 if (process.env.ANYGREST_SERVE !== 'false') {
   const port = Number(process.env.PORT ?? 3000);
-  server.listen(port, () => {
+  // Local-only by default (Node's `listen(port)` binds every interface).
+  server.listen(port, process.env.HOST ?? '127.0.0.1', () => {
     console.log(`node:http + anygrest on http://localhost:${port}${MOUNT}/posts`);
   });
 }

@@ -272,4 +272,17 @@ describe('a connection URL the driver will not parse itself', () => {
     assert.equal(connection.options?.port, 51433);
     assert.equal(connection.options?.database, 'upstream');
   });
+
+  it('maps the MySQL ssl modes: require encrypts without verifying, verify-ca/verify-full verify', () => {
+    const sslOf = (url: string): unknown => {
+      const { knex: instance } = connectDatabase({ client: 'mysql', connection: url });
+      return (instance.client.config.connection as { ssl?: unknown }).ssl;
+    };
+    assert.deepEqual(sslOf('mysql://u:p@db.example/app?ssl=require'), { rejectUnauthorized: false });
+    assert.deepEqual(sslOf('mysql://u:p@db.example/app?ssl=true'), { rejectUnauthorized: false });
+    assert.deepEqual(sslOf('mysql://u:p@db.example/app?ssl=verify-ca'), { rejectUnauthorized: true });
+    assert.deepEqual(sslOf('mysql://u:p@db.example/app?ssl=verify-full'), { rejectUnauthorized: true });
+    assert.equal(sslOf('mysql://u:p@db.example/app'), undefined);
+    assert.equal(sslOf('mysql://u:p@db.example/app?ssl=disable'), undefined);
+  });
 });
