@@ -16,8 +16,10 @@ anygrest answers errors in PostgREST's shape: a JSON object with `code`,
   the invalid tokens, `"The result contains N rows"`…), an array for an
   ambiguous relation (`PGRST201`), or `null`.
 - `hint` is a string or `null`.
-- `clientErrorVerbosity: 'minimal'` sends only `code` and `message`;
-  `'normal'` / `'verbose'` (default) add `details` and `hint`.
+- `clientErrorVerbosity: 'minimal'` (default) sends only `code` and `message`;
+  `'normal'` / `'verbose'` add `details` and `hint`. (PostgREST defaults to
+  `verbose`; anygrest defaults to `minimal` so error bodies do not leak
+  PostgreSQL `DETAIL`/`HINT` or connection text unless opted in.)
 - `401` errors carry `WWW-Authenticate: Bearer` (with
   `error="invalid_token", error_description="…"` for token errors).
 - `405` answers carry `Allow`; `416` carries `Content-Range`.

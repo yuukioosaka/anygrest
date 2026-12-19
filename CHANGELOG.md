@@ -7,6 +7,12 @@ All notable changes to this project are documented here. This file starts at
 
 ### Security
 
+- **`clientErrorVerbosity` now defaults to `minimal`.** Error bodies carry
+  only `code` and `message` unless the operator opts into `normal`/`verbose`
+  (which add `details` and `hint`); a default `verbose` body could surface
+  PostgreSQL `DETAIL`/`HINT` text and connection details. This differs from
+  PostgREST, whose default is `verbose`. Set `clientErrorVerbosity: 'verbose'`
+  to restore the previous shape.
 - **Access log line injection (CWE-117).** `apacheLogLine` now escapes control
   characters in the path, Referer, User-Agent, role and (with `trusted-proxy`)
   the forwarded client address; a bare CR/LF in a request could previously

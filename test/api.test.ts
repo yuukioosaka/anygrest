@@ -34,7 +34,7 @@ function json(body: unknown, extra: Record<string, string> = {}): RequestInit {
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100, debug: true, dbAggregates: true });
+  anygrest = await createAnygrest(database, { maxRows: 100, debug: true, dbAggregates: true, clientErrorVerbosity: 'verbose' });
   app = anygrest.app;
 });
 

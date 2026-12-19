@@ -1,8 +1,29 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { AnygrestError, errorResponseInit, isConnectionError, translateDbError } from '../src/errors.ts';
+import { AnygrestError, errorResponseInit, errorVerbosity, isConnectionError, translateDbError } from '../src/errors.ts';
 
 const translate = (error: unknown) => translateDbError(error, 'postgres');
+
+describe('client error verbosity default', () => {
+  it('defaults to minimal (unlike PostgREST verbose)', () => {
+    assert.equal(errorVerbosity(undefined), 'minimal');
+    assert.equal(errorVerbosity(''), 'minimal');
+    assert.equal(errorVerbosity('minimal'), 'minimal');
+    assert.equal(errorVerbosity('verbose'), 'verbose');
+    assert.equal(errorVerbosity('normal'), 'verbose');
+  });
+
+  it('toJSON() defaults to minimal: only code and message', () => {
+    const error = new AnygrestError(404, 'PGRST205', 'not found', 'some detail', 'some hint');
+    assert.deepEqual(error.toJSON(), { code: 'PGRST205', message: 'not found' });
+    assert.deepEqual(error.toJSON('verbose'), {
+      code: 'PGRST205',
+      details: 'some detail',
+      hint: 'some hint',
+      message: 'not found',
+    });
+  });
+});
 
 describe('translateDbError', () => {
   it('maps a unique violation to 409 23505', () => {
@@ -104,7 +125,7 @@ describe('translateDbError', () => {
     assert.equal(typeError.status, 400);
     assert.equal(typeError.code, '42704');
     assert.equal(typeError.message, 'type "fakecolumntype" does not exist');
-    assert.deepEqual(typeError.toJSON(), {
+    assert.deepEqual(typeError.toJSON('verbose'), {
       code: '42704',
       details: null,
       hint: null,
@@ -209,7 +230,7 @@ describe('translateDbError', () => {
       message: 'select ... where ("int_data" = $1 or "int_data" = $2 or "int_data" = $3) - invalid input syntax for type integer: ""',
     });
     assert.equal(error.status, 400);
-    assert.deepEqual(error.toJSON(), {
+    assert.deepEqual(error.toJSON('verbose'), {
       code: '22P02',
       details: null,
       hint: null,
@@ -231,7 +252,7 @@ describe('translateDbError', () => {
     ];
     for (const [error, dialect] of samples) {
       const translated = translateDbError(error, dialect);
-      const body = translated.toJSON();
+      const body = translated.toJSON('verbose');
       const text = `${body.message} ${body.details ?? ''} ${body.hint ?? ''}`;
       for (const leaked of ['select', 'insert', 'update', 'delete', '`', '"', 'postgres://', '127.0.0.1']) {
         assert.ok(!text.toLowerCase().includes(leaked), `${dialect} ${body.code} leaks ${leaked}: ${text}`);

@@ -56,7 +56,7 @@ before(async () => {
     { id: 3, parent_id: 2 },
     { id: 4, parent_id: 3 },
   ]);
-  anygrest = await createAnygrest(database, { maxRows: 100 });
+  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose' });
   app = anygrest.app;
 });
 
@@ -186,7 +186,7 @@ describe('embedded logic groups', () => {
   });
 
   it('refuses a legacy target name when url-use-legacy-target-names is off', async () => {
-    const strict = await createAnygrest(database, { maxRows: 100, urlUseLegacyTargetNames: false });
+    const strict = await createAnygrest(database, { maxRows: 100, urlUseLegacyTargetNames: false, clientErrorVerbosity: 'verbose' });
     const response = await strict.app.fetch(new Request(
       'http://localhost/entities?select=id,my_children:child_entities(id)&child_entities.id=eq.1',
     ));

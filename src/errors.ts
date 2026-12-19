@@ -28,12 +28,18 @@ export interface ErrorBody {
  * `client-error-verbosity` (`Config.hs` `Verbosity`): `minimal` sends only
  * `code` and `message`; `normal`/`verbose` send all four keys. PostgREST only
  * distinguishes the two, so `normal` shares `verbose`'s shape.
+ *
+ * anygrest defaults to `minimal` (PostgREST defaults to `verbose`): an error
+ * body does not leak PostgreSQL `DETAIL`/`HINT` or connection text unless the
+ * operator opts in.
  */
 export type ErrorVerbosity = 'minimal' | 'normal' | 'verbose';
 
-/** The upstream `Verbosity` value a configured name maps to. */
+/** The upstream `Verbosity` value a configured name maps to. Unset is `minimal`. */
 export function errorVerbosity(value: ErrorVerbosity | string | undefined): ErrorVerbosity {
-  return value?.trim().toLowerCase() === 'minimal' ? 'minimal' : 'verbose';
+  const normalized = value?.trim().toLowerCase();
+  if (normalized === undefined || normalized === '') return 'minimal';
+  return normalized === 'minimal' ? 'minimal' : 'verbose';
 }
 
 /**
@@ -43,7 +49,7 @@ export function errorVerbosity(value: ErrorVerbosity | string | undefined): Erro
  */
 export function errorResponseInit(
   error: AnygrestError,
-  verbosity: ErrorVerbosity = 'verbose',
+  verbosity: ErrorVerbosity = 'minimal',
 ): { status: number; statusText?: string; headers: HeadersInit } {
   // `error.headers` may carry a `RAISE PGRST` object (filtered in `pgrstRaise`)
   // or the headers anygrest sets itself (`Allow`, `Content-Range`,
@@ -121,7 +127,7 @@ export class AnygrestError extends Error {
   }
 
   /** The error body at the configured verbosity (`errorPayload`). */
-  toJSON(verbosity: ErrorVerbosity = 'verbose'): ErrorBody {
+  toJSON(verbosity: ErrorVerbosity = 'minimal'): ErrorBody {
     const code = this.errorCode();
     // `errorPayload` (`Error.hs:61-79`): `minimal` (`client-error-verbosity =
     // minimal`) sends only `code` and `message`, in that order; otherwise

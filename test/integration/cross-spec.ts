@@ -920,6 +920,10 @@ async function main(): Promise<void> {
         // `db-tx-rollback-all` (`test/spec/Main.hs`), so each request is undone
         // and the next case sees the rows the fixture loaded.
         txRollbackAll: true,
+        // The cross-spec cases assert PostgREST's `verbose` error shape
+        // (`details`/`hint`), so opt in explicitly (anygrest defaults to
+        // `minimal`).
+        clientErrorVerbosity: 'verbose',
         context: (engine.schema ? { schema: engine.schema } : {}) as never,
       },
     );

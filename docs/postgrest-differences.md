@@ -34,6 +34,10 @@ PostgREST has no equivalent of:
   it is refused with `413 PGRST113` (from `Content-Length` before reading, or
   while streaming a chunked body). PostgREST relies on a reverse proxy for
   this; anygrest enforces it in the handler itself.
+- `clientErrorVerbosity` defaults to `'minimal'` — error bodies carry only
+  `code` and `message`, so PostgreSQL `DETAIL`/`HINT` text and connection
+  details are not leaked unless `'normal'`/`'verbose'` is set (PostgREST
+  defaults to `verbose`).
 
 ## Not implemented
 
