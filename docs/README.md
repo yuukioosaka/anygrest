@@ -41,7 +41,7 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 | Area | Documents |
 | --- | --- |
-| **Start here** | [Getting started](getting-started.md) · [Options](options.md) · [Querying](querying.md) · [Authentication](authentication.md) · [Row-level security](rls.md) · [Deployment](deployment.md) |
+| **Start here** | [Getting started](getting-started.md) · [Options](options.md) · [Querying](querying.md) · [Authentication](authentication.md) · [Row-level security](rls.md) · [Hardening](hardening.md) · [Deployment](deployment.md) |
 | **Reference** | [Errors](errors.md) · [OpenAPI](openapi.md) · [Compatibility matrix](compatibility.md) · [PostgREST differences](postgrest-differences.md) |
 | **anygrest extensions** | [Schema cache snapshots](extensions/schema-cache.md) · [Hooks and custom routes](extensions/hooks.md) |
 | **Examples** | [`examples/`](../examples) — one runnable setup per framework |
@@ -150,6 +150,7 @@ docs/
 | `docs/options.md` | リファレンス | 利用者 | `AnygrestOptions` 全項目を表形式（既定値・エンジン差・PostgREST 対応設定名）。`schemaCache` / `hooks` / `routes` は要点だけ書いて `extensions/` へリンク |
 | `docs/querying.md` | ガイド | 利用者 | `select` / フィルタ演算子 / `and`/`or` / `order` / `limit`/`offset` / `Range` / `count` / embed / `Prefer` ヘッダ。PostgREST との同一性を断言し、差分は差分文書へリンク |
 | `docs/authentication.md` | ガイド | 利用者 | JWT の設定、`role` と `db-anon-role`、`db-pre-request`、リクエストコンテキスト（セッション変数）のエンジン別設定 |
+| `docs/hardening.md` | ガイド | 利用者 | インターネット公開時の設定チェックリスト（JWT、`readOnly`、`tables`、`cors`、上限、OpenAPI、TLS、既知の制限）と強化済みデプロイ例 |
 | `docs/rls.md` | ガイド | 利用者 | エンジン別の行レベルセキュリティ設定例（PostgreSQL・SQL Server・Oracle・MySQL/MariaDB・SQLite・CockroachDB）、書き込み拒否、注意点 |
 | `docs/extensions/schema-cache.md` | 独自機能 | 利用者 | `schemaCache` の保存・ロード・`bundled`・複数スキーマ・CI での生成方法 |
 | `docs/extensions/hooks.md` | 独自機能 | 利用者 | `hooks` 5 種の実行順・コンテキスト・`hookError`・`routes`・トランザクション上の注意 |

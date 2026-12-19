@@ -106,6 +106,13 @@ server.use('/api', getRequestListener(anygrest.fetch)); // mount under a prefix
 server.listen(3000);
 ```
 
+## Exposing the API to the internet
+
+Mounting the handler is only half of a deployment: the app-level settings
+(`jwt`, `readOnly`, `tables`, `cors`, limits, `openapi`) and the network
+boundary (TLS at a proxy, private bind address, rate limiting) are covered in
+[Hardening for internet exposure](hardening.md).
+
 ## Caveats
 
 - The app holds an open DB connection **and** the schema cache in memory, so
