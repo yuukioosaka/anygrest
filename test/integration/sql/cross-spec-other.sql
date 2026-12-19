@@ -89,7 +89,10 @@ create or alter function dbo.add_them(@a int, @b int) returns int as begin retur
 -- The fixture runs as the non-sysadmin test login (`authenticator`, see
 -- test/integration/sql/mssql.sql), which owns the tables it creates; requests
 -- impersonate `web_user`, which needs the grants on them. The RPC routines are
--- covered by `grant execute to web_user` on the schema; these are the tables.
+-- granted by name below (the login must not hold database-wide EXECUTE);
+-- these are the tables.
+grant execute on dbo.get_projects_below to web_user;
+grant execute on dbo.add_them to web_user;
 grant select, insert, update, delete on dbo.auto_items to web_user;
 grant select, insert, update, delete on dbo.items to web_user;
 grant select, insert, update, delete on dbo.organizations to web_user;
@@ -101,6 +104,8 @@ grant select, insert, update, delete on dbo.crud_items to web_user;
 -- ==== oracle
 -- Every statement ends with `/` on its own line, which is how the runner splits
 -- this block: a PL/SQL body carries its own `;`.
+-- The grants below go to `web_user` and `anon` by name; new objects are
+-- executable by PUBLIC by default, so the fixture revokes that first.
 begin
   for t in (select table_name from user_tables where table_name in ('ORGANIZATIONS', 'PROJECTS', 'ITEMS', 'AUTHORS_ONLY', 'ENTITIES', 'PROJECT_INVOICES', 'CRUD_ITEMS', 'AUTO_ITEMS', 'ADD_THEM')) loop
     execute immediate 'drop table "' || t.table_name || '" cascade constraints';
@@ -174,6 +179,7 @@ create or replace type project_table as table of project_row
 -- `EXECUTE` on the types is what puts them in the *login's* `all_types`,
 -- `all_coll_types` and `all_type_attrs`: without it the pipelined function is
 -- visible but its row columns are not, and the routine reads as unresolvable.
+-- (PUBLIC's default EXECUTE is revoked with the routines at the end.)
 grant execute on project_row to web_user, anon
 /
 grant execute on project_table to web_user, anon
@@ -265,6 +271,16 @@ begin
 end;
 /
 grant select, insert, update, delete on crud_items to web_user, anon
+/
+-- New routines and types are executable by PUBLIC by default: revoke that
+-- before granting them to the application roles by name.
+revoke execute on get_projects_below from public
+/
+revoke execute on add_them from public
+/
+revoke execute on project_row from public
+/
+revoke execute on project_table from public
 /
 grant execute on add_them to web_user, anon
 /

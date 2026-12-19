@@ -112,3 +112,7 @@ grant execute on function add_them to app_reader, web_user;
 -- MariaDB shows it from the role's EXECUTE, so this line is MySQL-only.
 /*!80020 GRANT SHOW_ROUTINE ON *.* TO app_reader */;
 /*!80020 GRANT SHOW_ROUTINE ON *.* TO web_user */;
+-- The cross-spec runner introspects as the login itself (no active role), so
+-- the scalar routine it calls has to be visible to `authenticator`.
+grant execute on function add_them to 'authenticator'@'localhost';
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO 'authenticator'@'localhost' */;

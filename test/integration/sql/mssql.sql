@@ -23,11 +23,11 @@ use app;
 go
 
 -- anygrest connects as a login that owns nothing: `authenticator`, which only
--- holds `IMPERSONATE` on the request users (`web_user`, `anon`) and the
--- `db_datareader` membership that lets it introspect the schema — the way
--- PostgreSQL's `authenticator` only holds role memberships. A request switches
--- identity with `EXECUTE AS USER = 'web_user'` and `REVERT`s afterwards; the
--- security policy below is evaluated as that user.
+-- holds `IMPERSONATE` on the request users (`web_user`, `anon`) and a
+-- `SELECT` on the schema that lets it introspect it — the way PostgreSQL's
+-- `authenticator` only holds role memberships and reads no table rows. A
+-- request switches identity with `EXECUTE AS USER = 'web_user'` and `REVERT`s
+-- afterwards; the security policy below is evaluated as that user.
 --
 -- This file is run by `sa` (a sysadmin) to build the fixture; the *test's* login
 -- is the non-sysadmin `authenticator` (see `test/integration/setup.ts`).
@@ -50,16 +50,16 @@ grant select on schema::dbo to anon;
 grant select on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to anon;
-grant execute to web_user;
 go
 
--- `authenticator` reads the catalogue with `db_datareader` (SELECT on the
--- user tables) and nothing else: no write grant and no `db_owner`, which would
--- bypass the security policy. `IMPERSONATE` is what `EXECUTE AS USER` checks.
--- `CREATE TABLE` lets the cross-spec fixture run as this login (it then owns
--- the tables it creates; the owner is only exempt from a security policy, and
--- those tables have none).
-alter role db_datareader add member authenticator;
+-- `authenticator` reads the catalogue with `SELECT` on the schema (schema
+-- metadata and object names; it is not a `db_datareader`, which would also
+-- read every user table's rows) and nothing else: no write grant and no
+-- `db_owner`, which would bypass the security policy. `IMPERSONATE` is what
+-- `EXECUTE AS USER` checks. `CREATE TABLE` lets the cross-spec fixture run as
+-- this login (it then owns the tables it creates; the owner is only exempt
+-- from a security policy, and those tables have none).
+grant select on schema::dbo to authenticator;
 grant create table to authenticator;
 grant impersonate on user::web_user to authenticator;
 grant impersonate on user::anon to authenticator;
@@ -144,11 +144,16 @@ go
 
 -- Routines for `/rpc`: a scalar function and an inline table-valued function
 -- (SQL Server's set-returning routine). `add` is a reserved word, so the
--- routine is created and called bracketed. `grant execute to web_user` above is
--- database-wide, so both are callable.
+-- routine is created and called bracketed. Each is granted to the request
+-- users by name: the test login `authenticator` impersonates them, and the
+-- impersonated user's EXECUTE is what the call checks.
 create or alter function dbo.[add](@a int, @b int) returns int as begin return @a + @b; end;
 go
 
 create or alter function dbo.published_posts() returns table as
   return (select id, title from dbo.posts where published = 1);
+go
+
+grant execute on dbo.[add] to web_user, anon;
+grant execute on dbo.published_posts to web_user, anon;
 go

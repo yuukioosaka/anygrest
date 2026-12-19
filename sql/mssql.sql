@@ -47,6 +47,9 @@ GO
 --   GRANT EXECUTE ON dbo.anygrest_claims TO web_user;
 --   GRANT EXECUTE ON dbo.anygrest_claim TO web_user;
 --   GRANT EXECUTE ON dbo.anygrest_role TO web_user;
+--
+-- Do not grant the helpers to PUBLIC (or to `db_datareader`): every login in
+-- the database could then read the claims of the session it runs in.
 
 -- Example: row level security filtered by the token subject.
 --

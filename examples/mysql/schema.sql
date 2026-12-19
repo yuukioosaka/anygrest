@@ -29,18 +29,21 @@ USE app;
 
 CREATE ROLE IF NOT EXISTS 'anon';
 CREATE ROLE IF NOT EXISTS 'web_user';
-CREATE USER IF NOT EXISTS 'authenticator'@'%' IDENTIFIED BY 'authenticator';
-REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'authenticator'@'%';
+-- The host is `localhost` — the one the example server connects from
+-- (`DATABASE_URL=mysql://authenticator:…@localhost/app`); `%` would let the
+-- login in from any host.
+CREATE USER IF NOT EXISTS 'authenticator'@'localhost' IDENTIFIED BY 'authenticator';
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'authenticator'@'localhost';
 -- `SHOW VIEW` is the smallest schema-level privilege that lets the login
 -- connect with `app` as its default database; it reads no table data.
-GRANT SHOW VIEW ON app.* TO 'authenticator'@'%';
-GRANT 'anon', 'web_user' TO 'authenticator'@'%';
+GRANT SHOW VIEW ON app.* TO 'authenticator'@'localhost';
+GRANT 'anon', 'web_user' TO 'authenticator'@'localhost';
 -- MySQL's `information_schema` hides what the current user cannot access,
 -- and anygrest introspects the schema as the login. `anon` is the default role
 -- so new connections can see the tables; each request's `SET ROLE` replaces it.
 -- MySQL spells it `TO`, MariaDB `FOR` (each skips the other's comment).
-/*!80000 SET DEFAULT ROLE 'anon' TO 'authenticator'@'%' */;
-/*M! SET DEFAULT ROLE 'anon' FOR 'authenticator'@'%' */;
+/*!80000 SET DEFAULT ROLE 'anon' TO 'authenticator'@'localhost' */;
+/*M! SET DEFAULT ROLE 'anon' FOR 'authenticator'@'localhost' */;
 
 -- 2. Tables -------------------------------------------------------------------
 

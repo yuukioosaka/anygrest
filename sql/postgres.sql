@@ -50,13 +50,31 @@ as $$
   select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb ->> 'role';
 $$;
 
--- Only the helpers defined here: `extensions` is a shared schema (PostGIS,
--- Supabase extensions) and `all functions` would also expose (or in a
--- re-run, revoke from PUBLIC) routines this file does not own.
-grant usage on schema extensions to public;
-grant execute on function extensions.anygrest_claims() to public;
-grant execute on function extensions.anygrest_claim(text) to public;
-grant execute on function extensions.anygrest_role() to public;
+-- PostgreSQL grants EXECUTE on a new function to PUBLIC by default, and the
+-- helpers read the request's JWT claims: revoke that default explicitly, then
+-- grant EXECUTE to the application roles only (the roles the API's tokens ask
+-- for and the login, which call them from policies, views and RPC routines).
+-- PUBLIC would let any role in the database read the claims of the session it
+-- runs in, and `extensions` is a shared schema (PostGIS, Supabase extensions)
+-- so only the helpers defined here are touched -- `all functions` would also
+-- revoke routines this file does not own.
+--
+--   create role anon nologin;
+--   create role web_user nologin;
+--   create role authenticator login password '…';
+--   grant anon, web_user to authenticator;
+--
+--   grant usage on schema extensions to anon, web_user;
+--   grant execute on function extensions.anygrest_claims() to anon, web_user;
+--   grant execute on function extensions.anygrest_claim(text) to anon, web_user;
+--   grant execute on function extensions.anygrest_role() to anon, web_user;
+--
+-- `authenticator` switches to `anon`/`web_user` with `set local role` before a
+-- policy runs, so it needs no EXECUTE of its own (grant it only if the login
+-- calls a helper before switching role).
+revoke all on function extensions.anygrest_claims() from public;
+revoke all on function extensions.anygrest_claim(text) from public;
+revoke all on function extensions.anygrest_role() from public;
 
 -- Example policy using the context:
 --
@@ -71,3 +89,7 @@ grant execute on function extensions.anygrest_role() to public;
 --   grant select, insert, update, delete on posts to web_user;
 --   -- Let web_user assume the role it is granted:
 --   grant web_user to authenticator;
+--   -- The policy calls a helper as the requesting role, so that role needs
+--   -- EXECUTE (and USAGE on the schema); `anon` too when it reads the table:
+--   grant usage on schema extensions to anon, web_user;
+--   grant execute on function extensions.anygrest_claim(text) to anon, web_user;
