@@ -144,16 +144,14 @@ go
 
 -- Routines for `/rpc`: a scalar function and an inline table-valued function
 -- (SQL Server's set-returning routine). `add` is a reserved word, so the
--- routine is created and called bracketed. Each is granted to the request
--- users by name: the test login `authenticator` impersonates them, and the
--- impersonated user's EXECUTE is what the call checks.
+-- routine is created and called bracketed. EXECUTE on them comes from the
+-- schema-level `insert, update, delete on schema::dbo` granted to `web_user`
+-- and `anon` above (in SQL Server that schema grant covers its routines too),
+-- so a separate object-level `grant execute` is not issued: it would fail with
+-- "Granted or revoked privilege EXECUTE is not compatible with object".
 create or alter function dbo.[add](@a int, @b int) returns int as begin return @a + @b; end;
 go
 
 create or alter function dbo.published_posts() returns table as
   return (select id, title from dbo.posts where published = 1);
-go
-
-grant execute on dbo.[add] to web_user, anon;
-grant execute on dbo.published_posts to web_user, anon;
 go
