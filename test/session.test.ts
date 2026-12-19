@@ -428,6 +428,47 @@ describe('withRequestContext', () => {
   }
 
   /**
+   * A pool that hands out a fresh connection (and a fresh transaction over it)
+   * per acquire and records how each was released. `connections[i]` is the
+   * connection of attempt `i + 1`, `transactions[i]` its transaction, and
+   * `disposed[i]` is `true` when attempt `i + 1`'s connection was marked
+   * `__knex__disposed` before release.
+   */
+  function pooledKnex(options: { count?: number } = {}): {
+    knex: Knex;
+    connections: Array<Record<string, unknown>>;
+    transactions: FakeTransaction[];
+    disposed: boolean[];
+    released: number[];
+    newTransaction: (index: number) => FakeTransaction;
+  } {
+    const count = options.count ?? 1;
+    const connections: Array<Record<string, unknown>> = Array.from({ length: count }, (_, index) => ({ connection: index }));
+    const transactions: FakeTransaction[] = [];
+    const newTransaction = (index: number) => {
+      const trx = transactions[index] ?? new FakeTransaction();
+      transactions[index] = trx;
+      return trx;
+    };
+    const disposed: boolean[] = [];
+    const released: number[] = [];
+    let acquired = 0;
+    const client = {
+      acquireConnection: async () => connections[acquired++],
+      releaseConnection: async (connection: Record<string, unknown>) => {
+        const index = connections.indexOf(connection);
+        disposed[index] = connection.__knex__disposed === true;
+        released.push(index);
+      },
+    };
+    const transaction = async (_container: undefined, config: { connection: Record<string, unknown> }) => {
+      assert.ok(config.connection, "the transaction runs on the request's own connection");
+      return newTransaction(connections.indexOf(config.connection));
+    };
+    return { knex: { client, transaction } as unknown as Knex, connections, transactions, disposed, released, newTransaction };
+  }
+
+  /**
    * The request opens a connection of its own and runs its transaction on it,
    * so the driver states the `BEGIN` and the end there. `connection` is the
    * object handed to the pool on release, so tests can inspect its disposal
@@ -474,6 +515,118 @@ describe('withRequestContext', () => {
     );
     assert.ok(trx.calls.some((call) => call === 'SET ROLE NONE'), 'the role must be reset');
     assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('discards the MySQL connection when SET ROLE fails, after trying SET ROLE NONE', async () => {
+    // A `SET ROLE` that throws may have been applied by the server before the
+    // driver saw the error (or its reply was lost): the reset must still run
+    // `SET ROLE NONE`, and the connection must not be released for reuse.
+    const trx = new FakeTransaction();
+    trx.failRaw = /^SET ROLE `web_user`$/;
+    const session = new MysqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: SET ROLE `web_user`/,
+    );
+    assert.ok(trx.calls.includes('SET ROLE NONE'), 'the failed SET ROLE is still followed by SET ROLE NONE');
+    assert.match(trx.calls.at(-2) ?? '', /SET @jwt_claims = NULL/);
+    assert.equal(trx.calls.at(-1), 'ROLLBACK');
+    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown role must be discarded');
+  });
+
+  it('discards the MySQL connection when the role reset fails after a failed SET ROLE', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /SET ROLE/;
+    const session = new MysqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: SET ROLE `web_user`/,
+    );
+    // The role reset was tried on both paths (success and error) and failed
+    // both ways, so the connection is discarded rather than pooled.
+    assert.equal(connection.__knex__disposed, true);
+  });
+
+  it('discards the MySQL connection when the role reset cannot restore default roles', async () => {
+    // SET ROLE NONE rejected and the SET ROLE DEFAULT fallback failing too: the
+    // session role is unknown, so the connection must not be pooled even if
+    // the user variables were cleared.
+    const failingSession = new MysqlSession();
+    const failingTrx = new FakeTransaction();
+    failingTrx.failRaw = /SET ROLE NONE|SET ROLE DEFAULT/;
+    const connection: Record<string, unknown> = { connection: true };
+    await withRequestContext(fakeKnex(failingTrx, connection), failingSession, CONTEXT, async () => 1);
+    assert.ok(failingTrx.calls.includes('SET ROLE DEFAULT'), 'the fallback was tried');
+    assert.ok(failingTrx.calls.some((call) => /SET @jwt_claims = NULL/.test(call)), 'the variables are cleared too');
+    assert.equal(connection.__knex__disposed, true, 'an un-resettable role must discard the connection');
+  });
+
+  it('does not reuse the connection for the CockroachDB retry once apply ran on it', async () => {
+    // The retry is only safe on a connection the failed attempt never touched
+    // (or one whose state was fully reverted). An aborted transaction cannot
+    // run `reset` (the driver rejects statements in the aborted transaction in
+    // production, the fake does not), so the attempt is disposed and the next
+    // attempt runs on a fresh connection.
+    const pool = pooledKnex({ count: 2 });
+    const aborted = new FakeTransaction();
+    aborted.failRaw = /select set_config/;
+    aborted.raw = async function (this: FakeTransaction, sql: string): Promise<unknown[]> {
+      const statement = sql.replace(/\s+/g, ' ').trim();
+      this.calls.push(statement);
+      if (/select set_config/.test(statement)) {
+        const error = new Error('current transaction is aborted, commands ignored until end of transaction block');
+        (error as { code?: string }).code = '25P02';
+        throw error;
+      }
+      return [];
+    };
+    pool.transactions[0] = aborted;
+    const session = new PostgresSession(true);
+    const result = await withRequestContext(pool.knex, session, CONTEXT, async () => 7);
+    assert.equal(result, 7);
+    assert.equal(pool.transactions.length, 2, 'the retry ran on a second connection');
+    assert.equal(pool.disposed[0], true, 'the connection of the failed attempt is discarded');
+    assert.equal(pool.disposed[1], false, 'the successful attempt keeps its connection');
+    assert.deepEqual(pool.released, [0, 1]);
+  });
+
+  it('does not retry an aborted transaction for engines that do not retry', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /^SET ROLE `web_user`$/;
+    const session = new MysqlSession();
+    const pool = pooledKnex({ count: 2 });
+    pool.transactions[0] = trx;
+    await assert.rejects(withRequestContext(pool.knex, session, CONTEXT, async () => 1), /raw failed/);
+    assert.equal(pool.transactions.length, 1, 'no retry for MySQL');
+    assert.equal(pool.disposed[0], true, 'the connection is discarded');
+  });
+
+  it('discards the MSSQL connection when EXECUTE AS USER fails, after trying REVERT', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /^EXECUTE AS USER/;
+    const session = new MssqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: EXECUTE AS USER/,
+    );
+    assert.ok(trx.calls.some((call) => /REVERT/.test(call)), 'a failed impersonation is still reverted');
+    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown impersonation must be discarded');
+  });
+
+  it('discards the Redshift connection when SET SESSION AUTHORIZATION fails, after trying RESET', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /^SET SESSION AUTHORIZATION/;
+    const session = new RedshiftSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: SET SESSION AUTHORIZATION/,
+    );
+    assert.ok(trx.calls.includes('RESET SESSION AUTHORIZATION'), 'a failed switch is still reset');
+    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown session user must be discarded');
   });
 
   it('rolls back and still clears connection state when the handler throws', async () => {
