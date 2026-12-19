@@ -7,7 +7,7 @@ at [README.md](README.md); measurement records live in
 ## Tests
 
 ```bash
-npm run dev              # demo server on :3000 with an in-memory SQLite seed
+npm run dev              # demo server on :3000 with an in-memory SQLite seed (settings: PORT, MAX_ROWS, MAX_BODY_BYTES, DATABASE_URL; ANYGREST_DEBUG=true logs SQL with bound values)
 npm test                 # parser, dialect, JWT, session-context and API integration tests
 npm run typecheck        # tsc (strict, unused checks)
 npm run build            # emit dist/

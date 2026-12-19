@@ -3,8 +3,15 @@ import { createAnygrest } from './app.js';
 import { clientFromUrl, connectDatabase, type DatabaseConfig } from './db/knex.js';
 import { createSqliteKnex } from './db/sqlite.js';
 import { seedDemo } from './demo.js';
+import { parseDebug, parseMaxBodyBytes, parseMaxRows, parsePort } from './server-env.js';
 
-const port = Number(process.env.PORT ?? 3000);
+// Every setting is parsed strictly before anything connects: a malformed value
+// throws here (a `RangeError` naming the variable) and the process exits 1
+// with that message instead of starting with a silently wrong limit.
+const port = parsePort(process.env.PORT);
+const debug = parseDebug(process.env.ANYGREST_DEBUG);
+const maxBodyBytes = parseMaxBodyBytes(process.env.MAX_BODY_BYTES);
+const maxRows = parseMaxRows(process.env.MAX_ROWS);
 const databaseUrl = process.env.DATABASE_URL;
 
 function resolveDatabase(): ReturnType<typeof connectDatabase> {
@@ -30,11 +37,16 @@ if (isMemorySqlite) {
 }
 
 const anygrest = await createAnygrest(database, {
-  debug: true,
-  maxRows: Number(process.env.MAX_ROWS ?? 1000),
+  // Opt-in: with `debug` on, the SQL log writes each statement *with its bound
+  // values* (JWT claims, row data, PII) to stderr. A launcher that enabled it
+  // by default leaked every request's data into the terminal; `ANYGREST_DEBUG`
+  // turns it on per run instead.
+  debug,
+  maxRows,
   // The request body size limit (`maxBodyBytes`, anygrest extension). Unset
-  // leaves the 10 MiB default; `MAX_BODY_BYTES=0` or `Infinity` lifts it.
-  ...(process.env.MAX_BODY_BYTES ? { maxBodyBytes: Number(process.env.MAX_BODY_BYTES) } : {}),
+  // leaves the 10 MiB default; `MAX_BODY_BYTES=Infinity` lifts it. A malformed
+  // value has already failed the start in `parseMaxBodyBytes`.
+  ...(maxBodyBytes !== undefined ? { maxBodyBytes } : {}),
   // PostgREST's `db-schemas`: the schema `/` addresses and the transaction's
   // `search_path`. `ANYGREST_SCHEMA` matches `examples/postgrest-spec`, which
   // is what points a run at a fixture schema other than `public`.

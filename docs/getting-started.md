@@ -48,6 +48,22 @@ SQLite needs no server at all; `createSqliteKnex('./app.db')` (also exported)
 opens a file and creates it on first write. For a zero-config demo,
 `npm run dev` starts a seeded in-memory SQLite server on port 3000.
 
+The dev server (`src/server.ts`, `npm start` / `npm run dev`) is configured by
+environment variables, each parsed strictly — a malformed value fails the start
+with a message naming the variable:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `3000` | Listen port, an integer from 1 to 65535. |
+| `DATABASE_URL` | in-memory SQLite | `sqlite:./file.db`, `postgres://…`, `cockroachdb://…`, `mysql://…`, `mariadb://…`, `sqlserver://…` or `oracle://…`. |
+| `SQLITE_FILE` | `:memory:` | SQLite file when `DATABASE_URL` is unset. |
+| `MAX_ROWS` | `1000` | `maxRows` (`db-max-rows`), a non-negative integer. |
+| `MAX_BODY_BYTES` | 10 MiB | `maxBodyBytes`: a positive whole number of bytes, or `Infinity` to lift the limit. |
+| `ANYGREST_DEBUG` | off | `true`/`1` turns on `debug`, which logs every transaction's SQL **with its bound values** (request data, JWT-derived claims, PII) to stderr. Keep it off for real data. |
+| `ANYGREST_SCHEMA` | `public` | `context.schema` (`db-schemas`). |
+| `PGRST_DB_TX_ROLLBACK_ALL` | off | `true` rolls every request's transaction back unless it asked to commit. |
+| `PGRST_DB_TX_ALLOW_OVERRIDE` | on | `false` ignores `Prefer: tx=commit\|rollback`. |
+
 ## 3. Create the handler
 
 ```ts

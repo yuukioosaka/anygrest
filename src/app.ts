@@ -309,7 +309,12 @@ export interface AnygrestOptions {
    * (`request.jwt.claims`, …) and may raise an error to reject the request.
    */
   preRequest?: string;
-  /** Emit `console.error` for unexpected failures. */
+  /**
+   * Diagnostic logging to stderr, off by default. On, every transaction's SQL
+   * is logged together with its bound values (request data, JWT-derived
+   * claims, PII) and unexpected failures are logged in full. Enable it for a
+   * debugging session only; never in a server that handles real users' data.
+   */
   debug?: boolean;
   /**
    * PostgREST `url-use-legacy-target-names` (default `true`): an embedded
