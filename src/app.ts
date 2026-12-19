@@ -255,9 +255,9 @@ export interface AnygrestOptions {
    */
   serverTiming?: boolean;
   /**
-   * `client-error-verbosity` (`Config.hs` `Verbosity`): `minimal` answers an
-   * error with only `code` and `message`, `normal`/`verbose` (the default)
-   * with `details` and `hint` as well.
+   * `client-error-verbosity` (`Config.hs` `Verbosity`): `minimal` (the default,
+   * unlike PostgREST) answers an error with only `code` and `message`;
+   * `normal`/`verbose` add `details` and `hint`.
    */
   clientErrorVerbosity?: ErrorVerbosity;
   /**
@@ -2757,9 +2757,9 @@ function readResponse(
     ? csvResponse(result.rows, { status, headers })
     : single
       ? result.rows.length === 0
-        ? singularityResponse(singularNoRows(), headers)
+        ? singularityResponse(singularNoRows(errorVerbosity(state.vars.errorVerbosity)), headers)
         : result.rows.length > 1
-          ? singularityResponse(singularMultiple(result.rows.length), headers)
+          ? singularityResponse(singularMultiple(result.rows.length, errorVerbosity(state.vars.errorVerbosity)), headers)
           : jsonResponse(
               mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
               { status, headers },
@@ -2802,9 +2802,9 @@ function mutationResponse(
   let response: Response;
   if (singular) {
     response = result.rows.length === 0
-      ? singularityResponse(singularNoRows(), headers)
+      ? singularityResponse(singularNoRows(errorVerbosity(state.vars.errorVerbosity)), headers)
       : result.rows.length > 1
-        ? singularityResponse(singularMultiple(result.rows.length), headers)
+        ? singularityResponse(singularMultiple(result.rows.length, errorVerbosity(state.vars.errorVerbosity)), headers)
         : jsonResponse(
             mediaType === 'singular-json-strip' ? stripNulls(result.rows[0]) : result.rows[0],
             { status: written.status, headers },
@@ -2817,12 +2817,12 @@ function mutationResponse(
   return head ? headResponse(response) : response;
 }
 
-function singularNoRows(): Record<string, unknown> {
-  return { ...singularityError(0).toJSON() };
+function singularNoRows(verbosity: ErrorVerbosity): Record<string, unknown> {
+  return { ...singularityError(0).toJSON(verbosity) };
 }
 
-function singularMultiple(rows: number): Record<string, unknown> {
-  return { ...singularityError(rows).toJSON() };
+function singularMultiple(rows: number, verbosity: ErrorVerbosity): Record<string, unknown> {
+  return { ...singularityError(rows).toJSON(verbosity) };
 }
 
 /**

@@ -42,7 +42,7 @@ const errorOf = (body: unknown): { code: string; message: string; details: strin
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100 });
+  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose' });
   app = anygrest.app;
 });
 

@@ -40,7 +40,7 @@ thing upstream.
 | `openApiServerProxyUri` | `string` | — | Describe a proxy host in the document instead of this server (`PGRST_OPENAPI_SERVER_PROXY_URI`). |
 | `openApiSecurityActive` | `boolean` | — | Add `securityDefinitions` for the JWT header. |
 | `rootSpec` | `string` | — | Routine whose single-row result replaces the generated document at `/` (`db-root-spec`). |
-| `clientErrorVerbosity` | `'minimal' \| 'normal' \| 'verbose'` | `'verbose'` | `minimal` sends only `code` and `message`; `normal`/`verbose` add `details` and `hint` (`client-error-verbosity`). |
+| `clientErrorVerbosity` | `'minimal' \| 'normal' \| 'verbose'` | `'minimal'` | `minimal` sends only `code` and `message`; `normal`/`verbose` add `details` and `hint` (`client-error-verbosity`). Unlike PostgREST (default `verbose`), anygrest defaults to `minimal`. |
 | `maxBodyBytes` | `number` | `10485760` (10 MiB) | **anygrest extension**: largest request body accepted, in bytes. A `Content-Length` over the limit is refused before the body is read; a body without one (chunked) is read up to the limit and no further. Either way the answer is `413 PGRST113 "Request body is too large"`, on every route (table writes, `/rpc/<name>`, custom routes, `beforeRequest`). `0` or `Infinity` disables the limit. A negative or `NaN` value fails `createAnygrest` (`RangeError`). The dev server reads `MAX_BODY_BYTES` as a positive whole number of bytes or `Infinity`; anything else fails the start. |
 | `txRollbackAll` | `boolean` | `false` | Roll every request's transaction back unless it asked for `Prefer: tx=commit` (`db-tx-rollback-all`). |
 | `txAllowOverride` | `boolean` | `true` | Honour `Prefer: tx=commit\|rollback` in the request (`db-tx-allow-override`). Off: only `txRollbackAll` decides. |

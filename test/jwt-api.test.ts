@@ -30,7 +30,7 @@ describe('JWT authentication over SQLite', () => {
     await seedDemo(db);
     anygrest = await createAnygrest(
       { knex: db, dialect: 'sqlite' },
-      { jwt: { secret: 'potato', anonymousRole: 'anon' } },
+      { jwt: { secret: 'potato', anonymousRole: 'anon' }, clientErrorVerbosity: 'verbose' },
     );
   });
 
@@ -182,7 +182,7 @@ describe('JWT authentication over SQLite', () => {
   it('answers a token outside the audience with 401 PGRST303, never a database 403 (ErrorSpec.hs:166-180)', async () => {
     const strict = await createAnygrest(
       { knex: db, dialect: 'sqlite' },
-      { jwt: { secret: 'potato', audience: 'anygrest', anonymousRole: 'anon' } },
+      { jwt: { secret: 'potato', audience: 'anygrest', anonymousRole: 'anon' }, clientErrorVerbosity: 'verbose' },
     );
     const response = await strict.app.fetch(
       new Request('http://localhost/posts?select=id', auth(token({ role: 'web_user', aud: 'other' }))),
@@ -206,7 +206,7 @@ describe('JWT authentication over SQLite', () => {
     assert.equal(invalidPath.headers.get('proxy-status'), 'PostgREST; error=PGRST125');
   });
 
-  it("hides details and hint with client-error-verbosity 'minimal' (errorPayload)", async () => {
+  it("hides details and hint by default and with client-error-verbosity 'minimal' (errorPayload)", async () => {
     const minimal = await createAnygrest(
       { knex: db, dialect: 'sqlite' },
       { clientErrorVerbosity: 'minimal' },
@@ -216,6 +216,14 @@ describe('JWT authentication over SQLite', () => {
     // Only `code` and `message`, in that order (`ErrorPayload` `Minimal`).
     assert.equal(
       await response.text(),
+      '{"code":"PGRST205","message":"Could not find the table \'public.no_such_table\' in the schema cache"}',
+    );
+    // The default (unset clientErrorVerbosity) is `minimal` too.
+    const byDefault = await createAnygrest({ knex: db, dialect: 'sqlite' }, {});
+    const defaultResponse = await byDefault.app.fetch(new Request('http://localhost/no_such_table?select=id'));
+    assert.equal(defaultResponse.status, 404);
+    assert.equal(
+      await defaultResponse.text(),
       '{"code":"PGRST205","message":"Could not find the table \'public.no_such_table\' in the schema cache"}',
     );
   });

@@ -41,7 +41,7 @@ describe('PostgREST auth defaults', () => {
   async function api(jwt: AnygrestOptions['jwt'], anonymousRole?: string): Promise<Api> {
     const instance = await createAnygrest(
       { knex: db, dialect: 'sqlite' },
-      { jwt: anonymousRole === undefined ? jwt : { ...jwt, anonymousRole } },
+      { jwt: anonymousRole === undefined ? jwt : { ...jwt, anonymousRole }, clientErrorVerbosity: 'verbose' },
     );
     opened.push(instance);
     return { api: instance, fetch: async (url = 'http://localhost/posts?select=id', init) => instance.app.fetch(new Request(url, init)) };

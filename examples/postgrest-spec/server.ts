@@ -97,11 +97,10 @@ const anygrest: Anygrest = await createAnygrest(
           },
         }
       : {}),
-    // `client-error-verbosity` (`PGRST_CLIENT_ERROR_VERBOSITY`); `verbose` is
-    // the default, which is also `normal`'s shape.
-    ...(process.env.PGRST_CLIENT_ERROR_VERBOSITY
-      ? { clientErrorVerbosity: process.env.PGRST_CLIENT_ERROR_VERBOSITY as ErrorVerbosity }
-      : {}),
+    // `client-error-verbosity` (`PGRST_CLIENT_ERROR_VERBOSITY`); the spec suite
+    // expects PostgREST's default (`verbose`), while anygrest's own default is
+    // `minimal`, so the example keeps `verbose` unless the env overrides it.
+    clientErrorVerbosity: (process.env.PGRST_CLIENT_ERROR_VERBOSITY ?? 'verbose') as ErrorVerbosity,
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
     // `server-trace-header` (`PGRST_SERVER_TRACE_HEADER`); `ObservabilitySpec`

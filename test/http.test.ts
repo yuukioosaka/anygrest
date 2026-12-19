@@ -30,7 +30,7 @@ const MULTIBYTE = 'ü日本';
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { debug: false });
+  anygrest = await createAnygrest(database, { debug: false, clientErrorVerbosity: 'verbose' });
 });
 
 after(async () => {

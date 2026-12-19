@@ -38,7 +38,7 @@ after(async () => {
 async function makeApp(options: AnygrestOptions = {}): Promise<Anygrest> {
   const fresh: Database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(fresh.knex);
-  return createAnygrest(fresh, { maxRows: 100, logLevel: 'crit', ...options });
+  return createAnygrest(fresh, { maxRows: 100, logLevel: 'crit', clientErrorVerbosity: 'verbose', ...options });
 }
 
 async function json(response: Response): Promise<Record<string, unknown>> {

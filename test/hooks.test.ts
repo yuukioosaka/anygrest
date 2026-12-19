@@ -11,7 +11,7 @@ import { hookError } from '../src/hooks.ts';
 async function makeApp(options: AnygrestOptions = {}): Promise<{ anygrest: Anygrest; database: Database }> {
   const database: Database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  const anygrest = await createAnygrest(database, { maxRows: 100, logLevel: 'crit', ...options });
+  const anygrest = await createAnygrest(database, { maxRows: 100, logLevel: 'crit', clientErrorVerbosity: 'verbose', ...options });
   return { anygrest, database };
 }
 
