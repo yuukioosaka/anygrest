@@ -90,7 +90,8 @@ serve({ fetch: anygrest.fetch, port: 3000 });
 > read or write. That is fine for a local demo, but do not expose such a server
 > to others: any client gets the connecting role's privileges. To enforce
 > roles and row-level security, configure `jwt` (see
-> [Add authentication](#6-add-authentication)).
+> [Add authentication](#6-add-authentication)). For a public deployment see
+> [Hardening for internet exposure](hardening.md).
 
 `anygrest.fetch` is a plain `(Request) => Response`; `anygrest.app` is the same
 function. Nothing is tied to a framework, so the handler mounts in Express,
