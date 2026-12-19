@@ -12,7 +12,7 @@ const anygrest = await createAnygrest(database, options);
 | `anygrest.app` | Same function as `fetch` |
 | `anygrest.schema` | The introspected schema cache (tables, columns, keys, relations) |
 | `anygrest.schemaName` | The default schema this instance serves |
-| `anygrest.openapi` | The OpenAPI document, or `null` when `openapi: false`; call `await anygrest.openapiAsync()` to get it with comments before the first request |
+| `anygrest.openapi` | The OpenAPI document, or `null` when `openapi: false`. It is synchronous: under the default `openApiMode: 'follow-privileges'` it is an **empty** document (privileges cannot be checked synchronously); call `await anygrest.openapiAsync()` for the filtered document with comments |
 | `await anygrest.reload()` | Re-introspect after DDL changes (always introspects; never writes a snapshot) |
 | `await anygrest.close()` | Destroy the Knex pool (graceful shutdown, tests) |
 
@@ -25,7 +25,7 @@ thing upstream.
 | --- | --- | --- | --- |
 | `maxRows` | `number` | — | Hard cap on `limit` (`db-max-rows`). |
 | `dbAggregates` | `boolean` | `false` | Serve aggregate selects (`count()`, `col.sum()`, …) (`db-aggregates-enabled`). Off: `400 PGRST123`. |
-| `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). |
+| `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). Excluded tables are never served at `/<table>` and never listed by the OpenAPI document (`GET /`), whatever `openApiMode` is. |
 | `schemas` | `string[]` | `['public']` | Serve several schemas (`db-schemas`); the first is the default. `Accept-Profile` (reads) / `Content-Profile` (writes) picks one; an unexposed name is `406 PGRST106`. Schema names are bound as query parameters, not spliced into SQL, so on PostgreSQL any schema name (mixed case, quotes, spaces) is accepted. On Oracle a name must be a plain identifier (`[A-Za-z_$][A-Za-z0-9_$]*`), since Oracle cannot bind identifiers; a bad name fails `createAnygrest` with `invalid Oracle schema name`. |
 | `readOnly` | `boolean` | `false` | Refuse every write with `405 PGRST117` (`db-read-only`). A runtime layer, not a DB grant: a `STABLE` routine that writes still writes. |
 | `jwt` | `JwtOptions` | — | JWT authentication and request context; see [authentication.md](authentication.md). |
@@ -34,14 +34,14 @@ thing upstream.
 | `preRequest` | `string` | — | SQL routine run inside every request's transaction before the request (`db-pre-request`). |
 | `serverTiming` | `boolean` | `true` | Send `Server-Timing` (`server-timing-enabled`). |
 | `openapi` | `boolean` | `true` | Serve the OpenAPI (Swagger 2.0) document at `GET /`. |
-| `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists; `disabled` is `404 PGRST126`. |
-| `openApiTitle` | `string` | schema comment, else capitalized table name | `info.title` of `GET /`. |
+| `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists. `follow-privileges` lists only what the request's role may use (fails closed — an error or an engine that cannot filter lists nothing); `ignore-privileges` lists every relation of the served schema with its column types and comments, anonymously; `disabled` is `404 PGRST126`. `tables` applies in both modes. |
+| `openApiTitle` | `string` | schema comment, else `PostgREST API` | `info.title` of `GET /`. |
 | `openApiVersion` | `string` | package version | `info.version` of `GET /`. |
 | `openApiServerProxyUri` | `string` | — | Describe a proxy host in the document instead of this server (`PGRST_OPENAPI_SERVER_PROXY_URI`). |
 | `openApiSecurityActive` | `boolean` | — | Add `securityDefinitions` for the JWT header. |
 | `rootSpec` | `string` | — | Routine whose single-row result replaces the generated document at `/` (`db-root-spec`). |
 | `clientErrorVerbosity` | `'minimal' \| 'normal' \| 'verbose'` | `'verbose'` | `minimal` sends only `code` and `message`; `normal`/`verbose` add `details` and `hint` (`client-error-verbosity`). |
-| `maxBodyBytes` | `number` | `10485760` (10 MiB) | **anygrest extension**: largest request body accepted, in bytes. A `Content-Length` over the limit is refused before the body is read; a body without one (chunked) is read up to the limit and no further. Either way the answer is `413 PGRST113 "Request body is too large"`, on every route (table writes, `/rpc/<name>`, custom routes, `beforeRequest`). `0` or `Infinity` disables the limit. The dev server reads `MAX_BODY_BYTES`. |
+| `maxBodyBytes` | `number` | `10485760` (10 MiB) | **anygrest extension**: largest request body accepted, in bytes. A `Content-Length` over the limit is refused before the body is read; a body without one (chunked) is read up to the limit and no further. Either way the answer is `413 PGRST113 "Request body is too large"`, on every route (table writes, `/rpc/<name>`, custom routes, `beforeRequest`). `0` or `Infinity` disables the limit. A negative or `NaN` value fails `createAnygrest` (`RangeError`). The dev server reads `MAX_BODY_BYTES` as a positive whole number of bytes or `Infinity`; anything else fails the start. |
 | `txRollbackAll` | `boolean` | `false` | Roll every request's transaction back unless it asked for `Prefer: tx=commit` (`db-tx-rollback-all`). |
 | `txAllowOverride` | `boolean` | `true` | Honour `Prefer: tx=commit\|rollback` in the request (`db-tx-allow-override`). Off: only `txRollbackAll` decides. |
 | `urlUseLegacyTargetNames` | `boolean` | `true` | Allow `tasks.order` on `the_tasks:tasks` with `Warning: 299` (`url-use-legacy-target-names`); off is `400 PGRST108`. |
@@ -51,7 +51,7 @@ thing upstream.
 | `logLevel` | `'crit' \| 'error' \| 'warn' \| 'info' \| 'debug'` | `'error'` | Lowest level logged (`log-level`); `crit` logs nothing. |
 | `logger` | `(line: string) => void` | `process.stderr.write` | Where access lines go. |
 | `traceHeader` | `string` | — | Echo this request header back as `X-Request-Id` (`server-trace-header`). The name must be a valid header token (RFC 9110); a request without the header (or with an invalid value) gets no echoed header. |
-| `debug` | `boolean` | `false` | `console.error` unexpected failures. |
+| `debug` | `boolean` | `false` | Diagnostic logging to stderr: logs every transaction's SQL **with its bound values** (request data, JWT-derived claims, PII) and unexpected failures in full. For a debugging session only. The dev server reads `ANYGREST_DEBUG` (`true`/`1`; off unless set). |
 | `schemaCache` | `SchemaCacheOptions` | — | **anygrest extension**: save/load the introspection result; see [extensions/schema-cache.md](extensions/schema-cache.md). |
 | `hooks` | `Hooks` | — | **anygrest extension**: TypeScript lifecycle hooks; see [extensions/hooks.md](extensions/hooks.md). |
 | `routes` | `Routes` | — | **anygrest extension**: your own endpoints beside the generated API; see [extensions/hooks.md](extensions/hooks.md). |

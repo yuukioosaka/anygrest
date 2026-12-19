@@ -145,10 +145,17 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
   On Oracle the trusted package (`sql/oracle.sql`) is granted `EXECUTE` to
   the application roles and the login only, not `PUBLIC`: EXECUTE on it is the
   ability to write the context the policies read.
-- PostgreSQL `sql/postgres.sql` grants `EXECUTE` on the three helpers it
-  defines (`extensions.anygrest_claims()`, `anygrest_claim(text)`,
-  `anygrest_role()`) to `PUBLIC`, not on every function in the shared
-  `extensions` schema.
+- PostgreSQL `sql/postgres.sql` revokes the default `PUBLIC` `EXECUTE` on the
+  three helpers it defines (`extensions.anygrest_claims()`,
+  `anygrest_claim(text)`, `anygrest_role()`) and grants nothing itself: they
+  read the request's JWT claims, so `EXECUTE` (and `USAGE` on the `extensions`
+  schema) belongs to the application roles only. Grant them after loading the
+  file — the commented example in `sql/postgres.sql` and the PostgreSQL section
+  of [rls.md](rls.md#postgresql) show the statements:
+  `grant execute on function extensions.anygrest_claim(text) to anon, web_user;`
+  (plus `anygrest_claims()` and `anygrest_role()`). Not on every function in
+  the shared `extensions` schema. `sql/cockroachdb.sql` and
+  `sql/redshift.sql` revoke `PUBLIC` from their helpers the same way.
 - Redshift `SET SESSION AUTHORIZATION` requires a superuser; for least
   privilege, grant roles instead.
 - SQLite has no variables, so `jwt` only performs authentication there —

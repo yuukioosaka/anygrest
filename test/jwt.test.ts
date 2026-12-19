@@ -6,6 +6,7 @@ import {
   createJwtVerifier,
   decodeClaims,
   evaluateClaimsPath,
+  invalidTokenHeader,
   resolveRole,
   validateClaims,
 } from '../src/auth/jwt.ts';
@@ -187,5 +188,20 @@ describe('role claim extraction (jwt-role-claim-key)', () => {
 
   it('injects the resolved role into the stored claims', () => {
     assert.deepEqual(claimsWithRole({ sub: 'u1' }, 'web_user'), { sub: 'u1', role: 'web_user' });
+  });
+});
+
+describe('invalidTokenHeader', () => {
+  it('escapes quotes and backslashes and strips control characters from error_description', () => {
+    assert.equal(
+      invalidTokenHeader('bad "role" \\ value')['www-authenticate'],
+      'Bearer error="invalid_token", error_description="bad \\"role\\" \\\\ value"',
+    );
+    assert.equal(
+      invalidTokenHeader('line\r\nbreak\u0000')['www-authenticate'],
+      'Bearer error="invalid_token", error_description="line  break "',
+    );
+    // The sanitized header is always a valid Headers value.
+    assert.doesNotThrow(() => new Headers(invalidTokenHeader('x\r\nInjected: 1')));
   });
 });

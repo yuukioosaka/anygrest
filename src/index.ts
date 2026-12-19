@@ -21,8 +21,12 @@ export {
   applyGucHeaders,
   decodeGucHeaders,
   decodeGucStatus,
+  isRefusedResponseHeader,
   isValidHeaderName,
+  refusedResponseHeaderReason,
+  sanitizeRaiseHeaders,
   validateGucHeaders,
+  type DroppedResponseHeader,
   type GucHeader,
 } from './http/guc.js';
 export {
@@ -99,6 +103,7 @@ export {
 export { createSqliteKnex } from './db/sqlite.js';
 export { AnygrestError, translateDbError } from './errors.js';
 export { DEFAULT_MAX_BODY_BYTES } from './http/body-limit.js';
+export { parseDebug, parseMaxBodyBytes, parseMaxRows, parsePort } from './server-env.js';
 export { contentRangeH, finish, rangeStatus, type CorsOptions } from './http/response.js';
 export type {
   ColumnNode,

@@ -3,7 +3,9 @@
 -- Oracle keeps application context in a context namespace created with
 -- `CREATE CONTEXT anygrest USING app.anygrest_ctx ACCESSED GLOBALLY`; only the
 -- trusted package (`oracle-pdb-sysdba.sql`) may write it. anygrest calls
--- `<package>.set_value(namespace, key, value)` for each request variable.
+-- `<package>.set_value(namespace, key, value)` for each request variable and
+-- `<package>.clear_namespace(namespace)` after the request, before the
+-- connection returns to the pool, so claims never leak into the next request.
 --
 -- The package and the context are created inside the PDB (a root package is not
 -- resolvable from a PDB). This file therefore only owns the schema; it runs

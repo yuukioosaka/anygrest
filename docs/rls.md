@@ -75,8 +75,28 @@ grant web_user to authenticator;   -- the login anygrest connects as
 
 -- Nothing is granted to PUBLIC; `anon` only gets what an anonymous user needs.
 grant select on posts to anon;
+
+-- The helper functions (`sql/postgres.sql`) are executable by the role the
+-- policy runs as. `sql/postgres.sql` revokes the default PUBLIC EXECUTE; grant
+-- it back to the roles the API uses (and USAGE on the helper schema, which is
+-- not granted to PUBLIC):
+grant usage on schema extensions to anon, web_user;
+grant execute on function extensions.anygrest_claims() to anon, web_user;
+grant execute on function extensions.anygrest_claim(text) to anon, web_user;
+grant execute on function extensions.anygrest_role() to anon, web_user;
 ```
 
+- `sql/postgres.sql` revokes `PUBLIC`'s default `EXECUTE` on its three helpers
+  (`extensions.anygrest_claims()`, `anygrest_claim(text)`, `anygrest_role()`):
+  they read the request's JWT claims, and every role in the database could
+  otherwise call them on a session it runs in. Grant `EXECUTE` to the
+  application roles (`anon`, `web_user`) as above — a policy runs with the
+  privileges of the role the request switched to (`SET LOCAL ROLE`), so the
+  login `authenticator` needs none of its own. If you changed the helper
+  schema (`context.extraSearchPath` / a `public`-only setup), grant `USAGE` on
+  that schema too. `USAGE` alone is not enough: `EXECUTE` on a function starts
+  out granted to `PUBLIC`, and the `REVOKE` in `sql/postgres.sql` takes that
+  away, so each role also needs the `EXECUTE` grant above.
 - `SET LOCAL ROLE` is transaction-local, so the pool connection is never left
   in a role.
 - A `WITH CHECK` refusal is `42501` → `401` when the request ran as the
@@ -142,7 +162,12 @@ go
 - Grant table privileges to the database users the token roles map to; the
   policy only decides which rows those privileges reach.
 - `dbo.anygrest_claim(N'sub')` (`sql/mssql.sql`) is a scalar wrapper for
-  readability; the inline form above avoids a function call per row.
+  readability; the inline form above avoids a function call per row. The
+  helpers are not executable by `PUBLIC` by default, but they are not granted
+  to anyone either: `GRANT EXECUTE ON dbo.anygrest_claims TO web_user` (and
+  `anygrest_claim`, `anygrest_role`) for the users the token roles map to —
+  never to `PUBLIC` or `db_datareader`, or every login could read the claims
+  of the session it runs in.
 
 ## Oracle (Virtual Private Database)
 
@@ -259,11 +284,15 @@ create or replace view posts_scoped as
      or p.owner = anygrest_claim('sub')   -- JSON_EXTRACT(@jwt_claims, '$.sub')
   with check option;
 
--- The application role gets the view only — never the base table.
-grant select, insert, update, delete on app.posts_scoped to 'web_user'@'%';
+-- The view only — never the base table — and only to the role, not to the
+-- login: `web_user` is a role (`CREATE ROLE`), so it is a bare name, not a
+-- `'user'@'host'` account. `SET ROLE web_user` turns these grants on.
+grant select, insert, update, delete on app.posts_scoped to web_user;
 
--- If the login owns the table it keeps full access: revoke direct access.
-revoke all on app.posts from 'web_user'@'%';
+-- The login `authenticator` owns nothing, so it has no direct access to
+-- revoke. If you did grant the table to the login, revoke it: `SET ROLE`
+-- adds the role's privileges to the login's own, it does not replace them.
+-- revoke all on app.posts from 'authenticator'@'localhost';
 ```
 
 - `WITH CHECK OPTION` rejects writes whose new row does not satisfy the view's
@@ -279,15 +308,20 @@ revoke all on app.posts from 'web_user'@'%';
   that users should not modify.
 - Roles: anygrest switches the session to the token's `role` with
   `SET ROLE <role>` on every request and back to no role with `SET ROLE NONE`
-  afterwards (MySQL 8.0+ / MariaDB 10.0.5+). Create the roles with
+  afterwards (MySQL 8.0+ / MariaDB 10.0.5+). A role is a bare name — the same
+  name the token's `role` claim carries — not a `'user'@'host'` account:
+  `CREATE ROLE web_user; GRANT SELECT, INSERT, UPDATE, DELETE ON app.posts_scoped
+  TO web_user; CREATE USER 'authenticator'@'localhost' IDENTIFIED BY '…';
+  GRANT web_user TO 'authenticator'@'localhost';`. Create the roles with
   `CREATE ROLE`, grant each its table/view privileges, grant the roles to the
-  login (`GRANT anon, web_user TO 'authenticator'@'%'`) and give the login no
-  grants of its own — MySQL adds the active role's privileges to the login's
-  own, so a direct grant cannot be removed by `SET ROLE`. The login needs
-  `SHOW VIEW` on the schema to connect with it as its default database, and a
-  default role (`SET DEFAULT ROLE`) so introspection sees the tables; on
-  MySQL 8.0.20+ the roles also need `GRANT SHOW_ROUTINE ON *.*` for `/rpc`
-  introspection to list the functions.
+  login (`GRANT anon, web_user TO 'authenticator'@'localhost'` — match the
+  host the login really connects from, not `%`) and give the login no grants
+  of its own — MySQL adds the active role's privileges to the login's own, so
+  a direct grant cannot be removed by `SET ROLE`. The login needs `SHOW VIEW`
+  on the schema to connect with it as its default database, and a default role
+  (`SET DEFAULT ROLE`) so introspection sees the tables; on MySQL 8.0.20+ the
+  roles also need `GRANT SHOW_ROUTINE ON *.*` for `/rpc` introspection to list
+  the functions.
 - MariaDB 10.0.5+ supports roles and `SET ROLE` the same way; its
   `information_schema` honours the active role's `EXECUTE` for routines, and
   `SET DEFAULT ROLE ... FOR` is its spelling.
@@ -297,7 +331,19 @@ revoke all on app.posts from 'web_user'@'%';
 CockroachDB (like MySQL) has no row policy mechanism. The scope must be
 written by the application or through a view that reads the session settings
 (`extensions.anygrest_claim('sub')` from
-[`sql/cockroachdb.sql`](../sql/cockroachdb.sql)).
+[`sql/cockroachdb.sql`](../sql/cockroachdb.sql)):
+
+```sql
+create view my_posts as
+  select * from posts
+  where owner = extensions.anygrest_claim('sub') #>> '{}';
+
+grant select on my_posts to web_user;
+-- The helper schema is not PUBLIC, and the helpers are revoked from PUBLIC
+-- (`sql/cockroachdb.sql`): grant them to the role the view runs as.
+grant usage on schema extensions to web_user;
+grant execute on function extensions.anygrest_claim(text) to web_user;
+```
 
 ## SQLite (view + application-defined function)
 

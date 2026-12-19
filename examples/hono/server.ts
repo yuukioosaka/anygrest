@@ -23,8 +23,9 @@ app.all(`${MOUNT}/*`, (c) => {
 });
 
 // Hono's `/api/*` does not match `/api` itself, so serve the OpenAPI document
-// at the mount point too.
-app.get(MOUNT, (c) => c.json(anygrest.openapi!));
+// at the mount point too. `openapiAsync()` applies the same privilege
+// filtering as `GET /`; the synchronous `openapi` getter cannot.
+app.get(MOUNT, async (c) => c.json(await anygrest.openapiAsync()));
 
 /** Closes the sqlite pool (tests / graceful shutdown). */
 export const dispose = (): Promise<void> => anygrest.close();

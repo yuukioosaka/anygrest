@@ -112,7 +112,7 @@ const anygrest: Anygrest = await createAnygrest(
     logLevel: parseLogLevel(process.env.ANYGREST_LOG_LEVEL ?? 'crit'),
     // `debug` prints a request's failed statement and its driver error to
     // stderr (the spec runs at `crit`, which keeps the log to the spec's own
-    // output); `src/server.ts` has it on, this server is off unless asked.
+    // output); off unless asked, like `src/server.ts` (`ANYGREST_DEBUG`).
     ...(process.env.ANYGREST_DEBUG === 'true' ? { debug: true } : {}),
     // `db-tx-rollback-all`: every request's transaction is rolled back unless
     // it asked to commit (`MainTx.hs` `rollbackRequested`), which is how the

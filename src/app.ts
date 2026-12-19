@@ -115,6 +115,7 @@ import { createFetch, stripRoutePrefix, type RequestListener, type RouterRequest
 import {
   OPENAPI_CONTENT_TYPE,
   buildOpenApi,
+  emptySchema,
   loadOpenApiMeta,
   normalizedRootSpec,
   openApiDisabled,
@@ -308,7 +309,12 @@ export interface AnygrestOptions {
    * (`request.jwt.claims`, …) and may raise an error to reject the request.
    */
   preRequest?: string;
-  /** Emit `console.error` for unexpected failures. */
+  /**
+   * Diagnostic logging to stderr, off by default. On, every transaction's SQL
+   * is logged together with its bound values (request data, JWT-derived
+   * claims, PII) and unexpected failures are logged in full. Enable it for a
+   * debugging session only; never in a server that handles real users' data.
+   */
   debug?: boolean;
   /**
    * PostgREST `url-use-legacy-target-names` (default `true`): an embedded
@@ -644,8 +650,12 @@ export async function createAnygrest(
   // roles.
   const openApiFor = async (state: RequestState, cache: SchemaCache): Promise<Record<string, unknown>> => {
     const meta = await loadOpenApiMeta(database, cache);
-    const visible = await visibleSchema(database, cache, openApiModeOf(options.openApiMode), (work) =>
-      inTransaction(state, (handle) => work(handle)),
+    const visible = await visibleSchema(
+      database,
+      cache,
+      openApiModeOf(options.openApiMode),
+      (work) => inTransaction(state, (handle) => work(handle)),
+      { tables: options.tables, debug: options.debug === true },
     );
     return buildOpenApi(visible, meta, options);
   };
@@ -1005,16 +1015,33 @@ export async function createAnygrest(
       return schema.schema;
     },
     get openapi() {
-      // The synchronous getter cannot run the `follow-privileges` queries: it
-      // reports what the cache itself holds (every exposed relation), which is
-      // `openapi-mode: ignore-privileges`. `openapiAsync()` decides per request.
+      // The synchronous getter cannot run the `follow-privileges` queries, so
+      // it never reports the unfiltered cache in the default mode: it serves an
+      // empty document (no tables, no routines) and `openapiAsync()` / `GET /`
+      // return the filtered one. In `ignore-privileges` mode it reports the
+      // cache as is, with the `tables` allowlist applied by `buildOpenApi`.
       if (options.openapi === false) return null;
       void loadOpenApiMeta(database, schema);
+      if (openApiModeOf(options.openApiMode) === 'follow-privileges') {
+        return buildOpenApi(emptySchema(schema), null, options);
+      }
       return buildOpenApi(schema, null, options);
     },
     async openapiAsync() {
       if (options.openapi === false) return null;
-      return buildOpenApi(schema, await loadOpenApiMeta(database, schema), options);
+      const meta = await loadOpenApiMeta(database, schema);
+      const mode = openApiModeOf(options.openApiMode);
+      // No request is in scope here, so the privilege checks run as the
+      // connection's role (and fail closed if the query errors). `tables`
+      // applies in both modes.
+      const visible = await visibleSchema(
+        database,
+        schema,
+        mode,
+        (work) => work({ knex: database.knex }),
+        { tables: options.tables, debug: options.debug === true },
+      );
+      return buildOpenApi(visible, meta, options);
     },
     async reload() {
       // Every exposed schema is re-read, so `db-schemas` reloads as one unit.

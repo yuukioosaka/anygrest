@@ -110,7 +110,11 @@ PostgREST has no equivalent of:
   and column comments, column `format` and `enum` labels, and the `/rpc/<name>`
   paths are all emitted. `openApiMode` selects `follow-privileges` (default),
   `ignore-privileges` or `disabled` (`404 PGRST126`), and a `rootSpec` routine
-  can replace the generated document.
+  can replace the generated document. `follow-privileges` fails **closed**: an
+  engine or query that cannot report the request role's privileges lists no
+  tables rather than the full schema (PostgREST has no such engine-dependent
+  fallback); the `tables` allowlist hides tables from the document in both
+  modes.
 - **RPC is served and documented**: `PGRST202` / `PGRST203` (overload
   resolution by parameter name) work, and each routine appears as a
   `POST /rpc/<name>` path with its arguments.

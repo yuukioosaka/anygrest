@@ -92,13 +92,15 @@ create function `add`(a int, b int) returns int deterministic no sql return a + 
 -- claim, `app_reader` here) turns the role's grants on and the login's own
 -- grants off. The login is `authenticator` (the PostgREST model), not
 -- `web_user`: MySQL refuses to grant a role to an account with the same name
--- (it would create a loop).
-create user if not exists 'authenticator'@'%' identified by 'authenticator';
-revoke all privileges, grant option from 'authenticator'@'%';
+-- (it would create a loop). The host is `localhost` -- the one the suite and
+-- the reference PostgREST connect from (`test/integration/setup.ts`); `%`
+-- would let the login in from any host.
+create user if not exists 'authenticator'@'localhost' identified by 'authenticator';
+revoke all privileges, grant option from 'authenticator'@'localhost';
 -- `SHOW VIEW` is the smallest database-level privilege that lets the login
 -- connect with `app` as its default database; it reads no table data, so the
 -- table privileges still come only from the role `SET ROLE` enables.
-grant show view on app.* to 'authenticator'@'%';
+grant show view on app.* to 'authenticator'@'localhost';
 
 -- `app_reader` is the SELECT-only role the cross-spec suite's tokens ask for.
 -- A role is a bare name (`CREATE ROLE`), not a `user@host` account, and it
@@ -116,9 +118,11 @@ grant execute on function app.anygrest_claim to app_reader;
 grant execute on function app.`add` to app_reader;
 
 -- `authenticator` needs to read claims through `anygrest_claim` even outside a
--- request's role (the live suite's connection-reuse check); EXECUTE on the
--- helper reads `@jwt_claims` and touches no table.
-grant execute on function app.anygrest_claim to 'authenticator'@'%';
+-- request's role (the live suite's connection-reuse check) and to list the
+-- scalar RPC for introspection; EXECUTE on either reads the variable or does
+-- arithmetic and touches no table.
+grant execute on function app.anygrest_claim to 'authenticator'@'localhost';
+grant execute on function app.`add` to 'authenticator'@'localhost';
 
 -- `web_user` is the write role (the live suite's default token and the
 -- cross-spec suite run as it). It reads and writes, through the view as well.
@@ -130,8 +134,8 @@ grant select on app.posts_scoped to web_user;
 grant execute on function app.anygrest_claim to web_user;
 grant execute on function app.`add` to web_user;
 
-grant app_reader to 'authenticator'@'%';
-grant web_user to 'authenticator'@'%';
+grant app_reader to 'authenticator'@'localhost';
+grant web_user to 'authenticator'@'localhost';
 
 -- MySQL's `information_schema` hides tables and columns the current user has
 -- no privilege on, and anygrest introspects the schema as the login (outside
@@ -140,8 +144,8 @@ grant web_user to 'authenticator'@'%';
 -- request still runs with exactly the token's role.
 -- The syntax differs per engine: MySQL takes `TO`, MariaDB `FOR` (MySQL skips
 -- the `/*M! ... */` block, MariaDB skips the versioned `/*!80000 ... */` one).
-/*!80000 SET DEFAULT ROLE app_reader TO 'authenticator'@'%' */;
-/*M! SET DEFAULT ROLE app_reader FOR 'authenticator'@'%' */;
+/*!80000 SET DEFAULT ROLE app_reader TO 'authenticator'@'localhost' */;
+/*M! SET DEFAULT ROLE app_reader FOR 'authenticator'@'localhost' */;
 
 -- MySQL 8 only lists a routine in `information_schema.ROUTINES` when the
 -- login has a direct EXECUTE on it or the global `SHOW_ROUTINE` privilege
@@ -151,3 +155,6 @@ grant web_user to 'authenticator'@'%';
 -- active role's EXECUTE.
 /*!80020 GRANT SHOW_ROUTINE ON *.* TO app_reader */;
 /*!80020 GRANT SHOW_ROUTINE ON *.* TO web_user */;
+-- The login introspects as itself (no active role), so it needs the same
+-- routine metadata visibility to list the scalar RPC for `/rpc/add`.
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO 'authenticator'@'localhost' */;

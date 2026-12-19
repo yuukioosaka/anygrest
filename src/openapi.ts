@@ -619,6 +619,16 @@ export interface OpenApiDocumentOptions {
   openApiTitle?: string;
   openApiDescription?: string;
   openApiVersion?: string;
+  /** `options.tables`: the relations the API exposes; never listed without. */
+  tables?: AnygrestOptions['tables'];
+}
+
+/** Whether `options.tables` admits `table`; no allowlist means every relation. */
+function allowsTable(options: OpenApiDocumentOptions, table: TableMeta): boolean {
+  if (!options.tables) return true;
+  return typeof options.tables === 'function'
+    ? options.tables(table)
+    : options.tables.includes(table.name);
 }
 
 /**
@@ -632,9 +642,12 @@ export function buildOpenApi(
   options: OpenApiDocumentOptions = {},
   address: { host: string; port: number } = serverAddress(),
 ): Record<string, unknown> {
-  const tables = [...schema.tables.values()];
-  const routines = [...schema.functions.values()].flat();
+  const routineList = [...schema.functions.values()].flat();
   const definitions: Record<string, SchemaObject> = {};
+  // The `tables` allowlist is enforced here as well as on the schema cache:
+  // the document is built from the cache passed in, which may not have had it
+  // applied, and `ignore-privileges` must never list a table the API excludes.
+  const tables = [...schema.tables.values()].filter((table) => allowsTable(options, table));
   for (const table of tables) definitions[table.name] = tableDefinition(schema, table, meta);
   const paths: Record<string, SchemaObject> = {
     '/': {
@@ -649,7 +662,7 @@ export function buildOpenApi(
   for (const table of tables) {
     paths[`/${table.name}`] = tablePathItem(table, normalizedComment(meta?.tableComments.get(table.name)));
   }
-  for (const routine of routines) {
+  for (const routine of routineList) {
     paths[`/rpc/${routine.name}`] = routinePathItem(routine, normalizedComment(meta?.functionComments.get(routine.name)), schema.schema);
   }
 
@@ -755,39 +768,233 @@ const ACCESSIBLE_FUNCTIONS_SQL = `
 /** The transaction runner of `app.ts`, so the role queries run as the request's role. */
 export type OpenApiTransaction = <T>(work: (handle: { knex: Knex }) => Promise<T>) => Promise<T>;
 
+/** The bare engine name of a dialect (`'postgres'`, `'mysql'`, `'oracle'`, …). */
+function dialectOf(cache: SchemaCache): string {
+  const name = cache.dialectName ?? cache.dialect;
+  return String(typeof name === 'string' ? name : ((name as { dialect?: string }).dialect ?? 'postgres')).toLowerCase();
+}
+
+/** Results of a raw query, across the drivers (pg/mssql `rows`, mysql2 `[rows]`, oracledb `rows`). */
+async function rawRows(knex: Knex, sql: string, bindings: string[] = []): Promise<Row[]> {
+  const result = (await knex.raw(sql, bindings)) as { rows?: Row[] } | [Row[], unknown] | Row[];
+  if (Array.isArray(result)) {
+    // mysql2 returns `[rows, fields]`; the other drivers a plain row array.
+    return Array.isArray(result[0]) ? (result[0] as Row[]) : (result as Row[]);
+  }
+  return result.rows ?? [];
+}
+
 /**
- * The schema cache the document is built from: `follow-privileges` narrows it to
- * what the request's role may reach; `ignore-privileges` lists every relation
- * of the served schema. A role whose privileges cannot be read (a non-PostgreSQL
- * engine, or a failed query) keeps the whole cache — the document then shows
- * more than the role can query, never less.
+ * A privilege filter's result: the names the request's role may reach. When
+ * the engine cannot answer (no privilege catalogue, or the query fails), the
+ * filter throws and the caller serves an empty document instead of the full
+ * cache.
+ */
+interface AccessibleNames {
+  tables: Set<string>;
+  functions: Set<string>;
+}
+
+/** The relation names of a catalogue query; the driver may spell the alias `NAME`. */
+function nameSet(rows: Row[], key = 'name'): Set<string> {
+  return new Set(rows.map((row) => String(row[key] ?? row[key.toUpperCase()] ?? row[key.toLowerCase()] ?? '')));
+}
+
+/** PostgreSQL: the owner / privilege / EXECUTE checks PostgREST runs, as the request's role. */
+async function postgresAccessible(knex: Knex, schema: string): Promise<AccessibleNames> {
+  const [tableRows, functionRows] = await Promise.all([
+    rows(knex, ACCESSIBLE_TABLES_SQL, schema),
+    rows(knex, ACCESSIBLE_FUNCTIONS_SQL, schema),
+  ]);
+  return { tables: nameSet(tableRows), functions: nameSet(functionRows) };
+}
+
+/**
+ * MySQL/MariaDB and MSSQL: `information_schema` reports the *current* user's
+ * grants (`TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`, `ROUTINE_PRIVILEGES`), so
+ * what it lists is what the connection's role may reach. Oracle reads
+ * `USER_TAB_PRIVS` / `USER_COL_PRIVS` (grants to the user, its enabled roles,
+ * and `PUBLIC` through `SESSION_ROLES`). SQLite has no roles or privileges at
+ * all, so there is nothing to filter (it is handled in `visibleSchema`).
+ */
+async function otherAccessible(knex: Knex, dialect: string, schema: string): Promise<AccessibleNames> {
+  switch (dialect) {
+    case 'mysql':
+    case 'mysql2':
+    case 'mariadb': {
+      // `GRANTEE` is spelled `'user'@'host'` (MySQL, also for roles) or `user`
+      // (MariaDB); `CURRENT_USER()` is the login, `CURRENT_ROLE()` the active
+      // role after `SET ROLE`. A login's own grants always apply in MySQL, so
+      // both are checked.
+      const grantee = `REPLACE(REPLACE(GRANTEE, '''', ''), '"', '') IN (
+        CURRENT_USER(),
+        COALESCE(REPLACE(REPLACE(CURRENT_ROLE(), '''', ''), '"', ''), CURRENT_USER())
+      )`;
+      const [tableRows, functionRows] = await Promise.all([
+        rawRows(knex, `
+          SELECT DISTINCT TABLE_NAME AS name
+          FROM information_schema.TABLE_PRIVILEGES
+          WHERE TABLE_SCHEMA = DATABASE()
+            AND ${grantee}
+            AND PRIVILEGE_TYPE IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES')
+          UNION
+          SELECT DISTINCT TABLE_NAME
+          FROM information_schema.COLUMN_PRIVILEGES
+          WHERE TABLE_SCHEMA = DATABASE()
+            AND ${grantee}
+            AND PRIVILEGE_TYPE IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+        `),
+        rawRows(knex, `
+          SELECT DISTINCT ROUTINE_NAME AS name
+          FROM information_schema.ROUTINE_PRIVILEGES
+          WHERE ROUTINE_SCHEMA = DATABASE()
+            AND PRIVILEGE_TYPE = 'EXECUTE'
+            AND REPLACE(REPLACE(GRANTEE, '''', ''), '"', '') IN (
+              CURRENT_USER(),
+              COALESCE(REPLACE(REPLACE(CURRENT_ROLE(), '''', ''), '"', ''), CURRENT_USER())
+            )
+          UNION
+          SELECT DISTINCT r.ROUTINE_NAME
+          FROM information_schema.ROUTINES r
+          WHERE r.ROUTINE_SCHEMA = DATABASE()
+            AND r.ROUTINE_TYPE = 'FUNCTION'
+            AND REPLACE(r.DEFINER, '''', '') = CURRENT_USER()
+        `),
+      ]);
+      return { tables: nameSet(tableRows), functions: nameSet(functionRows) };
+    }
+    case 'mssql': {
+      // `EXECUTE AS USER` makes `CURRENT_USER` the request's user, which is
+      // what the `information_schema` privilege views are scoped to; a fixed
+      // database role bypasses the per-object rows (`db_owner`, the data
+      // reader/writer roles).
+      const [tableRows, functionRows] = await Promise.all([
+        rawRows(knex, `
+          SELECT DISTINCT t.TABLE_NAME AS name
+          FROM information_schema.TABLES t
+          WHERE t.TABLE_SCHEMA = ?
+            AND (IS_MEMBER('db_owner') = 1
+              OR IS_ROLEMEMBER('db_datareader') = 1 OR IS_ROLEMEMBER('db_datawriter') = 1
+              OR EXISTS (SELECT 1 FROM information_schema.TABLE_PRIVILEGES p
+                         WHERE p.TABLE_SCHEMA = t.TABLE_SCHEMA AND p.TABLE_NAME = t.TABLE_NAME
+                           AND p.PRIVILEGE_TYPE IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'REFERENCES')
+                           AND p.GRANTEE = CURRENT_USER)
+              OR EXISTS (SELECT 1 FROM information_schema.COLUMN_PRIVILEGES cp
+                         WHERE cp.TABLE_SCHEMA = t.TABLE_SCHEMA AND cp.TABLE_NAME = t.TABLE_NAME
+                           AND cp.PRIVILEGE_TYPE IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+                           AND cp.GRANTEE = CURRENT_USER))
+        `, [schema]),
+        rawRows(knex, `
+          SELECT DISTINCT r.ROUTINE_NAME AS name
+          FROM information_schema.ROUTINES r
+          WHERE r.ROUTINE_SCHEMA = ?
+            AND (IS_MEMBER('db_owner') = 1
+              OR EXISTS (SELECT 1 FROM information_schema.ROUTINE_PRIVILEGES p
+                         WHERE p.SPECIFIC_SCHEMA = r.SPECIFIC_SCHEMA AND p.SPECIFIC_NAME = r.SPECIFIC_NAME
+                           AND p.PRIVILEGE_TYPE = 'EXECUTE'
+                           AND p.GRANTEE = CURRENT_USER))
+        `, [schema]),
+      ]);
+      return { tables: nameSet(tableRows), functions: nameSet(functionRows) };
+    }
+    case 'oracle': {
+      // `SESSION_ROLES` is the role set the request's session holds (`SET ROLE`
+      // changed it); `USER` and `PUBLIC` are always grant recipients.
+      const grantees = `(SELECT USER FROM dual UNION SELECT role FROM session_roles UNION SELECT 'PUBLIC' FROM dual)`;
+      const [tableRows, functionRows] = await Promise.all([
+        rawRows(knex, `
+          SELECT DISTINCT TABLE_NAME AS name
+          FROM user_tab_privs
+          WHERE GRANTEE IN ${grantees}
+            AND PRIVILEGE IN ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'READ', 'REFERENCES')
+          UNION
+          SELECT DISTINCT TABLE_NAME
+          FROM user_col_privs
+          WHERE GRANTEE IN ${grantees}
+            AND PRIVILEGE IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+        `),
+        rawRows(knex, `
+          SELECT DISTINCT OBJECT_NAME AS name
+          FROM user_tab_privs
+          WHERE GRANTEE IN ${grantees} AND PRIVILEGE = 'EXECUTE'
+        `),
+      ]);
+      return { tables: nameSet(tableRows), functions: nameSet(functionRows) };
+    }
+    default:
+      throw new Error(`privilege filtering is not implemented for '${dialect}'`);
+  }
+}
+
+/** A cache with no tables and no routines: the document the privileged path serves when it cannot verify. */
+export function emptySchema(cache: SchemaCache): SchemaCache {
+  return new SchemaCache(cache.db, cache.dialect, new Map(), new Map(), cache.schema, cache.representations, cache.dialectName);
+}
+
+/**
+ * The schema cache the document is built from. `follow-privileges` narrows it
+ * to what the request's role may reach: the privilege queries run inside the
+ * request's transaction, as the request's role (`SET ROLE` / `EXECUTE AS USER`
+ * are applied by the session there). PostgreSQL reads `pg_catalog`'s privilege
+ * functions; MySQL/MariaDB, MSSQL and Oracle read their privilege catalogs;
+ * SQLite has no roles and lists the exposed schema. A privilege read that
+ * errors, or an engine that cannot filter, returns an **empty** schema — fail
+ * closed — never the full cache. `ignore-privileges` keeps every relation of
+ * the served schema. In both modes `options.tables` still hides the tables it
+ * excludes.
  */
 export async function visibleSchema(
   database: { knex: Knex },
   cache: SchemaCache,
   mode: OpenApiMode,
   inTransaction: OpenApiTransaction,
+  options: { tables?: AnygrestOptions['tables']; debug?: boolean } = {},
 ): Promise<SchemaCache> {
-  if (mode !== 'follow-privileges' || !POSTGRES_DIALECTS.has(String(cache.dialectName))) return cache;
-  let tables: Set<string>;
-  let functions: Set<string>;
+  const dialect = dialectOf(cache);
+  if (mode !== 'follow-privileges') return narrowed(cache, options);
   try {
-    ({ tables, functions } = await inTransaction(async ({ knex }) => {
-      const [tableRows, functionRows] = await Promise.all([
-        rows(knex, ACCESSIBLE_TABLES_SQL, cache.schema),
-        rows(knex, ACCESSIBLE_FUNCTIONS_SQL, cache.schema),
-      ]);
-      return {
-        tables: new Set(tableRows.map((row) => String(row.name))),
-        functions: new Set(functionRows.map((row) => String(row.name))),
-      };
-    }));
-  } catch {
-    return cache;
+    if (dialect === 'sqlite') {
+      // SQLite has no `SET ROLE` and no privilege catalogue; every connection
+      // has the same rights to the file.
+      return narrowed(cache, options);
+    }
+    const names = await inTransaction(async ({ knex }) =>
+      POSTGRES_DIALECTS.has(dialect)
+        ? postgresAccessible(knex, cache.schema)
+        : otherAccessible(knex, dialect, cache.schema),
+    );
+    return narrowed(cache, { ...options, only: names });
+  } catch (error) {
+    if (options.debug === true) {
+      console.error(`anygrest: openapi: privilege filtering failed on '${dialect}' (${String(error)}); serving an empty document`);
+    }
+    return emptySchema(cache);
   }
-  const keptTables = new Map([...cache.tables].filter(([, table]) => tables.has(table.name)));
+}
+
+/** The cache with the `tables` allowlist and, when given, the privileged names applied. */
+function narrowed(
+  cache: SchemaCache,
+  options: { tables?: AnygrestOptions['tables']; only?: AccessibleNames },
+): SchemaCache {
+  if (options.tables === undefined && options.only === undefined) return cache;
+  // The privilege catalogs spell names the way the engine stores them (MySQL
+  // and MSSQL may return either case, Oracle upper-case); the cache folds the
+  // names of case-insensitive engines to lower-case. PostgreSQL's keys are
+  // exact, and so is its catalogue query's comparison.
+  const privileged = (names: Set<string>, name: string): boolean => {
+    if (names.has(name)) return true;
+    return !POSTGRES_DIALECTS.has(dialectOf(cache)) && (names.has(name.toLowerCase()) || names.has(name.toUpperCase()));
+  };
+  const keptTables = new Map(
+    [...cache.tables].filter(([, table]) => {
+      // `allowsTable` queries the predicate by relation meta, as `app.ts` does.
+      if (options.tables !== undefined && !allowsTable({ tables: options.tables }, table)) return false;
+      return options.only === undefined || privileged(options.only.tables, table.name);
+    }),
+  );
   const keptFunctions = new Map(
-    [...cache.functions].filter(([name]) => functions.has(name)).map(([name, list]) => [name, list] as const),
+    [...cache.functions].filter(([name]) => options.only === undefined || privileged(options.only.functions, name)),
   );
   return new SchemaCache(cache.db, cache.dialect, keptTables, keptFunctions, cache.schema, cache.representations, cache.dialectName);
 }

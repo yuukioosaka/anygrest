@@ -222,6 +222,104 @@ describe('Oracle session', () => {
     assert.equal(last.bindings[0], JSON.stringify(CONTEXT.claims));
   });
 
+  it('clears the keys the request wrote through the package', async () => {
+    const session = new OracleSession();
+    await apply(session);
+    const { trx, calls } = recorder();
+    await session.reset!(trx);
+    // The package wrote the context and the identifier was never touched; the
+    // request's role (CONTEXT.role) is reset with SET ROLE NONE after the
+    // context is cleared.
+    assert.deepEqual(calls.map((call) => call.sql), [
+      'BEGIN anygrest_ctx.clear_namespace(?); END;',
+      'SET ROLE NONE',
+    ]);
+    assert.deepEqual(calls[0]!.bindings, ['anygrest']);
+  });
+
+  it('clears the identifier after a request that used the CLIENT_IDENTIFIER fallback', async () => {
+    const trx = {
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    const session = new OracleSession();
+    await session.apply(trx, CONTEXT);
+    const { trx: resetTrx, calls } = recorder();
+    await session.reset!(resetTrx);
+    // `jwt_claims` is attempted before the package is found missing, so the
+    // cleanup still tries to clear it (a partial write must not be assumed
+    // away) and clears the identifier the request set.
+    assert.deepEqual(calls.map((call) => call.sql), [
+      'BEGIN anygrest_ctx.clear_namespace(?); END;',
+      'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
+      'SET ROLE NONE',
+    ]);
+  });
+
+  it('rejects when clear_namespace fails and still attempts the identifier cleanup', async () => {
+    const session = new OracleSession();
+    // The package is missing: the request wrote the identifier only.
+    const applyTrx = {
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await session.apply(applyTrx, CONTEXT);
+    const calls: Call[] = [];
+    const trx = {
+      raw(sql: string, bindings?: unknown[]) {
+        calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), bindings: bindings ?? [] });
+        if (/clear_namespace/.test(sql)) return Promise.reject(new Error('ORA-01031: insufficient privileges'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await assert.rejects(() => session.reset!(trx), /ORA-01031/);
+    assert.deepEqual(calls.map((call) => call.sql), [
+      'BEGIN anygrest_ctx.clear_namespace(?); END;',
+      'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
+      'SET ROLE NONE',
+    ]);
+  });
+
+  it('clears the keys it wrote directly when the installed package has no clear_namespace', async () => {
+    const session = new OracleSession();
+    await apply(session);
+    const calls: Call[] = [];
+    const trx = {
+      raw(sql: string, bindings?: unknown[]) {
+        calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), bindings: bindings ?? [] });
+        if (/clear_namespace/.test(sql)) {
+          return Promise.reject(new Error('ORA-06550: line 1, column 7: PLS-00302: component \'CLEAR_NAMESPACE\' must be declared'));
+        }
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await session.reset!(trx);
+    const clears = calls.filter((call) => call.sql === 'BEGIN DBMS_SESSION.CLEAR_CONTEXT(?, ?, NULL); END;');
+    assert.deepEqual(
+      clears.map((call) => call.bindings),
+      [
+        ['anygrest', 'jwt_claims'],
+        ['anygrest', 'request_method'],
+        ['anygrest', 'request_path'],
+        ['anygrest', 'request_headers'],
+        ['anygrest', 'request_cookies'],
+      ],
+    );
+    // No blind `CLEAR_CONTEXT(ns, NULL)`: that only clears the default attribute.
+    assert.ok(calls.every((call) => !/CLEAR_CONTEXT\(\?, NULL\)/.test(call.sql)));
+  });
+
+  it('leaves a connection alone when the request wrote nothing to it', async () => {
+    const session = new OracleSession();
+    const { trx, calls } = recorder();
+    await session.reset!(trx);
+    assert.equal(calls.length, 0);
+  });
+
   it('keeps the request when the identifier rejects long claims (ORA-28264)', async () => {
     const trx = {
       transaction: async () => trx,
@@ -335,6 +433,47 @@ describe('withRequestContext', () => {
   }
 
   /**
+   * A pool that hands out a fresh connection (and a fresh transaction over it)
+   * per acquire and records how each was released. `connections[i]` is the
+   * connection of attempt `i + 1`, `transactions[i]` its transaction, and
+   * `disposed[i]` is `true` when attempt `i + 1`'s connection was marked
+   * `__knex__disposed` before release.
+   */
+  function pooledKnex(options: { count?: number } = {}): {
+    knex: Knex;
+    connections: Array<Record<string, unknown>>;
+    transactions: FakeTransaction[];
+    disposed: boolean[];
+    released: number[];
+    newTransaction: (index: number) => FakeTransaction;
+  } {
+    const count = options.count ?? 1;
+    const connections: Array<Record<string, unknown>> = Array.from({ length: count }, (_, index) => ({ connection: index }));
+    const transactions: FakeTransaction[] = [];
+    const newTransaction = (index: number) => {
+      const trx = transactions[index] ?? new FakeTransaction();
+      transactions[index] = trx;
+      return trx;
+    };
+    const disposed: boolean[] = [];
+    const released: number[] = [];
+    let acquired = 0;
+    const client = {
+      acquireConnection: async () => connections[acquired++],
+      releaseConnection: async (connection: Record<string, unknown>) => {
+        const index = connections.indexOf(connection);
+        disposed[index] = connection.__knex__disposed === true;
+        released.push(index);
+      },
+    };
+    const transaction = async (_container: undefined, config: { connection: Record<string, unknown> }) => {
+      assert.ok(config.connection, "the transaction runs on the request's own connection");
+      return newTransaction(connections.indexOf(config.connection));
+    };
+    return { knex: { client, transaction } as unknown as Knex, connections, transactions, disposed, released, newTransaction };
+  }
+
+  /**
    * The request opens a connection of its own and runs its transaction on it,
    * so the driver states the `BEGIN` and the end there. `connection` is the
    * object handed to the pool on release, so tests can inspect its disposal
@@ -381,6 +520,118 @@ describe('withRequestContext', () => {
     );
     assert.ok(trx.calls.some((call) => call === 'SET ROLE NONE'), 'the role must be reset');
     assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('discards the MySQL connection when SET ROLE fails, after trying SET ROLE NONE', async () => {
+    // A `SET ROLE` that throws may have been applied by the server before the
+    // driver saw the error (or its reply was lost): the reset must still run
+    // `SET ROLE NONE`, and the connection must not be released for reuse.
+    const trx = new FakeTransaction();
+    trx.failRaw = /^SET ROLE `web_user`$/;
+    const session = new MysqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: SET ROLE `web_user`/,
+    );
+    assert.ok(trx.calls.includes('SET ROLE NONE'), 'the failed SET ROLE is still followed by SET ROLE NONE');
+    assert.match(trx.calls.at(-2) ?? '', /SET @jwt_claims = NULL/);
+    assert.equal(trx.calls.at(-1), 'ROLLBACK');
+    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown role must be discarded');
+  });
+
+  it('discards the MySQL connection when the role reset fails after a failed SET ROLE', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /SET ROLE/;
+    const session = new MysqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: SET ROLE `web_user`/,
+    );
+    // The role reset was tried on both paths (success and error) and failed
+    // both ways, so the connection is discarded rather than pooled.
+    assert.equal(connection.__knex__disposed, true);
+  });
+
+  it('discards the MySQL connection when the role reset cannot restore default roles', async () => {
+    // SET ROLE NONE rejected and the SET ROLE DEFAULT fallback failing too: the
+    // session role is unknown, so the connection must not be pooled even if
+    // the user variables were cleared.
+    const failingSession = new MysqlSession();
+    const failingTrx = new FakeTransaction();
+    failingTrx.failRaw = /SET ROLE NONE|SET ROLE DEFAULT/;
+    const connection: Record<string, unknown> = { connection: true };
+    await withRequestContext(fakeKnex(failingTrx, connection), failingSession, CONTEXT, async () => 1);
+    assert.ok(failingTrx.calls.includes('SET ROLE DEFAULT'), 'the fallback was tried');
+    assert.ok(failingTrx.calls.some((call) => /SET @jwt_claims = NULL/.test(call)), 'the variables are cleared too');
+    assert.equal(connection.__knex__disposed, true, 'an un-resettable role must discard the connection');
+  });
+
+  it('does not reuse the connection for the CockroachDB retry once apply ran on it', async () => {
+    // The retry is only safe on a connection the failed attempt never touched
+    // (or one whose state was fully reverted). An aborted transaction cannot
+    // run `reset` (the driver rejects statements in the aborted transaction in
+    // production, the fake does not), so the attempt is disposed and the next
+    // attempt runs on a fresh connection.
+    const pool = pooledKnex({ count: 2 });
+    const aborted = new FakeTransaction();
+    aborted.failRaw = /select set_config/;
+    aborted.raw = async function (this: FakeTransaction, sql: string): Promise<unknown[]> {
+      const statement = sql.replace(/\s+/g, ' ').trim();
+      this.calls.push(statement);
+      if (/select set_config/.test(statement)) {
+        const error = new Error('current transaction is aborted, commands ignored until end of transaction block');
+        (error as { code?: string }).code = '25P02';
+        throw error;
+      }
+      return [];
+    };
+    pool.transactions[0] = aborted;
+    const session = new PostgresSession(true);
+    const result = await withRequestContext(pool.knex, session, CONTEXT, async () => 7);
+    assert.equal(result, 7);
+    assert.equal(pool.transactions.length, 2, 'the retry ran on a second connection');
+    assert.equal(pool.disposed[0], true, 'the connection of the failed attempt is discarded');
+    assert.equal(pool.disposed[1], false, 'the successful attempt keeps its connection');
+    assert.deepEqual(pool.released, [0, 1]);
+  });
+
+  it('does not retry an aborted transaction for engines that do not retry', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /^SET ROLE `web_user`$/;
+    const session = new MysqlSession();
+    const pool = pooledKnex({ count: 2 });
+    pool.transactions[0] = trx;
+    await assert.rejects(withRequestContext(pool.knex, session, CONTEXT, async () => 1), /raw failed/);
+    assert.equal(pool.transactions.length, 1, 'no retry for MySQL');
+    assert.equal(pool.disposed[0], true, 'the connection is discarded');
+  });
+
+  it('discards the MSSQL connection when EXECUTE AS USER fails, after trying REVERT', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /^EXECUTE AS USER/;
+    const session = new MssqlSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: EXECUTE AS USER/,
+    );
+    assert.ok(trx.calls.some((call) => /REVERT/.test(call)), 'a failed impersonation is still reverted');
+    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown impersonation must be discarded');
+  });
+
+  it('discards the Redshift connection when SET SESSION AUTHORIZATION fails, after trying RESET', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /^SET SESSION AUTHORIZATION/;
+    const session = new RedshiftSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /raw failed: SET SESSION AUTHORIZATION/,
+    );
+    assert.ok(trx.calls.includes('RESET SESSION AUTHORIZATION'), 'a failed switch is still reset');
+    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown session user must be discarded');
   });
 
   it('rolls back and still clears connection state when the handler throws', async () => {
@@ -450,6 +701,106 @@ describe('withRequestContext', () => {
     const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
     assert.equal(result, 1);
     assert.equal(connection.__knex__disposed, true, 'a connection with stale session context must be discarded');
+  });
+
+  it('clears the Oracle context before commit, and keeps the connection', async () => {
+    const trx = new FakeTransaction();
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    const lines = trx.calls;
+    assert.equal(lines.filter((line) => line === 'BEGIN anygrest_ctx.clear_namespace(?); END;').length, 1);
+    assert.ok(
+      lines.indexOf('BEGIN anygrest_ctx.clear_namespace(?); END;') < lines.indexOf('COMMIT'),
+      'the claims are cleared before the connection is released',
+    );
+    assert.equal(connection.__knex__disposed, undefined, 'successful reset keeps the connection');
+  });
+
+  it('marks the connection disposed when the Oracle clear_namespace fails', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /clear_namespace/;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    assert.equal(trx.calls.filter((call) => /clear_namespace/.test(call)).length, 1, 'the failing reset is not retried on the success path');
+    assert.equal(
+      connection.__knex__disposed,
+      true,
+      'a connection whose claims could not be cleared must be discarded, not pooled',
+    );
+  });
+
+  it('discards the connection when the Oracle clear_namespace fails and the handler also throws', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /clear_namespace/;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => {
+        throw new Error('boom');
+      }),
+      /boom/,
+    );
+    assert.equal(connection.__knex__disposed, true);
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('discards the connection when a partial Oracle context write cannot be cleared after the set_value failure', async () => {
+    // `jwt_claims` lands, then `request_method` fails with something other
+    // than a missing package: `apply` throws after the claims are already in
+    // the session. The error path calls reset, and that reset also fails here.
+    const trx = new FakeTransaction();
+    trx.raw = (async (sql: string, bindings?: unknown[]): Promise<unknown[]> => {
+      trx.calls.push(sql.replace(/\s+/g, ' ').trim());
+      if (/set_value/.test(sql) && bindings?.[1] === 'request_method') {
+        throw new Error('ORA-01031: insufficient privileges');
+      }
+      if (/clear_namespace/.test(sql)) throw new Error('ORA-01031: insufficient privileges');
+      return [];
+    }) as (sql: string, bindings?: unknown[]) => Promise<unknown[]>;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /ORA-01031/,
+    );
+    assert.ok(trx.calls.includes('BEGIN anygrest_ctx.set_value(?, ?, ?); END;'), 'the claims were written before the failure');
+    assert.ok(trx.calls.includes('BEGIN anygrest_ctx.clear_namespace(?); END;'), 'the error path tried to clear the partial write');
+    assert.equal(connection.__knex__disposed, true, 'claims that could not be cleared must not reach another request');
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('clears a partial Oracle context write on the error path and keeps the connection when the cleanup succeeds', async () => {
+    const trx = new FakeTransaction();
+    trx.raw = (async (sql: string, bindings?: unknown[]): Promise<unknown[]> => {
+      trx.calls.push(sql.replace(/\s+/g, ' ').trim());
+      if (/set_value/.test(sql) && bindings?.[1] === 'request_method') {
+        throw new Error('ORA-01031: insufficient privileges');
+      }
+      return [];
+    }) as (sql: string, bindings?: unknown[]) => Promise<unknown[]>;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /ORA-01031/,
+    );
+    // `jwt_claims` was written and `request_method` failed, so the request
+    // never reached the handler: only the first key is pending.
+    assert.deepEqual(
+      trx.calls.filter((call) => /set_value/.test(call)).length,
+      2,
+      'jwt_claims then the failing request_method',
+    );
+    assert.ok(trx.calls.includes('BEGIN anygrest_ctx.clear_namespace(?); END;'), 'the error path cleared the partial write');
+    // `apply` itself failed on a session-scoped engine: the connection may
+    // carry a half-applied role/context (e.g. a lost reply), so it is always
+    // discarded rather than trusted after a reset in an aborted transaction.
+    assert.equal(connection.__knex__disposed, true, 'a connection whose apply failed is discarded');
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
   });
 
   it('discards the connection when reset fails and the handler also throws', async () => {

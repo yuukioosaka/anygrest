@@ -30,6 +30,11 @@
  * over what the database asked for. `Content-Type` is not among them at that
  * point — PostgREST composes the overridden headers itself and never adds its
  * `MediaType.toContentType` — so it is handled in {@link applyGucHeaders}.
+ *
+ * The same name/value checks govern the headers of a `RAISE sqlstate 'PGRST'`
+ * error ({@link sanitizeRaiseHeaders}), except that the raise drops what it
+ * cannot send instead of failing: the raise is already an error response, and
+ * upstream passes those headers through unvalidated.
  */
 import { AnygrestError } from '../errors.js';
 
@@ -70,9 +75,11 @@ const CONTENT_TYPE = 'content-type';
  * hop-by-hop set (`keep-alive`, `upgrade`, `te`, `trailer(s)`), `proxy-*`
  * (forwarding and proxy auth), the web server's file/redirect hooks
  * (`x-accel-*`, `x-sendfile`) and the CSP family a database routine has no
- * business setting.
+ * business setting. The same list governs `response.headers` GUCs and the
+ * headers of a `RAISE sqlstate 'PGRST'` error ({@link sanitizeRaiseHeaders}),
+ * so the two database-controlled channels cannot be played against each other.
  */
-function isRefusedGucHeader(name: string): boolean {
+export function isRefusedResponseHeader(name: string): boolean {
   if (
     name === 'content-length' ||
     name === 'transfer-encoding' ||
@@ -89,6 +96,63 @@ function isRefusedGucHeader(name: string): boolean {
     return true;
   }
   return name.startsWith('proxy-') || name.startsWith('x-accel-');
+}
+
+/** One RAISE header that was dropped, and why. */
+export interface DroppedResponseHeader {
+  name: string;
+  reason: 'invalid-name' | 'invalid-value' | 'refused';
+}
+
+/**
+ * Why `name`/`value` may not be sent as an error response header, or `null`
+ * when it may. Shared by the GUC and `RAISE PGRST` header paths.
+ */
+export function refusedResponseHeaderReason(name: string, value: string): DroppedResponseHeader['reason'] | null {
+  if (!isValidHeaderName(name)) return 'invalid-name';
+  if (!isValidHeaderValue(value)) return 'invalid-value';
+  if (isRefusedResponseHeader(name.toLowerCase())) return 'refused';
+  return null;
+}
+
+/**
+ * The headers of a `RAISE sqlstate 'PGRST'` error, filtered to the ones a
+ * response may carry.
+ *
+ * PostgREST passes the routine's `headers` object to WAI unchanged, so any
+ * header the routine names reaches the client. anygrest keeps the legitimate
+ * ones (`WWW-Authenticate`, `Content-Location`, `Preference-Applied`,
+ * `Cache-Control`, custom headers, `Set-Cookie` like the GUC path) and drops,
+ * without failing the error, any header the GUC path refuses
+ * (`PGRST111`): a name that is not an RFC 9110 token, a value with a control
+ * character (CR/LF/NUL/…), and the hop-by-hop, framing, proxy/routing and CSP
+ * names of {@link isRefusedResponseHeader}. A dropped header never reaches
+ * `Headers`, so it cannot raise an undici `TypeError` or split the response.
+ *
+ * `Content-Type` is dropped too: the error body is JSON and
+ * `errorResponseInit` fixes the media type, so a raise cannot label it
+ * otherwise (a GUC may replace it because `applyGucHeaders` runs after the
+ * media type is negotiated; an error's body is never negotiated).
+ */
+export function sanitizeRaiseHeaders(record: Readonly<Record<string, string>>): {
+  headers: Record<string, string>;
+  dropped: DroppedResponseHeader[];
+} {
+  const headers: Record<string, string> = {};
+  const dropped: DroppedResponseHeader[] = [];
+  for (const [name, value] of Object.entries(record)) {
+    if (name.toLowerCase() === CONTENT_TYPE) {
+      dropped.push({ name, reason: 'refused' });
+      continue;
+    }
+    const reason = refusedResponseHeaderReason(name, value);
+    if (reason !== null) {
+      dropped.push({ name, reason });
+      continue;
+    }
+    headers[name] = value;
+  }
+  return { headers, dropped };
 }
 
 /** The `500 PGRST111` a GUC header with an invalid name, value or refused name raises. */
@@ -131,13 +195,14 @@ export function decodeGucHeaders(raw: string | undefined): GucHeader[] {
 export function validateGucHeaders(headers: readonly GucHeader[]): void {
   for (const header of headers) {
     const name = header.name;
-    if (!isValidHeaderName(name)) {
+    const reason = refusedResponseHeaderReason(name, header.value);
+    if (reason === 'invalid-name') {
       throw invalidGucHeader(`has an invalid header name: ${JSON.stringify(name)}`);
     }
-    if (!isValidHeaderValue(header.value)) {
+    if (reason === 'invalid-value') {
       throw invalidGucHeader(`has an invalid value for header ${JSON.stringify(name)}`);
     }
-    if (isRefusedGucHeader(name.toLowerCase())) {
+    if (reason === 'refused') {
       throw invalidGucHeader(`must not set the ${name} header`);
     }
   }
