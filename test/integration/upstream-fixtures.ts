@@ -1523,7 +1523,10 @@ export function padDefaults(target: Target, text: string, schema = ''): string {
  * the column it is listed under.
  */
 function jsonLiteral(target: Target, text: string, schema: string): string {
-  if (target !== 'mysql' && target !== 'mariadb') return text;
+  // MariaDB has no JSON type of its own (`json` is a `longtext` alias) and
+  // reads the literal as one string value, so `CONVERT(..., JSON)` — a MySQL
+  // spelling MariaDB rejects — is not emitted there.
+  if (target !== 'mysql') return text;
   const shapes = new Map<string, { json: string; before: string[] }>();
   for (const statement of schema.split(';')) {
     const head = /^\s*create\s+table\s+`?(\w+)`?\s*\(([\s\S]*)\)\s*$/i.exec(statement.trim());
@@ -2612,6 +2615,48 @@ export function convert(target: Target, text: string, primaryKeys?: Map<string, 
 }
 
 /**
+ * MariaDB refuses a derived table that references a column of an outer query
+ * (`Unknown column 'authors.id' in 'WHERE'`), which PostgreSQL and MySQL 8
+ * accept (`LATERAL` derived tables). The fixture's `authors_books_number` view
+ * counts the distinct book ids of a union of views per author that way:
+ *
+ *   (select count(*) from (
+ *      select id from forties_books where author_id = authors.id
+ *      union select id from fifties_books where author_id = authors.id
+ *      union select id from sixties_books where author_id = authors.id
+ *    ) _)
+ *
+ * Move the correlation out of the derived table: select the key and the column
+ * inside it, and filter on the outer column outside. The union still
+ * deduplicates, so `count(distinct col)` keeps PostgreSQL's count.
+ */
+function mariadbCorrelatedUnionCount(text: string): string {
+  const name = '(`[^`]+`|[\\w$]+)';
+  const branch = `select\\s+${name}\\s+from\\s+${name}\\s+where\\s+${name}\\s*=\\s*${name}\\.${name}`;
+  const pattern = new RegExp(
+    `\\(\\s*select\\s+count\\(\\*?\\)\\s+from\\s*\\(([\\s\\S]*?)\\)\\s*${name}\\s*\\)`,
+    'gi',
+  );
+  const union = new RegExp(`^\\s*${branch}(?:\\s+union(?:\\s+all)?\\s+${branch})*\\s*$`, 'i');
+  return text.replace(pattern, (whole, body: string, alias: string) => {
+    if (!union.test(body)) return whole;
+    const parts = body.split(/\bunion(?:\s+all)?\b/i).map((part) => part.trim());
+    const branches = parts.map((part) => {
+      const m = new RegExp(`^select\\s+${name}\\s+from\\s+${name}\\s+where\\s+${name}\\s*=\\s*${name}\\.${name}$`, 'i').exec(part);
+      if (m === null) return undefined;
+      return { col: m[1] ?? '', from: m[2] ?? '', fk: m[3] ?? '', outer: `${m[4] ?? ''}.${m[5] ?? ''}` };
+    });
+    if (branches.some((b) => b === undefined)) return whole;
+    const first = branches[0] as { col: string; from: string; fk: string; outer: string };
+    if (!branches.every((b) => b !== undefined && b.fk === first.fk && b.outer === first.outer && b.col === first.col)) {
+      return whole;
+    }
+    const inner = branches.map((b) => `select ${b?.col} as ${b?.col}, ${b?.fk} as ${b?.fk} from ${b?.from}`).join(' union ');
+    return `(select count(distinct ${first.col}) from (${inner}) ${alias} where ${first.fk} = ${first.outer})`;
+  });
+}
+
+/**
  * `create view v as ( select ... )` keeps the parentheses in PostgreSQL; MySQL,
  * MariaDB and SQL Server refuse a parenthesised view body. `encode(?, 'base64')`
  * is PostgreSQL's base64 encoder, which MySQL and MariaDB spell `to_base64`.
@@ -2630,7 +2675,8 @@ function viewBody(target: Target, text: string): string {
   const view = /^(\s*(?:--[^\n]*\n\s*)*)create\s+(?:or\s+replace\s+)?view\s+([\w."`\[\]]+)\s+as\s*\(([\s\S]*)\)\s*$/i.exec(text);
   const base = view === null ? text : `${view[1]}create view ${view[2]} as${view[3]}`;
   if (target === 'mysql' || target === 'mariadb') {
-    return base.replace(/\bencode\(([^,]+),\s*'base64'\)/gi, 'to_base64($1)');
+    const encoded = base.replace(/\bencode\(([^,]+),\s*'base64'\)/gi, 'to_base64($1)');
+    return target === 'mariadb' ? mariadbCorrelatedUnionCount(encoded) : encoded;
   }
   return base;
 }

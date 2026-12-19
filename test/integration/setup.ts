@@ -43,6 +43,10 @@ export const ENV: Record<string, string> = {
   // (`EXECUTE AS USER`), so the security policy on `dbo.posts` is not bypassed
   // as it would be for `sa` (a sysadmin).
   ANYGREST_IT_MSSQL: `sqlserver://authenticator:${encodeURIComponent('Authenticator!Passw0rd')}@localhost:${PORTS.mssql}/app`,
+  // `sa` only runs the cross-spec fixture's grants (SQL Server's `CREATE TABLE`
+  // permission does not give the creator DML on the table it creates, and the
+  // test login cannot grant itself); the tests connect as `authenticator`.
+  ANYGREST_IT_MSSQL_ADMIN: `sqlserver://sa:${encodeURIComponent(SA_PASSWORD)}@localhost:${PORTS.mssql}/app?encrypt=false`,
   ANYGREST_IT_ORACLE: `oracle://web_user:web_user@localhost:${PORTS.oracle}/FREEPDB1`,
   // The reference PostgREST (`test/integration/docker-compose.yml`, port
   // 53000), only used by the parity test when it is running.

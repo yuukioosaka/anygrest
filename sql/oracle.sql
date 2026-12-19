@@ -61,7 +61,9 @@ create or replace package body anygrest_ctx as
     begin
       dbms_session.clear_all_context(p_namespace);
     exception
-      when pls-00302 or pls-00201 or ora-06576 then
+      -- `CLEAR_ALL_CONTEXT` is 12c+: on an older server (or any error) fall
+      -- back to clearing each key anygrest writes.
+      when others then
         dbms_session.clear_context(p_namespace, 'jwt_claims', null);
         dbms_session.clear_context(p_namespace, 'request_method', null);
         dbms_session.clear_context(p_namespace, 'request_path', null);

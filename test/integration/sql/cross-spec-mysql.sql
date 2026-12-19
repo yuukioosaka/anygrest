@@ -114,5 +114,7 @@ grant execute on function add_them to app_reader, web_user;
 /*!80020 GRANT SHOW_ROUTINE ON *.* TO web_user */;
 -- The cross-spec runner introspects as the login itself (no active role), so
 -- the scalar routine it calls has to be visible to `authenticator`.
-grant execute on function add_them to 'authenticator'@'localhost';
-/*!80020 GRANT SHOW_ROUTINE ON *.* TO 'authenticator'@'localhost' */;
+-- The login's host is `%`: the runner connects from the host (Docker's bridge
+-- address), not from `localhost` inside the container.
+grant execute on function add_them to 'authenticator'@'%';
+/*!80020 GRANT SHOW_ROUTINE ON *.* TO 'authenticator'@'%' */;
