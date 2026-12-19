@@ -227,10 +227,13 @@ describe('Oracle session', () => {
     await apply(session);
     const { trx, calls } = recorder();
     await session.reset!(trx);
-    // The package wrote the context and the identifier was never touched, so
-    // there is nothing else to clear.
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]!.sql, 'BEGIN anygrest_ctx.clear_namespace(?); END;');
+    // The package wrote the context and the identifier was never touched; the
+    // request's role (CONTEXT.role) is reset with SET ROLE NONE after the
+    // context is cleared.
+    assert.deepEqual(calls.map((call) => call.sql), [
+      'BEGIN anygrest_ctx.clear_namespace(?); END;',
+      'SET ROLE NONE',
+    ]);
     assert.deepEqual(calls[0]!.bindings, ['anygrest']);
   });
 
@@ -251,6 +254,7 @@ describe('Oracle session', () => {
     assert.deepEqual(calls.map((call) => call.sql), [
       'BEGIN anygrest_ctx.clear_namespace(?); END;',
       'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
+      'SET ROLE NONE',
     ]);
   });
 
@@ -276,6 +280,7 @@ describe('Oracle session', () => {
     assert.deepEqual(calls.map((call) => call.sql), [
       'BEGIN anygrest_ctx.clear_namespace(?); END;',
       'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
+      'SET ROLE NONE',
     ]);
   });
 
@@ -791,7 +796,10 @@ describe('withRequestContext', () => {
       'jwt_claims then the failing request_method',
     );
     assert.ok(trx.calls.includes('BEGIN anygrest_ctx.clear_namespace(?); END;'), 'the error path cleared the partial write');
-    assert.equal(connection.__knex__disposed, undefined, 'a cleaned-up connection can return to the pool');
+    // `apply` itself failed on a session-scoped engine: the connection may
+    // carry a half-applied role/context (e.g. a lost reply), so it is always
+    // discarded rather than trusted after a reset in an aborted transaction.
+    assert.equal(connection.__knex__disposed, true, 'a connection whose apply failed is discarded');
     assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
   });
 
