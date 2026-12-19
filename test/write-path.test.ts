@@ -162,3 +162,80 @@ describe('write representation path', () => {
     assert.deepEqual(stored, { integer: 13, double: 3.14159, boolean: 0 });
   });
 });
+
+describe('insert statement chunking (maxInsertRows)', () => {
+  it('writes a batch in chunks of maxInsertRows, in payload order, in one transaction', async () => {
+    await setup();
+    const table = api.schema.table('logs') as TableMeta;
+    const query = { table: 'logs', select: [{ kind: 'column', column: '*', alias: '*' }], filters: null, orders: [] } as QueryAST;
+    // A recording database: the raw call names the row count of each
+    // statement through the placeholders it carries.
+    const statements: number[] = [];
+    const recording = {
+      dialect: 'sqlite',
+      knex: {
+        client: { wrapIdentifier: (value: string) => value },
+        transaction: async () => recording.knex,
+        raw: async (_sql: string, bindings: unknown[] = []) => {
+          statements.push(bindings.length / 2);
+          return [];
+        },
+      },
+    };
+    const rows = Array.from({ length: 7 }, (_, index) => ({ msg: `m${index}`, level: index }));
+    const result = await insertRows(
+      { database: recording as never, schema: api.schema, maxInsertRows: 3 },
+      table,
+      rows,
+      query,
+      parsePrefer('return=representation'),
+    );
+    assert.deepEqual(statements, [3, 3, 1]);
+    assert.equal(result.rows.length, 0);
+  });
+
+  it('keeps one statement when maxInsertRows is unset', async () => {
+    await setup();
+    const table = api.schema.table('logs') as TableMeta;
+    const query = { table: 'logs', select: [{ kind: 'column', column: '*', alias: '*' }], filters: null, orders: [] } as QueryAST;
+    const statements: number[] = [];
+    const recording = {
+      dialect: 'sqlite',
+      knex: {
+        client: { wrapIdentifier: (value: string) => value },
+        transaction: async () => recording.knex,
+        raw: async (_sql: string, bindings: unknown[] = []) => {
+          statements.push(bindings.length / 2);
+          return [];
+        },
+      },
+    };
+    const rows = Array.from({ length: 7 }, (_, index) => ({ msg: `m${index}`, level: index }));
+    await insertRows({ database: recording as never, schema: api.schema }, table, rows, query, parsePrefer('return=representation'));
+    assert.deepEqual(statements, [7]);
+  });
+
+  it('inserts every row of a chunked batch through the HTTP route', async () => {
+    await setup();
+    const chunked = await createAnygrest(database as never, { maxInsertRows: 2 });
+    const rows = Array.from({ length: 5 }, (_, index) => ({ msg: `c${index}`, level: index }));
+    const response = await chunked.app.fetch(
+      new Request('http://x/logs', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+        body: JSON.stringify(rows),
+      }),
+    );
+    assert.equal(response.status, 201);
+    const body = (await response.json()) as Array<{ msg: string; level: number }>;
+    assert.deepEqual(body, rows);
+    const stored = (await database.knex('logs').select('*').where('msg', 'like', 'c%').orderBy('level')) as Array<{ msg: string; level: number }>;
+    assert.deepEqual(stored, rows);
+  });
+
+  it('rejects a maxInsertRows that is not a positive integer', async () => {
+    await assert.rejects(() => createAnygrest(database as never, { maxInsertRows: 0 }), /maxInsertRows/);
+    await assert.rejects(() => createAnygrest(database as never, { maxInsertRows: 1.5 }), /maxInsertRows/);
+  });
+});
+

@@ -82,6 +82,13 @@ The six priority findings (#1–#6) are fixed:
 - #5 Schema-cache snapshots carry a SHA-256 `checksum` (format version 2, canonical JSON); a missing or mismatched digest makes the snapshot unusable and the app falls back to introspection.
 - #6 `maxRows` (`db-max-rows`) is passed to `/rpc` reads and combined with any `limit` as `min(limit, maxRows)`.
 
+The four follow-up MEDIUM findings (#8–#11) are fixed:
+
+- #8 Inserts are written in chunks: the new `maxInsertRows` option caps the rows one statement carries (unset: one statement, bounded by the 65535 bound-parameter limit for PostgreSQL/SQLite), shape groups are ordered by a recorded first-row index instead of `rows.indexOf` inside the sort (O(n log n)), and every chunk runs in the request's single transaction. Oracle still writes one statement per row (no multi-row `VALUES`), now bounded per chunk.
+- #9 Responses carry `Cache-Control: no-store` unless they set their own (a `response.headers` GUC or a routine's header still wins). The new `cacheControl` option replaces the value (`'private, max-age=60'`) or disables it (`null`, the PostgREST behaviour).
+- #10 The `OPTIONS`/preflight `Access-Control-Allow-Origin: *` is sent only when the request carries an `Origin`; a configured `cors.allowedOrigins` policy replaces it, so an unlisted origin gets no CORS headers at all.
+- #11 A preflight advertises `Allow` only for a path that is a known table (its own method list, `OPTIONS,GET,HEAD` in read-only mode); an unknown table or deeper path gets no `Allow` instead of every method. `/rpc/:name` keeps its routine's `Allow`.
+
 ## Verified protections (summary)
 
 - SQL identifiers resolved from schema cache or dialect-aware quoting; values bound as parameters; RPC args bound and types validated; JSON paths validated.

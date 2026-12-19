@@ -57,11 +57,11 @@ async function apply(session: DialectSession, context = CONTEXT): Promise<Call[]
 }
 
 /** Applies one request to `session` and returns the tracker its cleanup needs. */
-async function begin(session: DialectSession, context = CONTEXT, trx?: Knex.Transaction): Promise<ReturnType<NonNullable<DialectSession['track']>>> {
+async function begin(session: DialectSession, context = CONTEXT, trx?: Knex.Transaction): Promise<NonNullable<ReturnType<NonNullable<DialectSession['track']>>>> {
   const tracker = session.track?.();
   const target = trx ?? recorder().trx;
   await session.apply(target, context, tracker);
-  return tracker;
+  return tracker!;
 }
 
 describe('PostgreSQL session', () => {

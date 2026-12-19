@@ -62,6 +62,43 @@ export interface WriteContext {
   // "max-rows=2 on mutations"). Upstream limits only `mainRead`
   // (`Query/Statements.hs`: `limitedQuery` has no other caller), and `mainWrite`
   // takes no `maxRows` at all.
+  /**
+   * Rows one insert statement writes (anygrest extension). A batch larger than
+   * this is written in consecutive statements of at most this many rows: a
+   * payload is bounded by the body limit, not by rows, so a million-row insert
+   * would otherwise be one statement whose placeholder count, memory and
+   * single-transaction work are unbounded. Unset: the whole payload is one
+   * statement. PostgreSQL/SQLite also cap a statement at `MAX_BIND_PARAMS` bound
+   * values, so a very wide row cannot exceed the engine's parameter limit.
+   */
+  maxInsertRows?: number;
+}
+
+/** PostgreSQL and SQLite allow 65535 bound parameters in one statement. */
+const MAX_BIND_PARAMS = 65535;
+
+/**
+ * The rows of a batch that go into one statement: at most `maxRows` rows, and
+ * at most `MAX_BIND_PARAMS` bound values (a row with no columns binds none, so
+ * it does not count). `maxRows` undefined means "no row cap".
+ */
+function statementChunks<T>(rows: readonly T[], columnsPerRow: (row: T) => number, maxRows: number | undefined): T[][] {
+  const cap = maxRows === undefined ? Number.POSITIVE_INFINITY : maxRows;
+  const chunks: T[][] = [];
+  let current: T[] = [];
+  let params = 0;
+  for (const row of rows) {
+    const width = columnsPerRow(row);
+    if (current.length > 0 && (current.length >= cap || (width > 0 && params + width > MAX_BIND_PARAMS))) {
+      chunks.push(current);
+      current = [];
+      params = 0;
+    }
+    current.push(row);
+    params += width;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
 }
 
 /** The Allow header a refused write reports (	ableAllow). */
@@ -307,6 +344,7 @@ export async function insertRows(
         // (`json_to_record`, `fromJsonBodyF`); `returningColumns` is what that
         // statement names.
         prepareEmptyObject(database, table, prepared),
+        ctx.maxInsertRows,
       );
       // A composite key needs every column, not only the first.
       insertedTuples = tuplesOf(returned.rows, keys).filter((tuple) => tuple.some((value) => value !== undefined));
@@ -705,7 +743,7 @@ async function upsertRows(
       case 'cockroachdb':
       case 'redshift':
       case 'sqlite':
-        return upsertWithOnConflict(database, table, rows, prefer, targets, missing);
+        return upsertWithOnConflictChunked(database, table, rows, prefer, targets, missing, ctx.maxInsertRows);
       case 'mysql':
       case 'mariadb':
         return upsertWithMysql(database, table, rows, prefer, targets, missing);
@@ -787,7 +825,7 @@ async function upsertWithoutTarget(
     const insertedRows = (Array.isArray(result) ? result : [result]) as Record<string, unknown>[];
     return { targets: [], keys: [], tuples: [], values: insertedRows, written: insertedRows.length, created: insertedRows.length > 0 };
   }
-  const returned = await returningBatch(database, table, rows, returningColumns(table), ctx.schema);
+  const returned = await returningBatch(database, table, rows, returningColumns(table), ctx.schema, undefined, ctx.maxInsertRows);
   const insertedRows = returned.rows;
   return {
     targets: [],
@@ -1029,6 +1067,33 @@ function upsertWithOnConflict(
     const written = returned.length > 0 ? returned.length : rows.length;
     return { targets, keys: extractKeys(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written };
   });
+}
+
+/**
+ * `upsertWithOnConflict` for a batch larger than one statement may carry (see
+ * `WriteContext.maxInsertRows`): the rows are written in consecutive chunks,
+ * each chunk as its own `ON CONFLICT` statement inside the same transaction.
+ * Every chunk reports its own rows, so the counts and the returned rows are
+ * summed in payload order.
+ */
+async function upsertWithOnConflictChunked(
+  database: DatabaseClient,
+  table: TableMeta,
+  rows: Record<string, unknown>[],
+  prefer: PreferOptions,
+  targets: string[],
+  missing: Missing,
+  maxRows: number | undefined,
+): Promise<UpsertWritten> {
+  const total: UpsertWritten = { targets, keys: [], tuples: [], values: [], written: 0 };
+  for (const chunk of statementChunks(rows, (row) => Object.keys(row).length, maxRows)) {
+    const part = await upsertWithOnConflict(database, table, chunk, prefer, targets, missing);
+    total.keys.push(...part.keys);
+    total.tuples.push(...part.tuples);
+    total.values.push(...part.values);
+    total.written += part.written;
+  }
+  return total;
 }
 
 function upsertWithMysql(
@@ -1866,6 +1931,8 @@ async function returningInsert(
    * (`fromJsonBodyF`, `Query/SqlFragment.hs:342-395`).
    */
   emptyObject?: Array<{ key: string; dataType: string; definition: unknown }>,
+  /** Rows one statement writes (see `WriteContext.maxInsertRows`). */
+  maxRows?: number,
 ): Promise<Record<string, unknown>[]> {
   const name = wrap(database, table.name);
   const returning = columns.map((column) => wrap(database, column)).join(', ');
@@ -1875,17 +1942,21 @@ async function returningInsert(
 
   if (database.dialect === 'oracle') {
     // No multi-row VALUES: one statement per row, first row only is returned.
+    // Every row is bound by name here, so no statement can exceed the
+    // parameter limit; the chunking is only the row cap.
     const results: Record<string, unknown>[] = [];
-    for (const row of rows) {
-      const entry = Object.entries(row);
-      if (entry.length === 0) continue;
-      const values = entry.map(() => '?').join(', ');
-      const raw = await rawQuery(
-        database,
-        `insert into ${name} (${entry.map(([key]) => wrap(database, key)).join(', ')}) values (${values}) returning ${returning} into ?`,
-        [...entry.map(([, value]) => value), 'out'],
-      );
-      results.push(...unwrapReturning(raw));
+    for (const chunk of statementChunks(rows, () => 0, maxRows)) {
+      for (const row of chunk) {
+        const entry = Object.entries(row);
+        if (entry.length === 0) continue;
+        const values = entry.map(() => '?').join(', ');
+        const raw = await rawQuery(
+          database,
+          `insert into ${name} (${entry.map(([key]) => wrap(database, key)).join(', ')}) values (${values}) returning ${returning} into ?`,
+          [...entry.map(([, value]) => value), 'out'],
+        );
+        results.push(...unwrapReturning(raw));
+      }
     }
     return results;
   }
@@ -1956,17 +2027,27 @@ async function returningInsert(
   // (`fromJsonBodyF`, `Query/SqlFragment.hs:342-360`), so a row that omits one
   // is written by its own statement. A payload of rows with the same columns is
   // one statement, as before.
-  const groups = new Map<string, Record<string, unknown>[]>();
-  for (const row of rows) {
+  // Groups are written in the order of their first row. The map keeps that
+  // order, and the first-row index is recorded when the group is made:
+  // `rows.indexOf` inside the sort was a scan per comparison (O(n^2) for a
+  // payload of many distinct shapes).
+  const groups = new Map<string, { rows: Record<string, unknown>[]; first: number }>();
+  for (const [index, row] of rows.entries()) {
     const shape = JSON.stringify(Object.keys(row).sort());
     const group = groups.get(shape);
-    if (group) group.push(row);
-    else groups.set(shape, [row]);
+    if (group) group.rows.push(row);
+    else groups.set(shape, { rows: [row], first: index });
   }
+  const ordered = [...groups.values()].sort((left, right) => left.first - right.first);
   const returned: Record<string, unknown>[] = [];
-  for (const group of [...groups.values()].sort((left, right) => rows.indexOf(left[0]!) - rows.indexOf(right[0]!))) {
-    const raw = await rawQuery(database, statement(group), valuesOf(group));
-    returned.push(...unwrapReturning(raw));
+  for (const { rows: group } of ordered) {
+    // One statement per shape group, itself split at the row cap and the
+    // engine's parameter limit; the engine still writes the whole batch in the
+    // request's transaction, so a failure rolls all of it back.
+    for (const chunk of statementChunks(group, () => batchEntry.length, maxRows)) {
+      const raw = await rawQuery(database, statement(chunk), valuesOf(chunk));
+      returned.push(...unwrapReturning(raw));
+    }
   }
   return returned;
 }
@@ -1984,6 +2065,8 @@ async function returningBatch(
   columns: string[],
   schema: SchemaCache,
   emptyObject?: Array<{ key: string; dataType: string; definition: unknown }>,
+  /** Rows one statement writes (see `WriteContext.maxInsertRows`). */
+  maxRows?: number,
 ): Promise<{ rows: Record<string, unknown>[]; written: number }> {
   // An empty object is one row of defaults, which `json_to_record` writes
   // (`fromJsonBodyF`'s `emptyFieldsSource`); it names no column, so counting
@@ -1996,7 +2079,7 @@ async function returningBatch(
     for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns, schema, emptyObject)));
     return { rows: returned, written };
   }
-  return { rows: await returningInsert(database, table, rows, columns, schema, emptyObject), written };
+  return { rows: await returningInsert(database, table, rows, columns, schema, emptyObject, maxRows), written };
 }
 
 /** `UPDATE ... RETURNING` for the engines that support it. */
