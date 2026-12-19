@@ -35,7 +35,7 @@ export { app };
 if (process.env.ANYGREST_SERVE !== 'false') {
   const port = Number(process.env.PORT ?? 3000);
   const { serve } = await import('@hono/node-server');
-  serve({ fetch: app.fetch, port });
+  serve({ fetch: app.fetch, port, hostname: process.env.HOST ?? '127.0.0.1' });
   console.log(`hono + anygrest on http://localhost:${port}${MOUNT}/posts`);
 }
 

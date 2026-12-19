@@ -3,6 +3,23 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## Unreleased
+
+### Security
+
+- **Access log line injection (CWE-117).** `apacheLogLine` now escapes control
+  characters in the path, Referer, User-Agent, role and (with `trusted-proxy`)
+  the forwarded client address; a bare CR/LF in a request could previously
+  forge a second log line.
+- **Example servers listen on `127.0.0.1` by default** (fastify, express,
+  node:http, hono, bun); Node's bare `listen(port)` bound every interface. Set
+  `HOST=0.0.0.0` to expose one.
+- **MySQL/MariaDB `ssl=verify-ca` / `ssl=verify-full`** URL modes verify the
+  server certificate (`rejectUnauthorized: true`); `ssl=require`/`true` keeps
+  the encrypt-without-verify (`sslmode=require`) behaviour. TLS defaults for
+  the URL forms are documented in `docs/getting-started.md`.
+- `package-lock.json` root version synced to 0.8.1.
+
 ## 0.8.1 (2026-12-19)
 
 ### Added

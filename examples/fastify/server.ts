@@ -45,6 +45,8 @@ export async function dispose(): Promise<void> {
 
 if (process.env.ANYGREST_SERVE !== 'false') {
   const port = Number(process.env.PORT ?? 3000);
-  await fastify.listen({ port, host: '0.0.0.0' });
+  // Local-only by default: an example server is not meant to be exposed to
+  // the network. Set HOST=0.0.0.0 to listen on every interface.
+  await fastify.listen({ port, host: process.env.HOST ?? '127.0.0.1' });
   console.log(`fastify + anygrest on http://localhost:${port}${MOUNT}/posts`);
 }

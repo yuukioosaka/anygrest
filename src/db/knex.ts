@@ -429,14 +429,22 @@ function normalizeConnection(dialect: Dialect, connection: Knex.Config['connecti
 
   const parsed = new URL(url);
   const database = parsed.pathname.replace(/^\//, '');
-  const ssl = parsed.searchParams.get('ssl');
+  const ssl = (parsed.searchParams.get('ssl') ?? '').toLowerCase();
   return {
     host: parsed.hostname || 'localhost',
     port: Number(parsed.port || 3306),
     user: decodeURIComponent(parsed.username) || undefined,
     password: decodeURIComponent(parsed.password) || undefined,
     ...(database ? { database } : {}),
-    ...(ssl === 'true' || ssl === 'required' ? { ssl: { rejectUnauthorized: false } } : {}),
+    // libpq-style modes: `require`/`true` encrypts without verifying the
+    // server certificate (what `sslmode=require` means); `verify-ca` and
+    // `verify-full` verify it (`rejectUnauthorized: true`). `false`/`disable`
+    // leaves TLS off.
+    ...(ssl === 'verify-ca' || ssl === 'verify-full'
+      ? { ssl: { rejectUnauthorized: true } }
+      : ssl === 'true' || ssl === 'required' || ssl === 'require'
+        ? { ssl: { rejectUnauthorized: false } }
+        : {}),
     ...decimal,
   };
 }

@@ -56,6 +56,21 @@ describe('access log (Logger/Apache.hs)', () => {
     );
   });
 
+  it('escapes control characters so a request cannot forge a second log line', () => {
+    const line = apacheLogLine({
+      ...record,
+      path: '/posts\r\n127.0.0.1 - - [01/Jan/2026:00:00:00 +0000] "GET /admin 1.1" 200 1',
+      referer: 'http://x/\n',
+      userAgent: 'curl\t1.0',
+    });
+    assert.equal(line.includes('\r'), false);
+    assert.equal(line.includes('\n'), false);
+    assert.equal(line.includes('\t'), false);
+    assert.match(line, /\\r\\n127\.0\.0\.1/);
+    assert.match(line, /"http:\/\/x\/\\n"/);
+    assert.match(line, /"curl\\t1\.0"/);
+  });
+
   it('formats the time as %d/%b/%Y:%T %z', () => {
     // Constructed in local time, so the zone offset is the machine's.
     const local = new Date(2026, 11, 5, 18, 6, 5);
