@@ -3,7 +3,7 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
-## Unreleased
+## 0.8.2 (2026-12-19)
 
 ### Security
 
@@ -24,7 +24,6 @@ All notable changes to this project are documented here. This file starts at
   server certificate (`rejectUnauthorized: true`); `ssl=require`/`true` keeps
   the encrypt-without-verify (`sslmode=require`) behaviour. TLS defaults for
   the URL forms are documented in `docs/getting-started.md`.
-- `package-lock.json` root version synced to 0.8.1.
 
 ## 0.8.1 (2026-12-19)
 
