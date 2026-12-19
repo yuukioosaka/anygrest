@@ -34,6 +34,13 @@ export interface ProtocolOptions {
   negotiatedByProfile?: boolean;
   /** `server-timing` (PostgREST `server-timing-enabled`, on by default). */
   serverTiming?: boolean;
+  /**
+   * The `Cache-Control` a response carries when it has none of its own (anygrest
+   * extension). `undefined` (the default) sends `no-store`; a string sends that
+   * value instead (the `cacheControl` option); `null` sends nothing. PostgREST
+   * sends no `Cache-Control` at all, so an unset server is no-store here.
+   */
+  cacheControl?: string | null;
 }
 
 /**
@@ -286,14 +293,15 @@ export function finish(
     traceHeader?: string;
   } = {},
 ): Response {
-  const headers = new Headers(response.headers);  // The INFO answer carries its own `*` (`Response.hs`), which a CORS policy
-  // never replaces: several `Access-Control-Allow-Origin` values are invalid,
-  // so a reflected origin wins and `*` is only kept when nothing else sets it.
-  if (extra.corsAlways && !headers.has('access-control-allow-origin')) {
-    headers.set('access-control-allow-origin', '*');
-  }
+  const headers = new Headers(response.headers);
   for (const [name, value] of corsHeaders(request, options.cors)) {
     headers.set(name, value);
+  }
+  // The response `Cache-Control`: one the handler set (a `response.headers`
+  // GUC, a routine's `RAISE PGRST` header) is kept; anything else gets
+  // `no-store` (see `defaultCacheControl`).
+  if (!headers.has('cache-control') && options.cacheControl !== null) {
+    headers.set('cache-control', options.cacheControl ?? 'no-store');
   }
   if (!headers.has('vary')) headers.set('vary', VARY);
   if (!headers.has('content-profile') && options.schemaName && options.negotiatedByProfile === true) {
@@ -767,15 +775,31 @@ export function contentLocation(pathname: string, search: URLSearchParams): stri
 /**
  * PostgREST's INFO answer for `OPTIONS` on a path it knows (`Response.hs:238`):
  * `Content-Length: 0`, `Access-Control-Allow-Origin: *` and `Allow`.
+ *
+ * The `Access-Control-Allow-Origin: *` is an `OPTIONS` header, not a CORS
+ * grant: it is sent only when the request carries an `Origin` (the CORS
+ * middleware's scope, `Cors.hs`), and the policy of `corsHeaders` replaces it
+ * when one applies — an unlisted origin gets no `Access-Control-Allow-Origin`
+ * at all. `allow` is the `Allow` list of the path when it is known; `null`
+ * sends none (an unknown path, whose methods are not advertised).
  */
-export function infoResponse(request: Request, allow: string, options: ProtocolOptions): Response {
+export function infoResponse(
+  request: Request,
+  allow: string | null,
+  options: ProtocolOptions,
+  corsAlways = false,
+): Response {
   const headers = new Headers({
     'content-type': JSON_CONTENT_TYPE,
     'content-length': '0',
-    'access-control-allow-origin': '*',
-    allow,
   });
-  return finish(request, new Response(null, { status: 200, headers }), options, { corsAlways: true });
+  if (allow !== null) headers.set('allow', allow);
+  const carriesOrigin = request.headers.get('origin') !== null;
+  // The INFO `*` is the fallback for a request that has an `Origin` and no
+  // policy: with no allowed origins listed the policy already answers `*`,
+  // and with a list an unlisted origin must get nothing.
+  if (carriesOrigin && corsAlways) headers.set('access-control-allow-origin', '*');
+  return finish(request, new Response(null, { status: 200, headers }), options, { corsAlways });
 }
 
 /**

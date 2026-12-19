@@ -1783,6 +1783,8 @@ export interface RpcReadOptions {
   orders: OrderNode[];
   limit?: number;
   offset?: number;
+  /** Hard cap applied on top of `limit` (PostgREST `db-max-rows`). */
+  maxRows?: number;
   count?: 'exact' | 'planned' | 'estimated';
   /** `true` when the function returns at most one row. */
   single: boolean;
@@ -1918,7 +1920,16 @@ export async function readCall(
   }
   applyFilters(qb, options.filters, readOptions);
   applyOrders(qb, options.orders);
-  if (options.limit !== undefined) qb.limit(options.limit);
+  // `db-max-rows` caps the page like a table read does: a set-returning
+  // routine called without `limit` answers at most `maxRows` rows, and an
+  // explicit `limit` is clamped to it. A singular read's `limit(2)` above is
+  // the bound it needs to detect more than one row, so it is left alone.
+  const limit = options.maxRows === undefined
+    ? options.limit
+    : options.limit === undefined
+      ? options.maxRows
+      : Math.min(options.limit, options.maxRows);
+  if (limit !== undefined) qb.limit(limit);
   if (options.offset !== undefined) qb.offset(options.offset);
 
   const rows = ((await qb) as Record<string, unknown>[]).map(

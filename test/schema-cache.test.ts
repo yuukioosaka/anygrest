@@ -11,8 +11,10 @@ import {
   deserializeSchemaCache,
   deserializeSchemaCaches,
   SCHEMA_CACHE_FORMAT_VERSION,
+  schemaCacheChecksum,
   serializeSchemaCache,
   serializeSchemaCaches,
+  serializeSnapshotDocument,
 } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
@@ -327,9 +329,12 @@ describe('schema cache snapshot', () => {
       const app = await createAnygrest(seed, { logLevel: 'crit' });
       const snapshot = serializeSchemaCache(app.schema);
       await app.close();
-
+      // A snapshot of a schema that is not served: the same metadata under
+      // another name, with its own digest recomputed for that name.
+      const foreign = serializeSnapshotDocument('sqlite', [{ ...snapshot, schema: 'other' }]).schemas[0]!;
+      foreign.checksum = schemaCacheChecksum(foreign);
       const result = deserializeSchemaCaches(
-        { ...serializeSchemaCaches([]), schemas: [snapshot, { ...snapshot, schema: 'other' }] },
+        serializeSnapshotDocument('sqlite', [snapshot, foreign]),
         'sqlite',
         ['public'],
       );

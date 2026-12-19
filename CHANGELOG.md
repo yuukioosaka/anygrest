@@ -3,6 +3,51 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.3 (2026-12-19)
+
+### Security
+
+- **`matchesPattern` is linear-time.** `like`/`ilike` use a two-pointer glob
+  matcher and `match`/`imatch` a Thompson NFA instead of a JS `RegExp`, so a
+  user-supplied pattern can no longer stall the event loop with catastrophic
+  backtracking. Back-references and look-around are treated as "no match";
+  a pattern with a syntax error still fails open as before.
+- **Embed negation no longer builds a `RegExp`.** `wholeEmbedTerms` finds
+  negated terms with a literal scan, so an embed alias cannot drive
+  backtracking or throw a `SyntaxError`.
+- **Hidden tables are unreachable through view-based embeds.** View relations
+  are built only between exposed tables; an embed that resolves to a table
+  outside `options.tables` is rejected.
+- **Session state is per attempt.** `withRequestContext` creates a
+  `SessionTracker` for each attempt and passes it through `apply`/`reset`/
+  `dirty`, so concurrent requests on one `DialectSession` no longer share
+  role/claim flags (MySQL, MSSQL, Oracle, Redshift).
+- **Schema-cache snapshots carry a SHA-256 checksum** (format version 2,
+  canonical JSON). A missing or mismatched digest makes the snapshot unusable
+  and the app falls back to introspection.
+- **`maxRows` (`db-max-rows`) applies to `/rpc` reads**, combined with any
+  `limit` as `min(limit, maxRows)`.
+- **Inserts are written in chunks.** The new `maxInsertRows` option caps the
+  rows one insert statement carries (unset: one statement, bounded by the
+  65535 bound-parameter limit on PostgreSQL/SQLite). Shape groups are ordered
+  in O(n log n) instead of O(n²), and every chunk runs in the request's single
+  transaction. Oracle still writes one statement per row.
+- **Responses default to `Cache-Control: no-store`** unless they set their own
+  (a `response.headers` GUC or a routine's header still wins). The new
+  `cacheControl` option replaces the value (`'private, max-age=60'`) or
+  disables it (`null`, the PostgREST behaviour).
+- **`OPTIONS` / preflight CORS and `Allow` are scoped.** The
+  `Access-Control-Allow-Origin: *` is sent only when the request carries an
+  `Origin`, and a configured `cors.allowedOrigins` policy replaces it (an
+  unlisted origin gets no CORS headers). A preflight advertises `Allow` only
+  for a known table; an unknown table or deeper path gets none. `/rpc/:name`
+  keeps its routine's `Allow`.
+
+### Documentation
+
+- `SECURITY-REVIEW.md`: the 2026-12-19 static security review (43 findings,
+  HIGH/MEDIUM/LOW) and the remediation status of the fixed items.
+
 ## 0.8.2 (2026-12-19)
 
 ### Security

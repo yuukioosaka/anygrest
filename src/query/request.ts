@@ -1112,7 +1112,10 @@ function reachableTables(root: TableMeta, schema: SchemaLookup): Set<string> {
     const current = queue.shift()!;
     for (const relation of [...current.forward, ...current.reverse]) {
       const next = relation.sourceTable === current.name ? relation.targetTable : relation.sourceTable;
-      if (seen.has(next)) continue;
+      // A relation's far end is only reachable when the schema cache holds it
+      // as an exposed table (or as a computed relationship, whose target is
+      // the function's return type and is held the same way).
+      if (seen.has(next) || schema.table(next) === undefined) continue;
       seen.add(next);
       const meta = schema.table(next);
       if (meta) queue.push(meta);
@@ -1169,7 +1172,12 @@ function embedTarget(
   const computedParent = schema.table(table);
   if (computedParent && hasComputedRelation(computedParent.name, name, schema)) return name;
   if (schema.table(name) !== undefined) return name;
-  return relationNameResolution(schema, schema.table(table), name)?.table ?? name;
+  // A name that resolves to a relation of the table only when the schema cache
+  // holds its far end: a relation to a table the server does not expose (a
+  // hidden table, or a view dropped as standing in for one) is not an embed.
+  const resolved = relationNameResolution(schema, schema.table(table), name)?.table;
+  if (resolved !== undefined && schema.table(resolved) !== undefined) return resolved;
+  return name;
 }
 
 /**
@@ -2132,10 +2140,39 @@ function wholeEmbedTerms(group: LogicGroup, nodes: SelectNode[]): FilterNode[] {
       kind: 'embed-null',
       alias: term.key,
       // `embeddedParams` reads the field without its `not.` marker, so the
-      // negation is read from the group's own text.
-      negated: term.negated || new RegExp(`(^|[,(])\\s*(?:not\\.)?${term.key}\\.not\\.is\\.null`).test(group.value),
+      // negation is read from the group's own text. The alias is the
+      // request's own (a select alias is not validated as an identifier), so
+      // it is escaped before it reaches the pattern and the scan is a plain
+      // literal search, never a backtracking regular expression.
+      negated: term.negated || groupMarksEmbedNegated(group.value, term.key),
     }) as FilterNode,
   );
+}
+
+/**
+ * Whether `group` (the raw `or=(…)` / `and=(…)` text) writes
+ * `<alias>.not.is.null` for one of its terms. A linear scan for the literal
+ * `<alias>.not.is.null` preceded by `(`, `,` or the start of the text (after
+ * optional whitespace and an optional `not.`), so a crafted alias cannot make
+ * the test backtrack.
+ */
+function groupMarksEmbedNegated(group: string, alias: string): boolean {
+  const needle = `${alias}.not.is.null`;
+  // The alias's own `not.` prefix belongs to the term: only a `not.` that
+  // stands after the boundary (start, `(`, `,`, whitespace) negates it.
+  const prefix = group.indexOf(`not.${needle}`) === 0;
+  let from = 0;
+  for (;;) {
+    const at = group.indexOf(needle, from);
+    if (at === -1) return false;
+    if (prefix && at === 4) {
+      from = at + 1;
+      continue;
+    }
+    const before = group.slice(0, at).trimEnd();
+    if (before.length === 0 || before.endsWith('(') || before.endsWith(',')) return true;
+    from = at + 1;
+  }
 }
 
 /**
@@ -2178,7 +2215,18 @@ function resolveEmbedPath(
     parent = next.path.join('.');
     owner = next.node.table;
   }
-  return steps.length === 0 ? undefined : paths.find((entry) => entry.path.join('.') === parent);
+  if (steps.length === 0) return undefined;
+  const target = paths.find((entry) => entry.path.join('.') === parent);
+  // A computed relationship is a function call, not a relation of the schema;
+  // every other embed must name a table the schema cache holds. A relation
+  // that points at a name the cache does not hold (a table in a schema the
+  // server does not expose, a table `options.tables` hid, or a view dropped
+  // as standing in for one) would be read as `"<served schema>"."<name>"` —
+  // whatever relation the database has under that name.
+  if (target && !isComputedEmbed(schema, owner, steps[steps.length - 1]!, target.node) && schema?.table(target.node.table) === undefined) {
+    return NOT_EMBEDDED;
+  }
+  return target;
 }
 
 /**

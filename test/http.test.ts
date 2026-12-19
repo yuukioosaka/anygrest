@@ -159,6 +159,20 @@ describe('CORS (H1)', () => {
       'Content-Encoding, Content-Location, Content-Range, Content-Type, Date, Location, Server, Transfer-Encoding, Range-Unit',
     );
   });
+
+  it('gives an unlisted origin no Access-Control-Allow-Origin on an OPTIONS answer', async () => {
+    const configured = await createAnygrest(
+      { knex: database.knex, dialect: 'sqlite' },
+      { cors: { allowedOrigins: ['http://example.com'] } },
+    );
+    const response = await configured.app.fetch(
+      new Request('http://localhost/posts', { method: 'OPTIONS', headers: { origin: 'http://invalid.com' } }),
+    );
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+    assert.equal(response.headers.get('access-control-allow-methods'), null);
+    await response.text();
+  });
 });
 
 describe('Server-Timing phases (ServerTimingSpec)', () => {
@@ -196,8 +210,17 @@ describe('Vary (H5)', () => {
 });
 
 describe('OPTIONS / Allow (H2, H3)', () => {
-  it('answers OPTIONS on a table with 200, Allow and CORS (H3)', async () => {
+  it('answers OPTIONS on a table with 200, Allow and no CORS without an Origin (H3)', async () => {
     const response = await request('/posts', { method: 'OPTIONS' });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('allow'), 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
+    // The `*` is the CORS middleware's, scoped to a request carrying `Origin`.
+    assert.equal(response.headers.get('access-control-allow-origin'), null);
+    assert.equal(await response.text(), '');
+  });
+
+  it('answers OPTIONS on a table carrying an Origin with Allow and `*`', async () => {
+    const response = await request('/posts', { method: 'OPTIONS', headers: ORIGIN });
     assert.equal(response.status, 200);
     assert.equal(response.headers.get('allow'), 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
     assert.equal(response.headers.get('access-control-allow-origin'), '*');
@@ -228,21 +251,22 @@ describe('OPTIONS / Allow (H2, H3)', () => {
     await response.text();
   });
 
-  it('answers a preflight on an unknown table with 200, never 404 (H3)', async () => {
+  it('answers a preflight on an unknown table with 200, never 404, and advertises no Allow (H3)', async () => {
     const response = await request('/nope', { method: 'OPTIONS', headers: ORIGIN });
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get('allow'), 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
+    // The path is not a resource: its methods are not advertised.
+    assert.equal(response.headers.get('allow'), null);
     assert.equal(response.headers.get('access-control-allow-origin'), '*');
     await response.text();
   });
 
-  it('answers a preflight under /rpc with 200, never 404 (H3)', async () => {
+  it('answers a preflight under /rpc with 200, never 404, and advertises no Allow (H3)', async () => {
     // `/rpc/nope` is a two-segment path, which Hono cannot match as `/:table`;
-    // the preflight is still answered, with the table INFO list like any path
-    // the app does not route specifically.
+    // the preflight is still answered, and like any path the app does not
+    // route specifically it lists no methods.
     const response = await request('/rpc/nope', { method: 'OPTIONS', headers: ORIGIN });
     assert.equal(response.status, 200);
-    assert.equal(response.headers.get('allow'), 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
+    assert.equal(response.headers.get('allow'), null);
     await response.text();
   });
 
@@ -391,6 +415,47 @@ describe('Range header (H6)', () => {
     const response = await request('/posts?select=id&order=id', { headers: { range: '5-1' } });
     assert.equal(response.status, 416);
     assert.equal((await body(response)).code, 'PGRST103');
+  });
+});
+
+describe('Cache-Control default', () => {
+  it('sends no-store on a read, an error and a write that sets none', async () => {
+    const read = await request('/posts?select=id');
+    assert.equal(read.status, 200);
+    assert.equal(read.headers.get('cache-control'), 'no-store');
+    await read.text();
+
+    const missing = await request('/nope');
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get('cache-control'), 'no-store');
+    await missing.text();
+
+    const write = await request('/posts', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', prefer: 'return=minimal' },
+      body: JSON.stringify({ user_id: 1, title: 'cache', published: 0 }),
+    });
+    assert.equal(write.status, 201);
+    assert.equal(write.headers.get('cache-control'), 'no-store');
+    await write.text();
+  });
+
+  it('lets the cacheControl option replace or disable the default', async () => {
+    const configured = await createAnygrest(
+      { knex: database.knex, dialect: 'sqlite' },
+      { cacheControl: 'private, max-age=60' },
+    );
+    const replaced = await configured.app.fetch(new Request('http://localhost/posts?select=id'));
+    assert.equal(replaced.headers.get('cache-control'), 'private, max-age=60');
+    await replaced.text();
+
+    const disabled = await createAnygrest(
+      { knex: database.knex, dialect: 'sqlite' },
+      { cacheControl: null },
+    );
+    const none = await disabled.app.fetch(new Request('http://localhost/posts?select=id'));
+    assert.equal(none.headers.get('cache-control'), null);
+    await none.text();
   });
 });
 

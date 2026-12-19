@@ -140,7 +140,7 @@ import { executeRead, handlerStatement, type ReadResult } from './sql/read.js';
 import { callFunction } from './sql/rpc.js';
 import { bodyArguments, mediaOf, rpcQueryParameters, routineTxMode } from './sql/rpc-read.js';
 import { assertIdentifier } from './sql/select.js';
-import { deleteRows, insertRows, replaceRows, updateRows } from './sql/write.js';
+import { deleteRows, insertRows, replaceRows, updateRows, type WriteContext } from './sql/write.js';
 import { insertLocation, singularityError, writeResponse, type WriteResponse } from './sql/write-read.js';
 
 /** JWT authentication settings (the subset of PostgREST's auth options). */
@@ -273,6 +273,16 @@ export interface AnygrestOptions {
    */
   maxBodyBytes?: number;
   /**
+   * Rows one insert statement writes (anygrest extension). A payload larger
+   * than this is written in consecutive statements of at most this many rows,
+   * inside the request's single transaction (so a failing row still rolls the
+   * whole batch back). PostgreSQL/SQLite also cap a statement at the engine's
+   * 65535 bound parameters, which a row wider than a few columns reaches long
+   * before the default 10 MiB body limit does. Unset: the whole payload is one
+   * statement, up to that parameter limit. Must be a positive integer.
+   */
+  maxInsertRows?: number;
+  /**
    * Roll every request's transaction back unless it asked for `Prefer:
    * tx=commit` (PostgREST `db-tx-rollback-all`). The suite runs its write
    * specs this way so the fixtures do not drift (`MainTx.hs`
@@ -343,6 +353,15 @@ export interface AnygrestOptions {
    * touched. Reads are unaffected.
    */
   readOnly?: boolean;
+  /**
+   * The `Cache-Control` a response carries when it sets none of its own
+   * (anygrest extension; PostgREST sends none). Default: `no-store`, so a
+   * shared cache never keeps an authenticated answer. A string sends that
+   * value instead (e.g. `'private, max-age=60'`); `null` sends nothing (the
+   * PostgREST behaviour). A `response.headers` GUC or a routine's own
+   * `Cache-Control` still wins over this.
+   */
+  cacheControl?: string | null;
   /**
    * Trust `X-Forwarded-For` for the client address (PostgREST
    * `server-trusted-proxies` in its simplest form: every proxy is trusted).
@@ -587,6 +606,12 @@ export async function createAnygrest(
   // The request body limit: a misconfigured value fails the start rather than
   // quietly leaving bodies unbounded.
   const bodyLimit: BodyLimit = resolveBodyLimit(options.maxBodyBytes);
+  if (
+    options.maxInsertRows !== undefined &&
+    (!Number.isInteger(options.maxInsertRows) || options.maxInsertRows < 1)
+  ) {
+    throw new Error(`anygrest: maxInsertRows must be a positive integer (got ${String(options.maxInsertRows)})`);
+  }
 
   /**
    * The context a hook sees for this request. `handle` is the transaction a
@@ -835,7 +860,22 @@ export async function createAnygrest(
     // route, so it never 401s (auth) or 404s (an unknown table or path).
     async preflight(c) {
       if (!isPreflight(c.request)) return null;
-      return infoResponse(c.request, TABLE_ALLOW, protocol(stateOf(c)));
+      // A preflight advertises only the methods the path supports: the
+      // relation's own `Allow` when the first segment is a known table, and
+      // none for a path that is not a resource (a deeper path, an unknown
+      // table, or `/_root`): the answer never lists every method
+      // unconditionally. `/rpc/<name>` is answered by the `rpc` route's own
+      // `OPTIONS` arm (its routine's `Allow`).
+      const state = stateOf(c);
+      const selected = selectedPathSegments(state.request, pathPrefix);
+      let allow: string | null = null;
+      if (selected.length === 1) {
+        const schema = schemaFor(state);
+        if (schema.table(selected[0]!) !== undefined) {
+          allow = options.readOnly === true ? readOnlyAllow(schema) : tableAllow(schema, selected[0]!);
+        }
+      }
+      return infoResponse(c.request, allow, protocol(state));
     },
     async table(c) {
       const state = stateOf(c);
@@ -854,7 +894,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -920,7 +960,7 @@ export async function createAnygrest(
       markPhase(measured, 'parse');
       markPhase(measured, 'plan');
       markPhase(measured, 'transaction');
-      return infoResponse(measured.request, 'OPTIONS,GET,HEAD', protocol(measured));
+      return infoResponse(measured.request, 'OPTIONS,GET,HEAD', protocol(measured), true);
     },
     // Custom routes (`options.routes`): matched before the generated routes,
     // inside the request's transaction so the handler runs under the request's
@@ -1162,6 +1202,11 @@ function protocolFor(state: RequestState, schema: SchemaCache, options: Anygrest
     ...(options.cors ? { cors: options.cors } : {}),
     negotiatedByProfile: state.vars.profile === true,
     ...(options.serverTiming === false ? { serverTiming: false } : {}),
+    ...(options.cacheControl === null
+      ? { cacheControl: null }
+      : options.cacheControl !== undefined
+        ? { cacheControl: options.cacheControl }
+        : {}),
   };
 }
 
@@ -1572,6 +1617,16 @@ async function handleRequest(
     markPhase(state, 'plan');
 
     const write = <T>(statement: (handle: DbHandle) => Promise<T>): Promise<T> => inTransaction(state, statement);
+    // The context an insert or replace runs with: the row cap for one
+    // statement (`maxInsertRows`) travels with the database handle, so a
+    // payload is written in chunks of at most that many rows (and never past
+    // the engine's bound-parameter limit).
+    const writeContext = (handle: DbHandle): WriteContext => ({
+      database: handle,
+      schema,
+      ...(maximum !== undefined ? { maxRows: maximum } : {}),
+      ...(options.maxInsertRows !== undefined ? { maxInsertRows: options.maxInsertRows } : {}),
+    });
 
     // The status of an insert is the create (`201`) or, for a
     // `merge-duplicates` upsert whose every row already existed, the update
@@ -1645,7 +1700,7 @@ async function handleRequest(
           rows = payload.rows ?? rows;
         }
         const result = await insertRows(
-          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          writeContext(handle),
           table,
           rows,
           query,
@@ -1708,7 +1763,7 @@ async function handleRequest(
           rows = payload.rows ?? rows;
         }
         const written = await replaceRows(
-          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          writeContext(handle),
           table,
           rows,
           query,
@@ -1919,13 +1974,14 @@ async function handleRpc(
   hookContextFor: HookContextFor,
   hooks: Hooks | undefined,
   bodyLimit: BodyLimit,
+  maxRows: number | undefined,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
   // reports only the `jwt`, `parse` and `response` phases (`Performance.hs`).
   if (method === 'OPTIONS') {
     markPhase(state, 'parse');
-    return infoResponse(state.request, rpcAllow(schema, name), protocol);
+    return infoResponse(state.request, rpcAllow(schema, name), protocol, true);
   }
 
   const url = new URL(state.request.url);
@@ -2020,6 +2076,7 @@ async function handleRpc(
         // intersected it with any `limit`/`offset`.
         ...(window.offset !== 0 ? { offset: window.offset } : {}),
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
+        ...(maxRows !== undefined ? { maxRows } : {}),
         ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
       },
     );
@@ -2335,7 +2392,7 @@ async function tableInfo(
   void database;
   if (!schema.table(tableName)) throw AnygrestError.notFound(tableName, schema.schema);
   // A read-only server advertises the methods a request may actually use.
-  return infoResponse(state.request, readOnly ? readOnlyAllow(schema) : tableAllow(schema, tableName), protocol);
+  return infoResponse(state.request, readOnly ? readOnlyAllow(schema) : tableAllow(schema, tableName), protocol, true);
 }
 
 /** A scalar function's single column, without its name. */
