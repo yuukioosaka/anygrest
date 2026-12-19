@@ -50,8 +50,13 @@ as $$
   select coalesce(nullif(current_setting('request.jwt.claims', true), ''), '{}')::jsonb ->> 'role';
 $$;
 
+-- Only the helpers defined here: `extensions` is a shared schema (PostGIS,
+-- Supabase extensions) and `all functions` would also expose (or in a
+-- re-run, revoke from PUBLIC) routines this file does not own.
 grant usage on schema extensions to public;
-grant execute on all functions in schema extensions to public;
+grant execute on function extensions.anygrest_claims() to public;
+grant execute on function extensions.anygrest_claim(text) to public;
+grant execute on function extensions.anygrest_role() to public;
 
 -- Example policy using the context:
 --

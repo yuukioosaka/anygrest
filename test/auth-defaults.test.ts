@@ -281,5 +281,114 @@ describe('PostgREST auth defaults', () => {
       assert.equal(response.status, 500);
       assert.equal((await body(response)).code, 'PGRST300');
     });
+
+    it('rejects an invalid token with 401 PGRST301 even when anonymousRole is set', async () => {
+      const { fetch } = await api({ secret: 'potato', required: false }, 'anon');
+      const wrongSignature = await fetch(
+        'http://localhost/posts?select=id',
+        bearer(token({ role: 'web_user' }, 'other-secret')),
+      );
+      assert.equal(wrongSignature.status, 401);
+      assert.deepEqual(await body(wrongSignature), {
+        code: 'PGRST301',
+        details: 'None of the keys was able to decode the JWT',
+        hint: null,
+        message: 'No suitable key or wrong key type',
+      });
+      const malformed = await fetch('http://localhost/posts?select=id', bearer('not-a-token'));
+      assert.equal(malformed.status, 401);
+      assert.equal((await body(malformed)).code, 'PGRST301');
+      const empty = await api({ secret: 'potato', required: false }, 'anon');
+      const bare = await empty.api.app.fetch(
+        new Request('http://localhost/posts?select=id', { headers: { authorization: 'Bearer' } }),
+      );
+      assert.equal(bare.status, 401);
+      assert.equal((await body(bare)).code, 'PGRST301');
+    });
+
+    it('rejects an expired token with 401 PGRST303 even when anonymousRole is set', async () => {
+      const { fetch } = await api({ secret: 'potato', required: false }, 'anon');
+      const response = await fetch(
+        'http://localhost/posts?select=id',
+        bearer(token({ role: 'web_user', exp: nowSeconds() - 60 })),
+      );
+      assert.equal(response.status, 401);
+      const payload = await body(response);
+      assert.equal(payload.code, 'PGRST303');
+      assert.equal(payload.message, 'JWT expired');
+    });
+
+    it('rejects a token outside the configured audience with 401 PGRST303 when required is false', async () => {
+      const { fetch } = await api({ secret: 'potato', required: false, audience: 'mine' }, 'anon');
+      const response = await fetch(
+        'http://localhost/posts?select=id',
+        bearer(token({ role: 'web_user', aud: 'other' })),
+      );
+      assert.equal(response.status, 401);
+      assert.deepEqual(await body(response), {
+        code: 'PGRST303',
+        details: null,
+        hint: null,
+        message: 'JWT not in audience',
+      });
+    });
+
+    it('runs a tokenless request as the connecting role when required is false and no anonymousRole is set', async () => {
+      const { fetch } = await api({ secret: 'potato', required: false });
+      const response = await fetch('http://localhost/posts?select=id');
+      assert.equal(response.status, 200);
+    });
+
+    it('answers 500 PGRST300 to a bearer token when required is false and no secret is configured', async () => {
+      // Without an anonymousRole, a request with a token skips the anonymous
+      // 401 (PGRST302) and reaches verification, which reports the missing key.
+      const { fetch } = await api({ required: false });
+      const response = await fetch('http://localhost/posts?select=id', bearer(token({ role: 'web_user' })));
+      assert.equal(response.status, 500);
+      assert.deepEqual(await body(response), {
+        code: 'PGRST300',
+        details: null,
+        hint: null,
+        message: 'Server lacks JWT secret',
+      });
+    });
+  });
+
+  describe('jwt.roles — role claim renaming', () => {
+    it('maps a configured role name to the database role and passes unmapped names through', async () => {
+      // SQLite applies no role switch, so the mapped role is observed through
+      // the `beforeWrite` hook's `context.role` (the hook runs inside the
+      // request's transaction, after the role was resolved).
+      const seen: Array<string | undefined> = [];
+      const instance = await createAnygrest(
+        { knex: db, dialect: 'sqlite' },
+        {
+          jwt: { secret: 'potato', anonymousRole: 'anon', roles: { anon: 'mapped_anon', web_user: 'mapped_user' } },
+          hooks: {
+            beforeWrite: (context, payload) => {
+              seen.push(context.role);
+              return payload;
+            },
+          },
+        },
+      );
+      opened.push(instance);
+      const write = (claim: string): Promise<Response> =>
+        instance.app.fetch(
+          new Request('http://localhost/posts', {
+            method: 'POST',
+            headers: { authorization: `Bearer ${token({ role: claim, sub: 'u1' })}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ user_id: 1, title: 'role-probe' }),
+          }),
+        );
+      for (const claim of ['web_user', 'anon', 'other_role']) {
+        const response = await write(claim);
+        assert.ok([200, 201].includes(response.status), `write as ${claim}: ${response.status}`);
+      }
+      // A mapped claim name becomes the database role; an unmapped claim value
+      // is used verbatim (PostgREST takes the claim as the role; `roles` is a
+      // rename map, not an allow-list).
+      assert.deepEqual(seen, ['mapped_user', 'mapped_anon', 'other_role']);
+    });
   });
 });

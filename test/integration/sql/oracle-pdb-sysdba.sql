@@ -51,7 +51,9 @@ end anygrest_ctx;
 
 create context anygrest using app.anygrest_ctx accessed globally;
 
-grant execute on app.anygrest_ctx to public;
+-- The `EXECUTE` grant on the trusted package is in section 2, after the
+-- application roles exist: it goes to the login (`web_user`) and the `anon`
+-- role only, never to PUBLIC.
 
 -- 2. Roles and privileges ----------------------------------------------------
 
@@ -81,6 +83,12 @@ end;
 create role anon;
 
 grant anon to web_user;
+
+-- anygrest sets the request context through the trusted package before it
+-- switches role (`SET ROLE`), so the login calls `set_value`/`clear_namespace`
+-- directly; the role is granted too, not PUBLIC (the package writes the claims
+-- any VPD policy trusts).
+grant execute on app.anygrest_ctx to web_user, anon;
 
 -- The role carries the request privileges; the login only receives memberships.
 -- (`SET ROLE` then limits the session to exactly these grants.)

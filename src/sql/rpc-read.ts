@@ -191,11 +191,12 @@ function numberParam(value: string | null, name: string): number | undefined {
 
 function rethrow(error: unknown): never {
   if (error instanceof AnygrestError) throw error;
-  const parseError = error as { status?: number; code?: string; message?: string };
+  const parseError = error as { status?: number; code?: string; message?: string; details?: string | null };
   throw new AnygrestError(
     parseError.status ?? 400,
     parseError.code ?? 'PGRST100',
     parseError.message ?? String(error),
+    parseError.details ?? null,
   );
 }
 

@@ -76,8 +76,9 @@ repository secret.
 
 ## Dependency notes
 
-`package.json` and every `examples/*/package.json` pin `tar` to `^8.0.0` under
-`overrides.sqlite3`. `tar` reaches the tree only through `sqlite3`, whose 7.x
+`package.json` and every `examples/*/package.json` pin `tar` to the exact
+`8.1.2` under `overrides.sqlite3` (a caret range would follow newer 8.x
+releases on reinstall). `tar` reaches the tree only through `sqlite3`, whose 7.x
 transitive copy carries every outstanding advisory, while the fixed line is
 `tar@8` — a major npm will not cross on its own. Scoping the override to
 `sqlite3` leaves any other consumer free to keep the major it declares.

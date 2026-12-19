@@ -30,6 +30,87 @@ All notable changes to this project are documented here. This file starts at
 
 ### Changed
 
+- **Security: configured schema names are bound in introspection SQL, and Oracle
+  identifier names are validated.** The PostgreSQL view key dependency and
+  media handler catalog queries no longer splice `schema` / `extraSearchPath`
+  into SQL text (previously escaped only by doubling `'`); the names are bound
+  as parameters, so a configured schema holding a quote or any other valid
+  identifier character is safe and mixed-case/quoted PostgreSQL schema names
+  keep working. On Oracle, where an identifier cannot be bound, `schema`,
+  `extraSearchPath` entries, `context.namespace` and `context.package` must be
+  plain identifiers (`[A-Za-z_$][A-Za-z0-9_$]*`): a value such as `api'; DROP
+  TABLE x; --` fails `createAnygrest` (or the `OracleSession` constructor) with
+  `invalid Oracle … name` instead of reaching `ALTER SESSION SET
+  CURRENT_SCHEMA` or `BEGIN <package>.set_value(...)`. The Redshift
+  `context.contextTable` is now quoted as a single identifier. Documented in
+  `docs/options.md`.
+
+- **Security: `jwt.required: false` no longer turns an invalid token into an
+  anonymous or connecting-role request.** A request that sends a token which
+  is malformed, signed with the wrong key, expired, not yet valid or outside
+  the configured `audience` is now always `401 PGRST301`/`PGRST303`; a `jwt`
+  without a key answers `500 PGRST300` to any token (previously `required:
+  false` with no key let `Authorization: Bearer x` pass as the anonymous role).
+  `required: false` only affects a request with *no* token: it runs as
+  `anonymousRole` when set, otherwise as the connecting role (with or without a
+  key). This matches PostgREST, where an invalid token is rejected even with
+  `db-anon-role` set. Documented in `docs/authentication.md`.
+
+- **Security: `jwt.roles` is documented as a rename map, not an allow-list.**
+  A verified token's role claim is renamed through `roles` when it is a key
+  and used verbatim otherwise, as PostgREST uses the claim; the token issuer
+  chooses the role and the database grants / row-level security bound it.
+  TypeScript hooks now see the mapped role (`context.role`) even before the
+  transaction captures it.
+
+- **Security: `response.headers` GUC entries and CORS header reflection are
+  validated.** A `response.headers` document is now checked before it is
+  merged into the response: a header name that is not an RFC 9110 token, a
+  value carrying a control character (CR, LF, NUL, DEL, C1) or a header the
+  HTTP layer owns (`content-length`, `transfer-encoding`, `connection`,
+  `keep-alive`, `upgrade`, `te`, `trailer(s)`, `proxy-*`, `x-accel-*`,
+  `x-sendfile`, `content-security-policy*`) is refused with the existing
+  `500 PGRST111` instead of raising an undici `TypeError` (an opaque 500) or
+  injecting hop-by-hop/redirect headers. Legitimate overrides (`Content-Type`,
+  custom `X-...`, `Cache-Control`, `Set-Cookie`, …) still apply. A preflight's
+  `Access-Control-Request-Headers` list is now filtered to valid header-name
+  tokens before it is reflected into `Access-Control-Allow-Headers`. The
+  `server-trace-header` name must be a token and its echoed value is checked
+  before it is set.
+
+- **`@hono/node-server` is a runtime dependency.** `src/server.ts` imports
+  it statically and the package exports `./server` (`dist/src/server.js`,
+  also what `npm start` runs), so listing it under `devDependencies` left
+  published installs unable to resolve it (`ERR_MODULE_NOT_FOUND`).
+  `npm install anygrest knex pg` now suffices; the README and
+  `docs/getting-started.md` drop the explicit `@hono/node-server` install.
+
+- **`overrides.sqlite3.tar` pinned to the exact `8.1.2`** (was `^8.0.0`) in
+  `package.json` and the example manifests, so reinstalls do not silently
+  upgrade the sqlite3 transitive `tar`; `CONTRIBUTING.md` updated to match.
+
+- **Security: narrower SQL helper grants in `sql/postgres.sql` and
+  `sql/oracle.sql`.**
+  - `sql/postgres.sql` grants `EXECUTE` on the three helpers it defines
+    (`extensions.anygrest_claims()`, `anygrest_claim(text)`,
+    `anygrest_role()`) instead of `all functions in schema extensions`, which
+    also exposed (and on a re-run revoked from `PUBLIC`) unrelated functions
+    in the shared schema.
+  - `sql/oracle.sql` no longer grants `EXECUTE` on the trusted package
+    `anygrest_ctx` to `PUBLIC`: EXECUTE on the package is the ability to
+    write the `anygrest` context the VPD policies read, so any database user
+    could overwrite the claims of its own session. Grant it to the anygrest
+    login and the roles it switches to (the integration fixture grants it to
+    `web_user` and `anon`). `docs/rls.md` and `docs/authentication.md`
+    document the setup.
+
+- **Integration fixtures: MSSQL runs as a non-sysadmin login.** The SQL Server
+  integration test logged in as `sa` (a sysadmin, which bypasses the security
+  policy). `test/integration/sql/mssql.sql` now creates an `authenticator`
+  login (`IMPERSONATE` on `web_user`/`anon`, `db_datareader`, `CREATE TABLE`
+  for the cross-spec fixture) and `setup.ts` connects as it; the cross-spec
+  MSSQL block grants its tables to `web_user`.
+
 - **Security: a JSON body object shaped like an expression default is no
   longer rendered as SQL.** The write path treats a value as a raw SQL
   expression only when it was produced by the server from a column's database
@@ -66,9 +147,9 @@ All notable changes to this project are documented here. This file starts at
     (`published = 1 or owner = claims.sub`) and three `BLOCK` predicates
     (`AFTER INSERT`, `AFTER UPDATE`, `BEFORE DELETE`: `owner = claims.sub`),
     reading the claims from `SESSION_CONTEXT`. anygrest's `EXECUTE AS USER`
-    makes the policy apply although the suite logs in as `sa` (a sysadmin
-    bypasses it). A block predicate violation (error 33504) now maps to
-    `42501`.
+    makes the policy apply for the non-sysadmin `authenticator` login the
+    suite uses (a sysadmin such as `sa` bypasses it). A block predicate
+    violation (error 33504) now maps to `42501`.
   - **Oracle** — Virtual Private Database (`DBMS_RLS`): a read policy
     (`posts_rls_read`) and a write policy (`posts_rls_write` with
     `update_check => true`) on `app.posts`, reading the claims from the

@@ -249,15 +249,41 @@ describe('Oracle session', () => {
 
     await assert.rejects(() => new OracleSession().apply(trx, CONTEXT), /ORA-01031/);
   });
+
+  it('rejects a schema, namespace or package name that is not a plain identifier', () => {
+    // These names are written into Oracle SQL unquoted (`ALTER SESSION SET
+    // CURRENT_SCHEMA`, `BEGIN <pkg>.set_value(...)`), so a quote or separator
+    // must fail before any statement is built.
+    assert.throws(() => new OracleSession({ schema: "api'; DROP TABLE x; --" }), /invalid Oracle schema name/);
+    assert.throws(() => new OracleSession({ schema: 'a.b' }), /invalid Oracle schema name/);
+    assert.throws(() => new OracleSession({ namespace: "ns'" }), /invalid Oracle namespace name/);
+    assert.throws(() => new OracleSession({ package: 'pkg; DROP TABLE x' }), /invalid Oracle package name/);
+  });
+
+  it('accepts plain Oracle identifier names', async () => {
+    const calls = await apply(new OracleSession({ schema: 'api', namespace: 'app_ctx', package: 'app_ctx_pkg' }));
+    assert.equal(calls[1]!.sql, 'ALTER SESSION SET CURRENT_SCHEMA = API');
+    assert.equal(calls[2]!.sql, 'BEGIN app_ctx_pkg.set_value(?, ?, ?); END;');
+    assert.deepEqual(calls[2]!.bindings, ['app_ctx', 'jwt_claims', JSON.stringify(CONTEXT.claims)]);
+  });
 });
 
 describe('Redshift session', () => {
   it('writes the context to the temp table and switches the session user', async () => {
     const calls = await apply(new RedshiftSession());
-    assert.match(calls[0]!.sql, /CREATE TEMP TABLE IF NOT EXISTS anygrest_ctx/);
-    assert.equal(calls[1]!.sql, 'DELETE FROM anygrest_ctx');
-    assert.match(calls[2]!.sql, /INSERT INTO anygrest_ctx \(key, value\) VALUES \(\?, \?\)/);
+    assert.match(calls[0]!.sql, /CREATE TEMP TABLE IF NOT EXISTS "anygrest_ctx"/);
+    assert.equal(calls[1]!.sql, 'DELETE FROM "anygrest_ctx"');
+    assert.match(calls[2]!.sql, /INSERT INTO "anygrest_ctx" \(key, value\) VALUES \(\?, \?\)/);
     assert.equal(calls[calls.length - 1]!.sql, 'SET SESSION AUTHORIZATION "web_user"');
+  });
+
+  it('quotes the configured context table as one identifier instead of splicing it into SQL', async () => {
+    const calls = await apply(new RedshiftSession({ contextTable: 'ctx"; DROP TABLE x; --' }));
+    assert.match(calls[0]!.sql, /CREATE TEMP TABLE IF NOT EXISTS "ctx""; DROP TABLE x; --"/);
+    assert.equal(calls[1]!.sql, 'DELETE FROM "ctx""; DROP TABLE x; --"');
+    const statements = calls.filter((call) => /anygrest_ctx|ctx""|TEMP TABLE|DELETE FROM|INSERT INTO/.test(call.sql));
+    assert.equal(statements.length, 8, 'table creation, delete, six inserts');
+    for (const call of statements) assert.ok(call.sql.includes('"ctx""; DROP TABLE x; --"'), call.sql);
   });
 
   it('restores the session user with RESET SESSION AUTHORIZATION after a role switch', async () => {

@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  embeddedParams,
+  MAX_LOGIC_DEPTH,
+  MAX_LOGIC_TERMS,
+  MAX_SELECT_DEPTH,
+  MAX_SELECT_NODES,
   parseFilters,
   parseOrder,
   parseOrderModifier,
@@ -8,6 +13,7 @@ import {
   parseQuery,
   parseSelect,
 } from '../src/query/parser.ts';
+import { parseRpcSelect } from '../src/sql/rpc-read.ts';
 import type { LogicNode, QueryParseError, RelationNode } from '../src/query/ast.ts';
 
 describe('parseSelect', () => {
@@ -68,6 +74,60 @@ describe('parseSelect', () => {
   it('unescapes a doubled quote in a quoted name', () => {
     assert.deepEqual(parseSelect('"a""b"'), [{ kind: 'column', column: 'a"b', alias: 'a"b' }]);
   });
+
+  it('rejects an embed nested deeper than MAX_SELECT_DEPTH with PGRST100', () => {
+    const deep = (depth: number) => `${'a('.repeat(depth)}id${')'.repeat(depth)}`;
+    // One level below the limit still parses, and reaches the innermost column.
+    let node = parseSelect(deep(MAX_SELECT_DEPTH))[0] as RelationNode;
+    for (let level = 1; level < MAX_SELECT_DEPTH; level += 1) node = node.children[0] as RelationNode;
+    assert.equal((node.children[0] as { column: string }).column, 'id');
+    // The next level, and thousands of levels, are refused before recursing.
+    for (const depth of [MAX_SELECT_DEPTH + 1, 5000]) {
+      assert.throws(
+        () => parseSelect(deep(depth)),
+        (error: unknown) => {
+          const parseError = error as QueryParseError;
+          assert.equal(parseError.name, 'QueryParseError');
+          assert.equal(parseError.code, 'PGRST100');
+          assert.equal(parseError.status, 400);
+          assert.match(parseError.message, /nesting is deeper than the limit/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('applies the depth limit to hinted and spread embeds too', () => {
+    const hinted = `${'a:b!hint('.repeat(MAX_SELECT_DEPTH + 1)}id${')'.repeat(MAX_SELECT_DEPTH + 1)}`;
+    const spread = `${'...a('.repeat(MAX_SELECT_DEPTH + 1)}id${')'.repeat(MAX_SELECT_DEPTH + 1)}`;
+    for (const select of [hinted, spread]) {
+      assert.throws(() => parseSelect(select), (error: unknown) => (error as QueryParseError).code === 'PGRST100');
+    }
+  });
+
+  it('rejects a select with more than MAX_SELECT_NODES items, at any depth', () => {
+    const columns = (count: number) => Array.from({ length: count }, (_, index) => `c${index}`).join(',');
+    assert.equal(parseSelect(columns(MAX_SELECT_NODES)).length, MAX_SELECT_NODES);
+    assert.throws(
+      () => parseSelect(columns(MAX_SELECT_NODES + 1)),
+      (error: unknown) => {
+        const parseError = error as QueryParseError;
+        assert.equal(parseError.code, 'PGRST100');
+        assert.match(parseError.message, /more than/);
+        return true;
+      },
+    );
+    // The count is shared by nested embeds: a child list cannot start over.
+    assert.throws(
+      () => parseSelect(`a(${columns(MAX_SELECT_NODES)})`),
+      (error: unknown) => {
+        const parseError = error as QueryParseError;
+        assert.equal(parseError.code, 'PGRST100');
+        assert.match(parseError.message, /more than/);
+        return true;
+      },
+    );
+  });
 });
 
 describe('parseFilters', () => {
@@ -83,6 +143,103 @@ describe('parseFilters', () => {
   it('unescapes a quoted filter key', () => {
     const filters = parseFilters(new URLSearchParams('"a.dotted.column"=eq.1'));
     assert.equal((filters as unknown as { column: string }).column, 'a.dotted.column');
+  });
+
+  it('rejects logic groups nested deeper than MAX_LOGIC_DEPTH with PGRST100', () => {
+    // `or=(or=(…id.eq.1…))`: the outer `or=` is the first group, so `depth`
+    // groups in total.
+    const nested = (depth: number) => `or=(${'or=('.repeat(depth - 1)}id.eq.1${')'.repeat(depth - 1)})`;
+    // A tree at the limit still parses, and keeps the inner condition.
+    const filters = parseFilters(new URLSearchParams(nested(MAX_LOGIC_DEPTH))) as LogicNode;
+    let node = filters;
+    for (let level = 1; level < MAX_LOGIC_DEPTH; level += 1) node = node.children[0] as LogicNode;
+    assert.equal((node.children[0] as { operator: string }).operator, 'eq');
+    // One level past the limit, and thousands of levels, are refused before
+    // recursing further.
+    for (const depth of [MAX_LOGIC_DEPTH + 1, 5000]) {
+      assert.throws(
+        () => parseFilters(new URLSearchParams(nested(depth))),
+        (error: unknown) => {
+          const parseError = error as QueryParseError;
+          assert.equal(parseError.name, 'QueryParseError');
+          assert.equal(parseError.code, 'PGRST100');
+          assert.equal(parseError.status, 400);
+          assert.match(parseError.message, /nesting is deeper than the limit/);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('applies the logic depth limit to inline groups and not. groups too', () => {
+    // `or=(and=(…))`: the outer `or=(` is the first level, so `depth` groups of
+    // nesting are spent by `or=(` plus `depth - 1` inline `and=(`; the same
+    // count applies to the negated `not.or=(…)` form.
+    const inline = (groups: number) =>
+      `or=(${'and=('.repeat(groups - 1)}id.eq.1${')'.repeat(groups - 1)})`;
+    const negated = (groups: number) => `${'not.or=('.repeat(groups)}id.eq.1${')'.repeat(groups)}`;
+    assert.ok(parseFilters(new URLSearchParams(inline(MAX_LOGIC_DEPTH))));
+    assert.ok(parseFilters(new URLSearchParams(negated(MAX_LOGIC_DEPTH))));
+    for (const query of [
+      inline(MAX_LOGIC_DEPTH + 1),
+      negated(MAX_LOGIC_DEPTH + 1),
+      inline(5000),
+      negated(5000),
+    ]) {
+      assert.throws(
+        () => parseFilters(new URLSearchParams(query)),
+        (error: unknown) => (error as QueryParseError).code === 'PGRST100',
+      );
+    }
+  });
+
+  it('rejects a logic tree with more than MAX_LOGIC_TERMS terms with PGRST100', () => {
+    const terms = (count: number) =>
+      Array.from({ length: count }, (_, index) => `c${index}.eq.${index}`).join(',');
+    assert.ok(parseFilters(new URLSearchParams(`or=(${terms(MAX_LOGIC_TERMS)})`)));
+    for (const count of [MAX_LOGIC_TERMS + 1, 20000]) {
+      assert.throws(
+        () => parseFilters(new URLSearchParams(`or=(${terms(count)})`)),
+        (error: unknown) => {
+          const parseError = error as QueryParseError;
+          assert.equal(parseError.code, 'PGRST100');
+          assert.match(parseError.message, /more than \d+ terms/);
+          // The offending value is not echoed back in the message.
+          assert.ok(parseError.message.length < 200);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('keeps moderate logic nesting working', () => {
+    const filters = parseFilters(new URLSearchParams('or=(and=(id.eq.1,or=(name.eq.Ada,not.and=(id.gt.2))),id.eq.9)'));
+    assert.equal((filters as LogicNode).operator, 'or');
+  });
+
+  it('bounds embeddedParams recursion with PGRST100', () => {
+    // `or=(or=(…a.b.eq.1…))` and `or=(not.not.…a.b.eq.1)` are the forms that
+    // recurse through `visit`; `depth` counts the groups / not. steps.
+    const groups = (depth: number) => `or=(${'or=('.repeat(depth - 1)}a.b.eq.1${')'.repeat(depth - 1)})`;
+    const nots = (depth: number) => `or=(${'not.'.repeat(depth)}a.b.eq.1)`;
+    // A plain term walks: `embeddedTermParam` reads it as `a` -> `b`/`eq.1`.
+    assert.deepEqual(embeddedParams('or=(a.b.eq.1)'), [{ table: 'a', key: 'b', value: 'eq.1', negated: false }]);
+    assert.deepEqual(embeddedParams('or=(not.a.b.eq.1)'), [
+      { table: 'a', key: 'b', value: 'eq.1', negated: true },
+    ]);
+    // At the limit the walk still reaches the term; one more level is refused.
+    // (The parity of the nested groups decides `negated`, so only the term is
+    // asserted here.)
+    assert.deepEqual(
+      embeddedParams(groups(MAX_LOGIC_DEPTH)).map(({ table, key, value }) => ({ table, key, value })),
+      [{ table: 'a', key: 'b', value: 'eq.1' }],
+    );
+    for (const query of [groups(MAX_LOGIC_DEPTH + 1), groups(5000), nots(MAX_LOGIC_DEPTH + 1), nots(5000)]) {
+      assert.throws(
+        () => embeddedParams(query),
+        (error: unknown) => (error as QueryParseError).code === 'PGRST100',
+      );
+    }
   });
 });
 

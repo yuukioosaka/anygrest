@@ -115,9 +115,9 @@ describe('JWT authentication over SQLite', () => {
     assert.equal(response.status, 200);
   });
 
-  it('falls back to the anonymous role when jwt.required is false rejects a token', async () => {
-    // The legacy switch asks for no token, so one that cannot be verified is
-    // ignored and the request runs as `db-anon-role` instead of answering 401.
+  it('rejects an invalid token with 401 even when jwt.required is false', async () => {
+    // `required: false` only relaxes a *missing* token: one that is sent and
+    // cannot be verified is still 401 PGRST301, never the anonymous role.
     const relaxed = await createAnygrest(
       { knex: db, dialect: 'sqlite' },
       { jwt: { secret: 'potato', anonymousRole: 'anon', required: false } },
@@ -125,7 +125,8 @@ describe('JWT authentication over SQLite', () => {
     const response = await relaxed.app.fetch(
       new Request('http://localhost/posts?select=id', auth(token({ role: 'web_user' }, 'other-secret'))),
     );
-    assert.equal(response.status, 200);
+    assert.equal(response.status, 401);
+    assert.equal(((await response.json()) as { code: string }).code, 'PGRST301');
   });
 
   it('answers a token on a server without jwt-secret with PGRST300', async () => {

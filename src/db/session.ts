@@ -21,6 +21,7 @@
  */
 import type { Knex } from 'knex';
 import { defineSafeProperty, dialectFamily, isCockroach, type Dialect, type DialectInfo } from './knex.js';
+import { assertOracleIdentifier } from './schema.js';
 
 /** Dialects that can hold request context (everything but SQLite). */
 export const SESSION_CONTEXT_DIALECTS: readonly Dialect[] = [
@@ -475,7 +476,9 @@ export class RedshiftSession implements DialectSession {
   }
 
   async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
-    const table = this.options.contextTable ?? DEFAULT_CONTEXT_TABLE;
+    // The name is quoted as one identifier, so a configured table name is never
+    // SQL text of its own.
+    const table = quotePostgres(this.options.contextTable ?? DEFAULT_CONTEXT_TABLE);
     await trx.raw(`CREATE TEMP TABLE IF NOT EXISTS ${table} (key VARCHAR(64) PRIMARY KEY, value VARCHAR(65535))`);
     const entries: Array<[string, string]> = [
       ['jwt_claims', stringifyJson(context.claims)],
@@ -662,7 +665,15 @@ export class OracleSession implements DialectSession {
   readonly scope = 'session';
   private hasPackage = true;
 
-  constructor(private readonly options: ContextOptions = {}) {}
+  constructor(private readonly options: ContextOptions = {}) {
+    // `ALTER SESSION SET CURRENT_SCHEMA`, the context package call and the
+    // catalog reads take no bind placeholder for an identifier: the configured
+    // names are written into SQL unquoted, so a value that is not a plain
+    // identifier fails the start instead of reaching the database as SQL.
+    if (options.schema) assertOracleIdentifier(options.schema, 'schema');
+    if (options.namespace) assertOracleIdentifier(options.namespace, 'namespace');
+    if (options.package) assertOracleIdentifier(options.package, 'package');
+  }
 
   async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
     const namespace = this.options.namespace ?? DEFAULT_CONTEXT_NAMESPACE;
@@ -678,7 +689,7 @@ export class OracleSession implements DialectSession {
     // both the session's schema and the context, and a pooled connection may
     // carry the previous request's state.
     if (this.options.schema) {
-      assertPlainIdentifier(this.options.schema, 'Oracle schema');
+      assertOracleIdentifier(this.options.schema, 'schema');
       await trx.raw(`ALTER SESSION SET CURRENT_SCHEMA = ${this.options.schema.toUpperCase()}`);
     }
 
