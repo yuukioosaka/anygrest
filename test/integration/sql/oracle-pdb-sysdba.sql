@@ -67,6 +67,9 @@ create context anygrest using app.anygrest_ctx accessed globally;
 -- The `EXECUTE` grant on the trusted package is in section 2, after the
 -- application roles exist: it goes to the login (`web_user`) and the `anon`
 -- role only, never to PUBLIC.
+--
+-- Oracle also makes a new package executable by PUBLIC by default, so the
+-- fixture revokes that before granting it to the application roles.
 
 -- 2. Roles and privileges ----------------------------------------------------
 
@@ -100,7 +103,9 @@ grant anon to web_user;
 -- anygrest sets the request context through the trusted package before it
 -- switches role (`SET ROLE`), so the login calls `set_value`/`clear_namespace`
 -- directly; the role is granted too, not PUBLIC (the package writes the claims
--- any VPD policy trusts).
+-- any VPD policy trusts). `REVOKE` first: a new package is executable by
+-- PUBLIC by default, and granting to `web_user, anon` does not take that away.
+revoke execute on app.anygrest_ctx from public;
 grant execute on app.anygrest_ctx to web_user, anon;
 
 -- The role carries the request privileges; the login only receives memberships.

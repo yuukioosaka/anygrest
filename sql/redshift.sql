@@ -41,6 +41,24 @@ AS $$
   SELECT json_extract_path_text(anygrest_claims()::json, 'role')
 $$ LANGUAGE sql;
 
+-- PostgreSQL-derived engines make a new function executable by PUBLIC by
+-- default, and the helpers return the request's JWT claims: revoke that
+-- default explicitly, then grant EXECUTE to the application roles only.
+--
+--   grant usage on schema public to anon, web_user;
+--   grant execute on function anygrest_ctx_value(varchar) to anon, web_user;
+--   grant execute on function anygrest_claims() to anon, web_user;
+--   grant execute on function anygrest_claim(varchar) to anon, web_user;
+--   grant execute on function anygrest_role() to anon, web_user;
+--
+-- PUBLIC would let any role in the database read the claims of the session it
+-- runs in. `SET SESSION AUTHORIZATION` runs as the target role, so grant
+-- `EXECUTE` to that role (and `USAGE` on the schema) as well.
+revoke all on function anygrest_ctx_value(varchar) from public;
+revoke all on function anygrest_claims() from public;
+revoke all on function anygrest_claim(varchar) from public;
+revoke all on function anygrest_role() from public;
+
 -- Example: a view filtered by the token subject.
 --
 --   CREATE VIEW my_posts AS

@@ -79,7 +79,15 @@ returns text language sql stable as $$
   select extensions.anygrest_claims() ->> claim;
 $$;
 
+-- The policies below call the helpers as the requesting role (`anon` /
+-- `web_user`): it needs USAGE on the schema and EXECUTE on the functions.
+-- EXECUTE is granted to PUBLIC by default, so revoke it first, as
+-- `sql/postgres.sql` does.
 grant usage on schema extensions to anon, web_user;
+revoke all on function extensions.anygrest_claims() from public;
+revoke all on function extensions.anygrest_claim(text) from public;
+grant execute on function extensions.anygrest_claims() to anon, web_user;
+grant execute on function extensions.anygrest_claim(text) to anon, web_user;
 
 -- 4. Row level security ------------------------------------------------------
 
