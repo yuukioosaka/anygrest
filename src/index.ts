@@ -21,8 +21,12 @@ export {
   applyGucHeaders,
   decodeGucHeaders,
   decodeGucStatus,
+  isRefusedResponseHeader,
   isValidHeaderName,
+  refusedResponseHeaderReason,
+  sanitizeRaiseHeaders,
   validateGucHeaders,
+  type DroppedResponseHeader,
   type GucHeader,
 } from './http/guc.js';
 export {

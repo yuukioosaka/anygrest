@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { AnygrestError, isConnectionError, translateDbError } from '../src/errors.ts';
+import { AnygrestError, errorResponseInit, isConnectionError, translateDbError } from '../src/errors.ts';
 
 const translate = (error: unknown) => translateDbError(error, 'postgres');
 
@@ -388,6 +388,107 @@ describe('translateDbError', () => {
     for (const code of ['42P17', 'PGRST116', 'PGRST001', 'PGRSTX00']) {
       assert.equal(new AnygrestError(500, code, 'x').toJSON().code, code);
     }
+  });
+});
+
+describe("RAISE sqlstate 'PGRST' headers", () => {
+  const raise = (headers: Record<string, unknown>) =>
+    translate({
+      code: 'PGRST',
+      message: JSON.stringify({ code: 'PGRST001', message: 'nope', details: 'd', hint: 'h' }),
+      detail: JSON.stringify({ status: 400, headers }),
+    });
+
+  it('keeps legitimate custom headers from the error detail', () => {
+    const error = raise({
+      'X-Custom': 'ok',
+      'WWW-Authenticate': 'Bearer realm="x"',
+      'Content-Location': '/posts?id=1',
+      'Preference-Applied': 'return=representation',
+    });
+    assert.equal(error.status, 400);
+    assert.deepEqual(error.headers, {
+      'X-Custom': 'ok',
+      'WWW-Authenticate': 'Bearer realm="x"',
+      'Content-Location': '/posts?id=1',
+      'Preference-Applied': 'return=representation',
+    });
+    const response = new Response('{}', errorResponseInit(error));
+    assert.equal(response.headers.get('x-custom'), 'ok');
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+  });
+
+  it('lets Set-Cookie through like the response.headers GUC does', () => {
+    const error = raise({ 'Set-Cookie': 'a=1; Path=/' });
+    assert.deepEqual(error.headers, { 'Set-Cookie': 'a=1; Path=/' });
+  });
+
+  it('drops framing, hop-by-hop, proxy/routing and CSP headers, still producing the error', () => {
+    const refused = [
+      'Content-Length',
+      'Transfer-Encoding',
+      'Connection',
+      'Keep-Alive',
+      'Upgrade',
+      'TE',
+      'Trailer',
+      'Trailers',
+      'Proxy-Authorization',
+      'Proxy-Connection',
+      'X-Accel-Redirect',
+      'X-Accel-Buffering',
+      'X-Sendfile',
+      'Content-Security-Policy',
+      'Content-Security-Policy-Report-Only',
+      'PROXY-CONNECTION',
+      'Content-Type',
+    ];
+    const error = raise(Object.fromEntries(refused.map((name) => [name, 'x'])));
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'PGRST001');
+    assert.equal(error.message, 'nope');
+    assert.equal(error.details, 'd');
+    assert.equal(error.hint, 'h');
+    assert.deepEqual(error.headers, {});
+    const init = errorResponseInit(error);
+    assert.ok(!Object.keys(init.headers as Record<string, string>).some((name) => name.toLowerCase() === 'content-length'));
+    const response = new Response('{}', init);
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(response.headers.get('content-security-policy'), null);
+  });
+
+  it('drops header names and values that would make Headers throw, without crashing', () => {
+    const raised = raise({
+      'X Custom': 'v',
+      'X:Custom': 'v',
+      'X-Y\nZ': 'v',
+      'X\u0000Y': 'v',
+      '': 'v',
+      'X-Custom': 'a\r\nX-Injected: 1',
+      'X-LF': 'a\nb',
+      'X-NUL': 'a\u0000b',
+      'X-Ok': 'a\tb',
+    });
+    assert.deepEqual(raised.headers, { 'X-Ok': 'a\tb' });
+    const response = new Response('{}', errorResponseInit(raised));
+    assert.equal(response.headers.get('x-injected'), null);
+    assert.equal(response.headers.get('x-custom'), null);
+    assert.equal(response.headers.get('x-ok'), 'a\tb');
+  });
+
+  it('keeps the JSON content type and Proxy-Status even if an error carries a Content-Type', () => {
+    const error = new AnygrestError(400, 'PGRST001', 'm', null, null, {
+      'content-type': 'text/html',
+      'proxy-status': 'forged',
+    });
+    const response = new Response('{}', errorResponseInit(error));
+    assert.equal(response.headers.get('content-type'), 'application/json; charset=utf-8');
+    assert.equal(response.headers.get('proxy-status'), 'PostgREST; error=PGRST001');
+    // Even when the headers are given as a plain object, the fixed fields come last.
+    const plain = errorResponseInit(error).headers as Record<string, string>;
+    assert.deepEqual(Object.keys(plain).slice(-2), ['content-type', 'proxy-status']);
+    assert.equal(plain['content-type'], 'application/json; charset=utf-8');
+    assert.equal(plain['proxy-status'], 'PostgREST; error=PGRST001');
   });
 });
 

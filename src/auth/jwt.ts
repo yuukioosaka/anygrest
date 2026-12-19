@@ -687,9 +687,17 @@ export class JwtAuthError extends AnygrestError {
   }
 }
 
-/** `Bearer error="invalid_token", error_description="<message>"` (`Error.hs:642,644,692-694`). */
+/**
+ * `Bearer error="invalid_token", error_description="<message>"` (`Error.hs:642,644,692-694`).
+ * A `"` or `\` in the description is backslash-escaped (RFC 9110 quoted-string)
+ * and a control character would be refused by the HTTP layer, so it is replaced
+ * by a space; a claim-derived message can otherwise not break the header.
+ */
 export function invalidTokenHeader(message: string): Record<string, string> {
-  return { 'www-authenticate': `Bearer error="invalid_token", error_description="${message}"` };
+  const quoted = message
+    .replace(/["\\]/g, (char) => `\\${char}`)
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ');
+  return { 'www-authenticate': `Bearer error="invalid_token", error_description="${quoted}"` };
 }
 
 /** `WWW-Authenticate: Bearer` (`Error.hs:643,696-697`). */

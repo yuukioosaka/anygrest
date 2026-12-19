@@ -2,6 +2,7 @@ import type { Dialect } from './db/knex.js';
 import { DEFAULT_SCHEMA } from './db/schema.js';
 import { mssqlSqlState } from './errors/mssql.js';
 import { matchOracleColumn, oracleSqlState } from './errors/oracle.js';
+import { sanitizeRaiseHeaders } from './http/guc.js';
 
 /**
  * The `details` field of an error body. PostgREST sends a string for almost
@@ -44,16 +45,20 @@ export function errorResponseInit(
   error: AnygrestError,
   verbosity: ErrorVerbosity = 'verbose',
 ): { status: number; statusText?: string; headers: HeadersInit } {
+  // `error.headers` may carry a `RAISE PGRST` object (filtered in `pgrstRaise`)
+  // or the headers anygrest sets itself (`Allow`, `Content-Range`,
+  // `WWW-Authenticate`); the fixed ones are applied last so no error header
+  // can relabel the JSON body or its `Proxy-Status`.
   return {
     status: error.status,
     ...(error.statusText === undefined ? {} : { statusText: error.statusText }),
     headers: {
+      ...error.headers,
       'content-type': 'application/json; charset=utf-8',
       // `Proxy-Status: PostgREST; error=<code>` (`Error.hs:83-90`): every
       // answer `errorResponseFor` builds carries it, a `5xx` with a status
       // line as well as a `4xx`.
       'proxy-status': `PostgREST; error=${error.errorCode()}`,
-      ...error.headers,
     },
   };
 }
@@ -589,11 +594,21 @@ function stringifyValue(value: unknown): string | null {
   return typeof value === 'string' ? value : JSON.stringify(value);
 }
 
+/**
+ * The `headers` object of a `RAISE sqlstate 'PGRST'` detail as response
+ * headers, filtered by {@link sanitizeRaiseHeaders}: a name that is not a
+ * token, a value with a control character, a hop-by-hop/framing/proxy/routing/
+ * CSP header and `Content-Type` are dropped (never thrown: the error response
+ * is still produced with its message, detail, hint and code). Upstream passes
+ * the object through unchanged, which lets a routine split or reframe the
+ * response; this keeps the legitimate headers (`WWW-Authenticate`,
+ * `Content-Location`, `Preference-Applied`, custom headers, `Set-Cookie`).
+ */
 function headerRecord(value: unknown): Record<string, string> {
   if (!isObject(value)) return {};
-  const out: Record<string, string> = {};
-  for (const [name, item] of Object.entries(value)) out[name] = String(item);
-  return out;
+  const raw: Record<string, string> = {};
+  for (const [name, item] of Object.entries(value)) raw[name] = String(item);
+  return sanitizeRaiseHeaders(raw).headers;
 }
 
 /** Node rejects a `statusText` outside latin-1; one it cannot send is dropped. */
