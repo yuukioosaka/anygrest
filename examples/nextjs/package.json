@@ -10,7 +10,7 @@
   },
   "overrides": {
     "sqlite3": {
-      "tar": "^8.0.0"
+      "tar": "8.1.2"
     }
   },
   "dependencies": {

@@ -19,6 +19,89 @@ import {
 } from './ast.js';
 
 /**
+ * Upper bounds that keep the parser from recursing or scanning without a
+ * limit on request-controlled input.
+ *
+ * The query parser walks logic trees and embed selects recursively, and the
+ * `select` parser re-scans its input at every embed level. A request with
+ * thousands of nested `or=(or=(...))` groups or `a(a(a(...)))` embeds would
+ * otherwise overflow the call stack or burn CPU before validation can reject
+ * it; a request is refused with the same `400 PGRST100` as any other parse
+ * error once it nests deeper than these limits. They are far above what a
+ * real query nests, so PostgREST-compatible requests are unaffected.
+ */
+export const MAX_LOGIC_DEPTH = 32;
+export const MAX_SELECT_DEPTH = 32;
+/** Upper bound on the total items a single select may produce (any depth). */
+export const MAX_SELECT_NODES = 1000;
+/** Upper bound on the terms/condition nodes one logic tree may hold. */
+export const MAX_LOGIC_TERMS = 1000;
+
+/** Parser state shared by the select parser of one `parseSelect` call. */
+interface ParseBudget {
+  selectDepth: number;
+  selectNodes: number;
+}
+
+function newBudget(): ParseBudget {
+  return { selectDepth: 0, selectNodes: 0 };
+}
+
+/**
+ * Counts the condition nodes of a logic tree against `MAX_LOGIC_TERMS`.
+ *
+ * `embeddedParams` and `parseFilters` re-split each group body with
+ * `splitTopLevel` (linear in the group's length), so a parameter with tens of
+ * thousands of terms costs quadratic time in the parser and the planner before
+ * the SQL builder's own nesting check runs. Refusing a tree with more terms
+ * than `MAX_LOGIC_TERMS` keeps that work bounded; the tree depth is already
+ * bounded by `MAX_LOGIC_DEPTH`, so the walk here is iterative over siblings.
+ */
+function assertLogicTerms(children: FilterNode[], writtenKey: string): void {
+  let count = 0;
+  const stack: FilterNode[] = [...children];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.kind === 'condition') {
+      count += 1;
+    } else if (node.kind === 'not') {
+      stack.push(node.child);
+    } else if (node.kind === 'logic') {
+      stack.push(...node.children);
+    }
+    if (count > MAX_LOGIC_TERMS) {
+      // The value is not echoed: it is request-controlled and can be huge.
+      throw new QueryParseError(
+        `failed to parse logic tree (\`${writtenKey}=…\`): more than ${MAX_LOGIC_TERMS} terms ` +
+          `(nesting is limited to ${MAX_LOGIC_DEPTH} levels)`,
+        400,
+        'PGRST100',
+        `the logic tree of '${writtenKey}' holds more than ${MAX_LOGIC_TERMS} terms ` +
+          `(max nesting depth ${MAX_LOGIC_DEPTH})`,
+      );
+    }
+  }
+}
+
+function logicDepthError(): QueryParseError {
+  return new QueryParseError(
+    `failed to parse logic tree: nesting is deeper than the limit of ${MAX_LOGIC_DEPTH} levels`,
+  );
+}
+
+function selectDepthError(): QueryParseError {
+  return new QueryParseError(
+    `failed to parse select parameter: nesting is deeper than the limit of ${MAX_SELECT_DEPTH} levels`,
+  );
+}
+
+function selectNodesError(): QueryParseError {
+  return new QueryParseError(
+    `failed to parse select parameter: more than ${MAX_SELECT_NODES} items`,
+  );
+}
+
+/**
  * Operators that take an `(any)` / `(all)` quantifier, in the order PostgREST
  * tries them (`QueryParams.hs:227-238`, `quantOperator`).
  */
@@ -317,7 +400,11 @@ export function parseSelect(input: string, options: ParseOptions = {}): SelectNo
   // An empty `select` (or a `*`) asks for every column. Only a parenthesised
   // embed can ask for none (`name()`).
   if (trimmed === '') return [{ kind: 'column', column: '*', alias: '*' }];
-  return parseSelectNodes(trimmed, options);
+  // The budget covers this select and every embed below it: each embed level
+  // is one step of `selectDepth`, and the items of all levels together are
+  // counted against `selectNodes`, so one request cannot shed the limits by
+  // nesting again at every level.
+  return parseSelectNodes(trimmed, options, newBudget());
 }
 
 /**
@@ -325,19 +412,39 @@ export function parseSelect(input: string, options: ParseOptions = {}): SelectNo
  * children are an empty list, which PostgREST renders as no key at all
  * (`Plan.hs:735-746` `rsEmptyEmbed`).
  */
-function parseSelectChildren(input: string, options: ParseOptions): SelectNode[] {
+function parseSelectChildren(input: string, options: ParseOptions, budget: ParseBudget): SelectNode[] {
   const trimmed = input.trim();
   if (trimmed === '') return [];
-  return parseSelectNodes(trimmed, options);
+  return parseSelectNodes(trimmed, options, budget);
 }
 
-function parseSelectNodes(trimmed: string, options: ParseOptions): SelectNode[] {
+function parseSelectNodes(trimmed: string, options: ParseOptions, budget: ParseBudget): SelectNode[] {
   if (trimmed === '*') {
     return [{ kind: 'column', column: '*', alias: '*' }];
   }
 
   const explicitColumns = splitTopLevel(trimmed);
-  const nodes = explicitColumns.map((entry) => parseSelectItem(entry, options));
+  // Wide lists are counted as they are split: `splitTopLevel` scans the whole
+  // list once (`O(n)`), and each item is then parsed; a request that hands in
+  // tens of thousands of items is refused before that work starts.
+  if (budget.selectNodes + explicitColumns.length > MAX_SELECT_NODES) throw selectNodesError();
+  budget.selectNodes += explicitColumns.length;
+  // Every embed item opens one more level of nesting, however it is written
+  // (`rel(...)`, `rel!hint(...)`, `...rel(...)`). The check runs before the
+  // items are parsed, so a deeply nested request is refused before the parser
+  // recurses into its body; only an item with a real embed body (`( … )`
+  // closed by the end of the item) counts as an embed, so a column such as
+  // `alias:col->key` or an aggregate's `count()` does not spend a level.
+  const embeds = explicitColumns.map((entry) => opensEmbed(entry, options));
+  const opens = embeds.some(Boolean);
+  if (opens) {
+    if (budget.selectDepth + 1 > MAX_SELECT_DEPTH) throw selectDepthError();
+    budget.selectDepth += 1;
+  }
+  const nodes = explicitColumns.map((entry, index) =>
+    parseSelectItem(entry, options, budget, embeds[index] === true),
+  );
+  if (opens) budget.selectDepth -= 1;
 
   // PostgREST always returns relation embeds in addition to the listed columns
   // only when `*` is requested; here `*` simply means "all columns".
@@ -347,7 +454,12 @@ function parseSelectNodes(trimmed: string, options: ParseOptions): SelectNode[] 
   return nodes;
 }
 
-function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
+function parseSelectItem(
+  entry: string,
+  options: ParseOptions,
+  budget: ParseBudget,
+  opensEmbed: boolean,
+): SelectNode {
   // `select=count` is the backwards-compatible spelling of `count()`: a bare
   // `count` is an aggregate whenever the table has no column of that name
   // (`ApiRequest.hs` `pRequestSelect` reads it as the aggregate's alias).
@@ -372,12 +484,37 @@ function parseSelectItem(entry: string, options: ParseOptions): SelectNode {
   // A trailing character after the closing brace (`projects(count)'`, as the
   // spec writes it) does not make the item a column: PostgREST's parser reads
   // the relation and stops at the brace (`ApiRequest.hs` `pRequestSelect`).
-  const embed = braceIndex === -1 ? -1 : closingBraceAt(head, braceIndex);
-  if (embed !== -1) {
-    const relation = parseRelationItem(head.slice(0, braceIndex), head.slice(braceIndex + 1, embed), options);
+  if (opensEmbed) {
+    const embed = closingBraceAt(head, braceIndex);
+    const relation = parseRelationItem(
+      head.slice(0, braceIndex),
+      head.slice(braceIndex + 1, embed),
+      options,
+      budget,
+    );
     return spread ? { ...relation, spread: true } : relation;
   }
   return parseColumnItem(entry);
+}
+
+/**
+ * Whether the item is an embed whose body is its whole tail (`rel(...)`,
+ * `rel!hint(...)`, `...rel(...)`), as `parseSelectItem` reads it: no spread
+ * alias or aggregate comes first, the first `(` is the embed brace, and it
+ * closes the item (text after the brace is allowed, the item still reads the
+ * relation).
+ */
+function opensEmbed(entry: string, options: ParseOptions): boolean {
+  const bare = aliasPart(entry).trim();
+  const outerTable = options.table;
+  if (bare === 'count' && outerTable && options.isColumn && !options.isColumn(outerTable, 'count')) {
+    return false;
+  }
+  const spread = isSpreadItem(entry) || options.spread === true;
+  if (!spread && isAggregateItem(aliasPart(entry))) return false;
+  const head = spread ? entry.trimStart().slice(3) : entry;
+  const braceIndex = findEmbedBrace(head);
+  return braceIndex !== -1 && closingBraceAt(head, braceIndex) !== -1;
 }
 
 /** Index of the brace closing the embed that opens at `open`, or `-1`. */
@@ -787,7 +924,7 @@ function parseColumnItem(entry: string): ColumnNode {
   };
 }
 
-function parseRelationItem(head: string, body: string, options: ParseOptions): RelationNode {
+function parseRelationItem(head: string, body: string, options: ParseOptions, budget: ParseBudget): RelationNode {
   let rest = head.trim();
   let alias: string | undefined;
   const colon = rest.indexOf(':');
@@ -824,7 +961,7 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
     // qualifier of `...other_schema.table(...)` is not a relation path.
     const name = table.includes('.') ? table.slice(table.lastIndexOf('.') + 1) : table;
     return {
-      ...parseSpreadName(name, name, body, options, options.depth ?? 0),
+      ...parseSpreadName(name, name, body, options, options.depth ?? 0, budget),
       joinType,
       ...(cardinality ? { cardinality } : {}),
       ...(hints.length > 0 ? { hints } : {}),
@@ -860,7 +997,11 @@ function parseRelationItem(head: string, body: string, options: ParseOptions): R
   // A spread's columns are read by the table it embeds (`...projects`), while
   // an embed's are read by the relation: only the embed answers an aggregate
   // shorthand (`comments(count)`) by resolving the related table of a hint.
-  const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
+  const children = parseSelectChildren(
+    body,
+    { ...options, depth: depth + 1, colonSeparated: true },
+    budget,
+  );
   // An embed borrows the `col:rel(...)` alias form for its aggregate shorthand
   // (`count` or JSON keys in place of a column), so an unaliased item that
   // names no column of the related table becomes `count` (`ApiRequest.hs`
@@ -927,8 +1068,13 @@ function parseSpreadName(
   body: string,
   options: ParseOptions,
   depth: number,
+  budget: ParseBudget,
 ): RelationNode {
-  const children = parseSelectChildren(body, { ...options, depth: depth + 1, colonSeparated: true });
+  const children = parseSelectChildren(
+    body,
+    { ...options, depth: depth + 1, colonSeparated: true },
+    budget,
+  );
   const isColumn = options.isColumn && options.hasTable?.(relatedTable)
     ? (column: string) => options.isColumn!(relatedTable, column)
     : undefined;
@@ -1084,6 +1230,9 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
         const node = parseLogicNode(key.slice(4), rawValue, true, options);
         if (node) conditions.push(node);
       }
+      // A tree is refused once its terms outnumber `MAX_LOGIC_TERMS`, however
+      // many levels they are spread over.
+      assertLogicTerms(conditions, writtenKey);
       continue;
     }
     // A control of an embed (`comments.order`, `x.select`); validated with the
@@ -1126,12 +1275,17 @@ export function parseFilters(search: URLSearchParams, options: ParseOptions = {}
  * The operands of a logic group's body and the index of the `)` that closes
  * it (`pLogicTree`'s `sepBy1`, `QueryParams.hs:861`).
  */
-function parseLogicBody(text: string, from: number, options: ParseOptions): { children: FilterNode[]; next: number } {
+function parseLogicBody(
+  text: string,
+  from: number,
+  options: ParseOptions,
+  depth: number,
+): { children: FilterNode[]; next: number } {
   const childOptions: ParseOptions = { ...options, colonSeparated: false };
   const children: FilterNode[] = [];
   let index = from;
   for (;;) {
-    const { node, next } = parseLogicOperand(text, index, childOptions);
+    const { node, next } = parseLogicOperand(text, index, childOptions, depth);
     if (node) children.push(node);
     index = next;
     // The operand stopped at the `,` that separates it from the next one, or at
@@ -1153,7 +1307,13 @@ function parseLogicBody(text: string, from: number, options: ParseOptions): { ch
  * A whole logic group written as a query parameter (`or=(…)`), parsed from its
  * key and value (`pLogicTree`, `QueryParams.hs:860-871`).
  */
-function parseLogicNode(operator: string, rawValue: string, negated: boolean, options: ParseOptions): FilterNode | null {
+function parseLogicNode(
+  operator: string,
+  rawValue: string,
+  negated: boolean,
+  options: ParseOptions,
+  depth = 0,
+): FilterNode | null {
   let innerNegated = negated;
   let rest = rawValue.trim();
   // `not.and=(...)` arrives as `not.(...)` and is handled as a negated node.
@@ -1168,9 +1328,12 @@ function parseLogicNode(operator: string, rawValue: string, negated: boolean, op
 
   // `parseLogicOperand` reads a body whose own `(`/`)` enclose it, the way a
   // nested group is written (`and(…)`) and the way `pLogicTree`'s `between`
-  // reads the whole tree.
+  // reads the whole tree. Each group (`or=(…)`, `and(…)`, `not.and=…`) is one
+  // level of nesting; a request deeper than `MAX_LOGIC_DEPTH` is refused here
+  // instead of recursing until the call stack overflows.
+  if (depth + 1 > MAX_LOGIC_DEPTH) throw logicDepthError();
   const body = `(${rest.trim().slice(1, -1)})`;
-  const { children } = parseLogicBody(body, 1, options);
+  const { children } = parseLogicBody(body, 1, options, depth + 1);
   if (children.length === 0) {
     throw new QueryParseError(`empty ${operator} expression: '${rest}'`);
   }
@@ -1187,7 +1350,12 @@ function logicGroupAt(text: string): { operator: 'and' | 'or'; negated: boolean;
   };
 }
 
-function parseLogicOperand(text: string, from: number, options: ParseOptions): { node: FilterNode | null; next: number } {
+function parseLogicOperand(
+  text: string,
+  from: number,
+  options: ParseOptions,
+  depth: number,
+): { node: FilterNode | null; next: number } {
   const start = skipSpaces(text, from);
   let index = start;
   let negated = false;
@@ -1205,7 +1373,8 @@ function parseLogicOperand(text: string, from: number, options: ParseOptions): {
   // first and only a bare logic word is a group (`QueryParams.hs:860-864`).
   const word = logicWordAt(text, index);
   if (word) {
-    const inner = parseLogicBody(text, skipSpaces(text, word.open + 1), options);
+    if (depth + 1 > MAX_LOGIC_DEPTH) throw logicDepthError();
+    const inner = parseLogicBody(text, skipSpaces(text, word.open + 1), options, depth + 1);
     return {
       node: toLogicNode(word.operator, inner.children, word.negated !== negated),
       next: inner.next,
@@ -1218,7 +1387,8 @@ function parseLogicOperand(text: string, from: number, options: ParseOptions): {
   const keyWord = tail.slice(0, inlineOpen).trim();
   const inline = keyWord === 'and' || keyWord === 'or' || keyWord === 'not.and' || keyWord === 'not.or' ? keyWord : null;
   if (inline) {
-    const inner = parseLogicBody(text, skipSpaces(text, start + inlineOpen + 1), options);
+    if (depth + 1 > MAX_LOGIC_DEPTH) throw logicDepthError();
+    const inner = parseLogicBody(text, skipSpaces(text, start + inlineOpen + 1), options, depth + 1);
     return {
       node: toLogicNode(inline.endsWith('or') ? 'or' : 'and', inner.children, inline.startsWith('not.')),
       next: inner.next,
@@ -2867,7 +3037,11 @@ export function embeddedParams(
   value: string,
 ): Array<{ table: string; key: string; value: string; negated: boolean }> {
   const found: Array<{ table: string; key: string; value: string; negated: boolean }> = [];
-  const visit = (inner: string, negated: boolean): void => {
+  // Each `not.` / nested group (`or=(…)`) is one level; the walk stops at
+  // `MAX_LOGIC_DEPTH`, like the logic-tree parser, so a group nested past the
+  // limit is refused instead of overflowing the call stack. The tree itself
+  // is refused by `parseLogicNode` with the same error.
+  const visit = (inner: string, negated: boolean, depth: number): void => {
     // An `in.(…)` list is one operand: its commas do not separate terms.
     for (const piece of splitTopLevel(inner)) {
       const term = piece.trim();
@@ -2877,12 +3051,14 @@ export function embeddedParams(
       // the path (`pLogicPath`: a `not` segment makes the operator `not.or`).
       const nested = embeddedGroupParam(term);
       if (nested) {
+        if (depth + 1 > MAX_LOGIC_DEPTH) throw logicDepthError();
         const group = nested.value.trim();
-        visit(group.startsWith('(') && group.endsWith(')') ? group.slice(1, -1) : group, !negated);
+        visit(group.startsWith('(') && group.endsWith(')') ? group.slice(1, -1) : group, !negated, depth + 1);
         continue;
       }
       if (term.startsWith('not.')) {
-        visit(term.slice(4), !negated);
+        if (depth + 1 > MAX_LOGIC_DEPTH) throw logicDepthError();
+        visit(term.slice(4), !negated, depth + 1);
         continue;
       }
       const param = embeddedTermParam(term);
@@ -2891,12 +3067,17 @@ export function embeddedParams(
         continue;
       }
       const open = term.indexOf('(');
-      if (open !== -1 && term.endsWith(')')) visit(term.slice(open + 1, -1), negated);
+      if (open !== -1 && term.endsWith(')')) {
+        if (depth + 1 > MAX_LOGIC_DEPTH) throw logicDepthError();
+        visit(term.slice(open + 1, -1), negated, depth + 1);
+      }
     }
   };
   const trimmed = value.trim();
   const open = trimmed.indexOf('(');
-  if (open !== -1 && trimmed.endsWith(')')) visit(trimmed.slice(open + 1, -1), false);
+  // The value's own group (`or=(…)`) is level 1, like the outer group
+  // `parseLogicNode` counts, so both refuse a tree deeper than `MAX_LOGIC_DEPTH`.
+  if (open !== -1 && trimmed.endsWith(')')) visit(trimmed.slice(open + 1, -1), false, 1);
   return found;
 }
 

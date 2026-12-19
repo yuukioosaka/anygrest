@@ -715,6 +715,36 @@ describe('GET /:table', () => {
     assert.equal(status, 400);
     assert.equal((body as { code: string }).code, '42703');
   });
+
+  it('refuses logic and select nesting past the parser limits with PGRST100', async () => {
+    // Thousands of nested groups used to recurse until the stack overflowed
+    // (a 500 from a `RangeError`); the parser refuses them as a parse error.
+    const deepLogic = `or=(${'or=('.repeat(5000)}id.eq.1${')'.repeat(5000)})`;
+    const logic = await request(`/users?${deepLogic}`);
+    assert.equal(logic.status, 400);
+    assert.equal((logic.body as { code: string }).code, 'PGRST100');
+    assert.match((logic.body as { message: string }).message, /nesting is deeper than the limit/);
+
+    // Alternate the two related embeds so every level names a real relation;
+    // the depth check fires before the schema walk gets that far.
+    const chain = (depth: number) => {
+      let select = 'id';
+      for (let level = 0; level < depth; level += 1) {
+        select = (level % 2 === 0 ? 'comments' : 'posts') + `(${select})`;
+      }
+      return select;
+    };
+    for (const depth of [5000, 33]) {
+      const select = await request(`/posts?select=${chain(depth)}`);
+      assert.equal(select.status, 400, String(depth));
+      assert.equal((select.body as { code: string }).code, 'PGRST100', String(depth));
+      assert.match((select.body as { message: string }).message, /nesting is deeper than the limit/, String(depth));
+    }
+
+    // A moderate chain and a moderate logic tree still read normally.
+    const moderate = await request(`/posts?select=id,${chain(3)}&or=(${'or=('.repeat(3)}id.eq.1${')'.repeat(3)})`);
+    assert.equal(moderate.status, 200);
+  });
 });
 
 describe('mutations', () => {

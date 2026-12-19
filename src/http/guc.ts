@@ -14,6 +14,15 @@
  * other document is `500 PGRST111`, and a status that is not an integer is
  * `500 PGRST112`.
  *
+ * A document with an invalid header name (RFC 9110 token: `tchar`s only), a
+ * value with a control character (CR, LF, NUL, DEL, C1) or a header that
+ * changes how the HTTP layer frames or handles the response is refused with
+ * `500 PGRST111` before any `Headers.append` runs, so a bad GUC cannot raise
+ * an undici `TypeError` (which would surface as an opaque server failure) and
+ * cannot inject hop-by-hop or routing headers: `content-length`,
+ * `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `te`, `trailer`,
+ * `trailers`, `proxy-*`, `x-accel-*` and `x-sendfile`.
+ *
  * The GUC headers are added in front of the response's own, and a name the
  * response already carries is dropped from the GUC list
  * (`addHeadersIfNotIncluded`, `Response.hs:259-261`): the page headers
@@ -30,10 +39,62 @@ export interface GucHeader {
   value: string;
 }
 
+/**
+ * RFC 9110 `token` (the only valid header field name): `tchar` is
+ * `! # $ % & ' * + - . ^ _ ` | ~`, DIGIT and ALPHA.
+ */
+export const HEADER_NAME_TOKEN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
+
+/**
+ * Control characters a response header value may not carry. HTAB (0x09) is
+ * allowed; CR, LF, NUL, the other C0 controls, DEL (0x7F) and the C1 controls
+ * are not, and undici rejects them a `TypeError` at `Headers.append`.
+ */
+const CONTROL_CHAR = /[\u0000-\u0008\u000A-\u001F\u007F-\u009F]/;
+
+/** True when `name` is a valid RFC 9110 header field name (a token). */
+export function isValidHeaderName(name: string): boolean {
+  return HEADER_NAME_TOKEN.test(name);
+}
+
+/** True when `value` is a valid HTTP field value: no control characters but HTAB. */
+export function isValidHeaderValue(value: string): boolean {
+  return !CONTROL_CHAR.test(value);
+}
+
 /** A name that names the negotiated media type, which a GUC may replace. */
 const CONTENT_TYPE = 'content-type';
-/** Framing the server decides, which a GUC never overrides. */
-const BODY_FRAMING = new Set(['content-length', 'transfer-encoding', 'connection']);
+/**
+ * Headers the server alone may set, whatever the database asks: body framing
+ * (`content-length`, `transfer-encoding`, `connection`), the rest of HTTP/1.1's
+ * hop-by-hop set (`keep-alive`, `upgrade`, `te`, `trailer(s)`), `proxy-*`
+ * (forwarding and proxy auth), the web server's file/redirect hooks
+ * (`x-accel-*`, `x-sendfile`) and the CSP family a database routine has no
+ * business setting.
+ */
+function isRefusedGucHeader(name: string): boolean {
+  if (
+    name === 'content-length' ||
+    name === 'transfer-encoding' ||
+    name === 'connection' ||
+    name === 'keep-alive' ||
+    name === 'upgrade' ||
+    name === 'te' ||
+    name === 'trailer' ||
+    name === 'trailers' ||
+    name === 'x-sendfile' ||
+    name === 'content-security-policy' ||
+    name === 'content-security-policy-report-only'
+  ) {
+    return true;
+  }
+  return name.startsWith('proxy-') || name.startsWith('x-accel-');
+}
+
+/** The `500 PGRST111` a GUC header with an invalid name, value or refused name raises. */
+function invalidGucHeader(reason: string): AnygrestError {
+  return new AnygrestError(500, 'PGRST111', `response.headers guc ${reason}`);
+}
 
 /**
  * `decodeGucHeaders` (`Response.hs:252-254`): the document is an array of
@@ -49,7 +110,7 @@ export function decodeGucHeaders(raw: string | undefined): GucHeader[] {
     throw gucHeadersError();
   }
   if (!Array.isArray(document)) throw gucHeadersError();
-  return document.map((entry) => {
+  const headers = document.map((entry) => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw gucHeadersError();
     const keys = Object.keys(entry);
     if (keys.length !== 1) throw gucHeadersError();
@@ -57,6 +118,29 @@ export function decodeGucHeaders(raw: string | undefined): GucHeader[] {
     if (typeof value !== 'string') throw gucHeadersError();
     return { name: keys[0]!, value };
   });
+  validateGucHeaders(headers);
+  return headers;
+}
+
+/**
+ * Refuses a GUC header whose name is not an RFC token, whose value carries a
+ * control character, or whose name the HTTP layer owns (`500 PGRST111`). Runs
+ * on the decoded list and again in {@link applyGucHeaders} so every caller is
+ * covered, whether the document came from the GUC or was built directly.
+ */
+export function validateGucHeaders(headers: readonly GucHeader[]): void {
+  for (const header of headers) {
+    const name = header.name;
+    if (!isValidHeaderName(name)) {
+      throw invalidGucHeader(`has an invalid header name: ${JSON.stringify(name)}`);
+    }
+    if (!isValidHeaderValue(header.value)) {
+      throw invalidGucHeader(`has an invalid value for header ${JSON.stringify(name)}`);
+    }
+    if (isRefusedGucHeader(name.toLowerCase())) {
+      throw invalidGucHeader(`must not set the ${name} header`);
+    }
+  }
 }
 
 /**
@@ -96,10 +180,13 @@ function gucStatusError(): AnygrestError {
  * return=minimal`, `Response.hs:125,163`) add the GUC headers to a response with
  * none, `Content-Type` included. Every other name present in the response wins
  * over the GUC (`addHeadersIfNotIncluded`), and a framing header is always the
- * server's: a GUC `Content-Length` would not match the bytes sent.
+ * server's: a GUC `Content-Length` would not match the bytes sent. The list is
+ * validated first (`500 PGRST111`), so an invalid or refused name never
+ * reaches `Headers.append`.
  */
 export function applyGucHeaders(response: Response, headers: readonly GucHeader[]): Response {
   if (headers.length === 0) return response;
+  validateGucHeaders(headers);
   // `addHeadersIfNotIncluded` prepends the GUC headers to the response's own,
   // so a name the response does not carry is added and a repeated name (two
   // `Set-Cookie`s) keeps every value.
@@ -107,7 +194,6 @@ export function applyGucHeaders(response: Response, headers: readonly GucHeader[
   const carried = new Set<string>();
   for (const header of headers) {
     const name = header.name.toLowerCase();
-    if (BODY_FRAMING.has(name)) continue;
     // A media type is only added when the response has none: the arms that
     // send one compose it after the GUC list (`Response.hs:137,178`), the arms
     // that send none let the GUC provide it (`Response.hs:125,163`).

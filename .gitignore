@@ -8,3 +8,11 @@ test-results/
 nul
 .local/
 test/postgrest-spec/start-worker.ps1
+# Local secrets, database files and dev-server logs
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3

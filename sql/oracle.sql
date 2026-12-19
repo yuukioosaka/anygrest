@@ -53,8 +53,29 @@ end anygrest_ctx;
 create or replace context anygrest using anygrest_ctx accessed globally
 /
 
--- Allow application schemas to call it.
-grant execute on anygrest_ctx to public;
+-- Allow application schemas to call it. The trusted package is the only code
+-- Oracle lets write the context (`DBMS_SESSION.SET_CONTEXT`), so EXECUTE on it
+-- is equivalent to "may set the JWT claims a VPD policy trusts": grant it to
+-- the application roles (and the connecting user) only.
+--
+--   grant execute on anygrest_ctx to authenticator, app_user;
+--
+-- The anygrest login calls `anygrest_ctx.set_value`/`clear_namespace` before
+-- it switches role (`SET ROLE`), so the login needs EXECUTE directly and each
+-- role granted to it needs it too. To grant it to every role the login holds:
+--
+--   begin
+--     for r in (select grantee from dba_role_privs
+--                where granted_role = 'AUTHENTICATOR') loop
+--       execute immediate 'grant execute on anygrest_ctx to "' || r.grantee || '"';
+--     end loop;
+--   end;
+--   /
+--
+-- PUBLIC is not granted here: it would let any database user overwrite the
+-- claims of the session it runs in, bypassing the row filter.
+--
+--   grant execute on anygrest_ctx to public;   -- only for throwaway setups
 
 -- Example: a view that filters by the JWT `sub` claim.
 --

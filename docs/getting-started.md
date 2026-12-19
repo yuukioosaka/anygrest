@@ -12,10 +12,10 @@ brings no web framework. Pick a Node HTTP adapter and your database driver.
 
 ```bash
 # SQLite (easiest to try)
-npm install anygrest knex sqlite3 @hono/node-server
+npm install anygrest knex sqlite3
 
 # PostgreSQL
-npm install anygrest knex pg @hono/node-server
+npm install anygrest knex pg
 
 # MySQL / MariaDB: mysql2 · MSSQL: tedious · Oracle: oracledb
 ```

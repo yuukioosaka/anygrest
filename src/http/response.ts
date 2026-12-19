@@ -1,6 +1,7 @@
 import type { LegacyHandler, SchemaCache } from '../db/schema.js';
 import { defineSafeProperty } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
+import { isValidHeaderName, isValidHeaderValue } from './guc.js';
 
 /**
  * HTTP protocol layer: CORS, `Vary`, `Allow`/`OPTIONS`, and the
@@ -209,7 +210,14 @@ export function corsHeaders(request: Request, cors: CorsOptions | undefined): Ma
     out.set('access-control-allow-methods', joinHeaders(unionHeaders(CORS_METHODS, CORS_SIMPLE_METHODS)));
     const requested = request.headers.get('access-control-request-headers');
     if (requested !== null) {
-      const parsed = requested.split(',').map((name) => name.trim()).filter((name) => name !== '');
+      // Only reflect names that are valid header tokens (`Cors.hs` hands the
+      // list to wai-cors, which reflects it; an entry that is not a token — a
+      // space, a control character, a non-ASCII byte — is dropped rather than
+      // echoed back into `Access-Control-Allow-Headers`).
+      const parsed = requested
+        .split(',')
+        .map((name) => name.trim())
+        .filter((name) => isValidHeaderName(name));
       out.set(
         'access-control-allow-headers',
         joinHeaders(unionHeaders(unionHeaders(CORS_REQUEST_HEADERS, parsed), CORS_SIMPLE_HEADERS)),
@@ -292,10 +300,13 @@ export function finish(
     headers.set('content-profile', options.schemaName);
   }
   // `server-trace-header` echoes the request's own id (`ObservabilitySpec.hs`);
-  // a request without it gets no header.
-  if (extra.traceHeader) {
+  // a request without it gets no header. The configured name must be a valid
+  // token and the requested value a valid field value: `Headers.set` would
+  // otherwise throw a `TypeError` out of the finishing layer, and a non-token
+  // name could shadow headers the server owns.
+  if (extra.traceHeader && isValidHeaderName(extra.traceHeader)) {
     const trace = request.headers.get(extra.traceHeader);
-    if (trace !== null) headers.set(extra.traceHeader, trace);
+    if (trace !== null && isValidHeaderValue(trace)) headers.set(extra.traceHeader, trace);
   }
   // `Server-Timing: jwt;dur=0.42` (`App.hs` `serverTimingHeader`): the measured
   // phase durations, in milliseconds.

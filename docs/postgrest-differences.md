@@ -117,6 +117,20 @@ PostgREST has no equivalent of:
 
 ## Authentication
 
+- **`jwt.required: false` is an anygrest-only switch.** PostgREST has no such
+  option: a JWT server without `db-anon-role` answers 401 PGRST302 to a tokenless
+  request. anygrest keeps that default (`required: true`) and lets `required:
+  false` run a request with *no* token as the connecting role when no
+  `anonymousRole` is set. It does not relax token checking — a token that is
+  sent and is invalid (malformed, wrong key, expired, wrong `aud`) is always
+  401 PGRST301/PGRST303, and a server without a key answers 500 PGRST300 to any
+  token.
+- **`jwt.roles` is an anygrest extension, a rename map for the role claim.**
+  PostgREST uses the `jwt-role-claim-key` claim verbatim as the database role;
+  anygrest applies `roles[claim] ?? claim` on top (e.g. `{ anon: 'c##anon' }` for
+  Oracle common roles). An unmapped claim is used verbatim as PostgREST does, so
+  it is not an allow-list — the token issuer chooses the role and the database
+  grants/RLS bound it.
 - **The key set is read once, at construction.** `secret` / `publicKey` accept a
   shared secret, a PEM public key, a single JWK or a JWKSet, and any key in the set
   may verify a token — but a set fetched or changed later needs a new instance.

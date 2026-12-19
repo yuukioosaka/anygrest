@@ -26,7 +26,7 @@ thing upstream.
 | `maxRows` | `number` | — | Hard cap on `limit` (`db-max-rows`). |
 | `dbAggregates` | `boolean` | `false` | Serve aggregate selects (`count()`, `col.sum()`, …) (`db-aggregates-enabled`). Off: `400 PGRST123`. |
 | `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). |
-| `schemas` | `string[]` | `['public']` | Serve several schemas (`db-schemas`); the first is the default. `Accept-Profile` (reads) / `Content-Profile` (writes) picks one; an unexposed name is `406 PGRST106`. |
+| `schemas` | `string[]` | `['public']` | Serve several schemas (`db-schemas`); the first is the default. `Accept-Profile` (reads) / `Content-Profile` (writes) picks one; an unexposed name is `406 PGRST106`. Schema names are bound as query parameters, not spliced into SQL, so on PostgreSQL any schema name (mixed case, quotes, spaces) is accepted. On Oracle a name must be a plain identifier (`[A-Za-z_$][A-Za-z0-9_$]*`), since Oracle cannot bind identifiers; a bad name fails `createAnygrest` with `invalid Oracle schema name`. |
 | `readOnly` | `boolean` | `false` | Refuse every write with `405 PGRST117` (`db-read-only`). A runtime layer, not a DB grant: a `STABLE` routine that writes still writes. |
 | `jwt` | `JwtOptions` | — | JWT authentication and request context; see [authentication.md](authentication.md). |
 | `context` | `ContextOptions` | — | Per-engine names and extras for the request context; see below and [authentication.md](authentication.md). |
@@ -47,10 +47,10 @@ thing upstream.
 | `urlUseLegacyTargetNames` | `boolean` | `true` | Allow `tasks.order` on `the_tasks:tasks` with `Warning: 299` (`url-use-legacy-target-names`); off is `400 PGRST108`. |
 | `trustForwardedFor` | `boolean` | `false` | Derive `x-real-ip` from the leftmost `X-Forwarded-For` entry (`server-trusted-proxies`). |
 | `pathPrefix` | `string[]` | — | Serve under a prefix, e.g. `['rest', 'v1']` serves `/rest/v1/posts`. Requests without the prefix are not routed. For `supabase-js`, which always asks for `/rest/v1/...`. |
-| `cors` | `CorsOptions` | any origin (`*`) | `{ allowedOrigins?: string[]; maxAge?: number }` (`server-cors-allowed-origins`). `[]` or `['*']` reflects any origin; `maxAge` defaults to 86400 s. |
+| `cors` | `CorsOptions` | any origin (`*`) | `{ allowedOrigins?: string[]; maxAge?: number }` (`server-cors-allowed-origins`). `[]` or `['*']` reflects any origin; `maxAge` defaults to 86400 s. A preflight's `Access-Control-Request-Headers` list is reflected into `Access-Control-Allow-Headers` only for entries that are valid header-name tokens. |
 | `logLevel` | `'crit' \| 'error' \| 'warn' \| 'info' \| 'debug'` | `'error'` | Lowest level logged (`log-level`); `crit` logs nothing. |
 | `logger` | `(line: string) => void` | `process.stderr.write` | Where access lines go. |
-| `traceHeader` | `string` | — | Echo this request header back as `X-Request-Id` (`server-trace-header`). |
+| `traceHeader` | `string` | — | Echo this request header back as `X-Request-Id` (`server-trace-header`). The name must be a valid header token (RFC 9110); a request without the header (or with an invalid value) gets no echoed header. |
 | `debug` | `boolean` | `false` | `console.error` unexpected failures. |
 | `schemaCache` | `SchemaCacheOptions` | — | **anygrest extension**: save/load the introspection result; see [extensions/schema-cache.md](extensions/schema-cache.md). |
 | `hooks` | `Hooks` | — | **anygrest extension**: TypeScript lifecycle hooks; see [extensions/hooks.md](extensions/hooks.md). |
@@ -64,11 +64,11 @@ Per-engine names and extras for the request context (see
 | Field | Type | Description |
 | --- | --- | --- |
 | `appSettings` | `Record<string, string>` | `app.settings.*` written on every request (`app.settings`). |
-| `schema` | `string` | Exposed schema (`db-schemas`); on PostgreSQL applied as transaction-local `search_path`. |
-| `extraSearchPath` | `string[]` | Extra schemas appended to `search_path` (`db-extra-search-path`). |
-| `contextTable` | `string` | Temp table name on Redshift. |
-| `namespace` | `string` | Oracle context namespace (`CREATE CONTEXT`). |
-| `package` | `string` | Oracle trusted package exposing the context setters. |
+| `schema` | `string` | Exposed schema (`db-schemas`); on PostgreSQL applied as transaction-local `search_path` (each name is a quoted identifier). On Oracle it must be a plain identifier: a name containing a quote, dot, space or other character fails the start (`invalid Oracle schema name`). |
+| `extraSearchPath` | `string[]` | Extra schemas appended to `search_path` (`db-extra-search-path`). Quoted on PostgreSQL; on Oracle each name must be a plain identifier. |
+| `contextTable` | `string` | Temp table name on Redshift; quoted as one identifier. |
+| `namespace` | `string` | Oracle context namespace (`CREATE CONTEXT`); must be a plain identifier (checked at the session's construction). |
+| `package` | `string` | Oracle trusted package exposing the context setters; must be a plain identifier (checked at the session's construction). |
 
 ### `JwtOptions`
 

@@ -96,7 +96,8 @@ table. The claims come from `SESSION_CONTEXT(N'jwt_claims')`, which anygrest
 sets per request with `sp_set_session_context` and clears afterwards.
 anygrest's `EXECUTE AS USER` switches the login to the request's database user,
 and the policy applies to that user (`sa`/`db_owner` bypass it — connect as a
-non-privileged login in production).
+non-privileged login in production, e.g. `authenticator` with `IMPERSONATE` on
+`web_user`/`anon`, as the integration fixture and `sql/mssql.sql` do).
 
 ```sql
 -- 1. Predicate functions: return a row (1) when the row passes.
@@ -226,6 +227,12 @@ end;
   not need `EXECUTE` on the function. `APP` owns the table and is exempt as
   the owner; anygrest logs in as a different user (e.g. `web_user`) and
   `SET ROLE anon`/`web_user` applies the policy.
+- `sql/oracle.sql` creates the trusted package (`anygrest_ctx`) and grants
+  `EXECUTE` on it to the application roles, not to `PUBLIC`: EXECUTE on the
+  package is the ability to set the `anygrest` context (the claims the
+  policies read), so grant it to the anygrest login and the roles it can
+  switch to. Granting it to `PUBLIC` lets any database user overwrite the
+  claims of the session it runs in.
 - The `sub` is interpolated into SQL text: quote it by doubling `'` (done
   above with `replace`). Never build the clause from unquoted input.
 - DBMS_RLS is an Enterprise Edition feature; on Standard Edition the

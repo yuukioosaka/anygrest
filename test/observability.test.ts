@@ -133,10 +133,90 @@ describe('response.headers guc (Response.hs:241-258)', () => {
   });
 
   it('never lets a guc frame the body itself', () => {
-    const merged = applyGucHeaders(new Response('{}', { status: 200, headers: { 'content-length': '2' } }), [
-      { name: 'Content-Length', value: '999' },
+    assert.throws(
+      () =>
+        applyGucHeaders(new Response('{}', { status: 200, headers: { 'content-length': '2' } }), [
+          { name: 'Content-Length', value: '999' },
+        ]),
+      (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+    );
+  });
+
+  it('refuses an invalid header name with 500 PGRST111 instead of a TypeError', () => {
+    for (const name of ['X Custom', 'X:Custom', 'X-Y\nZ', 'X\u0000Y', '', 'X\u00e9', 'Content-Type ']) {
+      assert.throws(
+        () => decodeGucHeaders(JSON.stringify([{ [name]: 'v' }])),
+        (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+        JSON.stringify(name),
+      );
+      assert.throws(
+        () => applyGucHeaders(new Response('{}', { status: 200 }), [{ name, value: 'v' }]),
+        (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+        `apply ${JSON.stringify(name)}`,
+      );
+    }
+  });
+
+  it('refuses a header value with a control character (CR/LF) with 500 PGRST111', () => {
+    for (const value of ['a\r\nX-Injected: 1', 'a\nb', 'a\rb', 'a\u0000b', 'a\u007fb', 'a\u0085b']) {
+      assert.throws(
+        () => decodeGucHeaders(JSON.stringify([{ 'X-Custom': value }])),
+        (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+        JSON.stringify(value),
+      );
+      assert.throws(
+        () => applyGucHeaders(new Response('{}', { status: 200 }), [{ name: 'X-Custom', value }]),
+        (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+        JSON.stringify(value),
+      );
+    }
+    // HTAB is a valid field value and is kept.
+    const merged = applyGucHeaders(new Response('{}', { status: 200 }), [
+      { name: 'X-Custom', value: 'a\tb' },
     ]);
-    assert.equal(merged.headers.get('content-length'), '2');
+    assert.equal(merged.headers.get('x-custom'), 'a\tb');
+  });
+
+  it('refuses hop-by-hop, framing and proxy/routing headers with 500 PGRST111', () => {
+    const refused = [
+      'Content-Length',
+      'Transfer-Encoding',
+      'Connection',
+      'Keep-Alive',
+      'Upgrade',
+      'TE',
+      'Trailer',
+      'Trailers',
+      'Proxy-Authorization',
+      'Proxy-Connection',
+      'X-Accel-Redirect',
+      'X-Accel-Buffering',
+      'X-Sendfile',
+      'Content-Security-Policy',
+      'Content-Security-Policy-Report-Only',
+      'PROXY-CONNECTION',
+    ];
+    for (const name of refused) {
+      assert.throws(
+        () => decodeGucHeaders(JSON.stringify([{ [name]: 'x' }])),
+        (error: unknown) => error instanceof AnygrestError && error.status === 500 && error.code === 'PGRST111',
+        name,
+      );
+    }
+  });
+
+  it('still applies legitimate custom headers, Content-Type and Set-Cookie', () => {
+    const merged = applyGucHeaders(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }), [
+      { name: 'Content-Type', value: 'text/plain' },
+      { name: 'Cache-Control', value: 'no-store' },
+      { name: 'X-Custom-Header', value: 'mykey=myval' },
+      { name: 'Set-Cookie', value: 'a=1; Path=/' },
+      { name: 'Set-Cookie', value: 'b=2; Path=/' },
+    ]);
+    assert.equal(merged.headers.get('content-type'), 'text/plain');
+    assert.equal(merged.headers.get('cache-control'), 'no-store');
+    assert.equal(merged.headers.get('x-custom-header'), 'mykey=myval');
+    assert.deepEqual(merged.headers.getSetCookie(), ['a=1; Path=/', 'b=2; Path=/']);
   });
 
   it('decodes response.status with a leading integer and rejects the rest', () => {

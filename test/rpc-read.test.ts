@@ -80,6 +80,25 @@ describe('RPC query parameters (K4)', () => {
     const parsed = rpcQueryParameters(new URLSearchParams('name=ignored&name=world'), true, schema([]), 'f');
     assert.equal(parsed.args.get('name'), 'world');
   });
+
+  it('rejects a deeply nested select and logic for a routine with PGRST100', () => {
+    const deepSelect = `${'a('.repeat(40)}id${')'.repeat(40)}`;
+    assert.throws(
+      () => rpcQueryParameters(new URLSearchParams({ select: deepSelect }), true, schema([]), 'f'),
+      (error: unknown) => {
+        const parseError = error as { code?: string; status?: number; message?: string };
+        assert.equal(parseError.code, 'PGRST100');
+        assert.equal(parseError.status, 400);
+        assert.match(parseError.message ?? '', /nesting is deeper than the limit/);
+        return true;
+      },
+    );
+    const deepLogic = `or=(${'or=('.repeat(40)}id.eq.1${')'.repeat(40)})`;
+    assert.throws(
+      () => rpcQueryParameters(new URLSearchParams(deepLogic), false, schema([]), 'f'),
+      (error: unknown) => (error as { code?: string }).code === 'PGRST100',
+    );
+  });
 });
 
 describe('RPC overload resolution (K3/K4)', () => {

@@ -39,7 +39,10 @@ export const ENV: Record<string, string> = {
   // `SET ROLE` `app_reader`/`web_user` the tokens ask for.
   ANYGREST_IT_MYSQL_ADMIN: `mysql://root:root@localhost:${PORTS.mysql}/app`,
   ANYGREST_IT_MARIADB_ADMIN: `mysql://root:root@localhost:${PORTS.mariadb}/app`,
-  ANYGREST_IT_MSSQL: `sqlserver://sa:${encodeURIComponent(SA_PASSWORD)}@localhost:${PORTS.mssql}/app`,
+  // `authenticator` owns nothing: it impersonates `web_user`/`anon` per request
+  // (`EXECUTE AS USER`), so the security policy on `dbo.posts` is not bypassed
+  // as it would be for `sa` (a sysadmin).
+  ANYGREST_IT_MSSQL: `sqlserver://authenticator:${encodeURIComponent('Authenticator!Passw0rd')}@localhost:${PORTS.mssql}/app`,
   ANYGREST_IT_ORACLE: `oracle://web_user:web_user@localhost:${PORTS.oracle}/FREEPDB1`,
   // The reference PostgREST (`test/integration/docker-compose.yml`, port
   // 53000), only used by the parity test when it is running.

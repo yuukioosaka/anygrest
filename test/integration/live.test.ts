@@ -236,8 +236,8 @@ if (url('ANYGREST_IT_MSSQL')) {
       };
     },
     claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
-    // A token that cannot be verified falls back to this role (the legacy
-    // `jwt.required: false` behaviour the suite signs with).
+    // Role of a request without a token (or without a `role` claim), like
+    // `db-anon-role`; an invalid token is still rejected with 401.
     anonymousRole: 'web_user',
     roleSwitch: true,
     writes: true,
@@ -245,10 +245,11 @@ if (url('ANYGREST_IT_MSSQL')) {
     readUser: (db) => scalar(db, 'select user_name()'),
     ping: (db) => scalar(db, 'select 1'),
     // Row-level security: a security policy (filter + block predicates over
-    // `SESSION_CONTEXT` claims) on `dbo.posts`. The suite logs in as `sa`,
-    // which is a sysadmin and bypasses the policy, but anygrest switches
-    // identity with `EXECUTE AS USER` for each request and the policy applies
-    // to that user.
+    // `SESSION_CONTEXT` claims) on `dbo.posts`. The suite logs in as the
+    // non-sysadmin `authenticator` login, which owns nothing and impersonates
+    // `web_user` (or `anon`, resolved from `db-anon-role`) per request with
+    // `EXECUTE AS USER`, so the policy applies (a sysadmin such as `sa` would
+    // bypass it).
     rls: true,
   });
 }
@@ -268,8 +269,8 @@ if (url('ANYGREST_IT_ORACLE')) {
       };
     },
     claims: { sub: 'user-1', email: 'ada@example.com', role: 'anon' },
-    // A token that cannot be verified falls back to this role (the legacy
-    // `jwt.required: false` behaviour the suite signs with).
+    // Role of a request without a token (or without a `role` claim), like
+    // `db-anon-role`; an invalid token is still rejected with 401.
     anonymousRole: 'anon',
     // The login (`web_user`) does not own the exposed schema, so introspection
     // and queries resolve against `app` explicitly (the PostgREST `search_path`
@@ -332,6 +333,8 @@ for (const target of targets) {
       secret: JWT_SECRET,
       ...(target.anonymousRole ? { anonymousRole: target.anonymousRole } : {}),
       roleClaimKey: '$.role',
+      // Legacy switch: a tokenless request keeps the connecting role when an
+      // engine has no anonymous role. A token that is sent is still verified.
       required: false,
     };
     /** Claims of the default (anonymous-path) token. */
@@ -797,13 +800,14 @@ for (const target of targets) {
     });
 
     describe('HTTP authentication', () => {
-      it('keeps running a bad signature as the anonymous role (legacy required: false)', async () => {
-        // The suite's `jwt` uses the legacy `required: false`, which tolerates a
-        // token that cannot be verified (the strict PGRST301 path is covered by
+      it('rejects a bad signature with 401 PGRST301 even when required is false', async () => {
+        // `required: false` only relaxes a missing token; an invalid one is
+        // always 401 (the strict PGRST301 path is also covered by
         // `test/auth-defaults.test.ts`).
         const bad = sign({ role: 'web_user' }, 'wrong-secret-wrong-secret-wrong-secret-wrong');
-        const { status } = await request('/posts', { headers: { authorization: `Bearer ${bad}` } });
-        assert.equal(status, 200);
+        const response = await request('/posts', { headers: { authorization: `Bearer ${bad}` } });
+        assert.equal(response.status, 401);
+        assert.equal((response.body as { code: string }).code, 'PGRST301');
       });
 
       it('rejects a missing token with 401 PGRST302 when no anonymous role is configured', async () => {
@@ -991,8 +995,8 @@ for (const target of targets) {
             body: JSON.stringify({ owner: 'user-1', title: 'anon', published: false }),
           });
           // 401 when the token's role is `db-anon-role` (Oracle's anonymous
-          // role is `anon`), 403 when it is another role (PostgreSQL/MSSQL
-          // fall back to `web_user`), as `Error.hs:583-586` does.
+          // role is `anon`), 403 when it is another role (PostgreSQL, MySQL
+          // and MSSQL fall back to `web_user`), as `Error.hs:583-586` does.
           assert.equal((write.body as { code: string }).code, '42501');
           assert.ok([401, 403].includes(write.status), `refused with ${write.status}`);
           const read = await request('/posts?select=title,published&title=eq.Draft', {

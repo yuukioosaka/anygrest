@@ -16,8 +16,15 @@ the database inside the request's transaction.
   has no `role` claim (`jwt-role-claim-key`, default `$.role`), runs as
   `anonymousRole` (`db-anon-role`). Without an `anonymousRole` it gets
   `401 PGRST302 "Anonymous access is disabled"` (`WWW-Authenticate: Bearer`) —
-  it never falls back to the connecting role. `jwt.required: false` is the
-  legacy switch that keeps the connecting role instead.
+  it never falls back to the connecting role. `jwt.required: false` is
+  anygrest's legacy switch: a request that sends *no* token then runs as the
+  connecting role when no `anonymousRole` is set (with an `anonymousRole` it
+  still runs as that role, as PostgREST does).
+- **Invalid tokens are always rejected.** A request that *sends* a token —
+  malformed, wrong signature, wrong algorithm, expired, not yet valid, wrong
+  `aud` — is `401 PGRST301`/`PGRST303` whatever `jwt.required` says; it is
+  never downgraded to `anonymousRole` or to the connecting role. (An empty
+  `Authorization: Bearer` is such an invalid token, a decoding error.)
 - **Claims.** `exp` / `nbf` / `iat` are numbers with PostgREST's 30 s clock
   skew; `aud` is only enforced when `audience` (`jwt-aud`) is set and accepts a
   string or an array. Failures are `PGRST303` with PostgREST's messages ("JWT
@@ -27,6 +34,13 @@ the database inside the request's transaction.
   JWT; got N`, `No suitable key or wrong key type`, `Wrong or unsupported
   encoding algorithm`) are `PGRST301`. Both carry
   `WWW-Authenticate: Bearer error="invalid_token", error_description="…"`.
+- **Roles.** A verified token's `role` claim (or the path in `roleClaimKey`)
+  becomes the database role. `roles` is a rename map applied on top of it
+  (`{ anon: 'c##anon' }` → `c##anon`); a claim value that is not a key of the
+  map is used verbatim, exactly like PostgREST uses the claim. **The token
+  issuer therefore chooses the role**: `roles` is not an allow-list, and the
+  bounds on what a role may do are its database grants and row-level security
+  (see [rls.md](rls.md)).
 
 ## Options
 
@@ -46,8 +60,10 @@ a default in code. A commit-able placeholder (like the examples' old `potato`)
 is public, so anyone can sign a token with `role: 'web_user'` and have it
 accepted. If `secret` is `undefined`, a token-bearing request answers
 `500 PGRST300 "Server lacks JWT secret"` instead of granting access; that is
-also why `required: false` — which keeps the connecting role when no token is
-sent and no `anonymousRole` is set — should stay off in production.
+also why `required: false` — which lets a request with no token keep the
+connecting role when no `anonymousRole` is set — should stay off in production.
+It does not relax token checking: a token that is sent is still verified and
+rejected with 401 when invalid.
 
 | `JwtOptions` field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -55,10 +71,10 @@ sent and no `anonymousRole` is set — should stay off in production.
 | `publicKey` | `string` | — | PEM public key (or JWK / JWKSet) for RS* / ES* tokens. |
 | `algorithms` | array of `HS256…ES512` | from key type | Accepted algorithms. |
 | `audience` | `string \| string[]` | — | Required `aud` claim (`jwt-aud`). |
-| `anonymousRole` | `string` | — | Role for requests without a usable token (`db-anon-role`). Without it such requests are `401 PGRST302`. |
-| `roles` | `Record<string, string>` | — | Map a claim's role name to the database role (e.g. `{ anon: 'c##anon' }` on Oracle). |
+| `anonymousRole` | `string` | — | Role for requests without a token or without a `role` claim (`db-anon-role`). Without it a request with no token is `401 PGRST302`. |
+| `roles` | `Record<string, string>` | — | Rename map from a token's role claim to the database role (e.g. `{ anon: 'c##anon' }` on Oracle). A transform, not an allow-list: an unmapped claim is used verbatim. |
 | `roleClaimKey` | `string` | `'$.role'` | JSON path of the role claim (`jwt-role-claim-key`). |
-| `required` | `boolean` | `true` | `false` lets requests without a usable token run as the connecting role (legacy). |
+| `required` | `boolean` | `true` | `false` lets a request with *no* token run as the connecting role when no `anonymousRole` is set (legacy). A token that is sent is always verified (401 when invalid). |
 | `verifier` | `JwtVerifier` | — | Custom `{ verify(token): Claims \| null }`. |
 | `cacheMaxEntries` | `number` | `0` | Remember verified tokens for the life of the process (`jwt-cache-max-entries`). |
 
@@ -126,6 +142,13 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
   runs, but `sys_context('userenv', 'client_identifier')` holds nothing.
 - MSSQL impersonates with `EXECUTE AS USER`, which requires `IMPERSONATE` on
   the target user; Oracle `SET ROLE` needs the role granted to the pool user.
+  On Oracle the trusted package (`sql/oracle.sql`) is granted `EXECUTE` to
+  the application roles and the login only, not `PUBLIC`: EXECUTE on it is the
+  ability to write the context the policies read.
+- PostgreSQL `sql/postgres.sql` grants `EXECUTE` on the three helpers it
+  defines (`extensions.anygrest_claims()`, `anygrest_claim(text)`,
+  `anygrest_role()`) to `PUBLIC`, not on every function in the shared
+  `extensions` schema.
 - Redshift `SET SESSION AUTHORIZATION` requires a superuser; for least
   privilege, grant roles instead.
 - SQLite has no variables, so `jwt` only performs authentication there —

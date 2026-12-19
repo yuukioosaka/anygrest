@@ -43,7 +43,7 @@ anygrest answers errors in PostgREST's shape: a JSON object with `code`,
 | `PGRST106` | 406 | Invalid schema (`Accept-Profile` / `Content-Profile`) |
 | `PGRST107` | 406 | Media type not acceptable (`Accept`), e.g. `application/vnd.pgrst.plan` |
 | `PGRST108` | 400 | Legacy target name when `urlUseLegacyTargetNames` is off |
-| `PGRST111` | 500 | Invalid response status override |
+| `PGRST111` | 500 | Invalid `response.headers` override: malformed JSON, a header name that is not an RFC 9110 token, a value with a control character, or a header the HTTP layer owns (`content-length`, `transfer-encoding`, `connection`, `keep-alive`, `upgrade`, `te`, `trailer`, `proxy-*`, `x-accel-*`, `x-sendfile`, `content-security-policy*`) |
 | `PGRST112` | 500 | `response.status` GUC is not a valid status code |
 | `PGRST113` | 413 | Request body exceeds `maxBodyBytes` (anygrest extension, not a PostgREST code) |
 | `PGRST114` | 400 | `limit` / `offset` are not allowed on `PUT` |

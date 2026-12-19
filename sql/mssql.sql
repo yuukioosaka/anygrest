@@ -40,6 +40,14 @@ BEGIN
 END;
 GO
 
+-- The helpers are read by policies, views and the roles that query, not only
+-- by the owner. Grant them to the application role(s) (the login switches to
+-- them with `EXECUTE AS USER`; e.g. `web_user` as in the integration fixture):
+--
+--   GRANT EXECUTE ON dbo.anygrest_claims TO web_user;
+--   GRANT EXECUTE ON dbo.anygrest_claim TO web_user;
+--   GRANT EXECUTE ON dbo.anygrest_role TO web_user;
+
 -- Example: row level security filtered by the token subject.
 --
 --   -- Security predicate: rows are visible when owner matches the claim.

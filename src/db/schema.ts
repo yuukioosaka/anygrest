@@ -1465,6 +1465,13 @@ export function deserializeSchemaCaches(
 
 export async function introspectSchema(db: Knex, dialect: Dialect, options: IntrospectOptions = {}): Promise<SchemaCache> {
   const format = typeof dialect === 'string' ? dialect : (dialect as { dialect: Dialect }).dialect;
+  // The schema names become `search_path` entries and catalog scopes: an Oracle
+  // statement cannot bind them at all, so a name that is not a plain identifier
+  // fails the start here instead of being written into SQL.
+  if (format === 'oracle') {
+    if (options.schema) assertOracleIdentifier(options.schema, 'schema');
+    for (const name of options.extraSearchPath ?? []) assertOracleIdentifier(name, 'extra search path schema');
+  }
   const raw = foldRawSchema(await readRawSchema(db, dialect, options), format);
   const tables = new Map<string, TableMeta>();
 
@@ -1743,6 +1750,16 @@ function isForwardReference(table: TableMeta, meta: RelationMeta): boolean {
   // A pair starts from its junction (`addM2MRels`), so the table whose own key
   // is the junction's first one lists it as a forward relation.
   return isForwardRelation(table, meta);
+}
+
+/**
+ * Oracle has no bind placeholder for an identifier, so a schema, namespace or
+ * package name ends up in the SQL text (unquoted in `ALTER SESSION`, the
+ * catalog reads and the context package call). Only a plain identifier is
+ * accepted, the same rule the Oracle session applies to role names.
+ */
+export function assertOracleIdentifier(value: string, label: string): void {
+  if (!/^[A-Za-z_$][\w$]*$/.test(value)) throw new Error(`invalid Oracle ${label} name '${value}'`);
 }
 
 /**
@@ -3629,15 +3646,28 @@ async function readViewBaseForeignKeys(
   }));
 }
 
-const PG_VIEW_KEY_DEPS_SQL = (searchSchemas: readonly string[]): string => {
-  // The schema names are written into the SQL rather than bound: knex' client-
-  // side formatter miscounts placeholders in this statement, and the driver's
-  // own parser then rejects it (the same reason `PG_MEDIA_HANDLERS_SQL` is
-  // built this way).
-  const literal = (name: string): string => `'${name.replace(/'/g, "''")}'`;
+/**
+ * The bindings of `PG_VIEW_KEY_DEPS_SQL`, in the order its `?` placeholders
+ * appear: every search schema (with `''` standing in for "unset") for the view
+ * namespaces, then the first of them again for the recursion seed.
+ */
+const pgViewKeyDepsBindings = (searchSchemas: readonly string[]): string[] => {
   const schemas = searchSchemas.length > 0 ? searchSchemas : [''];
-  const viewNamespaces = `ARRAY[${schemas.map((name) => `COALESCE(NULLIF(${literal(name)}, '')::text, current_schema())`).join(', ')}]::regnamespace[]`;
-  const recursionNamespaces = `ARRAY[COALESCE(NULLIF(${literal(schemas[0]!)}, '')::text, current_schema())]::regnamespace[]`;
+  return [...schemas, schemas[0]!];
+};
+
+/**
+ * The schema names are bound, never written into the text: a configured schema
+ * may hold a quote or any other PostgreSQL identifier character. The
+ * placeholders appear in a fixed order (each search schema once for the view
+ * namespaces, then the first schema for the recursion seed), and
+ * `pgViewKeyDepsBindings` produces them in that same order. `queryRows` runs
+ * the statement with `db.raw`, whose placeholders are not rewritten.
+ */
+const PG_VIEW_KEY_DEPS_SQL = (searchSchemas: readonly string[]): string => {
+  const schemas = searchSchemas.length > 0 ? searchSchemas : [''];
+  const viewNamespaces = `ARRAY[${schemas.map(() => `COALESCE(NULLIF(?::text, ''), current_schema())`).join(', ')}]::regnamespace[]`;
+  const recursionNamespaces = `ARRAY[COALESCE(NULLIF(?::text, ''), current_schema())]::regnamespace[]`;
   return `
   WITH RECURSIVE
   pks_fks AS (
@@ -3948,13 +3978,13 @@ const PG_DATA_REPRESENTATIONS_SQL = `
  * the upstream SQL resolves it, and `application/geo+json` as the builtin
  * GeoJSON handler (`initialMediaHandlers`, `SchemaCache.hs:1020-1028`).
  *
- * The schema is written into the SQL rather than bound: knex' client-side
- * formatter miscounts placeholders in a query that begins with `WITH`, and the
- * driver's own parser then rejects the statement.
+ * The schema is bound (`?`), not written into the text: a configured schema
+ * may hold a quote or any other PostgreSQL identifier character. `queryRows`
+ * runs the statement with `db.raw`, whose placeholders are not rewritten.
  */
-const PG_MEDIA_HANDLERS_SQL = (schema: string): string => `
+const PG_MEDIA_HANDLERS_SQL = `
   WITH schema_oids AS (
-    SELECT oid FROM pg_namespace WHERE nspname = '${schema.replace(/'/g, "''")}'
+    SELECT oid FROM pg_namespace WHERE nspname = ?
   ),
   all_relations AS (
     SELECT reltype
@@ -4146,11 +4176,16 @@ async function readPostgresSchema(
   const computedColumns = await readComputedColumns(db, schema, options.cockroach === true);
   // CockroachDB does not implement the catalog reads this needs, so a view keeps
   // the primary key the column query already resolves for it.
+  const viewSearch = viewSearchSchemas(options);
   const viewKeyDeps = options.cockroach
     ? []
-    : (await queryRows<Parameters<typeof viewKeyDepRow>[0]>(db, PG_VIEW_KEY_DEPS_SQL(viewSearchSchemas(options)))).map(
-        viewKeyDepRow,
-      );
+    : (
+        await queryRows<Parameters<typeof viewKeyDepRow>[0]>(
+          db,
+          PG_VIEW_KEY_DEPS_SQL(viewSearch),
+          pgViewKeyDepsBindings(viewSearch),
+        )
+      ).map(viewKeyDepRow);
   // The keys of the tables those views read, which may live in a schema this
   // server does not expose: they are read only so a view can stand in for its
   // base table, never registered as relations of the hidden table.
@@ -4168,7 +4203,7 @@ async function readPostgresSchema(
     // A custom handler replaces the initial one of its media type.
     mediaHandlers = mergeMediaHandlers(
       INITIAL_MEDIA_HANDLERS,
-      (await queryRows<Record<string, unknown>>(db, PG_MEDIA_HANDLERS_SQL(schema))).map(mediaHandlerOf),
+      (await queryRows<Record<string, unknown>>(db, PG_MEDIA_HANDLERS_SQL, [schema])).map(mediaHandlerOf),
     );
   } catch (error) {
     if (!options.cockroach) throw error;

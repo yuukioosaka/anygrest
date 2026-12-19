@@ -85,6 +85,19 @@ create table dbo.crud_items (
 insert into dbo.crud_items (id, name, done) values (1, N'first', 0), (2, N'second', 0), (3, N'third', 1);
 
 create or alter function dbo.add_them(@a int, @b int) returns int as begin return @a + @b; end;
+
+-- The fixture runs as the non-sysadmin test login (`authenticator`, see
+-- test/integration/sql/mssql.sql), which owns the tables it creates; requests
+-- impersonate `web_user`, which needs the grants on them. The RPC routines are
+-- covered by `grant execute to web_user` on the schema; these are the tables.
+grant select, insert, update, delete on dbo.auto_items to web_user;
+grant select, insert, update, delete on dbo.items to web_user;
+grant select, insert, update, delete on dbo.organizations to web_user;
+grant select, insert, update, delete on dbo.authors_only to web_user;
+grant select, insert, update, delete on dbo.projects to web_user;
+grant select, insert, update, delete on dbo.entities to web_user;
+grant select, insert, update, delete on dbo.project_invoices to web_user;
+grant select, insert, update, delete on dbo.crud_items to web_user;
 -- ==== oracle
 -- Every statement ends with `/` on its own line, which is how the runner splits
 -- this block: a PL/SQL body carries its own `;`.

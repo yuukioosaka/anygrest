@@ -106,6 +106,45 @@ describe('CORS (H1)', () => {
     assert.equal(response.headers.get('access-control-expose-headers'), null);
   });
 
+  it('reflects only valid header-name tokens from Access-Control-Request-Headers', () => {
+    const request = new Request('http://localhost/', {
+      method: 'OPTIONS',
+      headers: {
+        ...ORIGIN,
+        'access-control-request-method': 'POST',
+        // Valid: `X-Token`, `Authorization` (duplicate of the built-in),
+        // `Content-Type`. Invalid: a space, a colon, a non-ASCII byte, an
+        // empty entry.
+        'access-control-request-headers': 'X-Token, Bad Name, X:Y, X\u00e9, , authorization, Content-Type',
+      },
+    });
+    const response = finish(request, new Response(null, { status: 200 }), { schemaName: 'public' });
+    assert.equal(
+      response.headers.get('access-control-allow-headers'),
+      'Authorization, X-Token, Content-Type, Accept, Accept-Language, Content-Language',
+    );
+  });
+
+  it('echoes the trace header only when its name is a token and the request carries it', () => {
+    const request = new Request('http://localhost/items', { headers: { 'x-request-id': 'abc-123' } });
+    const response = finish(request, new Response(null, { status: 200 }), { schemaName: 'public' }, {
+      traceHeader: 'X-Request-Id',
+    });
+    assert.equal(response.headers.get('x-request-id'), 'abc-123');
+
+    const invalidName = finish(request, new Response(null, { status: 200 }), { schemaName: 'public' }, {
+      traceHeader: 'X Request Id',
+    });
+    const names: string[] = [];
+    invalidName.headers.forEach((_value, name) => names.push(name));
+    assert.equal(names.some((name) => name.includes('request')), false);
+
+    const absent = finish(new Request('http://localhost/items'), new Response(null, { status: 200 }), {
+      schemaName: 'public',
+    }, { traceHeader: 'X-Request-Id' });
+    assert.equal(absent.headers.get('x-request-id'), null);
+  });
+
   it('echoes a listed origin and keeps the exposed-header list on a read (CorsSpec)', () => {
     const request = new Request('http://localhost/items', { headers: { accept: '*/*', ...ORIGIN } });
     const response = finish(request, new Response(null, { status: 200 }), {

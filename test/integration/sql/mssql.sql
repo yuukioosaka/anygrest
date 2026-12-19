@@ -22,14 +22,28 @@ go
 use app;
 go
 
--- POSTGRES is a fixed server role and is far too privileged for a web login,
--- but it makes `EXECUTE AS USER` on an empty server workable. A deployment
--- would instead have `authenticator` and `web_user` logins: anygrest logs in as
--- `authenticator`, then `EXECUTE AS USER = 'web_user'`, then `REVERT`.
+-- anygrest connects as a login that owns nothing: `authenticator`, which only
+-- holds `IMPERSONATE` on the request users (`web_user`, `anon`) and the
+-- `db_datareader` membership that lets it introspect the schema — the way
+-- PostgreSQL's `authenticator` only holds role memberships. A request switches
+-- identity with `EXECUTE AS USER = 'web_user'` and `REVERT`s afterwards; the
+-- security policy below is evaluated as that user.
+--
+-- This file is run by `sa` (a sysadmin) to build the fixture; the *test's* login
+-- is the non-sysadmin `authenticator` (see `test/integration/setup.ts`).
+if not exists (select 1 from sys.server_principals where name = 'authenticator')
+  create login authenticator with password = 'Authenticator!Passw0rd', check_policy = off;
+-- A re-run of the fixture against a server that kept the login: make sure the
+-- password is the one the test connects with.
+alter login authenticator with password = 'Authenticator!Passw0rd';
+go
+
 if not exists (select 1 from sys.database_principals where name = 'web_user')
   create user web_user without login;
 if not exists (select 1 from sys.database_principals where name = 'anon')
   create user anon without login;
+if not exists (select 1 from sys.database_principals where name = 'authenticator')
+  create user authenticator for login authenticator;
 go
 
 grant select on schema::dbo to anon;
@@ -37,6 +51,18 @@ grant select on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to web_user;
 grant insert, update, delete on schema::dbo to anon;
 grant execute to web_user;
+go
+
+-- `authenticator` reads the catalogue with `db_datareader` (SELECT on the
+-- user tables) and nothing else: no write grant and no `db_owner`, which would
+-- bypass the security policy. `IMPERSONATE` is what `EXECUTE AS USER` checks.
+-- `CREATE TABLE` lets the cross-spec fixture run as this login (it then owns
+-- the tables it creates; the owner is only exempt from a security policy, and
+-- those tables have none).
+alter role db_datareader add member authenticator;
+grant create table to authenticator;
+grant impersonate on user::web_user to authenticator;
+grant impersonate on user::anon to authenticator;
 go
 
 create table users (
@@ -82,16 +108,14 @@ insert into comments (post_id, body) values
   (3, N'wip');
 go
 
--- `sa` is a sysadmin, so it can already impersonate database users; no extra
--- `IMPERSONATE` grant is needed (that permission only applies to non-admins).
-
 -- Row-level security: a security policy (SQL Server 2016+) filters rows on
 -- read and rejects writes that break the predicate, the same way the
 -- PostgreSQL policies on `api.posts` do. The claims are read from
 -- `SESSION_CONTEXT`, which anygrest sets per request (`sp_set_session_context`)
--- and clears before the connection is reused. `sa` is a sysadmin and bypasses
--- the policy; anygrest switches identity with `EXECUTE AS USER` before the
--- query, and the policy applies to that user. The FILTER predicate leaves
+-- and clears before the connection is reused. The login `authenticator` owns
+-- nothing, so the policy applies to every user it impersonates rather than to
+-- an owner who would be exempt (a sysadmin or `db_owner` bypasses the policy;
+-- the test deliberately does not use one). The FILTER predicate leaves
 -- published rows and the claims `sub`'s own (only published rows without a
 -- `sub`); the BLOCK predicates accept a write only when `owner` is the `sub`
 -- (a refused write raises error 33504, mapped to `42501`).

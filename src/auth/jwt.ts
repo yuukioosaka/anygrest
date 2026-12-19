@@ -639,8 +639,10 @@ function roleValue(found: unknown): string | undefined {
  * `db-anon-role`, otherwise 401 PGRST302 (`Auth/Jwt.hs:115-121`: a role only
  * comes from the configured claim path or `db-anon-role` — never from the
  * connecting role). `jwt.required === false` keeps the connecting role only
- * while a secret is configured: with none there is no `jwt` to authenticate
- * against, so the request is still the anonymous one.
+ * for a request that sent *no* token and only while a key is configured: with
+ * none there is no `jwt` to authenticate against, so the request is still the
+ * anonymous one. A token that was sent is verified by the caller and rejected
+ * when invalid — it is never routed through here.
  */
 export function anonymousClaims(anonymousRole: string | undefined, required?: boolean, hasKey = true): Claims {
   if (!anonymousRole && required === false && hasKey) return {};
