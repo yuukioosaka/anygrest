@@ -11,11 +11,16 @@
 --
 -- anygrest then runs, per request:
 --
---   begin anygrest_ctx.set_value('anygrest', 'jwt_claims',   '<claims JSON>'); end;
---   begin anygrest_ctx.set_value('anygrest', 'request_method', 'GET'); end;
---   begin anygrest_ctx.set_value('anygrest', 'request_path',   '/posts'); end;
+--   begin anygrest_ctx.set_value('anygrest', 'jwt_claims',      '<claims JSON>'); end;
+--   begin anygrest_ctx.set_value('anygrest', 'request_method',  'GET'); end;
+--   begin anygrest_ctx.set_value('anygrest', 'request_path',    '/posts'); end;
 --   begin anygrest_ctx.set_value('anygrest', 'request_headers', '<headers JSON>'); end;
+--   begin anygrest_ctx.set_value('anygrest', 'request_cookies', '<cookies JSON>'); end;
 --   set role app_user;
+--
+-- and, before the connection returns to the pool:
+--
+--   begin anygrest_ctx.clear_namespace('anygrest'); end;
 --
 -- and reads it back with:
 --
@@ -23,10 +28,14 @@
 --   select json_value(sys_context('anygrest', 'jwt_claims'), '$.email') from dual;
 --
 -- The role (`SET ROLE`) applies to the session, which is why the service must
--- run against a dedicated pool where roles are enabled per connection.
+-- run against a dedicated pool where roles are enabled per connection. The
+-- context lives on the session too: `clear_namespace` is what stops a pooled
+-- connection from showing the previous request's claims to the next request's
+-- VPD policy.
 
 create or replace package anygrest_ctx as
   procedure set_value(p_namespace in varchar2, p_key in varchar2, p_value in varchar2);
+  procedure clear_namespace(p_namespace in varchar2);
   procedure clear;
   function claim(p_key in varchar2) return varchar2;
 end anygrest_ctx;
@@ -38,9 +47,32 @@ create or replace package body anygrest_ctx as
     dbms_session.set_context(p_namespace, p_key, p_value);
   end set_value;
 
+  -- `DBMS_SESSION.CLEAR_CONTEXT(ns, attribute, value)`: in a 12c+ database a
+  -- null `attribute` clears only the *default* attribute of the namespace, not
+  -- the individually named keys `set_value` writes — those stay readable
+  -- through `SYS_CONTEXT` (and so by a VPD policy) across pooled requests.
+  -- `CLEAR_ALL_CONTEXT(ns)` (12c+) clears every attribute of the namespace.
+  -- On an older server (11g) `CLEAR_ALL_CONTEXT` does not exist and raises
+  -- PLS-00302, so the exception handler falls back to clearing each key
+  -- anygrest writes. The package is AUTHID DEFINER and owned by the schema that
+  -- created the context, which is what Oracle requires to clear it.
+  procedure clear_namespace(p_namespace in varchar2) is
+  begin
+    begin
+      dbms_session.clear_all_context(p_namespace);
+    exception
+      when pls-00302 or pls-00201 or ora-06576 then
+        dbms_session.clear_context(p_namespace, 'jwt_claims', null);
+        dbms_session.clear_context(p_namespace, 'request_method', null);
+        dbms_session.clear_context(p_namespace, 'request_path', null);
+        dbms_session.clear_context(p_namespace, 'request_headers', null);
+        dbms_session.clear_context(p_namespace, 'request_cookies', null);
+    end;
+  end clear_namespace;
+
   procedure clear is
   begin
-    dbms_session.clear_context('anygrest', null, null);
+    clear_namespace('anygrest');
   end clear;
 
   function claim(p_key in varchar2) return varchar2 is
@@ -60,9 +92,10 @@ create or replace context anygrest using anygrest_ctx accessed globally
 --
 --   grant execute on anygrest_ctx to authenticator, app_user;
 --
--- The anygrest login calls `anygrest_ctx.set_value`/`clear_namespace` before
--- it switches role (`SET ROLE`), so the login needs EXECUTE directly and each
--- role granted to it needs it too. To grant it to every role the login holds:
+-- The anygrest login calls `anygrest_ctx.set_value` before it switches role
+-- (`SET ROLE`) and `anygrest_ctx.clear_namespace` after the request, so the
+-- login needs EXECUTE directly and each role granted to it needs it too. To
+-- grant it to every role the login holds:
 --
 --   begin
 --     for r in (select grantee from dba_role_privs

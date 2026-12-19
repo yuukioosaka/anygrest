@@ -222,6 +222,99 @@ describe('Oracle session', () => {
     assert.equal(last.bindings[0], JSON.stringify(CONTEXT.claims));
   });
 
+  it('clears the keys the request wrote through the package', async () => {
+    const session = new OracleSession();
+    await apply(session);
+    const { trx, calls } = recorder();
+    await session.reset!(trx);
+    // The package wrote the context and the identifier was never touched, so
+    // there is nothing else to clear.
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0]!.sql, 'BEGIN anygrest_ctx.clear_namespace(?); END;');
+    assert.deepEqual(calls[0]!.bindings, ['anygrest']);
+  });
+
+  it('clears the identifier after a request that used the CLIENT_IDENTIFIER fallback', async () => {
+    const trx = {
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    const session = new OracleSession();
+    await session.apply(trx, CONTEXT);
+    const { trx: resetTrx, calls } = recorder();
+    await session.reset!(resetTrx);
+    // `jwt_claims` is attempted before the package is found missing, so the
+    // cleanup still tries to clear it (a partial write must not be assumed
+    // away) and clears the identifier the request set.
+    assert.deepEqual(calls.map((call) => call.sql), [
+      'BEGIN anygrest_ctx.clear_namespace(?); END;',
+      'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
+    ]);
+  });
+
+  it('rejects when clear_namespace fails and still attempts the identifier cleanup', async () => {
+    const session = new OracleSession();
+    // The package is missing: the request wrote the identifier only.
+    const applyTrx = {
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await session.apply(applyTrx, CONTEXT);
+    const calls: Call[] = [];
+    const trx = {
+      raw(sql: string, bindings?: unknown[]) {
+        calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), bindings: bindings ?? [] });
+        if (/clear_namespace/.test(sql)) return Promise.reject(new Error('ORA-01031: insufficient privileges'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await assert.rejects(() => session.reset!(trx), /ORA-01031/);
+    assert.deepEqual(calls.map((call) => call.sql), [
+      'BEGIN anygrest_ctx.clear_namespace(?); END;',
+      'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
+    ]);
+  });
+
+  it('clears the keys it wrote directly when the installed package has no clear_namespace', async () => {
+    const session = new OracleSession();
+    await apply(session);
+    const calls: Call[] = [];
+    const trx = {
+      raw(sql: string, bindings?: unknown[]) {
+        calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), bindings: bindings ?? [] });
+        if (/clear_namespace/.test(sql)) {
+          return Promise.reject(new Error('ORA-06550: line 1, column 7: PLS-00302: component \'CLEAR_NAMESPACE\' must be declared'));
+        }
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await session.reset!(trx);
+    const clears = calls.filter((call) => call.sql === 'BEGIN DBMS_SESSION.CLEAR_CONTEXT(?, ?, NULL); END;');
+    assert.deepEqual(
+      clears.map((call) => call.bindings),
+      [
+        ['anygrest', 'jwt_claims'],
+        ['anygrest', 'request_method'],
+        ['anygrest', 'request_path'],
+        ['anygrest', 'request_headers'],
+        ['anygrest', 'request_cookies'],
+      ],
+    );
+    // No blind `CLEAR_CONTEXT(ns, NULL)`: that only clears the default attribute.
+    assert.ok(calls.every((call) => !/CLEAR_CONTEXT\(\?, NULL\)/.test(call.sql)));
+  });
+
+  it('leaves a connection alone when the request wrote nothing to it', async () => {
+    const session = new OracleSession();
+    const { trx, calls } = recorder();
+    await session.reset!(trx);
+    assert.equal(calls.length, 0);
+  });
+
   it('keeps the request when the identifier rejects long claims (ORA-28264)', async () => {
     const trx = {
       transaction: async () => trx,
@@ -450,6 +543,103 @@ describe('withRequestContext', () => {
     const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
     assert.equal(result, 1);
     assert.equal(connection.__knex__disposed, true, 'a connection with stale session context must be discarded');
+  });
+
+  it('clears the Oracle context before commit, and keeps the connection', async () => {
+    const trx = new FakeTransaction();
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    const lines = trx.calls;
+    assert.equal(lines.filter((line) => line === 'BEGIN anygrest_ctx.clear_namespace(?); END;').length, 1);
+    assert.ok(
+      lines.indexOf('BEGIN anygrest_ctx.clear_namespace(?); END;') < lines.indexOf('COMMIT'),
+      'the claims are cleared before the connection is released',
+    );
+    assert.equal(connection.__knex__disposed, undefined, 'successful reset keeps the connection');
+  });
+
+  it('marks the connection disposed when the Oracle clear_namespace fails', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /clear_namespace/;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
+    assert.equal(result, 1);
+    assert.equal(trx.calls.filter((call) => /clear_namespace/.test(call)).length, 1, 'the failing reset is not retried on the success path');
+    assert.equal(
+      connection.__knex__disposed,
+      true,
+      'a connection whose claims could not be cleared must be discarded, not pooled',
+    );
+  });
+
+  it('discards the connection when the Oracle clear_namespace fails and the handler also throws', async () => {
+    const trx = new FakeTransaction();
+    trx.failRaw = /clear_namespace/;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => {
+        throw new Error('boom');
+      }),
+      /boom/,
+    );
+    assert.equal(connection.__knex__disposed, true);
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('discards the connection when a partial Oracle context write cannot be cleared after the set_value failure', async () => {
+    // `jwt_claims` lands, then `request_method` fails with something other
+    // than a missing package: `apply` throws after the claims are already in
+    // the session. The error path calls reset, and that reset also fails here.
+    const trx = new FakeTransaction();
+    trx.raw = (async (sql: string, bindings?: unknown[]): Promise<unknown[]> => {
+      trx.calls.push(sql.replace(/\s+/g, ' ').trim());
+      if (/set_value/.test(sql) && bindings?.[1] === 'request_method') {
+        throw new Error('ORA-01031: insufficient privileges');
+      }
+      if (/clear_namespace/.test(sql)) throw new Error('ORA-01031: insufficient privileges');
+      return [];
+    }) as (sql: string, bindings?: unknown[]) => Promise<unknown[]>;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /ORA-01031/,
+    );
+    assert.ok(trx.calls.includes('BEGIN anygrest_ctx.set_value(?, ?, ?); END;'), 'the claims were written before the failure');
+    assert.ok(trx.calls.includes('BEGIN anygrest_ctx.clear_namespace(?); END;'), 'the error path tried to clear the partial write');
+    assert.equal(connection.__knex__disposed, true, 'claims that could not be cleared must not reach another request');
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
+  });
+
+  it('clears a partial Oracle context write on the error path and keeps the connection when the cleanup succeeds', async () => {
+    const trx = new FakeTransaction();
+    trx.raw = (async (sql: string, bindings?: unknown[]): Promise<unknown[]> => {
+      trx.calls.push(sql.replace(/\s+/g, ' ').trim());
+      if (/set_value/.test(sql) && bindings?.[1] === 'request_method') {
+        throw new Error('ORA-01031: insufficient privileges');
+      }
+      return [];
+    }) as (sql: string, bindings?: unknown[]) => Promise<unknown[]>;
+    const session = new OracleSession();
+    const connection: Record<string, unknown> = { connection: true };
+    await assert.rejects(
+      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
+      /ORA-01031/,
+    );
+    // `jwt_claims` was written and `request_method` failed, so the request
+    // never reached the handler: only the first key is pending.
+    assert.deepEqual(
+      trx.calls.filter((call) => /set_value/.test(call)).length,
+      2,
+      'jwt_claims then the failing request_method',
+    );
+    assert.ok(trx.calls.includes('BEGIN anygrest_ctx.clear_namespace(?); END;'), 'the error path cleared the partial write');
+    assert.equal(connection.__knex__disposed, undefined, 'a cleaned-up connection can return to the pool');
+    assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
   });
 
   it('discards the connection when reset fails and the handler also throws', async () => {

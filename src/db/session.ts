@@ -656,14 +656,27 @@ function quoteMssqlString(value: string): string {
  * Oracle keeps application context in a namespace created with
  * `CREATE CONTEXT anygrest USING anygrest_ctx ACCESSED GLOBALLY`; the trusted
  * package (`sql/oracle.sql`, created in the target PDB) is the only code
- * allowed to write it.
+ * allowed to write it. The package's `clear_namespace` clears all of it
+ * (`CLEAR_ALL_CONTEXT`, or `CLEAR_CONTEXT` per key before 12c).
  * Values are read with `SYS_CONTEXT('anygrest', 'jwt_claims')`. Without the
  * package, `CLIENT_IDENTIFIER` (`SYS_CONTEXT('USERENV',
  * 'CLIENT_IDENTIFIER')`) carries the claims.
  */
 export class OracleSession implements DialectSession {
   readonly scope = 'session';
+  /** `false` once the database reported the package as missing. */
   private hasPackage = true;
+  /**
+   * Session state this request wrote that only `reset` clears: the context
+   * keys (`clear_namespace`) and the fallback identifier
+   * (`CLEAR_IDENTIFIER`). Both leak across pooled requests if left behind, so
+   * they are tracked per kind: `reset` attempts each pending kind, and only
+   * clears its tracking once the paired statement succeeded — a failure keeps
+   * it so the error path retries and, if that also fails,
+   * `withRequestContext` discards the connection.
+   */
+  private pendingKeys = new Set<string>();
+  private identifierWritten = false;
 
   constructor(private readonly options: ContextOptions = {}) {
     // `ALTER SESSION SET CURRENT_SCHEMA`, the context package call and the
@@ -703,11 +716,18 @@ export class OracleSession implements DialectSession {
           ['request_cookies', stringifyJson(context.cookies)],
         ];
         for (const [key, value] of entries) {
+          // Recorded before the statement can fail: a `set_value` that landed
+          // leaves the claims in the session even when a later one throws (or
+          // the transaction aborts right after), so `reset` has to clear them.
+          this.pendingKeys.add(key);
           await trx.raw(`BEGIN ${pkg}.set_value(?, ?, ?); END;`, [namespace, key, value]);
         }
         return;
       } catch (error) {
         if (!/ORA-06550|ORA-04063|ORA-00904|PL\/SQL/i.test(String((error as Error)?.message ?? ''))) throw error;
+        // The package is missing or the old one, without `clear_namespace`:
+        // writes failed, but `reset` still has to try clearing whatever
+        // landed and must not assume there is nothing to clear.
         this.hasPackage = false;
       }
     }
@@ -715,22 +735,55 @@ export class OracleSession implements DialectSession {
     // Fallback: the identifier is the only writable session slot by default.
     // Its 64-byte limit rejects a Supabase-shaped claim set (`iss`, `iat`, ...)
     // with ORA-28264; the request still runs, just without SQL-visible claims.
+    this.identifierWritten = true;
     await trx.raw('BEGIN DBMS_SESSION.SET_IDENTIFIER(?); END;', [stringifyJson(context.claims)]).catch((error: unknown) => {
       if (!/ORA-28264/.test(String((error as Error)?.message ?? ''))) throw error;
+      return undefined;
     });
   }
 
+  /**
+   * Clears the context keys and the identifier this request wrote. Both are
+   * session-scoped: they stay readable through `SYS_CONTEXT` — by the next
+   * request's VPD policy — until they are cleared, so a `clear_namespace`
+   * that fails is thrown, not swallowed, and `withRequestContext` discards the
+   * connection instead of returning it to the pool.
+   */
   async reset(trx: Knex.Transaction): Promise<void> {
     const namespace = this.options.namespace ?? DEFAULT_CONTEXT_NAMESPACE;
     const pkg = this.options.package ?? DEFAULT_CONTEXT_PACKAGE;
-    // `DBMS_SESSION.CLEAR_CONTEXT(ns, NULL)` only clears the default `attribute`
-    // of the namespace, not individually named keys, so the trusted package
-    // clears all of it.
-    if (this.hasPackage) {
-      await trx.raw(`BEGIN ${pkg}.clear_namespace(?); END;`, [namespace]).catch(() => undefined);
+    const errors: unknown[] = [];
+    const keys = [...this.pendingKeys];
+    if (keys.length > 0) {
+      try {
+        // The package clears the whole namespace: `CLEAR_CONTEXT(ns, NULL)` in
+        // Oracle only clears the *default* attribute, which anygrest never
+        // writes. If the installed package lacks the procedure (ORA-06550: the
+        // procedure is not declared), each key the request wrote is cleared
+        // directly: the context was created `USING <pkg>`, so the package owner
+        // may clear it.
+        await trx.raw(`BEGIN ${pkg}.clear_namespace(?); END;`, [namespace]).catch(async (error: unknown) => {
+          if (!/ORA-06550|PLS-00302/i.test(String((error as Error)?.message ?? ''))) throw error;
+          for (const key of keys) {
+            await trx.raw('BEGIN DBMS_SESSION.CLEAR_CONTEXT(?, ?, NULL); END;', [namespace, key]);
+          }
+        });
+        // Cleared only once the context was: a failure keeps the keys so the
+        // error path retries and, if that also fails, discards the connection.
+        for (const key of keys) this.pendingKeys.delete(key);
+      } catch (error) {
+        errors.push(error);
+      }
     }
-    await trx.raw(`BEGIN DBMS_SESSION.CLEAR_CONTEXT(?, NULL); END;`, [namespace]).catch(() => undefined);
-    await trx.raw('BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;').catch(() => undefined);
+    if (this.identifierWritten) {
+      try {
+        await trx.raw('BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;');
+        this.identifierWritten = false;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length > 0) throw errors[0];
   }
 
   private async applyRole(trx: Knex.Transaction, role: string | undefined): Promise<void> {
