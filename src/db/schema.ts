@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1284,10 +1285,22 @@ export interface SchemaCacheSnapshot {
   returnedRelations: Array<[string, string]>;
   computedRelations: ComputedRelationMeta[];
   caseSensitiveNames: boolean;
+  /**
+   * SHA-256 of the snapshot's content, hex. The snapshot is trusted for
+   * authorization-relevant metadata (which routines and tables are callable,
+   * how they are planned), so it is loaded only when this digest matches the
+   * document; an edited, truncated or stale file falls back to introspection
+   * with a warning instead. Not a secret: it detects corruption and casual
+   * tampering, not an attacker who can rewrite the file.
+   */
+  checksum?: string;
 }
 
-/** Shape of the documents this module writes and reads (`SchemaCacheSnapshot.formatVersion`). */
-export const SCHEMA_CACHE_FORMAT_VERSION = 1;
+/**
+ * Shape of the documents this module writes and reads (`SchemaCacheSnapshot.formatVersion`).
+ * Version 2 adds the `checksum` over the content.
+ */
+export const SCHEMA_CACHE_FORMAT_VERSION = 2;
 
 /** One schema of the document `serializeSchemaCaches` writes: a snapshot per served schema. */
 export interface SchemaCacheSnapshotDocument {
@@ -1297,6 +1310,44 @@ export interface SchemaCacheSnapshotDocument {
   dialect: string;
   /** One entry per served schema (`db-schemas`), in declaration order. */
   schemas: SchemaCacheSnapshot[];
+  /** SHA-256 of the document's content, hex (see `SchemaCacheSnapshot.checksum`). */
+  checksum?: string;
+}
+
+/**
+ * The SHA-256 digest of a snapshot (or multi-schema document), hex. The
+ * document is serialized with sorted keys and without any `checksum` field
+ * (its own or those of its entries), so the digest does not depend on property
+ * order, whitespace or whether the entries were sealed first: a round-trip
+ * through `JSON.parse` / `JSON.stringify` reproduces it.
+ */
+export function schemaCacheChecksum(value: unknown): string {
+  return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (Array.isArray(value)) {
+    // An array hole or `undefined` element is written as `null` by
+    // `JSON.stringify`, so the digest must spell it the same way.
+    return `[${value.map((item) => (item === undefined || typeof item === 'function' ? 'null' : canonicalJson(item))).join(',')}]`;
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([key, item]) => key !== 'checksum' && item !== undefined && typeof item !== 'function')
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`;
+}
+
+function withChecksum<T extends object>(document: T): T {
+  return { ...document, checksum: schemaCacheChecksum(document) };
+}
+
+function checksumProblem(doc: { checksum?: unknown }): string | null {
+  if (typeof doc.checksum !== 'string' || !/^[0-9a-f]{64}$/.test(doc.checksum)) {
+    return 'the snapshot has no checksum (it was written by an older anygrest, or edited)';
+  }
+  if (doc.checksum !== schemaCacheChecksum(doc)) return 'the snapshot checksum does not match its content';
+  return null;
 }
 
 /**
@@ -1321,8 +1372,8 @@ function packageVersion(): string {
  * `[key, value]` pairs so a key that is not a string survives.
  */
 export function serializeSchemaCache(cache: SchemaCache): SchemaCacheSnapshot {
-  return {
-    format: 'anygrest.schema-cache',
+  return withChecksum({
+    format: 'anygrest.schema-cache' as const,
     formatVersion: SCHEMA_CACHE_FORMAT_VERSION,
     version: packageVersion(),
     dialect: String(cache.dialectName ?? cache.dialect),
@@ -1334,7 +1385,7 @@ export function serializeSchemaCache(cache: SchemaCache): SchemaCacheSnapshot {
     returnedRelations: [...cache.returnedRelations],
     computedRelations: cache.allComputedRelations(),
     caseSensitiveNames: cache.caseSensitiveNames,
-  };
+  });
 }
 
 /**
@@ -1368,6 +1419,8 @@ export function deserializeSchemaCache(
   if (typeof doc.schema !== 'string' || !Array.isArray(doc.tables) || !Array.isArray(doc.functions)) {
     problems.push('the snapshot is missing schema, tables or functions');
   }
+  const checksum = checksumProblem(doc);
+  if (checksum !== null) problems.push(checksum);
   if (problems.length > 0) return { problems };
 
   const tables = new Map<string, TableMeta>();
@@ -1402,13 +1455,28 @@ export function deserializeSchemaCache(
  */
 export function serializeSchemaCaches(caches: readonly SchemaCache[]): SchemaCacheSnapshotDocument {
   const first = caches[0];
-  return {
-    format: 'anygrest.schema-cache',
+  return serializeSnapshotDocument(
+    first === undefined ? '' : String(first.dialectName ?? first.dialect),
+    caches.map(serializeSchemaCache),
+  );
+}
+
+/**
+ * Wraps already-serialized entries in the multi-schema document with a digest
+ * over the whole. Exposed for callers that edit an entry before writing it
+ * (a test, a migration tool); the document is unusable until re-sealed.
+ */
+export function serializeSnapshotDocument(
+  dialect: string,
+  schemas: readonly SchemaCacheSnapshot[],
+): SchemaCacheSnapshotDocument {
+  return withChecksum({
+    format: 'anygrest.schema-cache' as const,
     formatVersion: SCHEMA_CACHE_FORMAT_VERSION,
     version: packageVersion(),
-    dialect: first === undefined ? '' : String(first.dialectName ?? first.dialect),
-    schemas: caches.map(serializeSchemaCache),
-  };
+    dialect,
+    schemas: [...schemas],
+  });
 }
 
 /**
@@ -1443,6 +1511,13 @@ export function deserializeSchemaCaches(
 ): { caches: Map<string, SchemaCache>; problems: string[] } {
   const caches = new Map<string, SchemaCache>();
   const problems: string[] = [];
+  // A multi-schema document carries its own digest over every entry; a bare
+  // single-schema snapshot is checked by `deserializeSchemaCache` above.
+  if (snapshot !== null && typeof snapshot === 'object' && Array.isArray((snapshot as { schemas?: unknown }).schemas)) {
+    const document = snapshot as { checksum?: unknown };
+    const checksum = checksumProblem(document);
+    if (checksum !== null) return { caches, problems: [checksum] };
+  }
   const entries = snapshotEntries(snapshot);
   const remaining = new Set(declared);
   for (const entry of entries) {
@@ -1647,8 +1722,15 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   // A view standing in for a table this server does not expose keeps that table
   // as its other end: the relation is real (an embed through the view reads it)
   // but the table is not a resource, so it never reaches a route of its own.
+  // A derived relation whose far end is not an exposed table is dropped: its
+  // other end is a name the database may still hold a relation under (the view
+  // standing in for it, or a table `options.tables` hid), and an embed would
+  // read that relation in place of the hidden base table.
   const known = (name: string): TableMeta | undefined => tables.get(name) ?? tables.get(name.toLocaleLowerCase());
-  for (const relation of viewRelations) {
+  const reachableViewRelations = viewRelations.filter(
+    (relation) => !hiddenEndpoint(tables, relation.sourceTable) && !hiddenEndpoint(tables, relation.targetTable),
+  );
+  for (const relation of reachableViewRelations) {
     const source = known(relation.sourceTable);
     const target = known(relation.targetTable);
     if (!source || !target) continue;
@@ -1660,7 +1742,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     source.forward.push(relation);
     target.reverse.push(inverseRow(relation));
   }
-  addManyToManyRelations(tables, [...foreignKeyRelations, ...viewRelations.filter((relation) => relation.junction === undefined)]);
+  addManyToManyRelations(tables, [...foreignKeyRelations, ...reachableViewRelations.filter((relation) => relation.junction === undefined)]);
   // `SchemaCache.hs:143`: addInverseRels is applied to the finished list of
   // relations, so every row reaching a table is a row of its own with its own
   // direction. The `role` it records is what lets the selection logic read
@@ -2535,6 +2617,18 @@ function pseudoTable(name: string): TableMeta {
   // Not a route: only the far end of a derived relation.
   (table as unknown as { hidden?: boolean }).hidden = true;
   return table;
+}
+
+/**
+ * A relation's far end that is not a table this server exposes (a table in a
+ * schema it does not serve, or one `options.tables` hides). It is kept out of
+ * every table's relation lists: an embed of it would be emitted as
+ * `"<served schema>"."<name>"` and read whatever relation the database has
+ * under that name — a view the request was never meant to reach.
+ */
+function hiddenEndpoint(schema: ReadonlyMap<string, TableMeta>, name: string): boolean {
+  const table = schema.get(name) ?? schema.get(name.toLocaleLowerCase());
+  return table === undefined || (table as unknown as { hidden?: boolean }).hidden === true;
 }
 
 export function addViewM2OAndO2ORels(

@@ -52,8 +52,16 @@ function recorder(): { trx: Knex.Transaction; calls: Call[] } {
 
 async function apply(session: DialectSession, context = CONTEXT): Promise<Call[]> {
   const { trx, calls } = recorder();
-  await session.apply(trx, context);
+  await session.apply(trx, context, session.track?.());
   return calls;
+}
+
+/** Applies one request to `session` and returns the tracker its cleanup needs. */
+async function begin(session: DialectSession, context = CONTEXT, trx?: Knex.Transaction): Promise<ReturnType<NonNullable<DialectSession['track']>>> {
+  const tracker = session.track?.();
+  const target = trx ?? recorder().trx;
+  await session.apply(target, context, tracker);
+  return tracker;
 }
 
 describe('PostgreSQL session', () => {
@@ -115,9 +123,9 @@ describe('MySQL / MariaDB session', () => {
 
   it('clears the connection-scoped values and resets the role after the request', async () => {
     const session = new MysqlSession();
-    await apply(session);
+    const tracker = await begin(session);
     const { trx, calls } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     assert.equal(calls.length, 2);
     assert.equal(calls[0]!.sql, 'SET ROLE NONE');
     assert.match(calls[1]!.sql, /SET @jwt_claims = NULL/);
@@ -133,18 +141,19 @@ describe('MySQL / MariaDB session', () => {
       },
     } as unknown as Knex.Transaction;
     const session = new MysqlSession();
-    await session.apply(trx, CONTEXT);
-    await session.reset!(trx);
+    const tracker = await begin(session, CONTEXT, trx);
+    await session.reset!(trx, tracker);
     assert.deepEqual(calls.map((call) => call.sql).slice(-3), ['SET ROLE NONE', 'SET ROLE DEFAULT', "SET @jwt_claims = NULL, @request_method = NULL, @request_path = NULL, @request_headers = NULL, @request_cookies = NULL"]);
   });
 
   it('skips SET ROLE and the role reset when no role is resolved (legacy required: false)', async () => {
     const session = new MysqlSession();
-    const calls = await apply(session, { ...CONTEXT, role: undefined });
+    const { trx: applyTrx, calls } = recorder();
+    const tracker = await begin(session, { ...CONTEXT, role: undefined }, applyTrx);
     assert.equal(calls.length, 1);
     assert.match(calls[0]!.sql, /^SET @jwt_claims/);
     const { trx, calls: reset } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     assert.equal(reset.length, 1);
     assert.match(reset[0]!.sql, /SET @jwt_claims = NULL/);
   });
@@ -179,9 +188,9 @@ describe('MSSQL session', () => {
 
   it('reverts impersonation and resets the keys', async () => {
     const session = new MssqlSession();
-    await apply(session);
+    const tracker = await begin(session);
     const { trx, calls } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     assert.match(calls[0]!.sql, /REVERT/);
     assert.equal(calls.length, 6);
     assert.match(calls[1]!.sql, /sp_set_session_context @key = \?, @value = NULL$/);
@@ -224,9 +233,9 @@ describe('Oracle session', () => {
 
   it('clears the keys the request wrote through the package', async () => {
     const session = new OracleSession();
-    await apply(session);
+    const tracker = await begin(session);
     const { trx, calls } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     // The package wrote the context and the identifier was never touched; the
     // request's role (CONTEXT.role) is reset with SET ROLE NONE after the
     // context is cleared.
@@ -245,9 +254,9 @@ describe('Oracle session', () => {
       },
     } as unknown as Knex.Transaction;
     const session = new OracleSession();
-    await session.apply(trx, CONTEXT);
+    const tracker = await begin(session, CONTEXT, trx);
     const { trx: resetTrx, calls } = recorder();
-    await session.reset!(resetTrx);
+    await session.reset!(resetTrx, tracker);
     // `jwt_claims` is attempted before the package is found missing, so the
     // cleanup still tries to clear it (a partial write must not be assumed
     // away) and clears the identifier the request set.
@@ -267,7 +276,7 @@ describe('Oracle session', () => {
         return Promise.resolve([]);
       },
     } as unknown as Knex.Transaction;
-    await session.apply(applyTrx, CONTEXT);
+    const tracker = await begin(session, CONTEXT, applyTrx);
     const calls: Call[] = [];
     const trx = {
       raw(sql: string, bindings?: unknown[]) {
@@ -276,7 +285,7 @@ describe('Oracle session', () => {
         return Promise.resolve([]);
       },
     } as unknown as Knex.Transaction;
-    await assert.rejects(() => session.reset!(trx), /ORA-01031/);
+    await assert.rejects(() => session.reset!(trx, tracker), /ORA-01031/);
     assert.deepEqual(calls.map((call) => call.sql), [
       'BEGIN anygrest_ctx.clear_namespace(?); END;',
       'BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;',
@@ -286,7 +295,7 @@ describe('Oracle session', () => {
 
   it('clears the keys it wrote directly when the installed package has no clear_namespace', async () => {
     const session = new OracleSession();
-    await apply(session);
+    const tracker = await begin(session);
     const calls: Call[] = [];
     const trx = {
       raw(sql: string, bindings?: unknown[]) {
@@ -297,7 +306,7 @@ describe('Oracle session', () => {
         return Promise.resolve([]);
       },
     } as unknown as Knex.Transaction;
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     const clears = calls.filter((call) => call.sql === 'BEGIN DBMS_SESSION.CLEAR_CONTEXT(?, ?, NULL); END;');
     assert.deepEqual(
       clears.map((call) => call.bindings),
@@ -316,7 +325,7 @@ describe('Oracle session', () => {
   it('leaves a connection alone when the request wrote nothing to it', async () => {
     const session = new OracleSession();
     const { trx, calls } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, session.track?.());
     assert.equal(calls.length, 0);
   });
 
@@ -386,18 +395,18 @@ describe('Redshift session', () => {
 
   it('restores the session user with RESET SESSION AUTHORIZATION after a role switch', async () => {
     const session = new RedshiftSession();
-    await apply(session);
+    const tracker = await begin(session);
     const { trx, calls } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     assert.equal(calls.length, 1);
     assert.equal(calls[0]!.sql, 'RESET SESSION AUTHORIZATION');
   });
 
   it('does not reset when no role was applied (no-op)', async () => {
     const session = new RedshiftSession();
-    await apply(session, { ...CONTEXT, role: undefined });
+    const tracker = await begin(session, { ...CONTEXT, role: undefined });
     const { trx, calls } = recorder();
-    await session.reset!(trx);
+    await session.reset!(trx, tracker);
     assert.equal(calls.length, 0);
   });
 });

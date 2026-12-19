@@ -96,7 +96,20 @@ export interface ContextOptions {
 export interface DialectSession {
   /** How the state is scoped. */
   readonly scope: 'transaction' | 'connection' | 'session';
-  apply(trx: Knex.Transaction, context: RequestContext): Promise<void>;
+  /**
+   * A fresh tracker for one request's connection/session state. A session is
+   * shared by every request the app serves concurrently, so the state of a
+   * request (which keys were written, whether a role was switched) must live
+   * in the tracker `withRequestContext` creates per attempt, never in fields
+   * of the session object: two overlapping requests on different connections
+   * would otherwise clear each other's flags and one connection would return
+   * to the pool with the request's role or claims still on it.
+   *
+   * Omitted for transaction-scoped engines (PostgreSQL, CockroachDB), whose
+   * state the transaction itself reverts.
+   */
+  track?(): SessionTracker;
+  apply(trx: Knex.Transaction, context: RequestContext, tracker?: SessionTracker): Promise<void>;
   /**
    * PostgREST opens the request transaction `READ ONLY` when its plan mode is
    * `Read` (`MainTx.hs:183` `planTxMode`, `Hasql/Transaction/Sessions.hs:50-51`
@@ -109,14 +122,14 @@ export interface DialectSession {
    * Throws when the state could not be cleared; `withRequestContext` then
    * discards the connection instead of returning it to the pool.
    */
-  reset?(trx: Knex.Transaction): Promise<void>;
+  reset?(trx: Knex.Transaction, tracker?: SessionTracker): Promise<void>;
   /**
    * `true` when the session state is still present after `reset` returned
    * without throwing (e.g. a reset flag that a partial reset left behind).
    * `withRequestContext` then discards the connection instead of returning it
    * to the pool: an unknown session state must never serve another request.
    */
-  dirty?(): boolean;
+  dirty?(tracker?: SessionTracker): boolean;
   /**
    * `true` when a failed attempt may be retried in a fresh transaction on a
    * fresh connection. Only the CockroachDB settings probe is retryable: an
@@ -145,6 +158,43 @@ export interface DialectSession {
 export interface GucOverrides {
   headers?: string;
   status?: string;
+}
+
+/**
+ * The connection/session state one request wrote on one connection. Created
+ * by `withRequestContext` per attempt (`session.track()`), so concurrent
+ * requests never share it. The fields are the union of what the
+ * connection-scoped engines track: MySQL's user variables and role, MSSQL's
+ * session-context keys and impersonation, Oracle's context keys, identifier
+ * and role, Redshift's session-authorization switch.
+ */
+export interface SessionTracker {
+  /** MySQL: `SET @…` ran; MSSQL: the `sp_set_session_context` keys written. */
+  resetNeeded: boolean;
+  /** MySQL/Oracle: `SET ROLE` ran. */
+  roleSwitched: boolean;
+  /** MSSQL: `EXECUTE AS USER` ran. */
+  impersonating: boolean;
+  /** MSSQL: the `sp_set_session_context` keys to clear. */
+  keys: string[];
+  /** Oracle: the context keys the request wrote. */
+  pendingKeys: Set<string>;
+  /** Oracle: `SET_IDENTIFIER` ran. */
+  identifierWritten: boolean;
+  /** Redshift: `SET SESSION AUTHORIZATION` ran. */
+  switchRole: boolean;
+}
+
+function newTracker(): SessionTracker {
+  return {
+    resetNeeded: false,
+    roleSwitched: false,
+    impersonating: false,
+    keys: [],
+    pendingKeys: new Set<string>(),
+    identifierWritten: false,
+    switchRole: false,
+  };
 }
 
 /** `Hasql.Transaction.Config.Mode`: a transaction that permits writes, or one that does not. */
@@ -203,6 +253,10 @@ export async function withRequestContext<T>(
     // end after it has finished: a deferred constraint is checked then, and a
     // rollback discards what the work wrote (`MainTx.hs` `applySteps`, `dbBody`).
     const connection = await knex.client.acquireConnection();
+    // One tracker per attempt, so the state of this request lives on this
+    // connection only: two requests served concurrently on the same session
+    // object must not share (or clear) each other's reset flags.
+    const tracker = session.track?.();
     // A connection whose role switch or session state could not be reverted
     // must never serve another request: it is marked disposed and destroyed on
     // its next acquire instead of being handed to another request.
@@ -223,7 +277,7 @@ export async function withRequestContext<T>(
       if (session.begin && options.mode !== undefined) await session.begin(transaction, options.mode);
       applyAttempted = true;
       try {
-        await session.apply(transaction, context);
+        await session.apply(transaction, context, tracker);
       } catch (error) {
         applyFailed = true;
         throw error;
@@ -244,11 +298,11 @@ export async function withRequestContext<T>(
       // reset that did not succeed leaves the request's role or state on the
       // connection, so the connection is discarded rather than reused.
       if (session.reset) {
-        if (!(await revert(session, transaction))) discard = true;
+        if (!(await revert(session, transaction, tracker))) discard = true;
         // A reset that ran part-way (e.g. a role that could not be reverted)
         // leaves the session state unknown; once no reset flag is left there is
         // nothing further to try, so the connection is dropped.
-        else if (session.dirty?.()) discard = true;
+        else if (session.dirty?.(tracker)) discard = true;
       }
       // A deferred constraint is checked when the transaction ends, which is
       // what `COMMIT AND CHAIN` does in PostgREST (`Hasql.Transaction.Sessions`,
@@ -265,8 +319,8 @@ export async function withRequestContext<T>(
       // ended the transaction); it is skipped only when the reset already ran
       // and failed, since it must not be attempted twice on one request.
       if (session.reset && transaction && !discard) {
-        if (!(await revert(session, transaction))) discard = true;
-        else if (session.dirty?.()) discard = true;
+        if (!(await revert(session, transaction, tracker))) discard = true;
+        else if (session.dirty?.(tracker)) discard = true;
       }
       if (transaction && !transaction.isCompleted()) await transaction.rollback().catch(() => undefined);
       // A connection whose `apply` itself failed may carry a role switch or
@@ -305,10 +359,14 @@ export async function withRequestContext<T>(
  * there was nothing to clear); `false` when the reset threw, so the caller
  * must discard the connection instead of returning it to the pool.
  */
-async function revert(session: DialectSession, transaction: Knex.Transaction): Promise<boolean> {
+async function revert(
+  session: DialectSession,
+  transaction: Knex.Transaction,
+  tracker?: SessionTracker,
+): Promise<boolean> {
   if (!session.reset) return true;
   try {
-    await session.reset(transaction);
+    await session.reset(transaction, tracker);
     return true;
   } catch {
     return false;
@@ -532,23 +590,26 @@ function isUnknownSettingError(error: unknown): boolean {
  */
 export class RedshiftSession implements DialectSession {
   readonly scope = 'session';
-  private switchRole = false;
 
   constructor(private readonly options: ContextOptions = {}) {}
 
-  async reset(trx: Knex.Transaction): Promise<void> {
-    if (!this.switchRole) return;
+  track(): SessionTracker {
+    return newTracker();
+  }
+
+  async reset(trx: Knex.Transaction, tracker?: SessionTracker): Promise<void> {
+    if (!tracker?.switchRole) return;
     // Kept set on failure so the error path retries the reset after the
     // failed commit; cleared once the statement ran.
     await trx.raw('RESET SESSION AUTHORIZATION');
-    this.switchRole = false;
+    tracker.switchRole = false;
   }
 
-  dirty(): boolean {
-    return this.switchRole;
+  dirty(tracker?: SessionTracker): boolean {
+    return tracker?.switchRole === true;
   }
 
-  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+  async apply(trx: Knex.Transaction, context: RequestContext, tracker?: SessionTracker): Promise<void> {
     // The name is quoted as one identifier, so a configured table name is never
     // SQL text of its own.
     const table = quotePostgres(this.options.contextTable ?? DEFAULT_CONTEXT_TABLE);
@@ -572,7 +633,7 @@ export class RedshiftSession implements DialectSession {
       // fails (or whose reply is lost) may still have switched the session
       // user, so the reset must try `RESET SESSION AUTHORIZATION` and, if that
       // fails too, the connection is discarded.
-      this.switchRole = true;
+      if (tracker) tracker.switchRole = true;
       await trx.raw(`SET SESSION AUTHORIZATION ${quotePostgres(context.role)}`);
     }
   }
@@ -607,14 +668,16 @@ function quotePostgres(name: string): string {
  */
 export class MysqlSession implements DialectSession {
   readonly scope = 'connection';
-  private resetNeeded = false;
-  private roleSwitched = false;
 
-  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+  track(): SessionTracker {
+    return newTracker();
+  }
+
+  async apply(trx: Knex.Transaction, context: RequestContext, tracker?: SessionTracker): Promise<void> {
     // Marked before the variables are written: a statement that fails may have
     // taken effect on the server (or its reply may be lost), so the reset must
     // run and, if it cannot clear everything, the connection is discarded.
-    this.resetNeeded = true;
+    if (tracker) tracker.resetNeeded = true;
     await trx.raw(
       'SET @jwt_claims = ?, @request_method = ?, @request_path = ?, @request_headers = ?, @request_cookies = ?',
       [
@@ -631,36 +694,36 @@ export class MysqlSession implements DialectSession {
       // (driver error after the server applied it) still leaves the session
       // role unknown, so the reset must issue `SET ROLE NONE` before the
       // connection can return to the pool.
-      this.roleSwitched = true;
+      if (tracker) tracker.roleSwitched = true;
       await trx.raw(`SET ROLE ${quoteMysql(context.role)}`);
     }
   }
 
-  dirty(): boolean {
-    return this.resetNeeded || this.roleSwitched;
+  dirty(tracker?: SessionTracker): boolean {
+    return tracker?.resetNeeded === true || tracker?.roleSwitched === true;
   }
 
-  async reset(trx: Knex.Transaction): Promise<void> {
-    if (!this.resetNeeded && !this.roleSwitched) return;
+  async reset(trx: Knex.Transaction, tracker?: SessionTracker): Promise<void> {
+    if (!tracker || (!tracker.resetNeeded && !tracker.roleSwitched)) return;
     const errors: unknown[] = [];
-    if (this.roleSwitched) {
+    if (tracker.roleSwitched) {
       try {
         await resetMysqlRole(trx);
         // Cleared only once the role reset ran: a failure keeps the flag so
         // the error path retries and, if that also fails, the connection is
         // discarded. With both `SET ROLE NONE` and `SET ROLE DEFAULT` refused
         // the session role is unknown, which is as unsafe as a switched one.
-        this.roleSwitched = false;
+        tracker.roleSwitched = false;
       } catch (error) {
         errors.push(error);
       }
     }
-    if (this.resetNeeded) {
+    if (tracker.resetNeeded) {
       try {
         await trx.raw(
           'SET @jwt_claims = NULL, @request_method = NULL, @request_path = NULL, @request_headers = NULL, @request_cookies = NULL',
         );
-        this.resetNeeded = false;
+        tracker.resetNeeded = false;
       } catch (error) {
         errors.push(error);
       }
@@ -693,10 +756,12 @@ function quoteMysql(name: string): string {
  */
 export class MssqlSession implements DialectSession {
   readonly scope = 'connection';
-  private keys: string[] = [];
-  private impersonating = false;
 
-  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+  track(): SessionTracker {
+    return newTracker();
+  }
+
+  async apply(trx: Knex.Transaction, context: RequestContext, tracker?: SessionTracker): Promise<void> {
     const values: Array<[string, string]> = [
       ['jwt_claims', stringifyJson(context.claims)],
       ['request_method', context.method],
@@ -704,7 +769,7 @@ export class MssqlSession implements DialectSession {
       ['request_headers', stringifyJson(lowercaseKeys(context.headers))],
       ['request_cookies', stringifyJson(context.cookies)],
     ];
-    this.keys = values.map(([key]) => key);
+    if (tracker) tracker.keys = values.map(([key]) => key);
     for (const [key, value] of values) {
       await trx.raw('EXEC sp_set_session_context @key = ?, @value = ?', [key, value]);
     }
@@ -714,13 +779,13 @@ export class MssqlSession implements DialectSession {
       // whose reply is lost) may still have started impersonating, so the
       // reset must issue `REVERT` and, if that fails too, the connection is
       // discarded instead of returning an impersonated one to the pool.
-      this.impersonating = true;
+      if (tracker) tracker.impersonating = true;
       await trx.raw(`EXECUTE AS USER = ${quoteMssqlString(context.role)}`);
     }
   }
 
-  dirty(): boolean {
-    return this.impersonating || this.keys.length > 0;
+  dirty(tracker?: SessionTracker): boolean {
+    return tracker?.impersonating === true || (tracker?.keys.length ?? 0) > 0;
   }
 
   /**
@@ -729,26 +794,27 @@ export class MssqlSession implements DialectSession {
    * thrown rather than swallowed: `withRequestContext` then discards the
    * connection instead of returning an impersonated one to the pool.
    */
-  async reset(trx: Knex.Transaction): Promise<void> {
+  async reset(trx: Knex.Transaction, tracker?: SessionTracker): Promise<void> {
+    if (!tracker) return;
     const errors: unknown[] = [];
-    if (this.impersonating) {
+    if (tracker.impersonating) {
       try {
         await trx.raw('IF ORIGINAL_LOGIN() <> USER_NAME() REVERT');
         // Cleared only once the REVERT ran: a failure keeps the flag so the
         // error path retries and, if that also fails, discards the connection.
-        this.impersonating = false;
+        tracker.impersonating = false;
       } catch (error) {
         errors.push(error);
       }
     }
-    const keys = this.keys;
+    const keys = [...tracker.keys];
     for (const key of keys) {
       try {
         await trx.raw('EXEC sp_set_session_context @key = ?, @value = NULL', [key]);
         // Each key leaves the list only once its clear ran: a failure keeps
         // it so the error path retries and, if that also fails, `dirty()`
         // discards the connection.
-        this.keys = this.keys.filter((pending) => pending !== key);
+        tracker.keys = tracker.keys.filter((pending) => pending !== key);
       } catch (error) {
         errors.push(error);
       }
@@ -783,18 +849,14 @@ export class OracleSession implements DialectSession {
   readonly scope = 'session';
   /** `false` once the database reported the package as missing. */
   private hasPackage = true;
-  /**
-   * Session state this request wrote that only `reset` clears: the context
-   * keys (`clear_namespace`), the fallback identifier (`CLEAR_IDENTIFIER`) and
-   * the role (`SET ROLE NONE`). Each leaks across pooled requests if left
-   * behind, so they are tracked per kind: `reset` attempts each pending kind,
-   * and only clears its tracking once the paired statement succeeded — a
-   * failure keeps it so the error path retries and, if that also fails,
-   * `withRequestContext` discards the connection.
-   */
-  private pendingKeys = new Set<string>();
-  private identifierWritten = false;
-  private roleApplied = false;
+  // Session state this request wrote that only `reset` clears is tracked per
+  // request on the tracker (see `SessionTracker`): the context keys
+  // (`clear_namespace`), the fallback identifier (`CLEAR_IDENTIFIER`) and the
+  // role (`SET ROLE NONE`). Each leaks across pooled requests if left behind,
+  // so `reset` attempts each pending kind and only clears its tracking once
+  // the paired statement succeeded — a failure keeps it so the error path
+  // retries and, if that also fails, `withRequestContext` discards the
+  // connection.
 
   constructor(private readonly options: ContextOptions = {}) {
     // `ALTER SESSION SET CURRENT_SCHEMA`, the context package call and the
@@ -806,14 +868,18 @@ export class OracleSession implements DialectSession {
     if (options.package) assertOracleIdentifier(options.package, 'package');
   }
 
-  async apply(trx: Knex.Transaction, context: RequestContext): Promise<void> {
+  track(): SessionTracker {
+    return newTracker();
+  }
+
+  async apply(trx: Knex.Transaction, context: RequestContext, tracker?: SessionTracker): Promise<void> {
     const namespace = this.options.namespace ?? DEFAULT_CONTEXT_NAMESPACE;
     const pkg = this.options.package ?? DEFAULT_CONTEXT_PACKAGE;
 
     // The `search_path` equivalent first: `SET ROLE` resets the session's
     // schema as well as the context, so both must follow it (the context is set
     // below).
-    await this.applyRole(trx, context.role);
+    await this.applyRole(trx, context.role, tracker);
 
     // Unqualified queries then resolve against the exposed schema, which the
     // login does not own. This runs once per request because `SET ROLE` resets
@@ -837,7 +903,7 @@ export class OracleSession implements DialectSession {
           // Recorded before the statement can fail: a `set_value` that landed
           // leaves the claims in the session even when a later one throws (or
           // the transaction aborts right after), so `reset` has to clear them.
-          this.pendingKeys.add(key);
+          tracker?.pendingKeys.add(key);
           await trx.raw(`BEGIN ${pkg}.set_value(?, ?, ?); END;`, [namespace, key, value]);
         }
         return;
@@ -853,15 +919,15 @@ export class OracleSession implements DialectSession {
     // Fallback: the identifier is the only writable session slot by default.
     // Its 64-byte limit rejects a Supabase-shaped claim set (`iss`, `iat`, ...)
     // with ORA-28264; the request still runs, just without SQL-visible claims.
-    this.identifierWritten = true;
+    if (tracker) tracker.identifierWritten = true;
     await trx.raw('BEGIN DBMS_SESSION.SET_IDENTIFIER(?); END;', [stringifyJson(context.claims)]).catch((error: unknown) => {
       if (!/ORA-28264/.test(String((error as Error)?.message ?? ''))) throw error;
       return undefined;
     });
   }
 
-  dirty(): boolean {
-    return this.roleApplied || this.pendingKeys.size > 0 || this.identifierWritten;
+  dirty(tracker?: SessionTracker): boolean {
+    return tracker?.roleSwitched === true || (tracker?.pendingKeys.size ?? 0) > 0 || tracker?.identifierWritten === true;
   }
 
   /**
@@ -871,11 +937,12 @@ export class OracleSession implements DialectSession {
    * that fails is thrown, not swallowed, and `withRequestContext` discards the
    * connection instead of returning it to the pool.
    */
-  async reset(trx: Knex.Transaction): Promise<void> {
+  async reset(trx: Knex.Transaction, tracker?: SessionTracker): Promise<void> {
+    if (!tracker) return;
     const namespace = this.options.namespace ?? DEFAULT_CONTEXT_NAMESPACE;
     const pkg = this.options.package ?? DEFAULT_CONTEXT_PACKAGE;
     const errors: unknown[] = [];
-    const keys = [...this.pendingKeys];
+    const keys = [...tracker.pendingKeys];
     if (keys.length > 0) {
       try {
         // The package clears the whole namespace: `CLEAR_CONTEXT(ns, NULL)` in
@@ -892,23 +959,23 @@ export class OracleSession implements DialectSession {
         });
         // Cleared only once the context was: a failure keeps the keys so the
         // error path retries and, if that also fails, discards the connection.
-        for (const key of keys) this.pendingKeys.delete(key);
+        for (const key of keys) tracker.pendingKeys.delete(key);
       } catch (error) {
         errors.push(error);
       }
     }
-    if (this.identifierWritten) {
+    if (tracker.identifierWritten) {
       try {
         await trx.raw('BEGIN DBMS_SESSION.CLEAR_IDENTIFIER(); END;');
-        this.identifierWritten = false;
+        tracker.identifierWritten = false;
       } catch (error) {
         errors.push(error);
       }
     }
-    if (this.roleApplied) {
+    if (tracker.roleSwitched) {
       try {
         await trx.raw('SET ROLE NONE');
-        this.roleApplied = false;
+        tracker.roleSwitched = false;
       } catch (error) {
         errors.push(error);
       }
@@ -916,13 +983,13 @@ export class OracleSession implements DialectSession {
     if (errors.length > 0) throw errors[0];
   }
 
-  private async applyRole(trx: Knex.Transaction, role: string | undefined): Promise<void> {
+  private async applyRole(trx: Knex.Transaction, role: string | undefined, tracker?: SessionTracker): Promise<void> {
     if (!role) return;
     assertPlainIdentifier(role, 'Oracle role');
     // Marked before the statement runs: a `SET ROLE` that fails (or whose
     // reply is lost) may still have enabled the role, so `reset` must issue
     // `SET ROLE NONE` before the session can return to the pool.
-    this.roleApplied = true;
+    if (tracker) tracker.roleSwitched = true;
     // Oracle matches role names case-insensitively in `SET ROLE`, but a quoted
     // identifier matches a *role* named literally in lower case, which no
     // Oracle role is. The identifier is unquoted (validated above), so the

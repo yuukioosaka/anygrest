@@ -100,6 +100,8 @@ export interface RpcOptions extends RpcBody {
    */
   limit?: number;
   offset?: number;
+  /** Hard cap on the page (PostgREST `db-max-rows`), applied to the result rows. */
+  maxRows?: number;
 }
 
 /**
@@ -243,6 +245,7 @@ export async function callFunction(
   const page = {
     ...(options.limit !== undefined ? { limit: options.limit } : controls.limit !== undefined ? { limit: controls.limit } : {}),
     ...(options.offset !== undefined ? { offset: options.offset } : controls.offset !== undefined ? { offset: controls.offset } : {}),
+    ...(options.maxRows !== undefined ? { maxRows: options.maxRows } : {}),
   };
   if (args.body.filters) {
     controls.filters = controls.filters
@@ -299,6 +302,7 @@ export async function callFunction(
             orders: controls.orders,
             ...(page.limit !== undefined ? { limit: page.limit } : {}),
             ...(page.offset !== undefined ? { offset: page.offset } : {}),
+            ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
             ...(options.count ? { count: options.count } : {}),
             single,
           },
@@ -398,6 +402,7 @@ export async function callFunction(
           orders: controls.orders,
           ...(page.limit !== undefined ? { limit: page.limit } : {}),
           ...(page.offset !== undefined ? { offset: page.offset } : {}),
+          ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
           ...(options.count ? { count: options.count } : {}),
           single,
         },
@@ -454,6 +459,7 @@ export async function callFunction(
         orders: controls.orders,
         ...(page.limit !== undefined ? { limit: page.limit } : {}),
         ...(page.offset !== undefined ? { offset: page.offset } : {}),
+        ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
         ...(options.count ? { count: options.count } : {}),
         single,
       },
@@ -832,7 +838,7 @@ async function readCallEmbeds(
     /** The `select` as the request wrote it (`RpcQuery.selectText`). */
     selectText?: string;
   },
-  page: { limit?: number; offset?: number },
+  page: { limit?: number; offset?: number; maxRows?: number },
   options: RpcOptions,
   /** `funcReturnsSingle`: the call answers one composite, sent as one object. */
   singleRow: boolean,
@@ -883,6 +889,7 @@ async function readCallEmbeds(
       source: { sql: call.sql, bindings: call.bindings },
       ...(page.limit !== undefined ? { limit: page.limit } : {}),
       ...(page.offset !== undefined ? { offset: page.offset } : {}),
+      ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
       ...(options.count ? { count: options.count } : {}),
     },
   );

@@ -854,7 +854,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -1919,6 +1919,7 @@ async function handleRpc(
   hookContextFor: HookContextFor,
   hooks: Hooks | undefined,
   bodyLimit: BodyLimit,
+  maxRows: number | undefined,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
@@ -2020,6 +2021,7 @@ async function handleRpc(
         // intersected it with any `limit`/`offset`.
         ...(window.offset !== 0 ? { offset: window.offset } : {}),
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
+        ...(maxRows !== undefined ? { maxRows } : {}),
         ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
       },
     );

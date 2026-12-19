@@ -71,6 +71,17 @@
 4. #6 — `maxRows` not applied to RPC reads
 5. #5 — Schema-cache snapshot integrity
 
+## Remediation status
+
+The six priority findings (#1–#6) are fixed:
+
+- #1 `matchesPattern` no longer builds a JS `RegExp` for user patterns: `like`/`ilike` use a two-pointer glob matcher and `match`/`imatch` a linear-time Thompson NFA (back-references/look-around are treated as "no match"; syntax errors still fail open as before).
+- #2 `wholeEmbedTerms` finds negated terms with a literal `indexOf` scan instead of `new RegExp`, so an alias cannot drive catastrophic backtracking or a `SyntaxError`.
+- #3 View-based embeds are built only from view relations whose endpoints are both exposed; embeds that resolve to a non-exposed table are rejected and the embed target must be an exposed table.
+- #4 Session state is per-attempt: `withRequestContext` creates a `SessionTracker` per attempt and passes it through `apply`/`reset`/`dirty`, so concurrent requests on one `DialectSession` no longer share role/claim flags (MySQL/MSSQL/Oracle/Redshift).
+- #5 Schema-cache snapshots carry a SHA-256 `checksum` (format version 2, canonical JSON); a missing or mismatched digest makes the snapshot unusable and the app falls back to introspection.
+- #6 `maxRows` (`db-max-rows`) is passed to `/rpc` reads and combined with any `limit` as `min(limit, maxRows)`.
+
 ## Verified protections (summary)
 
 - SQL identifiers resolved from schema cache or dialect-aware quoting; values bound as parameters; RPC args bound and types validated; JSON paths validated.
