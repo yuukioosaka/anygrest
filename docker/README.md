@@ -92,13 +92,20 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:3000/posts?select=id,ti
 ## Publishing to Docker Hub
 
 The [`docker.yml`](../.github/workflows/docker.yml) workflow builds and pushes
-the image on every `v*` tag. Add repository secrets:
+the image on every `v*` tag, and can be run manually from Actions
+(`workflow_dispatch`, with a `force` input to rebuild an existing tag). It
+checks whether `<image>:v<version>` already exists on Docker Hub and skips the
+build when it does.
+
+Add environment secrets on the `prod` environment (Settings > Environments > prod):
 
 - `DOCKERHUB_USERNAME` — Docker Hub account.
 - `DOCKERHUB_TOKEN` — Docker Hub access token with push permission.
 
-The image is published as `<DOCKERHUB_USERNAME>/anygrest` with semver tags
-(`0.8.4`, `0.8`, `latest`). The tag must match `package.json` `version`.
+Optionally set the repository variable `DOCKERHUB_IMAGE` to override the image
+name (default `anygrest`). The image is published as
+`<DOCKERHUB_USERNAME>/<image>:v<version>` and `:latest`. The tag must match
+`package.json` `version`.
 
 ## Notes
 
