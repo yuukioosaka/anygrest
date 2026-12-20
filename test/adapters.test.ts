@@ -68,7 +68,7 @@ describe('AWS Lambda adapter (@hono/aws-lambda)', () => {
     const { handler } = (await import('../examples/aws-lambda/handler.ts')) as unknown as {
       handler: LambdaHandler;
     };
-    const result = await handler(apiGatewayEvent('/posts', 'select=id,title&order=id&limit=1', AUTH));
+    const result = await handler(apiGatewayEvent('/rest/v1/posts', 'select=id,title&order=id&limit=1', AUTH));
     assert.equal(result.statusCode, 200);
     assert.equal(JSON.parse(result.body)[0]?.title, 'Intro to PostgREST');
   });
@@ -77,7 +77,7 @@ describe('AWS Lambda adapter (@hono/aws-lambda)', () => {
     const { handler } = (await import('../examples/aws-lambda/handler.ts')) as unknown as {
       handler: LambdaHandler;
     };
-    const result = await handler(apiGatewayEvent('/missing', '', AUTH));
+    const result = await handler(apiGatewayEvent('/rest/v1/missing', '', AUTH));
     assert.equal(result.statusCode, 404);
     assert.equal(JSON.parse(result.body).code, 'PGRST205');
   });
@@ -92,12 +92,12 @@ describe('Cloudflare Worker adapter', () => {
     assert.deepEqual(await health.json(), { ok: true });
   });
 
-  it('forwards /api/* to anygrest and reports driver misconfiguration', async () => {
+  it('forwards /rest/v1/* to anygrest and reports driver misconfiguration', async () => {
     const worker = (await import('../examples/platforms/cloudflare-worker/src/index.ts')).default;
 
     // The example deliberately has no Workers-compatible driver configured, so
     // Hono's default error handler answers 500 with a plain status text.
-    const forwarded = await worker.fetch(new Request('https://worker.example/api/posts'), {} as never);
+    const forwarded = await worker.fetch(new Request('https://worker.example/rest/v1/posts'), {} as never);
     assert.equal(forwarded.status, 500);
   });
 });
@@ -137,7 +137,7 @@ describe('Fastify 5 adapter', () => {
     try {
       const response = await (server as unknown as {
         inject: (opts: { method: string; url: string; headers?: Record<string, string> }) => Promise<{ statusCode: number; json: () => any }>;
-      }).inject({ method: 'GET', url: '/api/posts?select=id,title&order=id&limit=1', headers: AUTH });
+      }).inject({ method: 'GET', url: '/rest/v1/posts?select=id,title&order=id&limit=1', headers: AUTH });
       assert.equal(response.statusCode, 200);
       assert.equal(response.json()[0]?.title, 'Intro to PostgREST');
     } finally {
@@ -176,6 +176,21 @@ describe('fetch-handler mount semantics (Bun / Deno / Workers)', () => {
       assert.equal(((await response.json()) as { id: number }[])[0]?.id, 1);
     } finally {
       await app.close();
+    }
+
+    // The examples do not mount under a foreign prefix: `pathPrefix` is part of
+    // the app's own routes, so `app.fetch` serves `/rest/v1/posts` directly.
+    const prefixedKnex = createSqliteKnex();
+    await seedDemo(prefixedKnex);
+    const prefixed = await createAnygrest({ knex: prefixedKnex, dialect: 'sqlite' }, { pathPrefix: ['rest', 'v1'] });
+    try {
+      const response = await prefixed.app.fetch(
+        new Request('http://localhost/rest/v1/posts?select=id&order=id&limit=1'),
+      );
+      assert.equal(response.status, 200);
+      assert.equal(((await response.json()) as { id: number }[])[0]?.id, 1);
+    } finally {
+      await prefixed.close();
     }
 
     const rebased = rebaseRequest(new Request('http://localhost/api/?select=id', { method: 'POST' }), {

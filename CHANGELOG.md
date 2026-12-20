@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## Unreleased
+
+### Changed
+
+- **The examples are written like an npm install.** Every example imports from the `anygrest` package (`import { createAnygrest, connectDatabase } from 'anygrest'`) instead of `../../src/…`; their `package.json` points the dependency at this repository (`"anygrest": "file:../.."`). `examples/deno/deno.json` no longer maps `anygrest` to `src/app.ts`, and `examples/{postgres,mysql,postgrest-spec,deno}` gained a `package.json`.
+- **The examples serve `/rest/v1` through `pathPrefix: ['rest', 'v1']`** instead of mounting under `/api` and stripping the prefix (Next.js moved from `app/api/anygrest/[[...path]]` to `app/rest/v1/[[...path]]`). The example test scripts, `test/adapters.test.ts`, `test/frameworks.test.ts` and `test/supabase-js.test.ts` use the same prefix; `examples/_shared/mount.ts` remains for mounting under a foreign prefix.
+
 ## 0.8.10 (2026-12-20)
 
 ### Fixed

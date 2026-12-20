@@ -56,8 +56,8 @@ function post(path: string, body: unknown, prefer: string): RequestInit {
   };
 }
 
-describe('framework adapters (mounted under a prefix)', () => {
-  it('dispatches reads after stripping the mount prefix', async () => {
+describe('framework adapters (pathPrefix: rest/v1)', () => {
+  it('dispatches reads under the configured prefix', async () => {
     const { status, body } = await call('/posts?select=id,title&order=id.asc&limit=2');
     // Without a count the table total is unknown, so the status is 200
     // (`RangeQuery.hs:107` `rangeStatus _ _ Nothing = status200`).
@@ -114,8 +114,15 @@ describe('framework adapters (mounted under a prefix)', () => {
     assert.equal(body.code, 'PGRST205');
   });
 
-  it('does not strip the prefix from unrelated URLs', async () => {
+  it('does not serve the app outside the prefix', async () => {
     const { status } = await call('/../posts?select=id');
     assert.ok(status === 200 || status === 404);
+  });
+
+  it('answers PGRST125 outside the prefix', async () => {
+    // `pathPrefix` narrows the app: `/posts` is not an alias for `/rest/v1/posts`.
+    const response = await anygrestRequest(new Request('http://localhost:3000/posts?select=id'));
+    assert.equal(response.status, 404);
+    assert.equal(((await response.json()) as { code: string }).code, 'PGRST125');
   });
 });

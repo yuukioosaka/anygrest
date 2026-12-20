@@ -7,16 +7,29 @@ not tied to a router or web framework. Mount it anywhere a
 
 ## Mounting semantics
 
-The handler always expects the path to start at the API root:
+The handler expects the path to start at the API root, unless `pathPrefix`
+moves it:
 
 ```
-/api/posts?select=id,title   →  /posts?select=id,title     (strip the prefix)
+/rest/v1/posts?select=id,title   →  /posts?select=id,title     (pathPrefix: ['rest', 'v1'])
+/posts?select=id,title           →  /posts?select=id,title     (no prefix)
 ```
 
-Every framework strips the mount prefix itself (see `examples/*/server.ts`, and
-`examples/_shared/mount.ts` for a reusable `mountAt`). In Hono there is no
-`app.route()` shortcut — `anygrest.app` is not a Hono instance — so a
-catch-all route does it, and `/api` itself has to serve the OpenAPI document:
+`pathPrefix: ['rest', 'v1']` is what the examples use: the routes themselves sit
+under `/rest/v1`, so `/rest/v1/posts`, `/rest/v1/rpc/<name>` and the OpenAPI
+document at `/rest/v1/` are served as they are, and the framework just hands
+the request over. `supabase-js` builds its REST URL as `<url>/rest/v1`, so it
+works against the same origin with no proxy in front.
+
+```ts
+const anygrest = await createAnygrest(database, { pathPrefix: ['rest', 'v1'] });
+app.all('/rest/v1/*', (c) => anygrest.app.fetch(c.req.raw));
+```
+
+When a framework already routed the request under a prefix the app does not
+know about (a catch-all mounted at `/api`, a proxy that adds a base path), strip
+that prefix before dispatching — `examples/_shared/mount.ts` has a reusable
+`mountAt`:
 
 ```ts
 app.all('/api/*', (c) => {
@@ -27,9 +40,7 @@ app.all('/api/*', (c) => {
 app.get('/api', async (c) => c.json(await anygrest.openapiAsync()));
 ```
 
-Alternatively, `pathPrefix` serves the API under a prefix inside the handler:
-`pathPrefix: ['rest', 'v1']` serves `/rest/v1/posts` and `/rest/v1/rpc/<name>`
-(what `supabase-js` asks for).
+Without either, a request outside the prefix is `404 PGRST125`.
 
 ## Ready-made examples
 
@@ -38,18 +49,19 @@ config and all wiring):
 
 | Target | Folder | Mount |
 | --- | --- | --- |
-| Hono (Node) | [`examples/hono`](../examples/hono) | `app.all('/api/*', …)` + prefix strip |
-| Plain `node:http` | [`examples/node-http`](../examples/node-http) | `createServer(getRequestListener(...))` |
-| Express 5 | [`examples/express`](../examples/express) | `server.use('/api', getRequestListener(fetch))` |
-| Fastify 5 | [`examples/fastify`](../examples/fastify) | catch-all `'/api/*'` route |
-| Next.js (App Router) | [`examples/nextjs`](../examples/nextjs) | `app/api/anygrest/[[...path]]/route.ts` |
-| AWS Lambda (API Gateway) | [`examples/aws-lambda`](../examples/aws-lambda) | `handle()` from `@hono/aws-lambda` + SAM template |
-| Bun | [`examples/bun`](../examples/bun) | `Bun.serve({ fetch: app.fetch })` |
-| Deno | [`examples/deno`](../examples/deno) | `Deno.serve({ fetch: app.fetch })` |
-| Cloudflare Workers | [`examples/platforms/cloudflare-worker`](../examples/platforms/cloudflare-worker) | `export default { fetch }` + `wrangler.toml` |
-| Vercel (Function / Edge) | [`examples/platforms/vercel`](../examples/platforms/vercel) | export `app.fetch` as the route handler |
-| PostgreSQL + RLS + JWT | [`examples/postgres`](../examples/postgres) | `DATABASE_URL=… JWT_SECRET=… npm run dev:postgres` |
-| MySQL / MariaDB + JWT | [`examples/mysql`](../examples/mysql) | `DATABASE_URL=… JWT_SECRET=… npm run dev:mysql` |
+| Hono (Node) | [`examples/hono`](../examples/hono) | `pathPrefix: ['rest', 'v1']`, `app.all('/rest/v1/*', …)` |
+| Plain `node:http` | [`examples/node-http`](../examples/node-http) | `pathPrefix: ['rest', 'v1']`, `createServer(getRequestListener(...))` |
+| Express 5 | [`examples/express`](../examples/express) | `pathPrefix: ['rest', 'v1']`, `server.use('/rest/v1', getRequestListener(fetch))` |
+| Fastify 5 | [`examples/fastify`](../examples/fastify) | `pathPrefix: ['rest', 'v1']`, catch-all `'/rest/v1/*'` route |
+| Next.js (App Router) | [`examples/nextjs`](../examples/nextjs) | `pathPrefix: ['rest', 'v1']`, `app/rest/v1/[[...path]]/route.ts` |
+| AWS Lambda (API Gateway) | [`examples/aws-lambda`](../examples/aws-lambda) | `pathPrefix: ['rest', 'v1']`, `handle()` from `@hono/aws-lambda` + SAM template |
+| Bun | [`examples/bun`](../examples/bun) | `pathPrefix: ['rest', 'v1']`, `Bun.serve({ fetch: app.fetch })` |
+| Deno | [`examples/deno`](../examples/deno) | `pathPrefix: ['rest', 'v1']`, `Deno.serve({ fetch: app.fetch })` |
+| Cloudflare Workers | [`examples/platforms/cloudflare-worker`](../examples/platforms/cloudflare-worker) | `pathPrefix: ['rest', 'v1']`, `export default { fetch }` + `wrangler.toml` |
+| Vercel (Function / Edge) | [`examples/platforms/vercel`](../examples/platforms/vercel) | `pathPrefix: ['rest', 'v1']`, export `app.fetch` as the route handler |
+| PostgreSQL + RLS + JWT | [`examples/postgres`](../examples/postgres) | `pathPrefix: ['rest', 'v1']`, `DATABASE_URL=… JWT_SECRET=… npm run dev:postgres` |
+| MySQL / MariaDB + JWT | [`examples/mysql`](../examples/mysql) | `pathPrefix: ['rest', 'v1']`, `DATABASE_URL=… JWT_SECRET=… npm run dev:mysql` |
+| PostgREST spec server | [`examples/postgrest-spec`](../examples/postgrest-spec) | root paths (no `pathPrefix`: the upstream suite expects PostgREST's own URLs) |
 
 Run the end-to-end checks against the HTTP servers:
 
@@ -60,23 +72,22 @@ npm run test:examples   # starts hono, node-http, express, fastify and next buil
 ## Next.js (App Router, Node runtime)
 
 ```ts
-// app/api/anygrest/[[...path]]/route.ts
+// app/rest/v1/[[...path]]/route.ts
 import { createAnygrest } from 'anygrest';
 import { createSqliteKnex } from 'anygrest';
 
 export const dynamic = 'force-dynamic';
 
 let appPromise: ReturnType<typeof createAnygrest> | undefined;
-const getApp = () => (appPromise ??= createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' }));
-
-const MOUNT = '/api/anygrest';
+const getApp = () =>
+  (appPromise ??= createAnygrest(
+    { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' },
+    { pathPrefix: ['rest', 'v1'] },
+  ));
 
 async function handler(request: Request) {
   const { fetch } = await getApp();
-  const url = new URL(request.url);
-  const inner = new URL(url.pathname.slice(MOUNT.length) || '/', url.origin);
-  inner.search = url.search;
-  return fetch(new Request(inner, request));
+  return fetch(request);
 }
 
 export { handler as GET, handler as POST, handler as PATCH, handler as DELETE, handler as HEAD, handler as OPTIONS };
@@ -99,10 +110,13 @@ import express from 'express';
 import { getRequestListener } from '@hono/node-server'; // `npm i @hono/node-server`
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
-const anygrest = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
+const anygrest = await createAnygrest(
+  { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' },
+  { pathPrefix: ['rest', 'v1'] },
+);
 
 const server = express();
-server.use('/api', getRequestListener(anygrest.fetch)); // mount under a prefix
+server.use('/rest/v1', getRequestListener(anygrest.fetch));
 server.listen(3000);
 ```
 
@@ -113,7 +127,10 @@ that needs no extra dependency:
 import { serve } from 'anygrest/server'; // `serve({ fetch, port, hostname })`
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
-const anygrest = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
+const anygrest = await createAnygrest(
+  { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' },
+  { pathPrefix: ['rest', 'v1'] },
+);
 serve({ fetch: anygrest.fetch, port: 3000 });
 ```
 
@@ -132,17 +149,20 @@ boundary (TLS at a proxy, private bind address, rate limiting) are covered in
 - **Node runtime only** for databases that need sockets or native bindings
   (`sqlite3`, `pg`, `mysql2`). Edge runtimes only work with a HTTP-based driver
   (e.g. Neon, PlanetScale, Turso).
-- The example folders resolve the library through `node_modules/anygrest`,
-  which is a junction/symlink to the repository root. Recreate it after cloning
-  if you run the examples or `test/frameworks.test.ts` from source:
-  ```powershell
-  New-Item -ItemType Junction -Path examples\nextjs\node_modules\anygrest  -Target <repo>
-  New-Item -ItemType Junction -Path examples\express\node_modules\anygrest -Target <repo>
-  ```
+- The examples import `anygrest` like an npm install
+  (`import { createAnygrest } from 'anygrest'`); their `package.json` points
+  the dependency at this repository (`"anygrest": "file:../.."`), so run
+  `npm install` in the example folder and `npm run build` in the repository
+  first. `test/frameworks.test.ts` and the examples resolve the package through
+  `examples/*/node_modules/anygrest` (CI links it into every example folder that
+  has a `package.json`).
+  With a published install, `npm install anygrest knex pg` in your own project
+  is all that is needed.
 - Bundlers must not try to inline Knex's optional drivers → mark `knex`
   (+ your driver) as an external/server-external package.
 - The handler expects a `Request` whose URL starts at the root path
-  (`/posts?...`); strip your mount prefix as shown above.
+  (`/posts?...`), or under `pathPrefix` when one is configured; a request
+  outside it is `404 PGRST125`.
 - **Next.js 16** cannot resolve a symlinked `file:` package under Turbopack.
   The example therefore builds with webpack (`next build --webpack`) and marks
   `knex`/drivers as `serverExternalPackages`. Published installs from npm work

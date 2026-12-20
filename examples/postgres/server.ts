@@ -11,10 +11,15 @@
  *
  * Every request runs as the role from the JWT (`set local role`), with
  * `request.jwt.claims` available to policies, exactly like PostgREST.
+ *
+ * `anygrest` comes from the npm package (`npm install anygrest knex pg`).
  */
 import { serve } from '@hono/node-server';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
+
+// The API is served under /rest/v1 (the path supabase-js asks for).
+const PREFIX = ['rest', 'v1'];
+const MOUNT = `/${PREFIX.join('/')}`;
 
 const url =
   process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
@@ -32,6 +37,7 @@ const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url 
 const anygrest: Anygrest = await createAnygrest(
   { knex, dialect },
   {
+    pathPrefix: PREFIX,
     jwt: {
       secret,
       roleClaimKey: '$.role',
@@ -49,7 +55,7 @@ const anygrest: Anygrest = await createAnygrest(
 const port = Number(process.env.PORT ?? 3000);
 serve({ fetch: anygrest.fetch, port, hostname: '127.0.0.1' }, (info) => {
   console.log(`anygrest (${dialect}) on http://localhost:${info.port}`);
-  console.log('  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d/posts?select=id,title"', info.port);
+  console.log('  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d%s/posts?select=id,title"', info.port, MOUNT);
 });
 
 export { anygrest };

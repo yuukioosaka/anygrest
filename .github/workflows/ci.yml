@@ -37,9 +37,10 @@ jobs:
       # tests resolve it through `dist/`, so link it *and* build before either.
       - name: Link the package into the examples
         run: |
-          mkdir -p examples/express/node_modules examples/nextjs/node_modules
-          ln -sfn "$PWD" examples/express/node_modules/anygrest
-          ln -sfn "$PWD" examples/nextjs/node_modules/anygrest
+          for dir in $(find examples -name package.json -not -path '*/node_modules/*' -exec dirname {} \;); do
+            mkdir -p "$dir/node_modules"
+            ln -sfn "$PWD" "$dir/node_modules/anygrest"
+          done
 
       - run: npm run build
       - run: npm run typecheck

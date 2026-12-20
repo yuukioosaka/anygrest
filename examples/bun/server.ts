@@ -1,8 +1,10 @@
 // Bun: Bun.serve accepts a fetch function directly, so anygrest needs no adapter.
-import { createAnygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`).
+import { connectDatabase, createAnygrest } from 'anygrest';
 
-export const MOUNT = '/api';
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -12,6 +14,7 @@ const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url 
 const anygrest = await createAnygrest(
   { knex, dialect },
   {
+    pathPrefix: PREFIX,
     jwt: { secret, roleClaimKey: '$.role' },
     cors: {
       allowedOrigins: [
@@ -21,19 +24,10 @@ const anygrest = await createAnygrest(
   },
 );
 
-const fetch = (request: Request): Response | Promise<Response> => {
-  const reqUrl = new URL(request.url);
-  if (reqUrl.pathname === MOUNT || reqUrl.pathname.startsWith(`${MOUNT}/`)) {
-    reqUrl.pathname = reqUrl.pathname.slice(MOUNT.length) || '/';
-    return anygrest.fetch(new Request(reqUrl, request));
-  }
-  return new Response('not found', { status: 404 });
-};
-
 export const server = Bun.serve({
   port: Number(process.env.PORT ?? 3000),
   hostname: process.env.HOST ?? '127.0.0.1',
-  fetch,
+  fetch: anygrest.fetch,
 });
 
 console.log(`bun + anygrest on http://localhost:${server.port}${MOUNT}/posts`);

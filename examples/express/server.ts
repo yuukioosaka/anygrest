@@ -1,10 +1,12 @@
-// Express 5: anygrest mounted as middleware under /api.
+// Express 5: anygrest mounted as middleware under /rest/v1.
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`).
 import express from 'express';
 import { getRequestListener } from '@hono/node-server';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
 
-export const MOUNT = '/api';
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -17,6 +19,7 @@ function getInstance(): Promise<Anygrest> {
     return createAnygrest(
       { knex, dialect },
       {
+        pathPrefix: PREFIX,
         jwt: { secret, roleClaimKey: '$.role' },
         cors: {
           allowedOrigins: [

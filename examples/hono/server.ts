@@ -1,10 +1,13 @@
 // Hono itself: compose anygrest with your own routes.
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`); the
+// example's `package.json` points it at this repository (`file:../..`).
 import { Hono } from 'hono';
 import { logger } from 'hono/logger';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
 
-export const MOUNT = '/api';
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -20,6 +23,7 @@ const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url 
 const anygrest: Anygrest = await createAnygrest(
   { knex, dialect },
   {
+    pathPrefix: PREFIX,
     jwt: { secret, roleClaimKey: '$.role' },
     cors: {
       allowedOrigins: [
@@ -30,13 +34,9 @@ const anygrest: Anygrest = await createAnygrest(
 );
 
 // `anygrest.app` is a plain `(Request) => Response` handler, not a Hono
-// instance, so it is mounted the way any other fetch handler is: strip the
-// prefix from the URL, then dispatch.
-app.all(`${MOUNT}/*`, (c) => {
-  const reqUrl = new URL(c.req.url);
-  reqUrl.pathname = reqUrl.pathname.slice(MOUNT.length) || '/';
-  return anygrest.app.fetch(new Request(reqUrl, c.req.raw));
-});
+// instance. The prefix is part of the routes (`pathPrefix`), so the request
+// is handed over as it is, with no rewriting.
+app.all(`${MOUNT}/*`, (c) => anygrest.app.fetch(c.req.raw));
 
 /** Closes the database pool (tests / graceful shutdown). */
 export const dispose = (): Promise<void> => anygrest.close();

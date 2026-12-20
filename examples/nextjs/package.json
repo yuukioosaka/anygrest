@@ -6,7 +6,7 @@
     "dev": "next dev -p 3000",
     "build": "next build --webpack",
     "start": "next start -p 3000",
-    "test": "npm run build && bash ../run-example-test.sh nextjs 3000 /api/anygrest \"npx --no-install next start -p \\$PORT\""
+    "test": "npm run build && bash ../run-example-test.sh nextjs 3000 /rest/v1 \"npx --no-install next start -p \\$PORT\""
   },
   "dependencies": {
     "anygrest": "file:../..",

@@ -23,10 +23,7 @@
  *   npm run dev:postgrest-spec
  */
 import { serve } from '@hono/node-server';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { clientFromUrl, connectDatabase } from '../../src/db/knex.ts';
-import type { ErrorVerbosity } from '../../src/errors.ts';
-import { parseLogLevel } from '../../src/log.ts';
+import { connectDatabase, createAnygrest, parseLogLevel, type Anygrest } from 'anygrest';
 
 const url =
   process.env.DATABASE_URL ??
@@ -37,12 +34,12 @@ const url =
 // (`anygrest-mysql`, `anygrest-mssql`, `anygrest-oracle` in
 // `test/integration/start.sh`). `ANYGREST_SCHEMA` names the schema the
 // fixture fills there (`upstream`, `dbo`, `UPSTREAM`).
-const client = clientFromUrl(url);
-if (client === undefined) {
+const scheme = url.slice(0, url.indexOf('://'));
+if (!['postgres', 'mysql', 'mariadb', 'cockroachdb', 'sqlserver', 'oracle'].includes(scheme)) {
   throw new Error(`Unsupported DATABASE_URL '${url}'. Use a postgres://, mysql://, mariadb://, cockroachdb://, sqlserver:// or oracle:// URL.`);
 }
 const { knex, dialect } = connectDatabase({
-  client,
+  client: scheme as Parameters<typeof connectDatabase>[0]['client'],
   connection: url,
 });
 
@@ -100,7 +97,9 @@ const anygrest: Anygrest = await createAnygrest(
     // `client-error-verbosity` (`PGRST_CLIENT_ERROR_VERBOSITY`); the spec suite
     // expects PostgREST's default (`verbose`), while anygrest's own default is
     // `minimal`, so the example keeps `verbose` unless the env overrides it.
-    clientErrorVerbosity: (process.env.PGRST_CLIENT_ERROR_VERBOSITY ?? 'verbose') as ErrorVerbosity,
+    clientErrorVerbosity: (process.env.PGRST_CLIENT_ERROR_VERBOSITY ?? 'verbose') as NonNullable<
+      Parameters<typeof createAnygrest>[1]
+    >['clientErrorVerbosity'],
     // `server-timing-enabled`, on unless turned off.
     ...(process.env.PGRST_SERVER_TIMING === 'false' ? { serverTiming: false } : {}),
     // `server-trace-header` (`PGRST_SERVER_TRACE_HEADER`); `ObservabilitySpec`

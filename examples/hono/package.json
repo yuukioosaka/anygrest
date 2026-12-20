@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "tsx server.ts",
-    "test": "bash ../run-example-test.sh hono 3000 /api"
+    "test": "bash ../run-example-test.sh hono 3000 /rest/v1"
   },
   "dependencies": {
     "@hono/node-server": "^2.1.11",
