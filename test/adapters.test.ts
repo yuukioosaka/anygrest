@@ -134,7 +134,7 @@ describe('Fastify 5 adapter', () => {
     const { server, dispose } = await import('../examples/fastify/server.ts');
     try {
       const response = await (server as unknown as {
-        inject: (opts: { method: string; url: string }) => Promise<{ statusCode: number; json: () => any }>;
+        inject: (opts: { method: string; url: string; headers?: Record<string, string> }) => Promise<{ statusCode: number; json: () => any }>;
       }).inject({ method: 'GET', url: '/api/posts?select=id,title&order=id&limit=1', headers: AUTH });
       assert.equal(response.statusCode, 200);
       assert.equal(response.json()[0]?.title, 'Intro to PostgREST');
