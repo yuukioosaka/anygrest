@@ -178,6 +178,18 @@ describe('explain on PostgreSQL', () => {
     );
   });
 
+  it('answers 406 PGRST107 for a plan request on RPC when dbPlanEnabled is off', async () => {
+    const connected = connectDatabase({ client: 'postgres', connection: PG_URL });
+    const offDb: Database = { knex: connected.knex, dialect: connected.dialect };
+    const off = await createAnygrest(offDb, { jwt: { secret: process.env.JWT_SECRET!, roleClaimKey: '$.role' }, maxRows: 100, dbPlanEnabled: false });
+    const response = await off.app.fetch(
+      new Request('http://localhost/rpc/does_not_matter', { headers: { accept: 'application/vnd.pgrst.plan+json', authorization: `Bearer ${token()}` } }),
+    );
+    assert.equal(response.status, 406);
+    assert.equal(((await response.json()) as { code: string }).code, 'PGRST107');
+    await off.close?.();
+  });
+
   it('plans an insert without executing it', async () => {
     const before = await pgPlan('/posts?select=id&title=eq.never%20inserted', 'application/json');
     const res = await pgPlan('/posts', 'application/vnd.pgrst.plan+json', {

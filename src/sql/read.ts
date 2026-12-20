@@ -1647,6 +1647,12 @@ async function readEntity(
     // explained instead of executed (`EXPLAIN` on the compiled SQL).
     const compiled = qb.toSQL();
     const result = await constraints.explain({ sql: compiled.sql, bindings: compiled.bindings as readonly unknown[] });
+    if (options.count !== undefined) {
+      const countQuery = knex(table.name).select(knex.raw('1 as ??', ['pgrst_count']));
+      applyFilters(countQuery, filters, filterOptions);
+      const countCompiled = countQuery.toSQL();
+      await constraints.explain({ sql: countCompiled.sql, bindings: countCompiled.bindings as readonly unknown[] });
+    }
     return { rows: [], count: null, plan: result } as ReadResult & { plan: unknown };
   }
   const rows = (await qb) as Record<string, unknown>[];

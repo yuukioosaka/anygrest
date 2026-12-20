@@ -956,7 +956,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows, options.dbPlanEnabled !== false);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -2175,6 +2175,7 @@ async function handleRpc(
   hooks: Hooks | undefined,
   bodyLimit: BodyLimit,
   maxRows: number | undefined,
+  dbPlanEnabled = true,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
@@ -2235,6 +2236,7 @@ async function handleRpc(
   // the rows the call yields), so only the `Range` header can name its range,
   // and `parseRangeHeader` already refused an offside one (`ApiRequest.hs:232`).
   markPhase(state, 'parse');
+  const planRequest = planRequestOf(accept, dbPlanEnabled);
   markPhase(state, 'plan');
   if (preferHeader.count) state.vars.countApplied = preferHeader.count;
   // A routine call is `ActRoutine`, which is always a database action
@@ -2278,6 +2280,7 @@ async function handleRpc(
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(maxRows !== undefined ? { maxRows } : {}),
         ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
+        ...(planRequest !== null ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, planRequest) } : {}),
       },
     );
     // `hooks.afterRead` also sees the rows a routine call returned, inside the
@@ -2288,6 +2291,9 @@ async function handleRpc(
     }
     return called;
   }, { mode: txMode });
+  if (planRequest !== null) {
+    return planResponse(state, { plan: planRequest, result: (result.plan as ExplainResult | undefined) ?? { format: planRequest.format, body: [] } }, method === 'HEAD');
+  }
   // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
   // its rows under the relation they are read from, a scalar under the domain
   // type it returns. A composite result answers rows, so it only offers JSON,
