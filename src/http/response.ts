@@ -669,7 +669,7 @@ function unsupportedAccept(entries: string[]): AnygrestError {
 }
 
 /** `Accept` values in rank order, highest `q` first, ties in header order. */
-function parseHttpAccept(accept: string | null): string[] {
+export function parseHttpAccept(accept: string | null): string[] {
   if (accept === null || accept.trim() === '') return ['*/*'];
   const entries = accept
     .split(',')
