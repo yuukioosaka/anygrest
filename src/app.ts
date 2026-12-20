@@ -763,7 +763,21 @@ export async function createAnygrest(
     planOptions: { rollback?: boolean; mode?: TransactionMode } = {},
   ): Promise<T> => timed(state, 'transaction', async () => {
     const rollback = planOptions.rollback ?? state.vars.rollback === true;
-    if (!session) return work(database);
+    if (!session) {
+      // SQLite has no request transaction: the request context reaches SQL
+      // through the application-defined functions the host registered
+      // (`sqliteFunctions`), fed here before the work runs.
+      if (database.sqliteFunctions) {
+        const context = buildRequestContext(state, options.jwt, options.trustForwardedFor === true);
+        const sub = typeof context.claims.sub === 'string' ? context.claims.sub : null;
+        database.sqliteFunctions.context({
+          claims: context.claims,
+          ...(context.role !== undefined ? { role: context.role } : {}),
+          user: sub,
+        });
+      }
+      return work(database);
+    }
     const context = buildRequestContext(state, options.jwt, options.trustForwardedFor === true);
     const run = (trx: DbHandle['knex']): Promise<T> =>
       withDebugTrace(trx, options.debug === true, () =>
@@ -1086,6 +1100,11 @@ export async function createAnygrest(
         } catch {
           // The response is already finished; an observer cannot fail it.
         }
+      }
+      // SQLite: clear the request context so the next request on the single
+      // connection starts anonymous (the functions' value is connection-wide).
+      if (database.sqliteFunctions) {
+        database.sqliteFunctions.context({ claims: {}, user: null });
       }
       return finished;
     },

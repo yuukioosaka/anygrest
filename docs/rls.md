@@ -30,9 +30,12 @@ inside the request's transaction:
 2. the database role from the token's `role` claim (`SET [LOCAL] ROLE`,
    `EXECUTE AS USER`, `SET ROLE`).
 
-SQLite has neither: no session variables and no role switch. There the
-application supplies the identity itself (see the [SQLite](#sqlite-view--application-defined-function)
-section).
+SQLite has neither: no session variables and no role switch. There anygrest
+still hands the request's claims and role to the application's own functions
+(`sqliteFunctions`, see the [SQLite](#sqlite-view--application-defined-function)
+section): the host registers a 0-argument function such as `app_user()`, and
+anygrest calls the host's `context(...)` before each request and clears it
+afterwards.
 
 The helper names differ per engine (they live in [`sql/`](../sql)):
 
@@ -42,7 +45,7 @@ The helper names differ per engine (they live in [`sql/`](../sql)):
 | MSSQL | `dbo.anygrest_claim(N'sub')` or `json_value(session_context(N'jwt_claims'), '$.sub')` |
 | Oracle | `json_value(sys_context('anygrest', 'jwt_claims'), '$.sub')` |
 | MySQL / MariaDB | `anygrest_claim('sub')` (an `SQL SECURITY DEFINER` function over `@jwt_claims`) |
-| SQLite | none from anygrest: the app registers its own function (e.g. `app_user()`) and feeds it the `sub` |
+| SQLite | the app's own function (e.g. `app_user()`), fed the `sub` by anygrest through `sqliteFunctions` |
 
 With `anonymousRole` (`db-anon-role`) the token may have no `sub`: decide what
 "no subject" means. The examples below treat it as "published rows only, and
@@ -393,33 +396,56 @@ BEGIN
 END;
 ```
 
-The application registers `app_user()` on each connection. The driver must
-support user-defined functions — `node:sqlite`'s `DatabaseSync` (`db.function`)
-or `better-sqlite3` (`db.function`); the `sqlite3` npm package does not.
+The application registers `app_user()` on the connection and hands anygrest a
+`SqliteFunctions` object (`sqliteFunctions`, an option of `createSqliteKnex`
+and `connectDatabase`). anygrest calls `define(connection)` once per
+connection, and `context({ claims, role, user })` before every request — `user`
+is the verified JWT `sub` (or `null` for anonymous) — and clears it to
+`{ claims: {}, user: null }` after the response. The driver must support
+user-defined functions: `createSqliteKnex` switches to Node's built-in
+`node:sqlite` (`DatabaseSync.function`) when `sqliteFunctions` is given, since
+the `sqlite3` npm package has no `function`. The `node:sqlite` driver needs
+Node 22.5+ (22.13+ without a flag).
 
 ```ts
-import { DatabaseSync } from 'node:sqlite';
+import { createAnygrest, createSqliteKnex } from 'anygrest';
 
-const db = new DatabaseSync('app.db');
 let currentUser: string | null = null;
-db.function('app_user', () => currentUser);   // 0-argument function
 
-currentUser = 'tanaka';
-db.prepare('SELECT * FROM v_orders').all();
+const sqliteFunctions = {
+  define(connection: { function: (name: string, fn: () => unknown) => void }) {
+    connection.function('app_user', () => currentUser);   // 0-argument function
+  },
+  context({ user }: { user: string | null }) {
+    currentUser = user;
+  },
+};
+
+const knex = createSqliteKnex('app.db', sqliteFunctions);
+const app = await createAnygrest(
+  { knex, dialect: 'sqlite', sqliteFunctions },
+  { jwt: { secret: process.env.JWT_SECRET, anonymousRole: 'anon' } },
+);
 ```
+
+`connectDatabase({ client: 'sqlite', filename: 'app.db', sqliteFunctions })`
+returns the same `{ knex, dialect, sqliteFunctions }` bundle. (With a Knex
+instance you built yourself, register the functions per connection as the
+driver allows; `createSqliteKnex` is the supported path.)
 
 - **The rule lives in the application**: nothing stops a caller from using the
   `orders` table directly; the view is the contract the app must use. Do not
   expose `orders` through anygrest — serve `v_orders` instead (or both, but
   remember the base table has no filter).
 - **The connection is the identity boundary**: `app_user()` reads a value
-  bound to the connection, so never share one connection between users and set
-  the value before the statement. With SQLite there is only one connection
-  anyway (Knex's pool is a single connection), so set `currentUser` per request
-  (for anygrest, from the verified JWT `sub` in a hook) and clear it after.
-- **anygrest does not set SQLite variables** ([authentication](authentication.md)):
-  `jwt` verifies the token on SQLite, but no claims reach SQL — the hook has
-  to hand them to the function itself.
+  bound to the connection, so never share one connection between users. With
+  SQLite there is only one connection anyway (Knex's pool is a single
+  connection), so anygrest sets the context per request and clears it after
+  the response — a request that fails or throws still leaves the connection
+  anonymous for the next one.
+- **Do not set the context yourself** in a hook: anygrest does it from the
+  verified JWT `sub`/`role`/claims, and overwriting it in a hook races with
+  the clear after the response.
 - `RAISE(ABORT, 'forbidden')` surfaces as a SQLite error; `v_orders` only
   sees your rows, so an `UPDATE`/`DELETE` by another user's id changes 0 rows
   rather than raising.

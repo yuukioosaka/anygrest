@@ -65,6 +65,29 @@ export interface DatabaseConfig {
   schema?: string;
   /** Extra options merged into the Knex config (e.g. `client: 'mssql'` options). */
   options?: Record<string, unknown>;
+  /** SQLite only: application-defined functions fed the request context. */
+  sqliteFunctions?: SqliteFunctions;
+}
+
+/**
+ * SQLite: registers application-defined SQL functions on each driver connection
+ * (`db.function(name, fn)`). anygrest calls `context` before every request
+ * with the request's claims and role, so a view or trigger can read them
+ * through a 0-argument function such as `app_user()`.
+ */
+export interface SqliteFunctions {
+  /**
+   * Registers the functions on a raw SQLite driver connection (as
+   * `sqlite3`/`better-sqlite3`'s `Database`), e.g.
+   * `connection.function('app_user', () => currentUser)`.
+   */
+  define(connection: unknown): void;
+  /**
+   * Runs before every request that reaches the database (SQLite has no
+   * request transaction), with the request's claims/role and the connection's
+   * current user value (the `sub` claim, or `null` without one).
+   */
+  context(context: { claims: Record<string, unknown>; role?: string; user: string | null }): void;
 }
 
 /** Dialect plus an optional CockroachDB marker (needed by the introspection SQL). */
@@ -73,6 +96,8 @@ export type DialectInfo = Dialect | { dialect: Dialect; cockroach?: boolean };
 export interface Database {
   knex: Knex;
   dialect: Dialect;
+  /** SQLite only: application-defined functions fed the request context. */
+  sqliteFunctions?: SqliteFunctions;
 }
 
 /**
@@ -174,6 +199,7 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
     const dialect = detectDialect(config);
     return { knex: config, dialect };
   }
+  const sqliteFunctions = config.sqliteFunctions;
 
   const dialect = normalizeDialect(config.client);
   if (!dialect) {
@@ -207,7 +233,33 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
   if (poolConnections) patchPoolConnections(instance);
   if (dialect === 'cockroachdb') neutralizeVersionCheck(instance);
   guardPool(instance);
-  return { knex: instance, dialect };
+  if (dialect === 'sqlite' && sqliteFunctions) registerSqliteFunctions(instance, sqliteFunctions);
+  return { knex: instance, dialect, ...(dialect === 'sqlite' && sqliteFunctions ? { sqliteFunctions } : {}) };
+}
+
+/**
+ * Registers the application-defined functions on every SQLite connection the
+ * pool opens (`acquireRawConnection` is the driver's `Database`). A Knex
+ * instance the caller built themselves is not patched; `createSqliteKnex`
+ * accepts the same option.
+ */
+export function registerSqliteFunctions(instance: Knex, functions: SqliteFunctions): void {
+  const knexClient = instance.client as unknown as {
+    acquireRawConnection?: () => Promise<unknown>;
+    _acquireOnlyConnection?: () => Promise<unknown> | unknown;
+  };
+  const wrap = <T>(acquire: (() => Promise<T>) | undefined): (() => Promise<T>) | undefined => {
+    if (typeof acquire !== 'function') return undefined;
+    return async () => {
+      const connection = await acquire.call(knexClient);
+      functions.define(connection);
+      return connection;
+    };
+  };
+  const raw = knexClient.acquireRawConnection;
+  if (raw) knexClient.acquireRawConnection = wrap(raw)!;
+  const only = knexClient._acquireOnlyConnection as (() => Promise<unknown>) | undefined;
+  if (only) knexClient._acquireOnlyConnection = wrap(only)!;
 }
 
 /**

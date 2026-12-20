@@ -155,8 +155,11 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
   (plus `anygrest_claims()` and `anygrest_role()`). Not on every function in
   the shared `extensions` schema. `sql/cockroachdb.sql` revokes `PUBLIC`
   from its helpers the same way.
-- SQLite has no variables, so `jwt` only performs authentication there —
-  nothing is exposed to SQL.
+- SQLite has no variables and no roles, so `jwt` only performs authentication
+  there. Claims can still reach SQL through the application's own functions:
+  pass `sqliteFunctions` (see [rls.md](rls.md#sqlite-view--application-defined-function))
+  and anygrest hands it `{ claims, role, user }` before each request and
+  clears it afterwards.
 - Without `jwt` (or with `jwt.required: false` and no token) the requests
   still run in the context transaction with empty claims, and the
   `request.method` / `request.path` / headers / cookies variables are always
@@ -177,7 +180,7 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
 | MySQL / MariaDB | `SET ROLE` / `SET ROLE NONE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` | [`sql/mysql.sql`](../sql/mysql.sql) |
 | MSSQL | `EXECUTE AS USER` / `REVERT` | `sp_set_session_context @read_only = 1` | [`sql/mssql.sql`](../sql/mssql.sql) |
 | Oracle | `SET ROLE` | `DBMS_SESSION.SET_CONTEXT` | [`sql/oracle.sql`](../sql/oracle.sql) (context must be created by a DBA) |
-| SQLite | — | — | no variables: JWT context is not stored |
+| SQLite | — | host-defined function via `sqliteFunctions` (per request) | no variables: anygrest calls the host's `context(...)` before each request and clears it after |
 
 ## Ready-made auth examples
 

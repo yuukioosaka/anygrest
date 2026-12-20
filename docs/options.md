@@ -16,6 +16,28 @@ const anygrest = await createAnygrest(database, options);
 | `await anygrest.reload()` | Re-introspect after DDL changes (always introspects; never writes a snapshot) |
 | `await anygrest.close()` | Destroy the Knex pool (graceful shutdown, tests) |
 
+### SQLite: `sqliteFunctions`
+
+`createAnygrest(database, options)` takes the database as a Knex instance, or
+as the bundle `connectDatabase()` returns: `{ knex, dialect }` — plus
+`sqliteFunctions` on SQLite when you pass it to `connectDatabase({ client:
+'sqlite', filename, sqliteFunctions })` or `createSqliteKnex(filename,
+sqliteFunctions)`. It registers the application's own SQL functions on each
+connection and is fed the request context by anygrest (see
+[rls.md](rls.md#sqlite-view--application-defined-function)):
+
+```ts
+interface SqliteFunctions {
+  /** Called once per driver connection; register functions here. */
+  define(connection: unknown): void;   // e.g. connection.function('app_user', () => currentUser)
+  /** Called before each request (user = JWT sub, or null) and cleared after it. */
+  context(context: { claims: Record<string, unknown>; role?: string; user: string | null }): void;
+}
+```
+
+With `sqliteFunctions`, `createSqliteKnex` uses Node's built-in `node:sqlite`
+driver (Node 22.5+), because the `sqlite3` package has no `function`.
+
 ## `AnygrestOptions`
 
 All options are optional. "PostgREST" names the setting that means the same

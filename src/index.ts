@@ -59,6 +59,7 @@ export {
   type Dialect,
   type DialectFamily,
   type DialectInfo,
+  type SqliteFunctions,
 } from './db/knex.js';
 export {
   MysqlSession,
