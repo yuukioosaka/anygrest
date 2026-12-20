@@ -213,7 +213,7 @@ change with its own verification; do them in order unless noted.
 - [x] **T14. SQLite explainer** — `EXPLAIN QUERY PLAN` rows to
   `{ "detail": ... }` nodes; `analyze` → `406 PGRST107`. Unit test with
   `:memory:`.
-- [ ] **T15. Redshift explainer** — `EXPLAIN` text as-is; `+json` wraps the
+- [x] **T15. Redshift explainer** — `EXPLAIN` text as-is; `+json` wraps the
   text in `{ "Plan": { "Node Type": "text" } }`; `analyze` → `406 PGRST107`.
   Unit test with a stubbed driver result.
 - [ ] **T16. Contract test suite** — `test/explain.test.ts`: media type and

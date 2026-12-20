@@ -196,10 +196,9 @@ function mysqlExplainer(dialect: 'mysql' | 'mariadb'): DialectExplainer {
         if (dialect === 'mariadb') {
           const rows = await rawRows(handle, `ANALYZE FORMAT=JSON ${statement.sql}`, statement.bindings);
           const value = firstColumn(rows[0] ?? {});
-          const parsed = typeof value === 'string' ? JSON.parse(value) : value;
           return plan.format === 'text'
             ? { format: 'text', body: textOf(value) }
-            : { format: 'json', body: [mysqlPlan(parsed)] };
+            : { format: 'json', body: [mysqlPlan(parsePlanJson(value, textOf(value)))] };
         }
         const rows = await rawRows(handle, `EXPLAIN ANALYZE ${statement.sql}`, statement.bindings);
         const text = rows.map((row) => textOf(firstColumn(row))).join('\n');
@@ -209,27 +208,42 @@ function mysqlExplainer(dialect: 'mysql' | 'mariadb'): DialectExplainer {
       // MySQL's driver names the single column after the statement (`EXPLAIN`),
       // so the value is the row's only column, not a named one.
       const value = firstColumn(rows[0] ?? {});
-      const parsed = typeof value === 'string' ? JSON.parse(value) : value;
       return plan.format === 'text'
         ? { format: 'text', body: textOf(value) }
-        : { format: 'json', body: [mysqlPlan(parsed)] };
+        : { format: 'json', body: [mysqlPlan(parsePlanJson(value, textOf(value)))] };
     },
   };
 }
 
+/** Plan JSON as the driver returned it; a document that does not parse stays text. */
+function parsePlanJson(value: unknown, text: string): unknown {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return text;
+  }
+}
+
 function mysqlPlan(native: unknown): CommonPlanDocument {
+  if (typeof native === 'string') return textPlan(native);
   const root = (native ?? {}) as Record<string, unknown>;
   const queryBlock = (root.query_block ?? root) as Record<string, unknown>;
   const plan: PlanNode = { 'Node Type': 'MySQL' };
   // `query_block` wraps the operation (`ordering_operation`, `grouping_operation`,
-  // …) and the table sits inside it.
-  let tableNode: Record<string, unknown> | undefined = queryBlock;
-  while (tableNode && typeof tableNode.table_name !== 'string' && tableNode.table === undefined) {
-    const nested = Object.values(tableNode).find(
-      (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && ('table' in (value as object) || 'table_name' in (value as object)),
-    ) as Record<string, unknown> | undefined;
-    tableNode = nested ? ((nested.table as Record<string, unknown> | undefined) ?? nested) : undefined;
-  }
+  // …); the table is either on it or one `table` key inside the operation.
+  const findTable = (node: Record<string, unknown> | undefined): Record<string, unknown> | undefined => {
+    if (!node) return undefined;
+    if (typeof node.table_name === 'string') return node;
+    if (node.table && typeof node.table === 'object') return node.table as Record<string, unknown>;
+    for (const value of Object.values(node)) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) continue;
+      const found = findTable(value as Record<string, unknown>);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const tableNode = findTable(queryBlock);
   const table = tableNode?.table_name;
   if (typeof table === 'string') plan['Relation Name'] = table;
   const cost = queryBlock.cost_info as Record<string, unknown> | undefined;
