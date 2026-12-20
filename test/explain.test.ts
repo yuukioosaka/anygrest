@@ -10,6 +10,7 @@ import { seedDemo } from '../src/demo.ts';
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
 const PG_URL = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost:55432/app';
 const MSSQL_URL = process.env.ANYGREST_IT_MSSQL;
+const ORACLE_URL = process.env.ANYGREST_IT_ORACLE;
 
 function token(role = 'anon'): string {
   const b64 = (input: Buffer | string): string =>
@@ -145,6 +146,29 @@ describe('explain on MSSQL', { skip: MSSQL_URL === undefined }, () => {
     // The session option must be restored, so a plain query still returns rows.
     const rows = await mssqlDatabase.knex('dbo.posts').select('id').where('id', 1);
     assert.equal(Array.isArray(rows), true);
+  });
+});
+
+describe('explain on Oracle', { skip: ORACLE_URL === undefined }, () => {
+  let oracleDatabase: Database;
+
+  before(async () => {
+    const connected = connectDatabase({ client: 'oracle', connection: ORACLE_URL! });
+    oracleDatabase = { knex: connected.knex, dialect: connected.dialect };
+  });
+
+  after(async () => {
+    await oracleDatabase.knex.destroy();
+  });
+
+  it('reads DBMS_XPLAN output line by line', async () => {
+    const explainer = explainFor('oracle')!;
+    const compiled = oracleDatabase.knex('app.users').select('id').where('id', 1).toSQL();
+    const plan = await explainer.explain(oracleDatabase, compiled, { format: 'json', options: [], for: 'application/json' });
+    const body = plan.body as Array<{ Plan: { 'Node Type': string; detail?: string } }>;
+    assert.equal(body[0]?.Plan['Node Type'], 'text');
+    assert.match(body[0]?.Plan.detail ?? '', /SELECT STATEMENT/);
+    assert.equal((body[0]?.Plan.detail ?? '').includes('PLAN_TABLE_OUTPUT'), false);
   });
 });
 

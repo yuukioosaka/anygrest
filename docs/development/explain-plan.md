@@ -207,7 +207,7 @@ change with its own verification; do them in order unless noted.
 - [x] **T12. MSSQL explainer** — dedicated pool connection with
   `SET SHOWPLAN_XML ON` (estimate) and `SET STATISTICS XML ON` (analyze),
   restore/close in `finally`; XML → common nodes. Integration test.
-- [ ] **T13. Oracle explainer** — `EXPLAIN PLAN FOR` + `DBMS_XPLAN.DISPLAY
+- [x] **T13. Oracle explainer** — `EXPLAIN PLAN FOR` + `DBMS_XPLAN.DISPLAY
   (..., 'JSON')` (19c+), `GATHER_PLAN_STATISTICS` + `DISPLAY_CURSOR` for
   analyze; fall back to text; map to common nodes. Integration test.
 - [x] **T14. SQLite explainer** — `EXPLAIN QUERY PLAN` rows to

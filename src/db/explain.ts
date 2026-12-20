@@ -370,8 +370,16 @@ function oracleExplainer(): DialectExplainer {
       const analyze = plan.options.includes('analyze');
       const sql = analyze ? `/*+ GATHER_PLAN_STATISTICS */ ${statement.sql}` : statement.sql;
       await rawRows(handle, `EXPLAIN PLAN FOR ${sql}`, statement.bindings);
-      const rows = await rawRows(handle, "SELECT DBMS_XPLAN.DISPLAY(NULL, NULL, 'BASIC +COST +ROWS') AS plan FROM DUAL");
-      const text = rows.map((row) => textOf(isCaseInsensitiveKey(row, 'PLAN'))).join('\n');
+      // `DISPLAY` is a table function, so it yields one row per line of the
+      // plan under `PLAN_TABLE_OUTPUT`.
+      const rows = await rawRows(handle, "SELECT * FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'BASIC +COST +ROWS'))");
+      const text = rows
+        .map((row) => {
+          const value = isCaseInsensitiveKey(row, 'plan_table_output') ?? isCaseInsensitiveKey(row, 'plan') ?? firstColumn(row);
+          return value === null || value === undefined ? '' : textOf(value);
+        })
+        .join('\n')
+        .trimEnd();
       if (plan.format === 'text') return { format: 'text', body: text };
       return { format: 'json', body: [textPlan(text)] };
     },
