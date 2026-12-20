@@ -1,4 +1,4 @@
-import { createHmac, createPublicKey, timingSafeEqual, verify as cryptoVerify, type KeyObject } from 'node:crypto';
+import { createHmac, createPublicKey, timingSafeEqual, verify as cryptoVerify, type JsonWebKeyInput, type KeyObject } from 'node:crypto';
 import { AnygrestError, type ErrorDetails } from '../errors.js';
 
 export type Claims = Record<string, unknown>;
@@ -257,7 +257,7 @@ function jwkKey(entry: unknown): KeyObject | null {
   // them and they are not part of the key material.
   const { key_ops: _ops, use: _use, alg: _alg, kid: _kid, ...material } = jwk;
   try {
-    return createPublicKey({ key: material as unknown as import('node:crypto').JsonWebKey, format: 'jwk' });
+    return createPublicKey({ key: material as unknown as JsonWebKeyInput['key'], format: 'jwk' });
   } catch {
     return null;
   }

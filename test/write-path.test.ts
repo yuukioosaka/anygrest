@@ -16,7 +16,7 @@ let database: { knex: ReturnType<typeof knex>; dialect: 'sqlite' };
 async function setup(): Promise<void> {
   if (app) return;
   database = { knex: knex({ client: 'sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true }), dialect: 'sqlite' };
-  await seedDemo(database.knex);
+  await seedDemo(database.knex as never);
   await database.knex.raw('CREATE TABLE pairs (a INTEGER NOT NULL, b TEXT NOT NULL, note TEXT, PRIMARY KEY (a, b))');
   await database.knex.raw('CREATE TABLE logs (msg TEXT, level INTEGER)');
   await database.knex.raw(
