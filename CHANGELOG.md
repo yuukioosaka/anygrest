@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.7 (2026-12-20)
+
+### Features
+
+- **`hooks.beforeRead`**: runs on table requests (reads and writes) after the query is parsed and the JWT verified; returns `{ column, value }[]` filters that are ANDed onto the query's `WHERE` clause (schema-validated: `PGRST100`/`PGRST204`). Applies to `count`, paging, embeds and `PATCH`/`DELETE` row selection. Exports the `HookFilter` type.
+
+### Documentation
+
+- Dropped the SQLite section from `docs/rls.md`.
+- Documented `beforeRead` in `docs/extensions/hooks.md`.
+
 ## 0.8.6 (2026-12-20)
 
 ### Features
