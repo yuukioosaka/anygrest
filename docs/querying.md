@@ -110,9 +110,11 @@ or overloaded routine.
 
 `Accept: application/vnd.pgrst.plan` (or `+json` / `+text`) explains the
 statement a read, write or routine call would run, instead of running it
-(`options=analyze` does execute it). The response carries the plan media type
-with the echoed `for` and `options`; `406 PGRST107` answers when the engine
-cannot explain or cannot analyze. See
+(`options=analyze` does execute it). The media type is off by default, like
+PostgREST's `db-plan-enabled`: enable it with `dbPlanEnabled: true` or
+`ANYGREST_DB_PLAN_ENABLED=true`, otherwise the request answers `406 PGRST107`.
+The response carries the plan media type with the echoed `for` and `options`;
+`406 PGRST107` also answers when the engine cannot explain or cannot analyze. See
 [postgrest-differences.md](postgrest-differences.md) for the per-engine shape.
 
 ## Response headers

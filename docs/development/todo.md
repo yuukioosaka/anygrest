@@ -95,7 +95,7 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 
 | 優先 | Spec | 例数 | anygrest | 上流 | ギャップ | 主な未実装領域 |
 | :--: | :--- | ---: | ---: | ---: | ---: | :--- |
-| — | `PlanSpec` | 88 | 84 | 0 | 84 | `vnd.pgrst.plan`（⛔ PG 固有、対象外） |
+| — | `PlanSpec` | 88 | 84 | 0 | 84 | 2026-12-06 時点は `vnd.pgrst.plan` 未実装（現在は実装済み、既定 off） |
 | **1** | `RpcSpec` | 306 | 66 | 40 | **14**(※) | RAISE 詳細・引数解決（埋め込みは実装済み） |
 | — | `SpreadQueriesSpec` | 86 | 40 | 84 | **0** | M2M spread・入れ子 spread の形状 |
 | — | `QuerySpec` | 430 | 6 | 68 | **0** | ビュー越しの埋め込み |
@@ -109,7 +109,7 @@ PGRST_TEST_REMOTE=http://127.0.0.1:<port> <spec-binary> --match <Spec>
 | — | `AndOrParamsSpec` | 82 | 17 | 18 | **0** | `and=()` / `or=()` の端ケース |
 | | **合計** | | | | **160** | |
 
-`PlanSpec` を除くと **76** 件です。
+`PlanSpec` を除くと **76** 件です（上記 `PlanSpec` の数値は実装前の計測）。
 
 (※) `RpcSpec` は **例数の引き算では測れません**。anygrest 66 / 33 ケース、上流 40 / 20
 ケースを同じ DB で測ると、両者のケース集合はほとんど重なっておらず、上流だけが
@@ -142,7 +142,7 @@ anygrest の問題ではない。
 
 | Spec | 例数 | 現状 | 判断 |
 | :--- | ---: | :--- | :--- |
-| `PlanSpec` | 88 | `vnd.pgrst.plan` 未実装 | ❌ PostgreSQL 固有（`EXPLAIN`） |
+| `PlanSpec` | 88 | `vnd.pgrst.plan` 実装済み（既定 off、`dbPlanEnabled: true` で有効） | ✅ 残余は `test/postgrest-spec/KNOWN-NON-ISSUES.md` を参照 |
 | `PostGISSpec` | 24 | 測定不能（カスタムスキーマキャッシュ要求） | ⛔ 対象外（PostGIS 固有） |
 | `ExtraSearchPathSpec` | 14 | 測定不能（同上） | ⛔ 対象外（PG 固有 GUC） |
 | `MultipleSchemaSpec` | 62 | 測定不能（`db-schemas` の切替が `PGRST_TEST_REMOTE` で不可） | ⚠️ 実装済みだが未検証 |
@@ -220,7 +220,6 @@ anygrest の問題ではない。
 
 | 項目 | 理由 |
 | :--- | :--- |
-| `PlanSpec`（`vnd.pgrst.plan`） | PostgreSQL の `EXPLAIN` 出力が前提 |
 | `PostGISSpec` | PostGIS 拡張固有 |
 | `ExtraSearchPathSpec` | PG の `search_path` GUC 固有 |
 | `UnicodeSpec` / `IgnorePrivOpenApiSpec` | カスタムスキーマキャッシュ要求（ハーネス制約） |
@@ -241,14 +240,14 @@ anygrest の問題ではない。
 `db-extra-search-path` / `server-cors-allowed-origins` / `server-timing-enabled` /
 `jwt-secret` / `jwt-aud` / `jwt-role-claim-key` / `db-tx-rollback-all` /
 `db-tx-allow-override` / `url-use-legacy-target-names` / `openapi-mode` /
-`openapi-security-active` / `db-root-spec` / `openapi-server-proxy-uri`。
+`openapi-security-active` / `db-root-spec` / `openapi-server-proxy-uri` /
+`db-plan-enabled`（`dbPlanEnabled`、既定 off）。
 
 | 未対応の設定 | 影響 | 備考 |
 | :--- | :--- | :--- |
 | `db-prepared-statements` | 小 | プリペアド制御なし（`PreparedStatementsSpec` は上流と同数） |
 | `db-hoisted-tx-settings` | 小 | トランザクション外の GUC 指定なし |
 | `db-pipeline-mode` | 小 | BEGIN..COMMIT のパイプライン化なし（逐次実行のみ） |
-| `db-plan-enabled` | 小 | `vnd.pgrst.plan` と対（対象外） |
 | `app-settings` | 小 | アプリ固有設定を DB に渡せない |
 | `jwt-secret-is-base64` | 小 | base64 のまま渡すと HMAC キーが変わる |
 

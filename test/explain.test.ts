@@ -54,28 +54,31 @@ after(async () => {
 });
 
 describe('explain (application/vnd.pgrst.plan)', () => {
-  it('answers 406 PGRST107 by default and when dbPlanEnabled is off', async () => {
-    const offDb = { knex: createSqliteKnex(), dialect: 'sqlite' as const };
-    await seedDemo(offDb.knex);
-    const off = await createAnygrest(offDb, { maxRows: 100 });
-    const accept = { accept: 'application/vnd.pgrst.plan+json' };
-    for (const init of [
-      { method: 'GET' },
-      { method: 'POST', headers: { ...accept, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }) },
-      { method: 'PATCH', headers: { ...accept, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }) },
-      { method: 'DELETE', headers: accept },
-      { method: 'POST', headers: accept },
-    ] as RequestInit[]) {
-      const path = init.method === 'POST' && init.body === undefined ? '/rpc/whatever' : '/users';
-      const response = await off.app.fetch(
-        new Request(`http://localhost${path}`, { ...init, headers: { ...(init.headers as Record<string, string>), ...accept } }),
-      );
-      assert.equal(response.status, 406, `${init.method} ${path}`);
-      const body = (await response.json()) as { code: string };
-      assert.equal(body.code, 'PGRST107');
-    }
-    await off.close?.();
-  });
+  for (const options of [{ maxRows: 100 }, { maxRows: 100, dbPlanEnabled: false }]) {
+    const label = 'dbPlanEnabled' in options ? 'explicitly off' : 'by default';
+    it(`answers 406 PGRST107 when dbPlanEnabled is ${label}`, async () => {
+      const offDb = { knex: createSqliteKnex(), dialect: 'sqlite' as const };
+      await seedDemo(offDb.knex);
+      const off = await createAnygrest(offDb, options);
+      const accept = { accept: 'application/vnd.pgrst.plan+json' };
+      for (const init of [
+        { method: 'GET' },
+        { method: 'POST', headers: { ...accept, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }) },
+        { method: 'PATCH', headers: { ...accept, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }) },
+        { method: 'DELETE', headers: accept },
+        { method: 'POST', headers: accept },
+      ] as RequestInit[]) {
+        const path = init.method === 'POST' && init.body === undefined ? '/rpc/whatever' : '/users';
+        const response = await off.app.fetch(
+          new Request(`http://localhost${path}`, { ...init, headers: { ...(init.headers as Record<string, string>), ...accept } }),
+        );
+        assert.equal(response.status, 406, `${init.method} ${path}`);
+        const body = (await response.json()) as { code: string };
+        assert.equal(body.code, 'PGRST107');
+      }
+      await off.close?.();
+    });
+  }
 
   it('plans a SQLite read as JSON with the plan Content-Type', async () => {
     const res = await plan('/users?id=eq.1', 'application/vnd.pgrst.plan+json');

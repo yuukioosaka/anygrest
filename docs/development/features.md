@@ -59,7 +59,7 @@ spec 再実行」（エンジン非依存なサブセットを 6 エンジンで
 | `text/csv` 応答 | ✅ | |
 | `application/geo+json` 応答 | ✅ | |
 | `text/plain`（スカラー / RPC） | ✅ | |
-| `application/vnd.pgrst.plan+json` | ⛔ | PG の `EXPLAIN` 前提。`PlanSpec` 対象外 |
+| `application/vnd.pgrst.plan+json` | ✅ | 全エンジン対応。既定 off（`dbPlanEnabled: true` / `ANYGREST_DB_PLAN_ENABLED=true` で有効、off は `406 PGRST107`） |
 | `HEAD` | ✅ | |
 
 ## 2. 埋め込み（リレーション）
@@ -313,12 +313,12 @@ anygrest にだけ落ちるケースの数です（`comm -23`）。**対応が�
 | 4 | `CustomMediaSpec` | 8 | 6 | **2** | `using select query parameter / with embedding`。他の 6 件（HTML/XML の raw 出力・`text/csv with BOM`）は**上流でも落ちる**のでギャップではない |
 | 5 | `QuerySpec` | 4 | 10 | **2** | 9.5 の 2 ケース（対応不要） |
 | 6 | `SingularSpec` | 2 | 8 | **2** | `returns a single object for json proc` |
-| 7 | `PlanSpec` | 84 | 6 | **78** | `vnd.pgrst.plan`（⛔ 対象外） |
-| | **合計** | | | **90** | `PlanSpec` を除くと **12**、うち 2 件は対応不要 |
+| 7 | `PlanSpec` | 84 | 6 | **78** | 2026-12-12 時点では `vnd.pgrst.plan` 未実装。現在は実装済みで、残余は `KNOWN-NON-ISSUES.md` を参照 |
+| | **合計** | | | **90** | `PlanSpec` を除くと **12**、うち 2 件は対応不要（上記の `PlanSpec` 行は実装前の計測） |
 
 **合計は 1 ケース 1 行で数え、pipeline モード 2 種を 1 件に畳んでいます。**
 したがって各 spec の生の失敗数は原則「ギャップ × 2」です。`PlanSpec` の 84 件は
-`vnd.pgrst.plan` を実装していないためです（§1 の ⛔）。
+`vnd.pgrst.plan` を実装していなかった時点の計測値です（現在は実装済み、`dbPlanEnabled` を有効にすると使えます）。
 
 `InsertSpec`・`RangeSpec`・`ComputedRelsSpec`・`SingularSpec`・
 `CustomMediaSpec` の各 2 件が、次に着手する候補です。いずれも
