@@ -102,7 +102,7 @@ whole recipe is in [test/postgrest-spec/README.md](test/postgrest-spec/README.md
 `nix/tools/withTools.nix` configures PostgREST (`npm run dev:postgrest-spec`).
 
 Per-engine run logs and summaries are in
-[docs/development/spec-runs/](docs/development/spec-runs/README.md);
+[docs/development/spec-runs/](docs/development/spec-runs/README.md) (logs stay local, git-ignored);
 `test/postgrest-spec/run-spec.ps1` writes them.
 
 ## Measurements and generated docs

@@ -530,14 +530,16 @@ Oracle's schema load went from 26 to 0 errors and its data load from 49 to 2
 (the two remaining are one duplicated `children` row from the merged
 `v1.parents`/`v2.parents` fixtures). MSSQL's data log keeps 54 benign
 `Msg 4712` truncate warnings. The logs are
-`docs/development/spec-runs/<engine>-Feature-Query-QuerySpec-2026-12-17.log`.
+`docs/development/spec-runs/<engine>-Feature-Query-QuerySpec-<date>.log`
+(local, git-ignored).
 
 ### Other spec families, 18 December 2026
 
 The QuerySpec replay was extended to the write and range families on MySQL,
 MSSQL and Oracle (fixture reloaded, `db-tx-rollback-all` on, servers restarted
 with the current code). Counts are failures of the whole family; the logs are
-`docs/development/spec-runs/<engine>-Feature-Query-<name>-2026-12-18.log`.
+`docs/development/spec-runs/<engine>-Feature-Query-<name>-<date>.log`
+(local, git-ignored).
 
 | Spec | Examples | MySQL | MSSQL | Oracle |
 | --- | ---: | ---: | ---: | ---: |

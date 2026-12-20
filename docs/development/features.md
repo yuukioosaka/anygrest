@@ -464,4 +464,4 @@ bash /mnt/c/repo/measure.sh <label>
 | `PGRST_TEST_REMOTE` を忘れると全件落ちる | 上流を測るとき必須。無いと spec がローカル DB を見に行き、FatalError で全件失敗する |
 | 既知の対応不要ケースは除外して読む | `test/postgrest-spec/KNOWN-NON-ISSUES.md` |
 
-作業メモと経緯は [`todo.md`](todo.md) を参照してください。
+作業メモと経緯は git 履歴（旧 `docs/development/todo.md`）を参照してください。
