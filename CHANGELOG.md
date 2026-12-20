@@ -3,6 +3,33 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.5 (2026-12-20)
+
+### Features
+
+- **Docker image.** `Dockerfile` (Node 26 Alpine, multi-stage, non-root user),
+  `.dockerignore`, `docker/README.md` and a Docker Hub publish workflow
+  (`v*` tags and manual dispatch). `docs/getting-started-docker.md` walks
+  through the image, and `yukiosaka/anygrest` is published on Docker Hub.
+- **Every `createAnygrest` option is configurable through environment
+  variables** in the launcher (`src/server.ts`): `parseServerOptions` maps
+  JWT, CORS, OpenAPI, schema cache, logging, transaction, path prefix and the
+  other options; `HOST` sets the bind address. The full table is in
+  `docs/getting-started.md`.
+- **`openapi` now defaults to `false`** (`GET /` is opt-in with `openapi: true`).
+
+### Examples
+
+- Hardened the framework examples: CORS restricted to `http://localhost:3000`,
+  `JWT_SECRET` required, no `anonymousRole` (tokenless requests are `401
+  PGRST302`), and `schemaCache`/`openapi: false`/`required: false` removed.
+- Examples are PostgreSQL-first and no longer depend on `createDemoAnygrest` /
+  `seedDemo`; the Lambda example uses a single top-level `await`.
+
+### Tests
+
+- Adapter and framework tests send HS256 tokens, default `DATABASE_URL` and
+  `JWT_SECRET`, and CI starts PostgreSQL with `examples/postgres/schema.sql`.
 ## 0.8.4 (2026-12-19)
 
 ### Security
