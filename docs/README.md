@@ -41,7 +41,7 @@ const { data } = await supabase.from('posts').select('id, title, users(name)').e
 
 | Area | Documents |
 | --- | --- |
-| **Start here** | [Getting started](getting-started.md) · [Options](options.md) · [Querying](querying.md) · [Authentication](authentication.md) · [Row-level security](rls.md) · [Hardening](hardening.md) · [Deployment](deployment.md) |
+| **Start here** | [Getting started](getting-started.md) · [Getting started with Docker](getting-started-docker.md) · [Options](options.md) · [Querying](querying.md) · [Authentication](authentication.md) · [Row-level security](rls.md) · [Hardening](hardening.md) · [Deployment](deployment.md) |
 | **Reference** | [Errors](errors.md) · [OpenAPI](openapi.md) · [Compatibility matrix](compatibility.md) · [PostgREST differences](postgrest-differences.md) |
 | **anygrest extensions** | [Schema cache snapshots](extensions/schema-cache.md) · [Hooks and custom routes](extensions/hooks.md) |
 | **Examples** | [`examples/`](../examples) — one runnable setup per framework |
@@ -119,6 +119,7 @@ README.md                       入口: 何か・早く試す・機能概要・�
 docs/
   README.md                     ← このファイル（文書の地図とルール）
   getting-started.md            チュートリアル: インストールから最初の API 呼び出しまで
+getting-started-docker.md     Docker で anygrest を起動するチュートリアル
   options.md                    リファレンス: AnygrestOptions の全項目
   querying.md                   ガイド: クエリ構文（select / filter / embed / range / prefer）
   authentication.md             ガイド: JWT・ロール・リクエストコンテキスト
