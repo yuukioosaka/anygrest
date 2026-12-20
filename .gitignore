@@ -19,3 +19,5 @@ test/postgrest-spec/start-worker.ps1
 # Schema cache snapshots saved by the examples on first start
 examples/**/schema-cache.json
 schema-cache.json
+
+.dockerhubpat.txt
