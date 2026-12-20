@@ -269,9 +269,8 @@ export interface AnygrestOptions {
   dbAggregates?: boolean;
   /**
    * Offer the query-plan media type `application/vnd.pgrst.plan`
-   * (PostgREST `db-plan-enabled`). Unlike PostgREST, which defaults it to
-   * `false`, anygrest defaults it to `true`; with it off the plan media type
-   * is not offered and the request answers `406 PGRST107`.
+   * (PostgREST `db-plan-enabled`, off by default). With it off the plan media
+   * type is not offered and the request answers `406 PGRST107`.
    */
   dbPlanEnabled?: boolean;
   /**
@@ -956,7 +955,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows, options.dbPlanEnabled !== false);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows, options.dbPlanEnabled === true);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -1678,7 +1677,7 @@ async function handleRequest(
       // The plan media type (`application/vnd.pgrst.plan`, `db-plan-enabled`):
       // the statement is explained instead of executed, and the response is
       // the plan body with the plan `Content-Type`.
-      const planRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled !== false);
+      const planRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled === true);
       if (planRequest !== null) {
         return inTransaction(state, async (handle) => {
           markPhase(state, 'plan');
@@ -1746,7 +1745,7 @@ async function handleRequest(
     }
     rejectInvalidPreferences(mutation.base.prefer);
     markPhase(state, 'parse');
-    const writePlanRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled !== false);
+    const writePlanRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled === true);
 
     const query: QueryAST = {
       table: tableName,
@@ -2175,7 +2174,7 @@ async function handleRpc(
   hooks: Hooks | undefined,
   bodyLimit: BodyLimit,
   maxRows: number | undefined,
-  dbPlanEnabled = true,
+  dbPlanEnabled = false,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it

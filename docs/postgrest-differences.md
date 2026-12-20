@@ -47,8 +47,8 @@ PostgREST has no equivalent of:
   the other engines map their native plan onto the same top-level shape
   (`[{ Plan: { Node Type, … } }]`), using the text plan where the engine has
   no JSON plan. `options=analyze` is answered `406 PGRST107` on Redshift and
-  SQLite, which have no equivalent. `dbPlanEnabled` defaults to `true` (PostgREST
-  defaults it to `false`); see the **Explain** rows of
+  SQLite, which have no equivalent. `dbPlanEnabled` defaults to `false`, as
+  PostgREST's `db-plan-enabled` does; see the **Explain** rows of
   [compatibility.md](compatibility.md).
 
 ## API surface

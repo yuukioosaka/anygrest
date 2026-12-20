@@ -227,7 +227,8 @@ describe('server environment parsing', () => {
       assert.deepEqual(options, { debug: false, maxRows: 1000 });
     });
 
-    it('ANYGREST_DB_PLAN_ENABLED defaults to on and accepts true/false', () => {
+    it('ANYGREST_DB_PLAN_ENABLED defaults to off and accepts true/false', () => {
+      assert.equal(parseServerOptions({}).dbPlanEnabled, undefined);
       assert.equal(parseServerOptions({ ANYGREST_DB_PLAN_ENABLED: 'true' }).dbPlanEnabled, true);
       assert.equal(parseServerOptions({ ANYGREST_DB_PLAN_ENABLED: '0' }).dbPlanEnabled, false);
     });

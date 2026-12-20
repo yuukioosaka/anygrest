@@ -55,10 +55,10 @@ SQLite.
 - **Enabling**: a `dbPlanEnabled` option (env `ANYGREST_DB_PLAN_ENABLED`,
   PostgREST's `db-plan-enabled`). When disabled the plan media type is not
   offered and the request answers `406 PGRST107`, exactly like PostgREST.
-  Decision: anygrest defaults it to **on** for compatibility with the
-  anygrest goal of serving every engine; set it off to match PostgREST's
-  default-off behavior. Document the default in `docs/options.md` and the
-  compatibility notes.
+  Decision: anygrest defaults it to **off**, matching PostgREST's
+  `db-plan-enabled` default; set `ANYGREST_DB_PLAN_ENABLED=true` (or
+  `dbPlanEnabled: true`) to offer the plan media type. Document the default in
+  `docs/options.md` and the compatibility notes.
 - **Errors**: only an unacceptable `Accept` (or plan disabled) is
   `406 PGRST107`. Unknown `options` values are ignored, not `400`.
 - **Security**: the explain runs as the request's role with RLS applied.
@@ -159,7 +159,7 @@ Ordered work items for implementing this plan. Each item is one commit-sized
 change with its own verification; do them in order unless noted.
 
 - [x] **T1. Options and config** — add `dbPlanEnabled` to the server options
-  (`src/server-env.ts`, `ANYGREST_DB_PLAN_ENABLED`, default on) and document
+  (`src/server-env.ts`, `ANYGREST_DB_PLAN_ENABLED`, default off) and document
   it in `docs/options.md`. Verify: `test/server-env.test.ts` covers default,
   `true`, `false` and invalid values.
 - [x] **T2. Plan media type parser** — `src/http/plan-media.ts`: parse

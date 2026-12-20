@@ -44,7 +44,7 @@ async function plan(path: string, accept: string, init: RequestInit = {}): Promi
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100 });
+  anygrest = await createAnygrest(database, { maxRows: 100, dbPlanEnabled: true });
   app = anygrest.app;
 });
 
@@ -53,10 +53,10 @@ after(async () => {
 });
 
 describe('explain (application/vnd.pgrst.plan)', () => {
-  it('answers 406 PGRST107 when dbPlanEnabled is off', async () => {
+  it('answers 406 PGRST107 by default and when dbPlanEnabled is off', async () => {
     const offDb = { knex: createSqliteKnex(), dialect: 'sqlite' as const };
     await seedDemo(offDb.knex);
-    const off = await createAnygrest(offDb, { maxRows: 100, dbPlanEnabled: false });
+    const off = await createAnygrest(offDb, { maxRows: 100 });
     const response = await off.app.fetch(
       new Request('http://localhost/users', { headers: { accept: 'application/vnd.pgrst.plan+json' } }),
     );
@@ -241,6 +241,7 @@ describe('explain on PostgreSQL', () => {
     const pg = await createAnygrest(pgDatabase, {
       jwt: { secret: process.env.JWT_SECRET!, roleClaimKey: '$.role' },
       maxRows: 100,
+      dbPlanEnabled: true,
     });
     pgApp = pg.app;
   });
@@ -295,7 +296,7 @@ describe('explain on PostgreSQL', () => {
   it('answers 406 PGRST107 for a plan request on RPC when dbPlanEnabled is off', async () => {
     const connected = connectDatabase({ client: 'postgres', connection: PG_URL });
     const offDb: Database = { knex: connected.knex, dialect: connected.dialect };
-    const off = await createAnygrest(offDb, { jwt: { secret: process.env.JWT_SECRET!, roleClaimKey: '$.role' }, maxRows: 100, dbPlanEnabled: false });
+    const off = await createAnygrest(offDb, { jwt: { secret: process.env.JWT_SECRET!, roleClaimKey: '$.role' }, maxRows: 100 });
     const response = await off.app.fetch(
       new Request('http://localhost/rpc/does_not_matter', { headers: { accept: 'application/vnd.pgrst.plan+json', authorization: `Bearer ${token()}` } }),
     );
