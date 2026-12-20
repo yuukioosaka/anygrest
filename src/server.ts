@@ -1,4 +1,4 @@
-import { serve } from '@hono/node-server';
+import { serve } from './server-node.js';
 import { createAnygrest } from './app.js';
 import { clientFromUrl, connectDatabase, type DatabaseConfig } from './db/knex.js';
 import { createSqliteKnex } from './db/sqlite.js';

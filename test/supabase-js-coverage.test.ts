@@ -21,7 +21,7 @@ import { createHmac } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import { after, describe, it } from 'node:test';
-import { serve } from '@hono/node-server';
+import { serve } from '../src/server-node.ts';
 import { createClient, type PostgrestError, type SupabaseClient } from '@supabase/supabase-js';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import { clientFromUrl, connectDatabase, type Database as DatabaseClient } from '../src/db/knex.ts';
