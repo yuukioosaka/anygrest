@@ -265,6 +265,13 @@ export interface AnygrestOptions {
    */
   dbAggregates?: boolean;
   /**
+   * Offer the query-plan media type `application/vnd.pgrst.plan`
+   * (PostgREST `db-plan-enabled`). Unlike PostgREST, which defaults it to
+   * `false`, anygrest defaults it to `true`; with it off the plan media type
+   * is not offered and the request answers `406 PGRST107`.
+   */
+  dbPlanEnabled?: boolean;
+  /**
    * Send `Server-Timing` with the measured phases (PostgREST
    * `server-timing-enabled`, on by default).
    */

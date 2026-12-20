@@ -25,6 +25,7 @@ thing upstream.
 | --- | --- | --- | --- |
 | `maxRows` | `number` | — | Hard cap on `limit` (`db-max-rows`). |
 | `dbAggregates` | `boolean` | `false` | Serve aggregate selects (`count()`, `col.sum()`, …) (`db-aggregates-enabled`). Off: `400 PGRST123`. |
+| `dbPlanEnabled` | `boolean` | `true` | Offer the query-plan media type `application/vnd.pgrst.plan` (`db-plan-enabled`; the dev server reads `ANYGREST_DB_PLAN_ENABLED`). Unlike PostgREST (default `false`), anygrest defaults it to `true`; off answers `406 PGRST107`. See [querying.md](querying.md#query-plans). |
 | `tables` | `string[] \| (table: TableMeta) => boolean` | all tables | Expose only these tables (or those the predicate accepts). Excluded tables are never served at `/<table>` and never listed by the OpenAPI document (`GET /`), whatever `openApiMode` is. |
 | `schemas` | `string[]` | `['public']` | Serve several schemas (`db-schemas`); the first is the default. `Accept-Profile` (reads) / `Content-Profile` (writes) picks one; an unexposed name is `406 PGRST106`. Schema names are bound as query parameters, not spliced into SQL, so on PostgreSQL any schema name (mixed case, quotes, spaces) is accepted. On Oracle a name must be a plain identifier (`[A-Za-z_$][A-Za-z0-9_$]*`), since Oracle cannot bind identifiers; a bad name fails `createAnygrest` with `invalid Oracle schema name`. |
 | `readOnly` | `boolean` | `false` | Refuse every write with `405 PGRST117` (`db-read-only`). A runtime layer, not a DB grant: a `STABLE` routine that writes still writes. |

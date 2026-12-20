@@ -295,6 +295,9 @@ export function parseServerOptions(env: Record<string, string | undefined>): imp
   if (env.ANYGREST_DB_AGGREGATES !== undefined) {
     options.dbAggregates = parseEnvBoolean(env.ANYGREST_DB_AGGREGATES, 'ANYGREST_DB_AGGREGATES', false);
   }
+  if (env.ANYGREST_DB_PLAN_ENABLED !== undefined) {
+    options.dbPlanEnabled = parseEnvBoolean(env.ANYGREST_DB_PLAN_ENABLED, 'ANYGREST_DB_PLAN_ENABLED', true);
+  }
   if (env.ANYGREST_SERVER_TIMING !== undefined) {
     options.serverTiming = parseEnvBoolean(env.ANYGREST_SERVER_TIMING, 'ANYGREST_SERVER_TIMING', true);
   }
