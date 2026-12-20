@@ -1,9 +1,11 @@
 # anygrest Docker image
 
+Repository: https://github.com/yuukioosaka/anygrest
+
 Run the anygrest server (`src/server.ts`) in a container. The image is built
-from the repository root with the [`Dockerfile`](../Dockerfile); every
+from the repository root with the [`Dockerfile`](https://github.com/yuukioosaka/anygrest/blob/main/Dockerfile); every
 `createAnygrest` option can be set through environment variables (see
-[docs/getting-started.md](../docs/getting-started.md)).
+[docs/getting-started.md](https://github.com/yuukioosaka/anygrest/blob/main/docs/getting-started.md)).
 
 ## Build
 
@@ -39,7 +41,7 @@ docker run --rm -d --name anygrest \
   anygrest
 ```
 
-Prepare the database with [`examples/postgres/schema.sql`](../examples/postgres/schema.sql)
+Prepare the database with [`examples/postgres/schema.sql`](https://github.com/yuukioosaka/anygrest/blob/main/examples/postgres/schema.sql)
 first (roles `authenticator`/`anon`/`web_user`, RLS policies and seed data):
 
 ```bash
@@ -67,7 +69,7 @@ name instead (`postgres://authenticator:authenticator@anygrest-pg:5432/app`).
 | `ANYGREST_DEBUG` | `false` | Log SQL with bound values (dev only). |
 
 The full list (transaction, logging, schema cache, OpenAPI, path prefix, …) is
-in [docs/getting-started.md](../docs/getting-started.md).
+in [docs/getting-started.md](https://github.com/yuukioosaka/anygrest/blob/main/docs/getting-started.md).
 
 ## Verify
 
@@ -91,7 +93,7 @@ curl -H "Authorization: Bearer $TOKEN" "http://localhost:3000/posts?select=id,ti
 
 ## Publishing to Docker Hub
 
-The [`docker.yml`](../.github/workflows/docker.yml) workflow builds and pushes
+The [`docker.yml`](https://github.com/yuukioosaka/anygrest/blob/main/.github/workflows/docker.yml) workflow builds and pushes
 the image on every `v*` tag, and can be run manually from Actions
 (`workflow_dispatch`, with a `force` input to rebuild an existing tag). It
 checks whether `<image>:v<version>` already exists on Docker Hub and skips the
