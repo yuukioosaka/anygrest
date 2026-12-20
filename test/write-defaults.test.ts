@@ -31,7 +31,7 @@ async function request(path: string, init: RequestInit): Promise<{ status: numbe
 
 before(async () => {
   db = knex({ client: 'sqlite3', connection: { filename: ':memory:' }, useNullAsDefault: true });
-  await seedDemo(db);
+  await seedDemo(db as never);
   anygrest = await createAnygrest({ knex: db, dialect: 'sqlite' } as never, { maxRows: 100, debug: false });
   app = anygrest.app;
   db.on('query', (query: { sql: string }) => {

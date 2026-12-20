@@ -1,6 +1,6 @@
 // AWS Lambda (API Gateway HTTP API or Function URL, payload v2).
-// `handle` from `hono/aws-lambda` converts APIGatewayProxyEventV2 <-> Request.
-import { handle } from 'hono/aws-lambda';
+// `handle` from `@hono/aws-lambda` converts APIGatewayProxyEventV2 <-> Request.
+import { handle } from '@hono/aws-lambda';
 import { Hono } from 'hono';
 import { createAnygrest } from '../../src/app.ts';
 import { connectDatabase } from '../../src/db/knex.ts';

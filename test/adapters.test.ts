@@ -63,7 +63,7 @@ function apiGatewayEvent(path: string, search = '', headers: Record<string, stri
   };
 }
 
-describe('AWS Lambda adapter (hono/aws-lambda)', () => {
+describe('AWS Lambda adapter (@hono/aws-lambda)', () => {
   it('serves API Gateway payload v2 events', async () => {
     const { handler } = (await import('../examples/aws-lambda/handler.ts')) as unknown as {
       handler: LambdaHandler;
