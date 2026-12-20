@@ -1941,7 +1941,7 @@ async function handleRequest(
           );
           rows = payload.rows ?? rows;
         }
-        const replaceCtx = writeContext(handle);
+        const replaceCtx: { database: DbHandle; schema: SchemaCache; maxInsertRows?: number; explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>; lastExplain?: unknown } = { ...writeContext(handle), ...(writePlanRequest !== null ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) } : {}) };
         const written = await replaceRows(
           replaceCtx,
           table,
