@@ -18,10 +18,9 @@ RUN npm ci
 COPY tsconfig.json tsconfig.base.json ./
 COPY src ./src
 COPY docker ./docker
-# Hono is a devDependency (the npm package needs no framework); the image
-# installs it only to build the Docker-only launcher.
-RUN npm install --no-save hono@^4.6.14 \
-    && npx tsc docker/server.ts --outDir dist-docker --rootDir . --module nodenext --moduleResolution nodenext --target es2022 --strict --skipLibCheck --declaration false \
+# `hono` is a devDependency (the npm package needs no framework); it is already
+# installed by `npm ci` above and is only used to compile the Docker launcher.
+RUN npx tsc --ignoreConfig docker/server.ts --outDir dist-docker --rootDir . --module nodenext --moduleResolution nodenext --target es2022 --strict --skipLibCheck --declaration false \
     && npm run build
 
 # Production dependencies only, with optional native drivers built for Alpine.
