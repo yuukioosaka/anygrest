@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { serve } from '@hono/node-server';
+import { serve } from '../src/server-node.ts';
 
 import { createAnygrest, type Anygrest, type AnygrestOptions } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';

@@ -7,7 +7,7 @@
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { after, before, describe, it } from 'node:test';
-import { serve } from '@hono/node-server';
+import { serve } from '../src/server-node.ts';
 import { createClient, type PostgrestError, type SupabaseClient } from '@supabase/supabase-js';
 import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database as DbHandle } from '../src/db/knex.ts';

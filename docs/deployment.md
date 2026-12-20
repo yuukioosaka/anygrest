@@ -106,6 +106,17 @@ server.use('/api', getRequestListener(anygrest.fetch)); // mount under a prefix
 server.listen(3000);
 ```
 
+With no framework at all, `anygrest/server` ships a small `node:http` server
+that needs no extra dependency:
+
+```ts
+import { serve } from 'anygrest/server'; // `serve({ fetch, port, hostname })`
+import { createAnygrest, createSqliteKnex } from 'anygrest';
+
+const anygrest = await createAnygrest({ knex: createSqliteKnex('./app.db'), dialect: 'sqlite' });
+serve({ fetch: anygrest.fetch, port: 3000 });
+```
+
 ## Exposing the API to the internet
 
 Mounting the handler is only half of a deployment: the app-level settings

@@ -11,13 +11,13 @@ anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / MSS
 - Beyond PostgREST: build-time schema cache, TypeScript hooks and custom routes
 
 ```bash
-npm install anygrest knex pg   # swap pg for sqlite3 / mysql2 / mssql / oracledb; @hono/node-server is included
+npm install anygrest knex pg   # swap pg for sqlite3 / mysql2 / mssql / oracledb
 ```
 
 ## Quick example
 
 ```ts
-import { serve } from '@hono/node-server';
+import { serve } from 'anygrest/server';
 import knex from 'knex';
 import { createAnygrest } from 'anygrest';
 

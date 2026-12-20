@@ -66,7 +66,7 @@ const anygrest = await createAnygrest(database, {
 ## Example: a hardened public deployment
 
 ```ts
-import { serve } from '@hono/node-server';
+import { serve } from 'anygrest/server';
 import knex from 'knex';
 import { createAnygrest } from 'anygrest';
 

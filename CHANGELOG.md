@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.8 (2026-12-20)
+
+### Changed
+
+- **`@hono/node-server` is no longer a runtime dependency.** `anygrest/server` (`src/server-node.ts`) now exports a small `serve({ fetch, port, hostname })` built on `node:http`, used by `npm start` / Docker and exported for hosts (README and docs examples import `serve` from `anygrest/server`). `@hono/node-server` stays a devDependency for the tests and framework examples.
+
 ## 0.8.7 (2026-12-20)
 
 ### Features

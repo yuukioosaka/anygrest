@@ -1,6 +1,6 @@
 {
   "name": "anygrest",
-  "version": "0.8.7",
+  "version": "0.8.8",
   "description": "PostgREST-compatible REST API auto-generated from any SQL database (PostgreSQL, CockroachDB, MySQL/MariaDB, MSSQL, Oracle, SQLite)",
   "type": "module",
   "license": "MIT",
@@ -20,8 +20,8 @@
       "import": "./dist/src/index.js"
     },
     "./server": {
-      "types": "./dist/src/server.d.ts",
-      "import": "./dist/src/server.js"
+      "types": "./dist/src/server-node.d.ts",
+      "import": "./dist/src/server-node.js"
     }
   },
   "files": [
@@ -55,10 +55,10 @@
     }
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.6",
     "knex": "^3.1.0"
   },
   "devDependencies": {
+    "@hono/node-server": "^2.1.6",
     "@supabase/supabase-js": "^2.119.2",
     "@types/express": "^5.0.6",
     "@types/mssql": "^12.3.2",

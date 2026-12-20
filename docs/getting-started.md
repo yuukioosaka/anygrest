@@ -112,7 +112,7 @@ with a message naming the variable:
 ## 3. Create the handler
 
 ```ts
-import { serve } from '@hono/node-server';
+import { serve } from 'anygrest/server';
 import { createAnygrest } from 'anygrest';
 
 const anygrest = await createAnygrest(database, {
