@@ -121,7 +121,9 @@ describe('framework adapters (pathPrefix: rest/v1)', () => {
 
   it('answers PGRST125 outside the prefix', async () => {
     // `pathPrefix` narrows the app: `/posts` is not an alias for `/rest/v1/posts`.
-    const response = await anygrestRequest(new Request('http://localhost:3000/posts?select=id'));
+    // Authentication runs before routing, so the request has to carry a token
+    // to reach the router's PGRST125.
+    const response = await anygrestRequest(new Request('http://localhost:3000/posts?select=id', { headers: AUTH }));
     assert.equal(response.status, 404);
     assert.equal(((await response.json()) as { code: string }).code, 'PGRST125');
   });
