@@ -9,6 +9,7 @@
     "docker/server.ts",
     "examples/**/server.ts",
     "examples/aws-lambda/**",
+    "examples/platforms/**",
     "examples/**/node_modules",
     "examples/nextjs/app/**",
     "examples/nextjs/next.config.ts",
