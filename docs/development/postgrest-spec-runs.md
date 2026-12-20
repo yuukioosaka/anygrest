@@ -45,7 +45,7 @@ Most of what fails cannot pass against one long-running server:
 
 | Spec | Distinct | Symptom |
 | --- | --- | --- |
-| `PlanSpec` | 41 | `?select=…` plan output is a PostgreSQL `EXPLAIN` document; with `db-plan-enabled=false` upstream answers 406 and anygrest 409. |
+| `PlanSpec` | 15 | 88 examples (44 per pipeline mode), 30 failures; the 15 distinct ones are listed below. |
 | `QuerySpec` | 3 | see below |
 | `ErrorSpec` | 6 | `details`/`hint` text differs from `pg`'s. |
 | `CustomMediaSpec` | 4 | custom media types on embeds. |

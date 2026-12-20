@@ -419,28 +419,28 @@ const probes: Probe[] = [
 
   // --- explain -------------------------------------------------------------
   // PostgREST renders a query plan for `Accept: application/vnd.pgrst.plan`
-  // (postgrest-js `explain()`, with or without `analyze`). anygrest does not
-  // implement the media type, so the answer is the same 406 PGRST107 on every
-  // engine: the refusal happens in the Accept negotiation, before any SQL.
+  // (postgrest-js `explain()`, with or without `analyze`). The request's
+  // `for` is the JSON representation, and the plan media type answers 200
+  // with the plan as its body.
   {
     group: 'Explain',
     feature: 'explain (Accept: application/vnd.pgrst.plan)',
     request: {
       path: '/posts?select=id&limit=1',
-      init: { headers: { accept: 'application/vnd.pgrst.plan+text; for="application/json"; options=;' } },
+      init: { headers: { accept: 'application/vnd.pgrst.plan+json; for="application/json"; options=;' } },
     },
     expectedWhenUnsupported: 'error',
-    note: 'not implemented: anygrest answers 406 PGRST107 (the media type is not offered) on every engine',
+    note: 'EXPLAIN of the compiled statement (PostgreSQL EXPLAIN, per-engine mapping elsewhere)',
   },
   {
     group: 'Explain',
     feature: 'explain analyze (options=analyze)',
     request: {
       path: '/posts?select=id&limit=1',
-      init: { headers: { accept: 'application/vnd.pgrst.plan+text; for="application/json"; options=analyze;' } },
+      init: { headers: { accept: 'application/vnd.pgrst.plan+json; for="application/json"; options=analyze;' } },
     },
     expectedWhenUnsupported: 'error',
-    note: 'not implemented: EXPLAIN ANALYZE; the same 406 PGRST107 as explain',
+    note: 'EXPLAIN ANALYZE (engines without an analyze equivalent answer 406 PGRST107)',
   },
 ];
 

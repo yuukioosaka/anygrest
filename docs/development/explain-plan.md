@@ -220,7 +220,7 @@ change with its own verification; do them in order unless noted.
   `Content-Type` echo, unknown options ignored, `for` variants, writes, RPC,
   disabled 406, per-engine normalized shape. This is the regression gate for
   T2–T15.
-- [ ] **T17. Spec harness and docs** — run the ported `PlanSpec` against
+- [x] **T17. Spec harness and docs** — run the ported `PlanSpec` against
   anygrest; update `test/postgrest-spec/KNOWN-NON-ISSUES.md` and
   `docs/development/postgrest-spec-runs.md`; update `docs/compatibility.md`
   (Explain rows, fix the 406/409 claim), `docs/postgrest-differences.md`,

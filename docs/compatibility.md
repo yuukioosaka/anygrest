@@ -6,9 +6,10 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 `yes` means a real request against that engine returned a successful response.
 `no` means the feature could not be served, and the reasons table says why. A `no` is
 a property of the engine or of its type system, not of a missing code path, except
-where the reason says otherwise. `no` on every engine (the **Explain** rows) means
-anygrest does not implement the feature at all: PostgREST's query-plan media type
-`application/vnd.pgrst.plan` is answered `406 PGRST107` before any SQL runs.
+where the reason says otherwise. The **Explain** rows are hand-maintained: the
+query-plan media type `application/vnd.pgrst.plan` is served by every engine except
+where `options=analyze` has no engine equivalent (Redshift and SQLite, answered
+`406 PGRST107`).
 
 | | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -47,8 +48,8 @@ anygrest does not implement the feature at all: PostgREST's query-plan media typ
 | routines (RPC) | yes | yes | yes | yes | yes | yes |
 | set-returning routine | yes | no | no | no | yes | yes |
 | **Explain** |  |  |  |  |  |  |
-| explain (Accept: application/vnd.pgrst.plan) | no | no | no | no | no | no |
-| explain analyze (options=analyze) | no | no | no | no | no | no |
+| explain (Accept: application/vnd.pgrst.plan) | yes | yes | yes | yes | yes | yes |
+| explain analyze (options=analyze) | yes | yes | yes | yes | yes | yes |
 
 ## Why a cell says no
 
@@ -59,8 +60,8 @@ anygrest does not implement the feature at all: PostgREST's query-plan media typ
 | cs (array contains) |  |  | refused by name (PGRST100) | refused by name (PGRST100) | the engine has no array type (its JSON has no containment operator) | the engine has no array type (its JSON has no containment operator) |
 | adj (range adjacent) |  | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type |
 | set-returning routine |  | no such routine in the fixture | the engine has no routine that returns a result set | the engine has no routine that returns a result set |  |  |
-| explain (Accept: application/vnd.pgrst.plan) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) |
-| explain analyze (options=analyze) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) | media type not offered (PGRST107) |
+| explain (Accept: application/vnd.pgrst.plan) |  |  |  |  |  |  |
+| explain analyze (options=analyze) |  |  |  |  |  |  |
 
 ### Fixture objects a target cannot create
 
@@ -111,8 +112,8 @@ on MySQL, where the schema is the database). The status code and the code
 - **upsert (merge-duplicates)** — ON CONFLICT on the PostgreSQL family, ON DUPLICATE KEY on MySQL/MariaDB, MERGE on MSSQL / Oracle
 - **routines (RPC)** — each engine's catalog is read; arguments are positional outside PostgreSQL
 - **set-returning routine** — PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function
-- **explain (Accept: application/vnd.pgrst.plan)** — not implemented: anygrest answers 406 PGRST107 (the media type is not offered) on every engine
-- **explain analyze (options=analyze)** — not implemented: EXPLAIN ANALYZE; the same 406 PGRST107 as explain
+- **explain (Accept: application/vnd.pgrst.plan)** — PostgreSQL matches PostgREST; the other engines map their native plan onto the common node shape (text plan where the engine has no JSON plan)
+- **explain analyze (options=analyze)** — supported wherever the engine can execute the statement for its plan (not Redshift or SQLite: 406 PGRST107)
 - Every engine shares the same fixture tables; the JSON / array / range columns are
   created per engine in that engine's own spelling, so a `no` there reflects the type
   system rather than the fixture.
