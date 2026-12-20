@@ -1,10 +1,12 @@
 // Next.js cannot resolve modules outside its project root, so this example uses
-// the package entry points instead of the `examples/_shared` helpers.
+// the package entry points (`npm install anygrest knex pg`).
 import type { Knex } from 'knex';
 import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
 
-/** URL prefix this example is mounted on (see `app/api/anygrest/[[...path]]`). */
-export const MOUNT = '/api/anygrest';
+// The API is served under /rest/v1 (the path supabase-js asks for) by the
+// catch-all route `app/rest/v1/[[...path]]/route.ts`.
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 export type { Anygrest, Knex };
 
@@ -15,6 +17,7 @@ if (!secret) throw new Error('JWT_SECRET is required (see examples/postgres/sche
 // Hardening for a local example: CORS is limited to local origins (the default
 // allows any). `GET /` (OpenAPI) is off by default.
 const OPTIONS = {
+  pathPrefix: PREFIX,
   jwt: { secret, roleClaimKey: '$.role' },
   cors: {
     allowedOrigins: [
@@ -37,21 +40,13 @@ function getInstance(): Promise<{ anygrest: Anygrest; db: Knex }> {
 }
 
 /**
- * Routes match from the root, so the mount prefix has to be removed before
- * dispatching (the route lives at `app/api/anygrest/[[...path]]`).
+ * Dispatches a Next.js route request to the anygrest app. The route lives at
+ * `/rest/v1/...`, which is the prefix the app itself serves (`pathPrefix`), so
+ * the request is passed through as it is.
  */
-function rebaseRequest(request: Request): Request {
-  const reqUrl = new URL(request.url);
-  if (!reqUrl.pathname.startsWith(MOUNT)) return request;
-  const inner = new URL(reqUrl.pathname.slice(MOUNT.length) || '/', reqUrl.origin);
-  inner.search = reqUrl.search;
-  return new Request(inner, request);
-}
-
-/** Dispatches a Next.js route request to the anygrest app. */
 export async function anygrestRequest(request: Request): Promise<Response> {
   const { anygrest } = await getInstance();
-  return anygrest.app.fetch(rebaseRequest(request));
+  return anygrest.app.fetch(request);
 }
 
 /** Releases the database pool (used by tests and graceful shutdown). */

@@ -32,15 +32,15 @@ should_run() {
   want "$1" "${selected[@]}"
 }
 
-if should_run hono; then run hono 3401 /api; fi
-if should_run node-http; then run node-http 3402 ''; fi
-if should_run express; then run express 3403 /api; fi
-if should_run fastify; then run fastify 3404 /api; fi
+if should_run hono; then run hono 3401 /rest/v1; fi
+if should_run node-http; then run node-http 3402 /rest/v1; fi
+if should_run express; then run express 3403 /rest/v1; fi
+if should_run fastify; then run fastify 3404 /rest/v1; fi
 if should_run nextjs; then
   ( cd "$ROOT/nextjs" && npx --no-install next build --webpack > /tmp/anygrest-nextjs-build.log 2>&1 ) || {
     echo "nextjs build failed"; tail -20 /tmp/anygrest-nextjs-build.log; FAILED+=(nextjs)
   }
-  run nextjs 3405 /api/anygrest "npx --no-install next start -p \$PORT"
+  run nextjs 3405 /rest/v1 "npx --no-install next start -p \$PORT"
 fi
 
 echo

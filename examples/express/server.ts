@@ -1,10 +1,12 @@
-// Express 5: anygrest mounted as middleware under /api.
+// Express 5: anygrest mounted as middleware under /rest/v1.
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`).
 import express from 'express';
 import { getRequestListener } from '@hono/node-server';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
 
-export const MOUNT = '/api';
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -17,6 +19,7 @@ function getInstance(): Promise<Anygrest> {
     return createAnygrest(
       { knex, dialect },
       {
+        pathPrefix: PREFIX,
         jwt: { secret, roleClaimKey: '$.role' },
         cors: {
           allowedOrigins: [
@@ -44,7 +47,15 @@ const app = express();
 // the mount point is handed over untouched (no express.json(), no routing).
 app.use(
   MOUNT,
-  getRequestListener(async (request) => (await getInstance()).app.fetch(request)),
+  getRequestListener(async (request) => {
+    // `app.use(MOUNT, ...)` strips the mount prefix from `request.url`; put
+    // it back, as raw text, so the app sees the `/rest/v1` its routes are
+    // defined under (the app matches on the raw path, not the parsed URL).
+    const url = request.url;
+    const pathStart = url.indexOf('/', url.indexOf('://') + 3);
+    const restored = `${url.slice(0, pathStart)}${MOUNT}${url.slice(pathStart)}`;
+    return (await getInstance()).app.fetch(new Request(restored, request));
+  }),
 );
 
 export const server = app;

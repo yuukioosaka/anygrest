@@ -1,5 +1,5 @@
 // Anygrest served from a Next.js App Router catch-all route handler.
-//   GET/POST/PATCH/DELETE /api/anygrest/:table
+//   GET/POST/PATCH/DELETE /rest/v1/:table
 //
 // The route delegates to `anygrestRequest()` so the exact same logic is covered
 // by `test/frameworks.test.ts` without booting Next.js.

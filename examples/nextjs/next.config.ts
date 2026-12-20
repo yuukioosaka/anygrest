@@ -22,6 +22,7 @@ const nextConfig: NextConfig = {
   // Also keep the optional drivers out of the server bundle for Turbopack and
   // for any other bundler that honours this option.
   serverExternalPackages: [
+    'anygrest',
     'knex',
     'pg',
     'mysql2',

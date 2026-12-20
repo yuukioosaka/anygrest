@@ -3,11 +3,13 @@
 //
 // anygrest's app is a plain `(Request) => Response` handler, i.e. a Vercel
 // route handler already; no adapter is needed.
-import { createAnygrest } from '../../../src/app.ts';
-import { connectDatabase } from '../../../src/db/knex.ts';
+import { connectDatabase, createAnygrest } from 'anygrest';
 
 export const runtime = 'nodejs'; // pg uses sockets; Edge would not work
 export const dynamic = 'force-dynamic';
+
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -18,6 +20,7 @@ const { fetch } = (
   await createAnygrest(
     { knex, dialect },
     {
+      pathPrefix: PREFIX,
       jwt: { secret, roleClaimKey: '$.role' },
       cors: {
         allowedOrigins: [

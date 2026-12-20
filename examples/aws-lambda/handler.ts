@@ -1,9 +1,12 @@
 // AWS Lambda (API Gateway HTTP API or Function URL, payload v2).
 // `handle` from `@hono/aws-lambda` converts APIGatewayProxyEventV2 <-> Request.
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`).
 import { handle } from '@hono/aws-lambda';
 import { Hono } from 'hono';
-import { createAnygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest } from 'anygrest';
+
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -17,6 +20,7 @@ const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url 
 const anygrest = await createAnygrest(
   { knex, dialect },
   {
+    pathPrefix: PREFIX,
     jwt: { secret, roleClaimKey: '$.role' },
     cors: { allowedOrigins: ['http://localhost:3000'] },
   },

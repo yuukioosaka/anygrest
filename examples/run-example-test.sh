@@ -8,14 +8,14 @@
 # `examples/postgres/schema.sql` (the defaults match `examples/postgres`):
 #
 #   DATABASE_URL=postgres://authenticator:authenticator@localhost/app \
-#   JWT_SECRET=dev-secret ./run-example-test.sh hono 3401 /api
+#   JWT_SECRET=dev-secret ./run-example-test.sh hono 3401 /rest/v1
 #
 # The tests assume the seed data from that file (posts 1..3, users Ada/Alan).
 set -uo pipefail
 
 DIR="${1:?usage: run-example-test.sh <dir> <port> <prefix> [start-command]}"
 PORT="${2:?port}"
-PREFIX="${3-}"            # '' means the app owns the root
+PREFIX="${3-/rest/v1}"     # the examples serve under pathPrefix ['rest', 'v1']
 START="${4:-npx --no-install tsx server.ts}"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BASE="http://127.0.0.1:${PORT}${PREFIX}"
@@ -135,8 +135,8 @@ esac
 # 7. OpenAPI document is off (`openapi: false`): the root answers 404.
 OPENAPI="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "${BASE}/")"
 case "$OPENAPI" in
-  *404*) pass "GET ${PREFIX}/ -> 404 (openapi: false)" ;;
-  *) fail "GET ${PREFIX}/ -> $(printf '%s' "$OPENAPI" | tr '\n' ' ')" ;;
+  *404*) pass "GET ${PREFIX:-/} -> 404 (openapi: false)" ;;
+  *) fail "GET ${PREFIX:-/} -> $(printf '%s' "$OPENAPI" | tr '\n' ' ')" ;;
 esac
 
 if [ "$FAILURES" -eq 0 ]; then

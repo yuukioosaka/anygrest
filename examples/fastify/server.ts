@@ -1,10 +1,11 @@
-// Fastify 5: anygrest served through a catch-all route.
+// Fastify 5: anygrest served through a catch-all route under /rest/v1.
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`).
 import Fastify from 'fastify';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
-import { mountAt } from '../_shared/mount.ts';
+import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
 
-export const MOUNT = '/api';
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -17,6 +18,7 @@ function getInstance(): Promise<Anygrest> {
     return createAnygrest(
       { knex, dialect },
       {
+        pathPrefix: PREFIX,
         jwt: { secret, roleClaimKey: '$.role' },
         cors: {
           allowedOrigins: [
@@ -32,7 +34,8 @@ function getInstance(): Promise<Anygrest> {
 const fastify = Fastify({ logger: false });
 
 // Fastify hands us the raw Node request/reply; reassemble them into the
-// standard Request/Response pair `app.fetch` works with.
+// standard Request/Response pair `app.fetch` works with. The prefix is part of
+// the routes (`pathPrefix`), so the URL is passed through as it is.
 fastify.all(`${MOUNT}/*`, async (request, reply) => {
   const anygrest = await getInstance();
   const host = `http://${request.headers.host ?? 'localhost'}`;
@@ -43,7 +46,7 @@ fastify.all(`${MOUNT}/*`, async (request, reply) => {
     init.body = typeof request.body === 'string' ? request.body : JSON.stringify(request.body);
   }
 
-  const response = await mountAt(anygrest.app.fetch, { prefix: MOUNT })(new Request(reqUrl, init));
+  const response = await anygrest.app.fetch(new Request(reqUrl, init));
 
   reply.status(response.status);
   response.headers.forEach((value, key) => reply.header(key, value));

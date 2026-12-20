@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "start": "tsx server.ts",
-    "test": "bash ../run-example-test.sh fastify 3000 /api"
+    "test": "bash ../run-example-test.sh fastify 3000 /rest/v1"
   },
   "dependencies": {
     "anygrest": "file:../..",

@@ -13,11 +13,10 @@ import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import type { Database as DbHandle } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
-import { mountAt } from '../examples/_shared/mount.ts';
 
 // `createClient` mounts its REST client at `<url>/rest/v1` (Supabase's gateway
-// path). PostgREST itself serves `/posts`, so the Supabase-style path is
-// stripped before anygrest sees the request, exactly like a Supabase proxy.
+// path). PostgREST itself serves `/posts`; `pathPrefix: ['rest', 'v1']` makes
+// anygrest serve that path directly, as the examples do.
 const MOUNT = '/rest/v1';
 
 const ANON_KEY = 'anygrest-smoke-anon-key';
@@ -110,9 +109,14 @@ const port = (): number => boundPort;
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose', openapi: true });
+  anygrest = await createAnygrest(database, {
+    maxRows: 100,
+    clientErrorVerbosity: 'verbose',
+    openapi: true,
+    pathPrefix: ['rest', 'v1'],
+  });
 
-  const fetch = mountAt(anygrest.app.fetch, { prefix: MOUNT });
+  const fetch = anygrest.app.fetch;
   const bound = await new Promise<number>((resolve, reject) => {
     server = serve({ fetch, port: 0 }, (info) => resolve(info.port));
     server.once('error', reject);
@@ -411,9 +415,9 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
   });
 
   it('serves the OpenAPI document at the server root', async () => {
-    // `createClient` only talks to `/rest/v1/...`, which `mountAt` strips; the
-    // document itself stays at `/`, so it is checked directly.
-    const response = await fetch(`http://127.0.0.1:${port()}/`);
+    // `createClient` only talks to `/rest/v1/...`; the document sits under the
+    // prefix at `/rest/v1/`, so it is checked directly.
+    const response = await fetch(`http://127.0.0.1:${port()}${MOUNT}/`);
     assert.equal(response.status, 200);
     assert.equal(((await response.json()) as { swagger: string }).swagger, '2.0');
   });

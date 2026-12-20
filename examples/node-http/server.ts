@@ -1,10 +1,13 @@
 // Plain Node.js HTTP server — no framework at all.
+// `anygrest` comes from the npm package (`npm install anygrest knex pg`);
+// `getRequestListener` from `@hono/node-server` adapts the fetch handler.
 import { createServer } from 'node:http';
 import { getRequestListener } from '@hono/node-server';
-import { createAnygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest } from 'anygrest';
 
-export const MOUNT = '';
+// The API is served under /rest/v1 (the path supabase-js asks for).
+export const PREFIX = ['rest', 'v1'];
+export const MOUNT = `/${PREFIX.join('/')}`;
 
 const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
 const secret = process.env.JWT_SECRET;
@@ -14,6 +17,7 @@ const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url 
 const anygrest = await createAnygrest(
   { knex, dialect },
   {
+    pathPrefix: PREFIX,
     jwt: { secret, roleClaimKey: '$.role' },
     cors: {
       allowedOrigins: [

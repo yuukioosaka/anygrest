@@ -5,17 +5,19 @@
 export type FetchHandler = (request: Request) => Response | Promise<Response>;
 
 export interface MountOptions {
-  /** URL prefix the handler is mounted on, e.g. `/api/anygrest`. */
+  /** URL prefix the handler is mounted on, e.g. `/rest/v1`. */
   prefix?: string;
   /** Rewrite the request URL so the app sees its own root routes (`/posts`). */
   stripPrefix?: boolean;
 }
 
 /**
- * The app routes match from the root, so when it is mounted below a prefix
- * (Next.js route handlers, Express `server.use('/api', ...)`, a Hono
- * `app.all('/api/*')`, …) the prefix has to be removed from the URL before
- * dispatching.
+ * When the app itself owns the prefix, `pathPrefix: ['rest', 'v1']` is the
+ * simpler way (see `createAnygrest`): the routes sit under the prefix and the
+ * request is passed through untouched. This helper is for the other case, where
+ * a framework already routed the request under a prefix the app does not know
+ * about (a catch-all mounted at `/api`, a proxy that adds a base path, …): the
+ * prefix is removed from the URL before dispatching.
  */
 export function rebaseRequest(request: Request, options: MountOptions = {}): Request {
   const { prefix = '', stripPrefix = true } = options;
@@ -23,13 +25,13 @@ export function rebaseRequest(request: Request, options: MountOptions = {}): Req
 
   const url = new URL(request.url);
   if (!url.pathname.startsWith(prefix)) return request;
-
-  const inner = new URL(url.pathname.slice(prefix.length) || '/', url.origin);
-  inner.search = url.search;
-  return new Request(inner, request);
+  const rest = url.pathname.slice(prefix.length);
+  if (rest !== '' && !rest.startsWith('/')) return request;
+  url.pathname = rest || '/';
+  return new Request(url, request);
 }
 
-/** Wraps a fetch handler so it can be mounted under `prefix`. */
+/** Wraps a fetch handler so it accepts requests mounted under `prefix`. */
 export function mountAt(handler: FetchHandler, options: MountOptions = {}): FetchHandler {
   return (request) => handler(rebaseRequest(request, options));
 }

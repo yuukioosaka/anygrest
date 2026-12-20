@@ -17,11 +17,16 @@
  *
  *   TOKEN=$(node -e "…")  # any HS256 token, see below
  *   curl -H "Authorization: Bearer $TOKEN" \
- *     "http://localhost:3000/my_posts?select=id,title"
+ *     "http://localhost:3000/rest/v1/my_posts?select=id,title"
+ *
+ * `anygrest` comes from the npm package (`npm install anygrest knex mysql2`).
  */
 import { serve } from '@hono/node-server';
-import { createAnygrest, type Anygrest } from '../../src/app.ts';
-import { connectDatabase } from '../../src/db/knex.ts';
+import { connectDatabase, createAnygrest, type Anygrest } from 'anygrest';
+
+// The API is served under /rest/v1 (the path supabase-js asks for).
+const PREFIX = ['rest', 'v1'];
+const MOUNT = `/${PREFIX.join('/')}`;
 
 const url =
   process.env.DATABASE_URL ?? 'mysql://authenticator:authenticator@localhost/app';
@@ -42,6 +47,7 @@ const { knex, dialect } = connectDatabase({ client: 'mysql', connection: url });
 const anygrest: Anygrest = await createAnygrest(
   { knex, dialect },
   {
+    pathPrefix: PREFIX,
     context: { schema: database },
     jwt: {
       secret,
@@ -60,7 +66,7 @@ const anygrest: Anygrest = await createAnygrest(
 const port = Number(process.env.PORT ?? 3000);
 serve({ fetch: anygrest.fetch, port, hostname: '127.0.0.1' }, (info) => {
   console.log(`anygrest (${dialect}) on http://localhost:${info.port}`);
-  console.log('  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d/my_posts"', info.port);
+  console.log('  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d%s/my_posts"', info.port, MOUNT);
 });
 
 export { anygrest };

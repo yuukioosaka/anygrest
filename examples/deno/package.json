@@ -1,0 +1,13 @@
+{
+  "name": "anygrest-example-deno",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "deno run --allow-net --allow-env --allow-read --allow-write --allow-sys server.ts"
+  },
+  "dependencies": {
+    "anygrest": "file:../..",
+    "knex": "^3.1.0",
+    "pg": "^8.13.1"
+  }
+}

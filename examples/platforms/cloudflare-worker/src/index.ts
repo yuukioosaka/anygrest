@@ -8,12 +8,16 @@
 // `createKnex` below is the only function that has to change.
 import type { Knex } from 'knex';
 import { Hono } from 'hono';
-import { createAnygrest, type Anygrest } from '../../../../src/app.ts';
+import { createAnygrest, type Anygrest } from 'anygrest';
 
 export interface Env {
   /** Bind your database here (see wrangler.toml). */
   DB?: unknown;
 }
+
+// The API is served under /rest/v1 (the path supabase-js asks for).
+const PREFIX = ['rest', 'v1'];
+const MOUNT = `/${PREFIX.join('/')}`;
 
 const app = new Hono();
 
@@ -34,6 +38,7 @@ function getInstance(env: Env): Promise<{ anygrest: Anygrest; knex: Knex }> {
     const anygrest = await createAnygrest(
       { knex, dialect: 'postgres' },
       {
+        pathPrefix: PREFIX,
         cors: {
           allowedOrigins: [
             'http://localhost:3000',
@@ -46,13 +51,12 @@ function getInstance(env: Env): Promise<{ anygrest: Anygrest; knex: Knex }> {
   return instance;
 }
 
-/** Anything under /api/* is handed to anygrest. */
-app.all('/api/*', async (c) => {
+/** Anything under /rest/v1/* is handed to anygrest as it is. */
+app.all(`${MOUNT}/*`, async (c) => {
   const { anygrest } = await getInstance(c.env as Env);
-  // Strip the mount prefix so the app sees `/posts`.
-  const url = new URL(c.req.url);
-  url.pathname = url.pathname.slice('/api'.length) || '/';
-  return anygrest.app.fetch(new Request(url, c.req.raw));
+  // The prefix is part of the routes (`pathPrefix`), so the request is passed
+  // through as it is.
+  return anygrest.app.fetch(c.req.raw);
 });
 
 app.get('/health', (c) => c.json({ ok: true }));
