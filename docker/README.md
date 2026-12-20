@@ -1,8 +1,10 @@
-# anygrest Docker image
+# anygrest
+
+PostgREST-compatible REST API auto-generated from any SQL database (PostgreSQL, CockroachDB, Redshift, MySQL/MariaDB, MSSQL, Oracle, SQLite).
 
 Repository: https://github.com/yuukioosaka/anygrest
 
-Run the anygrest server (`src/server.ts`) in a container. The image is built
+This image runs the anygrest server (`src/server.ts`) in a container. The image is built
 from the repository root with the [`Dockerfile`](https://github.com/yuukioosaka/anygrest/blob/main/Dockerfile); every
 `createAnygrest` option can be set through environment variables (see
 [docs/getting-started.md](https://github.com/yuukioosaka/anygrest/blob/main/docs/getting-started.md)).
