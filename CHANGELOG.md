@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.6 (2026-12-20)
+
+### Features
+
+- **Query plans (Explain).** `Accept: application/vnd.pgrst.plan` is served on every engine (PostgreSQL, CockroachDB, MySQL/MariaDB, MSSQL, Oracle, SQLite); `dbPlanEnabled` defaults to `false`.
+
+### Removed
+
+- **Amazon Redshift support removed** (dialect, session, explainer, `sql/redshift.sql`, `contextTable` option, tests and docs).
+
+### Documentation
+
+- Regenerated `docs/compatibility.md`.
+
 ## 0.8.5 (2026-12-20)
 
 ### Features
