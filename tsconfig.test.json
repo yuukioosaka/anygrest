@@ -7,6 +7,8 @@
   "include": ["src/**/*.ts", "docker/server-env.ts", "test/**/*.ts", "examples/**/*.ts"],
   "exclude": [
     "docker/server.ts",
+    "examples/**/server.ts",
+    "examples/aws-lambda/**",
     "examples/**/node_modules",
     "examples/nextjs/app/**",
     "examples/nextjs/next.config.ts",
