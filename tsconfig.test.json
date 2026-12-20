@@ -4,19 +4,9 @@
     "module": "ESNext",
     "moduleResolution": "Bundler"
   },
-  "include": ["src/**/*.ts", "docker/server-env.ts", "test/**/*.ts", "examples/**/*.ts"],
+  "include": ["src/**/*.ts", "docker/server-env.ts", "test/**/*.ts"],
   "exclude": [
-    "docker/server.ts",
-    "examples/**/server.ts",
-    "examples/aws-lambda/**",
-    "examples/platforms/**",
     "examples/**/node_modules",
-    "examples/nextjs/app/**",
-    "examples/nextjs/next.config.ts",
-    "examples/bun/**",
-    "examples/deno/**",
-    "examples/platforms/cloudflare-worker/**",
-    "examples/platforms/vercel/**",
     "dist"
   ]
 }
