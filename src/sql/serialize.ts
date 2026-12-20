@@ -308,7 +308,7 @@ function numericBooleanSerializer(table: SerializedTable): RowSerializer {
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */
 export function isPostgresFamily(dialect: DialectInfo): boolean {
   const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
-  return name === 'postgres' || name === 'cockroachdb' || name === 'redshift'
+  return name === 'postgres' || name === 'cockroachdb'
     || (typeof dialect !== 'string' && dialect.cockroach === true);
 }
 

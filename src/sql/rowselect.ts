@@ -35,7 +35,7 @@ export interface RowSelection {
 }
 
 /** Engines where `order`, `offset` and the address sub-query apply to mutations. */
-const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'redshift', 'oracle']);
+const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'oracle']);
 
 /** A mutation is bounded by `limit`, `offset` or `order`. */
 export function boundsMutation(query: QueryAST): boolean {

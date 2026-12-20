@@ -129,7 +129,6 @@ describe('explain (application/vnd.pgrst.plan)', () => {
   it('answers 406 PGRST107 for a dialect without an explainer', () => {
     assert.equal(explainFor('sqlite')?.analyze, false);
     assert.equal(explainFor('postgres')?.analyze, true);
-    assert.equal(explainFor('redshift')?.analyze, false);
   });
 
   it('plans an insert without executing it', async () => {
@@ -390,30 +389,6 @@ describe('explain on CockroachDB', () => {
     assert.equal(
       calls[0],
       `EXPLAIN ANALYZE insert into posts (id, title, doc, tags, created_at) values (DEFAULT, '{"a":"it''s"}', '{"1","x"}', '2020-01-02 03:04:05.006+00:00', (now()))`,
-    );
-  });
-});
-
-describe('explain on Redshift', () => {
-  it('returns EXPLAIN text as-is and wraps it for +json', async () => {
-    const { database, calls } = stubDatabase('redshift', () => [{ 'QUERY PLAN': 'XN Seq Scan on posts' }, { 'QUERY PLAN': '  Filter: (id = 1)' }]);
-    const explainer = explainFor('redshift')!;
-    const text = await explainer.explain(database, { sql: 'select id from posts', bindings: [1] }, { format: 'text', options: [], for: 'application/json' });
-    assert.equal(text.format, 'text');
-    assert.equal(text.body, 'XN Seq Scan on posts\n  Filter: (id = 1)');
-    assert.equal(calls[0], 'EXPLAIN select id from posts');
-
-    const json = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: [], for: 'application/json' });
-    assert.equal(json.format, 'json');
-    assert.deepEqual(json.body, [{ Plan: { 'Node Type': 'text', detail: 'XN Seq Scan on posts\n  Filter: (id = 1)' } }]);
-  });
-
-  it('answers 406 PGRST107 for analyze', async () => {
-    const { database } = stubDatabase('redshift', () => []);
-    const explainer = explainFor('redshift')!;
-    await assert.rejects(
-      explainer.explain(database, { sql: 'select 1' }, { format: 'json', options: ['analyze'], for: 'application/json' }),
-      (error: unknown) => (error as { status?: number; code?: string }).status === 406 && (error as { code?: string }).code === 'PGRST107',
     );
   });
 });

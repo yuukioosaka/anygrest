@@ -12,8 +12,6 @@ version: "3.9"
 # Host ports are deliberately non-default so they do not clash with a local
 # install. `postgrest` is the reference implementation used for the parity test
 # (same postgres, `authenticator`/`anon`/`web_user` roles and RLS policies).
-# Redshift has no community image; its request context is covered by the
-# statement-level assertions in test/session.test.ts.
 
 services:
   postgres:

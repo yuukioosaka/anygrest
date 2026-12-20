@@ -15,7 +15,6 @@
  * | MySQL/MariaDB | `SET ROLE` / `SET ROLE NONE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` (cleared after) | conn  |
  * | MSSQL         | `EXECUTE AS USER` / `REVERT`         | `sp_set_session_context @read_only = 1`      | conn  |
  * | Oracle        | `SET ROLE` (or proxy auth)           | `DBMS_SESSION.SET_CONTEXT` (trusted package) | sess  |
- * | Redshift      | `SET SESSION AUTHORIZATION` (super)  | temp table `anygrest_ctx`                    | sess  |
  *
  * SQLite has no variables and is therefore not supported.
  */
@@ -27,7 +26,6 @@ import { assertOracleIdentifier } from './schema.js';
 export const SESSION_CONTEXT_DIALECTS: readonly Dialect[] = [
   'postgres',
   'cockroachdb',
-  'redshift',
   'mysql',
   'mariadb',
   'mssql',
@@ -61,7 +59,6 @@ export interface RequestContext {
   schema?: string;
 }
 
-export const DEFAULT_CONTEXT_TABLE = 'anygrest_ctx';
 export const DEFAULT_CONTEXT_NAMESPACE = 'anygrest';
 export const DEFAULT_CONTEXT_PACKAGE = 'anygrest_ctx';
 
@@ -80,8 +77,6 @@ export interface ContextOptions {
   schema?: string;
   /** Extra schemas appended to `search_path` (PostgREST `db-extra-search-path`). */
   extraSearchPath?: string[];
-  /** Temp table name on Redshift. */
-  contextTable?: string;
   /** Oracle context namespace (`CREATE CONTEXT`). */
   namespace?: string;
   /** Oracle trusted package exposing the context setters. */
@@ -166,7 +161,7 @@ export interface GucOverrides {
  * requests never share it. The fields are the union of what the
  * connection-scoped engines track: MySQL's user variables and role, MSSQL's
  * session-context keys and impersonation, Oracle's context keys, identifier
- * and role, Redshift's session-authorization switch.
+ * and role.
  */
 export interface SessionTracker {
   /** MySQL: `SET @…` ran; MSSQL: the `sp_set_session_context` keys written. */
@@ -181,8 +176,6 @@ export interface SessionTracker {
   pendingKeys: Set<string>;
   /** Oracle: `SET_IDENTIFIER` ran. */
   identifierWritten: boolean;
-  /** Redshift: `SET SESSION AUTHORIZATION` ran. */
-  switchRole: boolean;
 }
 
 function newTracker(): SessionTracker {
@@ -193,7 +186,6 @@ function newTracker(): SessionTracker {
     keys: [],
     pendingKeys: new Set<string>(),
     identifierWritten: false,
-    switchRole: false,
   };
 }
 
@@ -204,7 +196,6 @@ export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): 
   const name = typeof dialect === 'string' ? dialect : dialect.dialect;
   switch (dialectFamily(name)) {
     case 'postgres':
-      if (name === 'redshift') return new RedshiftSession(options);
       return new PostgresSession(isCockroach(dialect), options);
     case 'mysql':
       return new MysqlSession();
@@ -427,7 +418,7 @@ function isAbortedTransaction(error: unknown): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// PostgreSQL (and CockroachDB, Redshift)
+// PostgreSQL (and CockroachDB)
 // ---------------------------------------------------------------------------
 
 /** Prefix for custom GUCs, used when `request.*` settings are rejected. */
@@ -579,71 +570,11 @@ function isUnknownSettingError(error: unknown): boolean {
   );
 }
 
-/**
- * Redshift accepts session variables through temporary tables only.
- * `sql/redshift.sql` documents the read side.
- *
- * `SET SESSION AUTHORIZATION` changes the session user for the rest of the
- * session, and Redshift does not guarantee it rolls back with the transaction,
- * so `reset` restores the original session user with `RESET SESSION
- * AUTHORIZATION` before the connection returns to the pool.
- */
-export class RedshiftSession implements DialectSession {
-  readonly scope = 'session';
-
-  constructor(private readonly options: ContextOptions = {}) {}
-
-  track(): SessionTracker {
-    return newTracker();
-  }
-
-  async reset(trx: Knex.Transaction, tracker?: SessionTracker): Promise<void> {
-    if (!tracker?.switchRole) return;
-    // Kept set on failure so the error path retries the reset after the
-    // failed commit; cleared once the statement ran.
-    await trx.raw('RESET SESSION AUTHORIZATION');
-    tracker.switchRole = false;
-  }
-
-  dirty(tracker?: SessionTracker): boolean {
-    return tracker?.switchRole === true;
-  }
-
-  async apply(trx: Knex.Transaction, context: RequestContext, tracker?: SessionTracker): Promise<void> {
-    // The name is quoted as one identifier, so a configured table name is never
-    // SQL text of its own.
-    const table = quotePostgres(this.options.contextTable ?? DEFAULT_CONTEXT_TABLE);
-    await trx.raw(`CREATE TEMP TABLE IF NOT EXISTS ${table} (key VARCHAR(64) PRIMARY KEY, value VARCHAR(65535))`);
-    const entries: Array<[string, string]> = [
-      ['jwt_claims', stringifyJson(context.claims)],
-      ['request_method', context.method],
-      ['request_path', context.path],
-      ['request_headers', stringifyJson(lowercaseKeys(context.headers))],
-      ['request_cookies', stringifyJson(context.cookies)],
-      ...(context.timezone ? ([['timezone', context.timezone]] as Array<[string, string]>) : []),
-    ];
-    await trx.raw(`DELETE FROM ${table}`);
-    for (const [key, value] of entries) {
-      await trx.raw(`INSERT INTO ${table} (key, value) VALUES (?, ?)`, [key, value]);
-    }
-    if (context.role) {
-      // Requires a superuser; otherwise grant roles through GRANT instead.
-      assertPlainIdentifier(context.role, 'Redshift role');
-      // Marked before the statement runs: a `SET SESSION AUTHORIZATION` that
-      // fails (or whose reply is lost) may still have switched the session
-      // user, so the reset must try `RESET SESSION AUTHORIZATION` and, if that
-      // fails too, the connection is discarded.
-      if (tracker) tracker.switchRole = true;
-      await trx.raw(`SET SESSION AUTHORIZATION ${quotePostgres(context.role)}`);
-    }
-  }
-}
 
 function quotePostgres(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
-// ---------------------------------------------------------------------------
 // MySQL / MariaDB
 // ---------------------------------------------------------------------------
 

@@ -823,7 +823,7 @@ function wrapOne(options: ApplyFiltersOptions, name: string): string {
 
 /** PostgreSQL family supports native `ILIKE`. */
 function nativeIlike(dialect: Dialect): boolean {
-  return dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift';
+  return dialect === 'postgres' || dialect === 'cockroachdb';
 }
 
 /**
@@ -1048,5 +1048,5 @@ function textSearchQuery(dialect: Dialect, operator: string): string {
 
 /** Engines with a real boolean type: `IS TRUE` / `IS FALSE`. */
 function booleanLiterals(dialect: Dialect): boolean {
-  return dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift';
+  return dialect === 'postgres' || dialect === 'cockroachdb';
 }

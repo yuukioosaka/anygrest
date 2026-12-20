@@ -66,7 +66,6 @@ export {
   OracleSession,
   parseCookies,
   PostgresSession,
-  RedshiftSession,
   SESSION_CONTEXT_DIALECTS,
   sessionFor,
   supportsSessionContext,

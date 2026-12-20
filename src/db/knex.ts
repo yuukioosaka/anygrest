@@ -7,8 +7,8 @@ import { guardDisposedConnections } from './session.js';
  * Database engines anygrest can talk to through Knex.
  *
  * `mariadb` is an alias for `mysql` (Knex uses the same `mysql2` driver);
- * `cockroachdb` and `redshift` are aliases for `postgres` (same wire protocol,
- * with a few capability differences, see `dialectCapabilities`).
+ * `cockroachdb` is an alias for `postgres` (same wire protocol, with a few
+ * capability differences, see `dialectCapabilities`).
  */
 
 /**
@@ -46,7 +46,6 @@ export type Dialect =
   | 'sqlite'
   | 'postgres'
   | 'cockroachdb'
-  | 'redshift'
   | 'mysql'
   | 'mariadb'
   | 'mssql'
@@ -94,7 +93,6 @@ export const DIALECT_ALIASES: Record<string, Dialect> = {
   cockroachdb: 'cockroachdb',
   cockroach: 'cockroachdb',
   'cockroach-db': 'cockroachdb',
-  redshift: 'redshift',
   mysql: 'mysql',
   mysql2: 'mysql',
   mariadb: 'mariadb',
@@ -139,7 +137,6 @@ export function dialectFamily(dialect: Dialect): DialectFamily {
       return 'sqlite';
     case 'postgres':
     case 'cockroachdb':
-    case 'redshift':
       return 'postgres';
     case 'mysql':
     case 'mariadb':
@@ -161,7 +158,6 @@ function toKnexClient(dialect: Dialect): string {
       return 'sqlite3';
     case 'postgres':
     case 'cockroachdb':
-    case 'redshift':
       return 'pg';
     case 'mysql':
     case 'mariadb':
@@ -182,7 +178,7 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
   const dialect = normalizeDialect(config.client);
   if (!dialect) {
     throw new Error(
-      `unsupported client '${config.client}' (expected one of: sqlite, postgres, cockroachdb, redshift, mysql, mariadb, mssql, oracle)`,
+      `unsupported client '${config.client}' (expected one of: sqlite, postgres, cockroachdb, mysql, mariadb, mssql, oracle)`,
     );
   }
 
@@ -204,7 +200,7 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
           ...(config.options ?? {}),
         };
 
-  const poolConnections = dialect === 'postgres' || dialect === 'cockroachdb' || dialect === 'redshift'
+  const poolConnections = dialect === 'postgres' || dialect === 'cockroachdb'
     ? applyPostgresTextParsers(base)
     : false;
   const instance = knex(base as Knex.Config);
@@ -577,7 +573,7 @@ export interface DialectCapabilities {
 
 export function dialectCapabilities(dialect: DialectInfo): DialectCapabilities {
   const name = typeof dialect === 'string' ? dialect : dialect.dialect;
-  const postgres = name === 'postgres' || name === 'cockroachdb' || name === 'redshift';
+  const postgres = name === 'postgres' || name === 'cockroachdb';
   return {
     nativeIlike: postgres,
     insertReturning: postgres || name === 'sqlite',

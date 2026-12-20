@@ -68,7 +68,6 @@ Per-engine names and extras for the request context (see
 | `appSettings` | `Record<string, string>` | `app.settings.*` written on every request (`app.settings`). |
 | `schema` | `string` | Exposed schema (`db-schemas`); on PostgreSQL applied as transaction-local `search_path` (each name is a quoted identifier). On Oracle it must be a plain identifier: a name containing a quote, dot, space or other character fails the start (`invalid Oracle schema name`). |
 | `extraSearchPath` | `string[]` | Extra schemas appended to `search_path` (`db-extra-search-path`). Quoted on PostgreSQL; on Oracle each name must be a plain identifier. |
-| `contextTable` | `string` | Temp table name on Redshift; quoted as one identifier. |
 | `namespace` | `string` | Oracle context namespace (`CREATE CONTEXT`); must be a plain identifier (checked at the session's construction). |
 | `package` | `string` | Oracle trusted package exposing the context setters; must be a plain identifier (checked at the session's construction). |
 

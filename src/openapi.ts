@@ -191,7 +191,7 @@ export interface OpenApiMeta {
   functionComments: Map<string, string>;
 }
 
-const POSTGRES_DIALECTS = new Set<string>(['postgres', 'cockroachdb', 'redshift']);
+const POSTGRES_DIALECTS = new Set<string>(['postgres', 'cockroachdb']);
 
 /** `Catalog/Query.hs` `schemaDescription`: the served schema's comment. */
 const SCHEMA_DESCRIPTION_SQL = `

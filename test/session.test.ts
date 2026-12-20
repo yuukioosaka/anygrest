@@ -16,7 +16,6 @@ import {
   MysqlSession,
   OracleSession,
   PostgresSession,
-  RedshiftSession,
   guardDisposedConnections,
   parseCookies,
   withRequestContext,
@@ -375,42 +374,6 @@ describe('Oracle session', () => {
   });
 });
 
-describe('Redshift session', () => {
-  it('writes the context to the temp table and switches the session user', async () => {
-    const calls = await apply(new RedshiftSession());
-    assert.match(calls[0]!.sql, /CREATE TEMP TABLE IF NOT EXISTS "anygrest_ctx"/);
-    assert.equal(calls[1]!.sql, 'DELETE FROM "anygrest_ctx"');
-    assert.match(calls[2]!.sql, /INSERT INTO "anygrest_ctx" \(key, value\) VALUES \(\?, \?\)/);
-    assert.equal(calls[calls.length - 1]!.sql, 'SET SESSION AUTHORIZATION "web_user"');
-  });
-
-  it('quotes the configured context table as one identifier instead of splicing it into SQL', async () => {
-    const calls = await apply(new RedshiftSession({ contextTable: 'ctx"; DROP TABLE x; --' }));
-    assert.match(calls[0]!.sql, /CREATE TEMP TABLE IF NOT EXISTS "ctx""; DROP TABLE x; --"/);
-    assert.equal(calls[1]!.sql, 'DELETE FROM "ctx""; DROP TABLE x; --"');
-    const statements = calls.filter((call) => /anygrest_ctx|ctx""|TEMP TABLE|DELETE FROM|INSERT INTO/.test(call.sql));
-    assert.equal(statements.length, 8, 'table creation, delete, six inserts');
-    for (const call of statements) assert.ok(call.sql.includes('"ctx""; DROP TABLE x; --"'), call.sql);
-  });
-
-  it('restores the session user with RESET SESSION AUTHORIZATION after a role switch', async () => {
-    const session = new RedshiftSession();
-    const tracker = await begin(session);
-    const { trx, calls } = recorder();
-    await session.reset!(trx, tracker);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0]!.sql, 'RESET SESSION AUTHORIZATION');
-  });
-
-  it('does not reset when no role was applied (no-op)', async () => {
-    const session = new RedshiftSession();
-    const tracker = await begin(session, { ...CONTEXT, role: undefined });
-    const { trx, calls } = recorder();
-    await session.reset!(trx, tracker);
-    assert.equal(calls.length, 0);
-  });
-});
-
 describe('withRequestContext', () => {
   class FakeTransaction {
     readonly calls: string[] = [];
@@ -630,19 +593,6 @@ describe('withRequestContext', () => {
     assert.equal(connection.__knex__disposed, true, 'a connection with an unknown impersonation must be discarded');
   });
 
-  it('discards the Redshift connection when SET SESSION AUTHORIZATION fails, after trying RESET', async () => {
-    const trx = new FakeTransaction();
-    trx.failRaw = /^SET SESSION AUTHORIZATION/;
-    const session = new RedshiftSession();
-    const connection: Record<string, unknown> = { connection: true };
-    await assert.rejects(
-      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
-      /raw failed: SET SESSION AUTHORIZATION/,
-    );
-    assert.ok(trx.calls.includes('RESET SESSION AUTHORIZATION'), 'a failed switch is still reset');
-    assert.equal(connection.__knex__disposed, true, 'a connection with an unknown session user must be discarded');
-  });
-
   it('rolls back and still clears connection state when the handler throws', async () => {
     const trx = new FakeTransaction();
     const session = new MssqlSession();
@@ -654,42 +604,6 @@ describe('withRequestContext', () => {
     );
     assert.equal(trx.calls[trx.calls.length - 1], 'ROLLBACK');
     assert.ok(trx.calls.some((call) => /REVERT/.test(call)), 'impersonation must be reverted');
-  });
-
-  it('resets the Redshift session user before commit, and re-runs reset when the handler fails', async () => {
-    const trx = new FakeTransaction();
-    trx.commitError = new Error('deferred constraint violated');
-    const session = new RedshiftSession();
-    const connection: Record<string, unknown> = { connection: true };
-    await assert.rejects(
-      withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1),
-      /deferred constraint violated/,
-    );
-    // The reset runs before the commit attempt and the commit failure is
-    // surfaced; the connection is only discarded if reset itself failed.
-    assert.equal(trx.calls.filter((call) => call === 'RESET SESSION AUTHORIZATION').length, 1);
-    assert.ok(trx.calls.indexOf('RESET SESSION AUTHORIZATION') < trx.calls.indexOf('COMMIT'));
-    assert.equal(connection.__knex__disposed, undefined, 'successful reset keeps the connection');
-
-    // Now a request whose reset fails: the failure marks the connection for
-    // destruction instead of handing a role-switched connection to the pool.
-    const trx2 = new FakeTransaction();
-    trx2.failRaw = /RESET SESSION AUTHORIZATION/;
-    const session2 = new RedshiftSession();
-    const connection2: Record<string, unknown> = { connection: true };
-    await withRequestContext(fakeKnex(trx2, connection2), session2, CONTEXT, async () => 1);
-    assert.equal(trx2.calls.filter((call) => /RESET SESSION AUTHORIZATION/.test(call)).length, 1);
-    assert.equal(connection2.__knex__disposed, true);
-  });
-
-  it('marks the connection disposed when the Redshift reset fails', async () => {
-    const trx = new FakeTransaction();
-    trx.failRaw = /RESET SESSION AUTHORIZATION/;
-    const session = new RedshiftSession();
-    const connection: Record<string, unknown> = { connection: true };
-    const result = await withRequestContext(fakeKnex(trx, connection), session, CONTEXT, async () => 1);
-    assert.equal(result, 1);
-    assert.equal(connection.__knex__disposed, true, 'a connection with an un-reverted role must be discarded');
   });
 
   it('marks the connection disposed when the MSSQL REVERT fails', async () => {

@@ -19,7 +19,7 @@ and response contract. PostgreSQL matches PostgREST exactly; the other engines
 map their native plan output onto a common normalized JSON shape so clients see
 consistent fields and error codes.
 
-Targets: PostgreSQL, CockroachDB, Redshift, MySQL/MariaDB, MSSQL, Oracle,
+Targets: PostgreSQL, CockroachDB, MySQL/MariaDB, MSSQL, Oracle,
 SQLite.
 
 ## 1. Common interface (PostgREST contract)
@@ -78,7 +78,6 @@ request already builds.
 | --- | --- | --- | --- |
 | PostgreSQL | `EXPLAIN (FORMAT JSON\|TEXT, VERBOSE, COSTS, SETTINGS, BUFFERS, WAL)` | adds `ANALYZE` (`WAL` requires it) | PostgREST shape unchanged: `[{ "Plan": { ... }, "Planning Time": ..., "Execution Time": ... }]`; `Total Cost` lives at `[0].Plan["Total Cost"]` |
 | CockroachDB | `EXPLAIN (VERBOSE, ...)` text | `EXPLAIN ANALYZE` | `FORMAT JSON` is not supported; parse text into the common nodes |
-| Redshift | `EXPLAIN` text | unsupported → `406 PGRST107` | Return text as-is; `format=json` wraps `{ "Plan": { "Node Type": "text", ... } }` |
 | MySQL / MariaDB | `EXPLAIN FORMAT=JSON SELECT ...` | MySQL 8.0.18+ `EXPLAIN ANALYZE`; MariaDB 10.1+ `ANALYZE FORMAT=JSON SELECT ...`; else 406 | Branch on the dialect (`mysql` vs `mariadb`) and version; map JSON to the common nodes |
 | MSSQL | `SET SHOWPLAN_XML ON` (estimate) | `SET STATISTICS XML ON` | XML → common nodes; run on a dedicated connection checked out from the pool and always restore the session option |
 | Oracle | `EXPLAIN PLAN FOR ...` + `DBMS_XPLAN.DISPLAY(..., 'JSON')` | `/*+ GATHER_PLAN_STATISTICS */` + `DBMS_XPLAN.DISPLAY_CURSOR` | JSON (19c+) → common nodes; fall back to text |
@@ -148,8 +147,8 @@ Every engine returns the same top-level shape, aligned with PostgREST:
 - `analyze` executes the query (and writes): it can be expensive and should be
   documented; keep PostgREST parity by default, with an anygrest-only opt-out
   if needed, independent of `maxRows`.
-- Redshift and SQLite cannot analyze: document the `406 PGRST107` answer and
-  keep the text format available.
+- SQLite cannot analyze: document the `406 PGRST107` answer and keep the text
+  format available.
 - The `for` parameter means the plan must be built from the statement for that
   representation, not from the already-compiled default query; the compile
   step has to run per plan request.
@@ -214,14 +213,11 @@ change with its own verification; do them in order unless noted.
 - [x] **T14. SQLite explainer** — `EXPLAIN QUERY PLAN` rows to
   `{ "detail": ... }` nodes; `analyze` → `406 PGRST107`. Unit test with
   `:memory:`.
-- [x] **T15. Redshift explainer** — `EXPLAIN` text as-is; `+json` wraps the
-  text in `{ "Plan": { "Node Type": "text" } }`; `analyze` → `406 PGRST107`.
-  Unit test with a stubbed driver result.
-- [x] **T16. Contract test suite** — `test/explain.test.ts`: media type and
+- [x] **T15. Contract test suite** — `test/explain.test.ts`: media type and
   `Content-Type` echo, unknown options ignored, `for` variants, writes, RPC,
   disabled 406, per-engine normalized shape. This is the regression gate for
-  T2–T15.
-- [x] **T17. Spec harness and docs** — run the ported `PlanSpec` against
+  T2–T14.
+- [x] **T16. Spec harness and docs** — run the ported `PlanSpec` against
   anygrest; update `test/postgrest-spec/KNOWN-NON-ISSUES.md` and
   `docs/development/postgrest-spec-runs.md`; update `docs/compatibility.md`
   (Explain rows, fix the 406/409 claim), `docs/postgrest-differences.md`,

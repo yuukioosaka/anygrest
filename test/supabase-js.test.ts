@@ -419,8 +419,8 @@ describe('@supabase/supabase-js against anygrest (SQLite)', () => {
   });
 
   it('does not support .rpc() on SQLite (functions are a PostgreSQL-only feature)', async () => {
-    // anygrest introspects /rpc functions only for PostgreSQL/CockroachDB/
-    // Redshift (src/db/schema.ts), so every call fails with PGRST202 here. A
+    // anygrest introspects /rpc functions only for PostgreSQL/CockroachDB
+    // (src/db/schema.ts), so every call fails with PGRST202 here. A
     // live `.rpc()` scenario needs the PostgreSQL container from
     // test/integration/live.test.ts.
     assert.equal(anygrest.schema.functionCandidates('add').length, 0);

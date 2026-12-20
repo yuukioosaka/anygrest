@@ -3492,7 +3492,7 @@ function computedFunctionName(fn: string): string {
 }
 
 /** The dialects that can express a computed relationship (`LATERAL`, `ROW`). */
-const COMPUTED_RELATION_DIALECTS: ReadonlySet<string> = new Set(['postgres', 'cockroachdb', 'redshift']);
+const COMPUTED_RELATION_DIALECTS: ReadonlySet<string> = new Set(['postgres', 'cockroachdb']);
 
 /**
  * The private name the join hands a computed embed's JSON under. A shared

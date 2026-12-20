@@ -15,7 +15,6 @@ const CLIENTS: Record<Dialect, string> = {
   sqlite: 'sqlite3',
   postgres: 'pg',
   cockroachdb: 'pg',
-  redshift: 'pg',
   mysql: 'mysql2',
   mariadb: 'mysql2',
   mssql: 'mssql',
@@ -81,7 +80,7 @@ function pathKeys(path: string): string[] {
 
 describe('SQL string literal escaping', () => {
   it('doubles quotes everywhere and backslashes only where the engine reads them', () => {
-    for (const dialect of ['postgres', 'cockroachdb', 'redshift', 'sqlite', 'mssql', 'oracle', '']) {
+    for (const dialect of ['postgres', 'cockroachdb', 'sqlite', 'mssql', 'oracle', '']) {
       assert.equal(sqlStringLiteral(dialect, "a\\b'c"), "'a\\b''c'", dialect);
     }
     for (const dialect of ['mysql', 'mariadb']) {

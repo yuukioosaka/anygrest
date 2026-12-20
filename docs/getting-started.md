@@ -33,7 +33,7 @@ driver from the `client` name:
 import { connectDatabase } from 'anygrest';
 
 const database = connectDatabase({
-  client: 'postgres',                       // 'sqlite' | 'postgres' | 'cockroachdb' | 'mysql' | 'mariadb' | 'mssql' | 'oracle' | 'redshift'
+  client: 'postgres',                       // 'sqlite' | 'postgres' | 'cockroachdb' | 'mysql' | 'mariadb' | 'mssql' | 'oracle'
   connection: process.env.DATABASE_URL,
 });
 // database is { knex, dialect: 'postgres' }

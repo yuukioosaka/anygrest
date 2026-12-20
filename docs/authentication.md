@@ -108,11 +108,10 @@ matching helpers (`sql/*.sql`):
 | MySQL / MariaDB | `select json_extract(@jwt_claims, '$.sub')` or `anygrest_claim('sub')` |
 | MSSQL | `select json_value(session_context(N'jwt_claims'), '$.sub')` or `dbo.anygrest_claim('sub')` |
 | Oracle | `select json_value(sys_context('anygrest', 'jwt_claims'), '$.sub')` |
-| Redshift | `select anygrest_claim('sub')` (temp table `anygrest_ctx`) |
 | CockroachDB | `select extensions.anygrest_claim('sub')` |
 
 The helpers live in [`sql/`](../sql): `postgres.sql`, `cockroachdb.sql`,
-`mysql.sql`, `mssql.sql`, `oracle.sql`, `redshift.sql`.
+`mysql.sql`, `mssql.sql`, `oracle.sql`.
 
 ## Row-level security
 
@@ -154,10 +153,8 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
   of [rls.md](rls.md#postgresql) show the statements:
   `grant execute on function extensions.anygrest_claim(text) to anon, web_user;`
   (plus `anygrest_claims()` and `anygrest_role()`). Not on every function in
-  the shared `extensions` schema. `sql/cockroachdb.sql` and
-  `sql/redshift.sql` revoke `PUBLIC` from their helpers the same way.
-- Redshift `SET SESSION AUTHORIZATION` requires a superuser; for least
-  privilege, grant roles instead.
+  the shared `extensions` schema. `sql/cockroachdb.sql` revokes `PUBLIC`
+  from its helpers the same way.
 - SQLite has no variables, so `jwt` only performs authentication there —
   nothing is exposed to SQL.
 - Without `jwt` (or with `jwt.required: false` and no token) the requests
@@ -168,7 +165,7 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
   transaction **before** the request itself; it sees the request variables and
   may raise an error to reject the request.
 - `context` sets per-engine names and extras (`appSettings`, `schema`,
-  `extraSearchPath`, `contextTable`, `namespace`, `package`); see
+  `extraSearchPath`, `namespace`, `package`); see
   [options.md](options.md#contextoptions).
 
 ## Engine role switch and claims storage
@@ -180,7 +177,6 @@ security policies, Oracle VPD, and the MySQL/MariaDB view fallback, with the
 | MySQL / MariaDB | `SET ROLE` / `SET ROLE NONE` (8.0 / 10.0.5+) | `SET @jwt_claims = ?` | [`sql/mysql.sql`](../sql/mysql.sql) |
 | MSSQL | `EXECUTE AS USER` / `REVERT` | `sp_set_session_context @read_only = 1` | [`sql/mssql.sql`](../sql/mssql.sql) |
 | Oracle | `SET ROLE` | `DBMS_SESSION.SET_CONTEXT` | [`sql/oracle.sql`](../sql/oracle.sql) (context must be created by a DBA) |
-| Amazon Redshift | `SET SESSION AUTHORIZATION` (superuser) | temp table `anygrest_ctx` | [`sql/redshift.sql`](../sql/redshift.sql) |
 | SQLite | — | — | no variables: JWT context is not stored |
 
 ## Ready-made auth examples
