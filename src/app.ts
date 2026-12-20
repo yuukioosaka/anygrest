@@ -18,6 +18,8 @@ import {
   type KeySet,
 } from './auth/jwt.js';
 import { defineSafeProperty, dialectFamily, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
+import { explainFor, type ExplainResult } from './db/explain.js';
+import { decodePlanMediaType, planContentType, type PlanRequest } from './http/plan-media.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -105,6 +107,7 @@ import {
   JSON_MEDIA_TYPES,
   sameMediaType,
   stripNulls,
+  parseHttpAccept,
   type CorsOptions,
   type MediaType,
   type PageRange,
@@ -1238,6 +1241,71 @@ function responseMediaType(state: RequestState): MediaType {
 }
 
 /**
+ * The plan media type an `Accept` asks for (`MTVndPlan`, `MediaType.hs`), or
+ * `null` when the request does not ask for one. With the plan disabled the
+ * type is not offered, so a request naming only it is `406 PGRST107` here.
+ */
+function planRequestOf(accept: string | null, enabled: boolean): PlanRequest | null {
+  for (const entry of parseHttpAccept(accept)) {
+    const plan = decodePlanMediaType(entry);
+    if (plan !== null) {
+      if (!enabled) throw AnygrestError.unsupportedMediaType([entry]);
+      return plan;
+    }
+  }
+  return null;
+}
+
+/**
+ * Explains the statement a read would run and returns the plan result (the
+ * explainer's body plus the `Content-Type` metadata).
+ */
+async function explainStatement(
+  handle: DbHandle,
+  schema: SchemaCache,
+  tableName: string,
+  query: QueryAST,
+  plan: PlanRequest,
+  readOptions: Parameters<typeof executeRead>[4],
+): Promise<{ plan: PlanRequest; result: ExplainResult }> {
+  const explainer = explainFor(handle.dialect);
+  if (explainer === null) throw AnygrestError.unsupportedMediaType([`application/vnd.pgrst.plan+${plan.format}`]);
+  const result = await executeRead(handle, schema, tableName, query, {
+    ...readOptions,
+    explain: (statement) => explainer.explain(handle, statement, plan),
+  });
+  return { plan, result: (result.plan as ExplainResult | undefined) ?? { format: plan.format, body: [] } };
+}
+
+/** Runs a statement through the dialect explainer. */
+async function explainWith(
+  handle: DbHandle,
+  statement: { sql: string; bindings?: readonly unknown[] },
+  plan: PlanRequest,
+): Promise<ExplainResult> {
+  const explainer = explainFor(handle.dialect);
+  if (explainer === null) throw AnygrestError.unsupportedMediaType([`application/vnd.pgrst.plan+${plan.format}`]);
+  return explainer.explain(handle, statement, plan);
+}
+
+/** The HTTP response of a query plan: the plan `Content-Type` and body. */
+function planResponse(state: RequestState, explained: { plan: PlanRequest; result: ExplainResult }, head: boolean): Response {
+  const headers = new Headers({ 'content-type': planContentType(explained.plan) });
+  const body = explained.result.body;
+  const response =
+    explained.plan.format === 'json'
+      ? jsonResponse(body, { status: 200, headers })
+      : textPlanResponse(typeof body === 'string' ? body : Array.isArray(body) ? body.map((line) => String(line)).join('\n') : String(body), headers);
+  return head ? headResponse(response) : response;
+}
+
+function textPlanResponse(text: string, headers: Headers): Response {
+  const bytes = new TextEncoder().encode(text);
+  headers.set('content-length', String(bytes.byteLength));
+  return new Response(bytes, { status: 200, headers });
+}
+
+/**
  * `ResourceSchema` answers only `application/openapi+json` (and the any-type):
  * `getAction` has no other media type for `ActSchemaRead`, so any other `Accept`
  * is `406 PGRST107` (`Error.hs:104,184`). The check runs here because
@@ -1607,6 +1675,23 @@ async function handleRequest(
       }
       markPhase(state, 'parse');
       if (query.count) state.vars.countApplied = query.count;
+      // The plan media type (`application/vnd.pgrst.plan`, `db-plan-enabled`):
+      // the statement is explained instead of executed, and the response is
+      // the plan body with the plan `Content-Type`.
+      const planRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled !== false);
+      if (planRequest !== null) {
+        return inTransaction(state, async (handle) => {
+          markPhase(state, 'plan');
+          markPhase(state, 'transaction');
+          const plan = await explainStatement(handle, schema, tableName, query, planRequest, {
+            maxRows: options.maxRows,
+            ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
+            offset: window.offset,
+            ...(window.limit !== undefined ? { limit: window.limit } : {}),
+          });
+          return planResponse(state, plan, method === 'HEAD');
+        });
+      }
       return inTransaction(state, async (handle) => {
         markPhase(state, 'plan');
         markPhase(state, 'transaction');
@@ -1661,6 +1746,7 @@ async function handleRequest(
     }
     rejectInvalidPreferences(mutation.base.prefer);
     markPhase(state, 'parse');
+    const writePlanRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled !== false);
 
     const query: QueryAST = {
       table: tableName,
@@ -1698,6 +1784,9 @@ async function handleRequest(
       schema,
       ...(maximum !== undefined ? { maxRows: maximum } : {}),
       ...(options.maxInsertRows !== undefined ? { maxInsertRows: options.maxInsertRows } : {}),
+      ...(writePlanRequest !== null
+        ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) }
+        : {}),
     });
 
     // The status of an insert is the create (`201`) or, for a
@@ -1771,13 +1860,17 @@ async function handleRequest(
           );
           rows = payload.rows ?? rows;
         }
+        const writeCtx = writeContext(handle);
         const result = await insertRows(
-          writeContext(handle),
+          writeCtx,
           table,
           rows,
           query,
           mutation.base.prefer,
         );
+        if (writePlanRequest !== null) {
+          return planResponse(state, { plan: writePlanRequest, result: (writeCtx.lastExplain as ExplainResult | undefined) ?? { format: writePlanRequest.format, body: [] } }, false);
+        }
         if (options.hooks?.afterWrite) {
           const context = hookContextFor(state, handle, 'table', tableName);
           result.rows = await options.hooks.afterWrite({ ...context, query }, result.rows);

@@ -72,6 +72,10 @@ export interface WriteContext {
    * values, so a very wide row cannot exceed the engine's parameter limit.
    */
   maxInsertRows?: number;
+  /** The plan media type: explain the write's statement instead of running it. */
+  explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>;
+  /** The result of the last `explain` call (set by the write layer). */
+  lastExplain?: unknown;
 }
 
 /** PostgreSQL and SQLite allow 65535 bound parameters in one statement. */
@@ -227,6 +231,11 @@ export async function insertRows(
 ): Promise<MutationResult> {
   assertWritable(table, 'insert', allowOf(ctx, table));
   const { database } = ctx;
+  if (ctx.explain !== undefined) {
+    const compiled = database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows).toSQL();
+    ctx.lastExplain = await ctx.explain({ sql: compiled.sql, bindings: compiled.bindings as readonly unknown[] });
+    return { rows: [], count: null };
+  }
   // A `?columns=` row leaves the columns it omits to their defaults; the
   // statement renders the `DEFAULT` it binds as the keyword (see
   // `fillPayloadColumns`). The engines without a `RETURNING` write the
@@ -1375,6 +1384,14 @@ export async function updateRows(
       throw unsupportedBound();
     }
     const predicate = selection ? selectionPredicate(database, selection) : null;
+    if (ctx.explain !== undefined) {
+      const qb = database.knex(table.name).update(values);
+      applyFilters(qb, filters, selectionOptions);
+      whereSelection(qb, predicate);
+      const compiled = qb.toSQL();
+      ctx.lastExplain = await ctx.explain({ sql: compiled.sql, bindings: compiled.bindings as readonly unknown[] });
+      return { rows: [], count: null };
+    }
     assertMaxAffected(affectedLimit(prefer, preferHeader), selection ? selection.rows.length : await countMatching(ctx, table, filters, predicate));
 
     if (wantsRepresentation && supportsReturning(database)) {
@@ -1662,6 +1679,11 @@ export async function deleteRows(
     const qb = database.knex(table.name).delete();
     applyFilters(qb, filters, selectionOptions);
     whereSelection(qb, predicate);
+    if (ctx.explain !== undefined) {
+      const compiled = qb.toSQL();
+      ctx.lastExplain = await ctx.explain({ sql: compiled.sql, bindings: compiled.bindings as readonly unknown[] });
+      return { rows: [], count: null };
+    }
     if (selection === null && keys.length > 0 && wantsRepresentation) {
       const deletedKeys = deleted
         .map((row) => row[keys[0]!])

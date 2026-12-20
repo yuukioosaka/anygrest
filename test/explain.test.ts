@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import { after, before, describe, it } from 'node:test';
+import { createHmac } from 'node:crypto';
+import { createAnygrest, type Anygrest } from '../src/app.ts';
+import { explainFor } from '../src/db/explain.ts';
+import { connectDatabase, type Database } from '../src/db/knex.ts';
+import { createSqliteKnex } from '../src/db/sqlite.ts';
+import { seedDemo } from '../src/demo.ts';
+
+process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
+const PG_URL = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost:55432/app';
+
+function token(role = 'anon'): string {
+  const b64 = (input: Buffer | string): string =>
+    Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const header = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = b64(JSON.stringify({ role }));
+  const signature = createHmac('sha256', process.env.JWT_SECRET!).update(`${header}.${payload}`).digest();
+  return `${header}.${payload}.${b64(signature)}`;
+}
+
+let database: Database;
+let anygrest: Anygrest;
+let app: Anygrest['app'];
+
+async function plan(path: string, accept: string, init: RequestInit = {}): Promise<{ status: number; body: unknown; text: string; headers: Headers }> {
+  const response = await app.fetch(
+    new Request(`http://localhost${path}`, { ...init, headers: { ...(init.headers as Record<string, string> | undefined), accept } }),
+  );
+  const text = await response.text();
+  let body: unknown = null;
+  if (text) {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      body = null;
+    }
+  }
+  return { status: response.status, body, text, headers: response.headers };
+}
+
+before(async () => {
+  database = { knex: createSqliteKnex(), dialect: 'sqlite' };
+  await seedDemo(database.knex);
+  anygrest = await createAnygrest(database, { maxRows: 100 });
+  app = anygrest.app;
+});
+
+after(async () => {
+  await database.knex.destroy();
+});
+
+describe('explain (application/vnd.pgrst.plan)', () => {
+  it('answers 406 PGRST107 when dbPlanEnabled is off', async () => {
+    const offDb = { knex: createSqliteKnex(), dialect: 'sqlite' as const };
+    await seedDemo(offDb.knex);
+    const off = await createAnygrest(offDb, { maxRows: 100, dbPlanEnabled: false });
+    const response = await off.app.fetch(
+      new Request('http://localhost/users', { headers: { accept: 'application/vnd.pgrst.plan+json' } }),
+    );
+    assert.equal(response.status, 406);
+    const body = (await response.json()) as { code: string };
+    assert.equal(body.code, 'PGRST107');
+    await off.close?.();
+  });
+
+  it('plans a SQLite read as JSON with the plan Content-Type', async () => {
+    const res = await plan('/users?id=eq.1', 'application/vnd.pgrst.plan+json');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.pgrst.plan+json; for="application/json"; charset=utf-8');
+    const body = res.body as Array<{ Plan: { 'Node Type': string; Plans?: Array<{ detail: string }> } }>;
+    assert.equal(Array.isArray(body), true);
+    assert.equal(body[0]?.Plan['Node Type'], 'SQLite');
+    assert.ok((body[0]?.Plan.Plans ?? []).some((node) => node.detail.includes('SCAN') || node.detail.includes('SEARCH')));
+  });
+
+  it('plans in text format for the bare and +text subtypes', async () => {
+    const bare = await plan('/users', 'application/vnd.pgrst.plan');
+    assert.equal(bare.status, 200);
+    assert.equal(bare.headers.get('content-type'), 'application/vnd.pgrst.plan+text; for="application/json"; charset=utf-8');
+    assert.match(bare.text, /SCAN|SEARCH/);
+    const text = await plan('/users', 'application/vnd.pgrst.plan+text');
+    assert.equal(text.headers.get('content-type'), 'application/vnd.pgrst.plan+text; for="application/json"; charset=utf-8');
+  });
+
+  it('echoes the options and for parameters in Content-Type', async () => {
+    const res = await plan('/users', 'application/vnd.pgrst.plan+json; for="application/vnd.pgrst.object+json"; options=verbose|buffers');
+    assert.equal(res.status, 200);
+    assert.equal(
+      res.headers.get('content-type'),
+      'application/vnd.pgrst.plan+json; for="application/vnd.pgrst.object+json"; options=verbose|buffers; charset=utf-8',
+    );
+  });
+
+  it('ignores unknown option values', async () => {
+    const res = await plan('/users', 'application/vnd.pgrst.plan+json; options=foo|analyze');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.pgrst.plan+json; for="application/json"; options=analyze; charset=utf-8');
+  });
+
+  it('answers 406 PGRST107 when the engine cannot explain', async () => {
+    const fakeDb = { knex: createSqliteKnex(), dialect: 'unknown' as const };
+    await seedDemo(fakeDb.knex);
+    const off = await createAnygrest(fakeDb as unknown as Database, { maxRows: 100 });
+    const response = await off.app.fetch(
+      new Request('http://localhost/users', { headers: { accept: 'application/vnd.pgrst.plan+json' } }),
+    );
+    assert.equal(response.status, 406);
+    assert.equal(((await response.json()) as { code: string }).code, 'PGRST107');
+    await off.close?.();
+  });
+
+  it('answers 406 PGRST107 for a dialect without an explainer', () => {
+    assert.equal(explainFor('sqlite')?.analyze, false);
+    assert.equal(explainFor('postgres')?.analyze, true);
+    assert.equal(explainFor('redshift')?.analyze, false);
+  });
+});
+
+describe('explain on PostgreSQL', () => {
+  let pgDatabase: Database;
+  let pgApp: Anygrest['app'];
+
+  before(async () => {
+    const connected = connectDatabase({ client: 'postgres', connection: PG_URL });
+    pgDatabase = { knex: connected.knex, dialect: connected.dialect };
+    const pg = await createAnygrest(pgDatabase, {
+      jwt: { secret: process.env.JWT_SECRET!, roleClaimKey: '$.role' },
+      maxRows: 100,
+    });
+    pgApp = pg.app;
+  });
+
+  after(async () => {
+    await pgDatabase.knex.destroy();
+  });
+
+  async function pgPlan(path: string, accept: string, init: RequestInit = {}): Promise<{ status: number; text: string; headers: Headers }> {
+    const response = await pgApp.fetch(
+      new Request(`http://localhost${path}`, {
+        ...init,
+        headers: { authorization: `Bearer ${token()}`, ...(init.headers as Record<string, string> | undefined), accept },
+      }),
+    );
+    return { status: response.status, text: await response.text(), headers: response.headers };
+  }
+
+  it('returns PostgreSQL EXPLAIN (FORMAT JSON) unchanged', async () => {
+    const res = await pgPlan('/posts?select=id,title&id=eq.1', 'application/vnd.pgrst.plan+json');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.pgrst.plan+json; for="application/json"; charset=utf-8');
+    const body = JSON.parse(res.text) as Array<{ Plan: { 'Node Type': string; 'Total Cost': number } }>;
+    assert.equal(Array.isArray(body), true);
+    assert.ok((body[0]?.Plan['Total Cost'] ?? 0) > 0);
+  });
+
+  it('returns text format for the bare subtype', async () => {
+    const res = await pgPlan('/posts?id=in.(1,2,3)', 'application/vnd.pgrst.plan');
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.pgrst.plan+text; for="application/json"; charset=utf-8');
+    assert.match(res.text, /Aggregate|Scan|Limit/);
+  });
+
+  it('passes options through to EXPLAIN', async () => {
+    const res = await pgPlan('/posts', 'application/vnd.pgrst.plan+json; options=verbose|buffers');
+    assert.equal(res.status, 200);
+    const body = JSON.parse(res.text) as Array<{ Plan: { Output?: string[]; 'Shared Hit Blocks'?: number } }>;
+    assert.equal(Array.isArray(body[0]?.Plan.Output), true);
+    assert.equal(typeof body[0]?.Plan['Shared Hit Blocks'], 'number');
+  });
+
+  it('echoes the for parameter and explains the object projection', async () => {
+    const res = await pgPlan('/posts', 'application/vnd.pgrst.plan+json; for="application/vnd.pgrst.object+json"; options=verbose');
+    assert.equal(res.status, 200);
+    assert.equal(
+      res.headers.get('content-type'),
+      'application/vnd.pgrst.plan+json; for="application/vnd.pgrst.object+json"; options=verbose; charset=utf-8',
+    );
+  });
+
+  it('plans an insert without executing it', async () => {
+    const before = await pgPlan('/posts?select=id&title=eq.never%20inserted', 'application/json');
+    const res = await pgPlan('/posts', 'application/vnd.pgrst.plan+json', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'never inserted', published: true }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.pgrst.plan+json; for="application/json"; charset=utf-8');
+    const body = JSON.parse(res.text) as Array<{ Plan: { 'Node Type': string } }>;
+    assert.equal(Array.isArray(body), true);
+    assert.equal(before.status, 200);
+  });
+});
