@@ -33,7 +33,7 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/server-node.ts",
     "start": "node dist/src/server-node.js",
-    "typecheck": "tsc -p tsconfig.test.json --showConfig | grep -A 30 \"include\" || true; tsc -p tsconfig.test.json",
+    "typecheck": "tsc -p tsconfig.test.json",
     "test": "node --import tsx --test --test-force-exit test/*.test.ts",
     "test:integration": "node --import tsx test/integration/setup.ts",
     "test:live": "node --import tsx --test test/integration/live.test.ts",
