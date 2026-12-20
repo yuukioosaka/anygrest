@@ -156,6 +156,9 @@ const anygrest: Anygrest = await createAnygrest(
     // `AggregateFunctionsSpec` runs with `db-aggregates-enabled` on; only its
     // "disallowed" half asserts the default, so the flag defaults to on here.
     dbAggregates: process.env.DB_AGGREGATES_ENABLED !== 'false',
+    // The PostgREST spec suite expects `GET /` to serve the document by
+    // default; anygrest turns it off unless asked for.
+    openapi: true,
     // `openapi-mode`, `db-root-spec`, `openapi-server-proxy-uri` and
     // `openapi-security-active` are per-spec settings upstream; the remote
     // suite cannot reload them, so each is measured with its own server start

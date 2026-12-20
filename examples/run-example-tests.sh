@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Runs the end-to-end HTTP test for every framework example.
-#   ./run-example-tests.sh [name...]
+# The examples connect to PostgreSQL (`examples/postgres/schema.sql`):
+#
+#   DATABASE_URL=postgres://authenticator:authenticator@localhost/app \
+#   JWT_SECRET=dev-secret ./run-example-tests.sh [name...]
 # Each example needs `npm install` to have been run in its directory.
 set -uo pipefail
 

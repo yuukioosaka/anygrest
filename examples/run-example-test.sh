@@ -3,6 +3,14 @@
 #   ./run-example-test.sh <dir> <port> <prefix> [start-command]
 # Starts the example, checks CRUD + head/OPTIONS semantics, then shuts it down.
 # Without a start command it runs `tsx server.ts` (the Node examples).
+#
+# The examples connect to PostgreSQL. Point them at a database prepared with
+# `examples/postgres/schema.sql` (the defaults match `examples/postgres`):
+#
+#   DATABASE_URL=postgres://authenticator:authenticator@localhost/app \
+#   JWT_SECRET=dev-secret ./run-example-test.sh hono 3401 /api
+#
+# The tests assume the seed data from that file (posts 1..3, users Ada/Alan).
 set -uo pipefail
 
 DIR="${1:?usage: run-example-test.sh <dir> <port> <prefix> [start-command]}"
@@ -14,6 +22,19 @@ BASE="http://127.0.0.1:${PORT}${PREFIX}"
 LOG="$(mktemp)"
 FAILURES=0
 SERVER_PID=""
+DATABASE_URL="${DATABASE_URL:-postgres://authenticator:authenticator@localhost/app}"
+JWT_SECRET="${JWT_SECRET:-dev-secret-not-for-production}"
+
+# The examples require a JWT (no anonymousRole), so sign an HS256 token with role=anon.
+TOKEN="$(node -e '
+  const c = require("node:crypto");
+  const b = (s) => Buffer.from(s).toString("base64url");
+  const h = b(JSON.stringify({ alg: "HS256", typ: "JWT" }));
+  const p = b(JSON.stringify({ role: "anon" }));
+  const sig = c.createHmac("sha256", process.env.JWT_SECRET).update(h + "." + p).digest("base64url");
+  process.stdout.write(h + "." + p + "." + sig);
+')"
+AUTH="Authorization: Bearer ${TOKEN}"
 
 cleanup() {
   if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -28,7 +49,7 @@ pass() { printf '  ok   %s\n' "$1"; }
 fail() { printf '  FAIL %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
 
 start_server() {
-  ( cd "$ROOT/$1" && PORT="$2" ANYGREST_SERVE=true sh -c "$START" ) >"$LOG" 2>&1 &
+  ( cd "$ROOT/$1" && PORT="$2" ANYGREST_SERVE=true DATABASE_URL="$DATABASE_URL" JWT_SECRET="$JWT_SECRET" sh -c "$START" ) >"$LOG" 2>&1 &
   SERVER_PID=$!
 }
 
@@ -36,7 +57,7 @@ wait_for_server() {
   local attempts="${WAIT_ATTEMPTS:-150}"
   local delay="${WAIT_DELAY:-0.2}"
   for _ in $(seq 1 "$attempts"); do
-    if curl -sS -o /dev/null "${BASE}/posts" 2>/dev/null; then return 0; fi
+    if curl -sS -o /dev/null -H "$AUTH" "${BASE}/posts" 2>/dev/null; then return 0; fi
     if ! kill -0 "$SERVER_PID" 2>/dev/null; then break; fi
     sleep "$delay"
   done
@@ -62,7 +83,7 @@ header() {
 }
 
 # 1. Embedded select
-BODY="$(curl -sS "${BASE}/posts?select=id,title,users(name)&order=id&limit=1")"
+BODY="$(curl -sS -H "$AUTH" "${BASE}/posts?select=id,title,users(name)&order=id&limit=1")"
 if printf '%s' "$BODY" | grep -q 'Intro to PostgREST'; then
   pass "GET /posts with embed"
 else
@@ -70,14 +91,14 @@ else
 fi
 
 # 2. Content-Range on a limited GET with an exact count
-RANGE="$(header 'Content-Range' "${BASE}/posts?select=id&limit=1" -H 'Prefer: count=exact')"
+RANGE="$(header 'Content-Range' "${BASE}/posts?select=id&limit=1" -H "$AUTH" -H 'Prefer: count=exact')"
 case "$RANGE" in
   0-0/3) pass "GET /posts Content-Range -> $RANGE" ;;
   *) fail "GET /posts Content-Range -> ${RANGE:-<none>}" ;;
 esac
 
 # 3. POST + representation
-CREATED="$(curl -sS -X POST "${BASE}/posts" -H 'Content-Type: application/json' \
+CREATED="$(curl -sS -X POST "${BASE}/posts" -H "$AUTH" -H 'Content-Type: application/json' \
   -H 'Prefer: return=representation' -d '{"title":"From example test","user_id":3}')"
 NEW_ID="$(printf '%s' "$CREATED" | sed -n 's/.*"id":\([0-9]*\).*/\1/p' | head -n 1)"
 if [ -n "$NEW_ID" ]; then
@@ -88,7 +109,7 @@ fi
 
 # 4. PATCH
 if [ -n "$NEW_ID" ]; then
-  PATCHED="$(curl -sS -X PATCH "${BASE}/posts?id=eq.${NEW_ID}" -H 'Content-Type: application/json' \
+  PATCHED="$(curl -sS -X PATCH "${BASE}/posts?id=eq.${NEW_ID}" -H "$AUTH" -H 'Content-Type: application/json' \
     -H 'Prefer: return=representation' -d '{"title":"Patched"}')"
   case "$PATCHED" in
     *Patched*) pass "PATCH /posts?id=eq.${NEW_ID}" ;;
@@ -96,7 +117,7 @@ if [ -n "$NEW_ID" ]; then
   esac
 
   # 5. DELETE with representation + exact count
-  DEL_RANGE="$(header 'Content-Range' -X DELETE "${BASE}/posts?id=eq.${NEW_ID}" \
+  DEL_RANGE="$(header 'Content-Range' -X DELETE "${BASE}/posts?id=eq.${NEW_ID}" -H "$AUTH" \
     -H 'Prefer: return=representation,count=exact')"
   case "$DEL_RANGE" in
     0-0/1) pass "DELETE /posts?id=eq.${NEW_ID} content-range=$DEL_RANGE" ;;
@@ -105,23 +126,17 @@ if [ -n "$NEW_ID" ]; then
 fi
 
 # 6. Unknown table -> PostgREST error code
-UNKNOWN="$(curl -sS -w '\n%{http_code}' "${BASE}/nope")"
+UNKNOWN="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "${BASE}/nope")"
 case "$UNKNOWN" in
   *PGRST205*404*|*404*PGRST205*) pass "GET /nope -> 404 PGRST205" ;;
   *) fail "GET /nope -> $(printf '%s' "$UNKNOWN" | tr '\n' ' ')" ;;
 esac
 
-# 7. OpenAPI document at the app root (`/` or the bare mount point)
-OPENAPI="$(curl -sS "${BASE}")"
+# 7. OpenAPI document is off (`openapi: false`): the root answers 404.
+OPENAPI="$(curl -sS -H "$AUTH" -w '\n%{http_code}' "${BASE}/")"
 case "$OPENAPI" in
-  *'"openapi"'*) pass "GET ${PREFIX:-/} OpenAPI document" ;;
-  *)
-    OPENAPI="$(curl -sS "${BASE}/")"
-    case "$OPENAPI" in
-      *'"openapi"'*) pass "GET ${PREFIX}/ OpenAPI document" ;;
-      *) fail "GET ${PREFIX}/ OpenAPI document -> $(printf '%s' "$OPENAPI" | head -c 120)" ;;
-    esac
-    ;;
+  *404*) pass "GET ${PREFIX}/ -> 404 (openapi: false)" ;;
+  *) fail "GET ${PREFIX}/ -> $(printf '%s' "$OPENAPI" | tr '\n' ' ')" ;;
 esac
 
 if [ "$FAILURES" -eq 0 ]; then

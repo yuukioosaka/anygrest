@@ -1,17 +1,35 @@
 // Express 5: anygrest mounted as middleware under /api.
 import express from 'express';
 import { getRequestListener } from '@hono/node-server';
-import { createDemoAnygrest, type Anygrest } from '../_shared/demo.ts';
+import { createAnygrest, type Anygrest } from '../../src/app.ts';
+import { connectDatabase } from '../../src/db/knex.ts';
 
 export const MOUNT = '/api';
 
+const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
+const secret = process.env.JWT_SECRET;
+if (!secret) throw new Error('JWT_SECRET is required (see examples/postgres/schema.sql for the database).');
+
 let instance: Promise<Anygrest> | undefined;
 function getInstance(): Promise<Anygrest> {
-  instance ??= createDemoAnygrest();
+  instance ??= (async () => {
+    const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url });
+    return createAnygrest(
+      { knex, dialect },
+      {
+        jwt: { secret, roleClaimKey: '$.role' },
+        cors: {
+          allowedOrigins: [
+            'http://localhost:3000',
+          ],
+        },
+      },
+    );
+  })();
   return instance;
 }
 
-/** Closes the underlying sqlite pool (tests / graceful shutdown). */
+/** Closes the underlying database pool (tests / graceful shutdown). */
 export async function dispose(): Promise<void> {
   if (!instance) return;
   const anygrest = await instance;

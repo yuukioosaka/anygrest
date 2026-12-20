@@ -20,7 +20,7 @@ in one place; each option is documented in [options.md](options.md),
 | Row access | Database grants + RLS (PostgreSQL), VPD (Oracle), views (MySQL/MariaDB) | anygrest passes the role and claims; row filtering is the database's job. See [rls.md](rls.md). |
 | Row/body limits | `maxRows: 1000`, `maxInsertRows: 1000`, `maxBodyBytes: 1_048_576` | `maxRows` caps `limit` (table and `/rpc` reads); `maxInsertRows` caps the rows one insert statement carries; `maxBodyBytes` (default 10 MiB) refuses oversized bodies before reading them. |
 | CORS | `cors: { allowedOrigins: ['https://app.example.com'] }` | The default allows any origin (`*`), and preflight reflects `Access-Control-Request-Headers` for any origin. With a list, an unlisted origin gets no CORS headers. `[]` or `['*']` keeps "any origin". |
-| OpenAPI | `openapi: false` or `openApiMode: 'disabled'`, or block `/` at the proxy | `GET /` is served without authentication (as PostgREST does). `follow-privileges` (default) lists only what the request's role may reach and is cached per role (`openApiCacheMaxEntries`, default 32); `ignore-privileges` lists the whole schema to everyone — never use it on a public server. |
+| OpenAPI | off by default (`openapi: false`); keep it off, use `openApiMode: 'disabled'`, or block `/` at the proxy | `GET /` is served without authentication (as PostgREST does), so the document is opt-in. `follow-privileges` (default) lists only what the request's role may reach and is cached per role (`openApiCacheMaxEntries`, default 32); `ignore-privileges` lists the whole schema to everyone — never use it on a public server. |
 | Response cache | Default `Cache-Control: no-store` (or set `cacheControl: 'private, max-age=60'`) | Keeps authenticated answers out of shared caches. A `response.headers` GUC or a routine's own header still wins. |
 | Error verbosity | Default `clientErrorVerbosity: 'minimal'` | Error bodies carry only `code` and `message`; `normal`/`verbose` add `details`/`hint` (PostgreSQL `DETAIL`/`HINT`). Keep `minimal` in public deployments. |
 | Timing headers | `serverTiming: false` | `Server-Timing` (default on) exposes per-phase timings. |
@@ -90,7 +90,7 @@ const anygrest = await createAnygrest(
     // Only the web app may call the API from a browser.
     cors: { allowedOrigins: ['https://app.example.com'] },
     // No unauthenticated schema document; minimal errors; no timing header.
-    openapi: false,
+    openapi: false, // the default: GET / (the schema document) is not served
     clientErrorVerbosity: 'minimal',
     serverTiming: false,
     // Behind a reverse proxy that terminates TLS and sets X-Forwarded-For.

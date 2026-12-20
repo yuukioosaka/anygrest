@@ -5,27 +5,47 @@
  * Workers `default.fetch`, Vercel route exports, Express/Fastify servers) and
  * checks that a standard request reaches anygrest and comes back intact.
  *
+ * The examples connect to PostgreSQL (`examples/postgres/schema.sql`):
+ *
+ *   DATABASE_URL=postgres://authenticator:authenticator@localhost:55432/app \
+ *   JWT_SECRET=test npm test
+ *
  * `npm run test:examples` additionally boots the real servers of the Node
  * examples; wrangler / vercel / bun / deno need their own CLI and are covered
  * here through the same entry points.
  */
 import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
+import { createHmac } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 
 // Examples start their own server unless this is set; the adapter tests import
 // them and listen on port 0 instead.
 process.env.ANYGREST_SERVE = 'false';
+// A well-known test secret is fine here: the tests only ever verify tokens.
+process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
+
+/** HS256 token the examples accept (no `anonymousRole`: every request needs one). */
+function token(role = 'anon'): string {
+  const b64 = (input: Buffer | string): string =>
+    Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const header = b64(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = b64(JSON.stringify({ role }));
+  const signature = createHmac('sha256', process.env.JWT_SECRET!).update(`${header}.${payload}`).digest();
+  return `${header}.${payload}.${b64(signature)}`;
+}
+
+const AUTH = { authorization: `Bearer ${token()}` };
 
 type LambdaHandler = (event: unknown, context?: unknown) => Promise<{ statusCode: number; body: string }>;
 
-function apiGatewayEvent(path: string, search = ''): unknown {
+function apiGatewayEvent(path: string, search = '', headers: Record<string, string> = {}): unknown {
   return {
     version: '2.0',
     routeKey: '$default',
     rawPath: path,
     rawQueryString: search,
-    headers: { host: 'example.com' },
+    headers: { host: 'example.com', ...headers },
     requestContext: {
       accountId: 'test',
       apiId: 'test',
@@ -42,17 +62,11 @@ function apiGatewayEvent(path: string, search = ''): unknown {
 }
 
 describe('AWS Lambda adapter (hono/aws-lambda)', () => {
-  // Warm Lambda containers keep the module (and its connection pool) alive.
-  after(async () => {
-    const { dispose } = await import('../examples/aws-lambda/handler.ts');
-    await dispose();
-  });
-
   it('serves API Gateway payload v2 events', async () => {
     const { handler } = (await import('../examples/aws-lambda/handler.ts')) as unknown as {
       handler: LambdaHandler;
     };
-    const result = await handler(apiGatewayEvent('/posts', 'select=id,title&order=id&limit=1'));
+    const result = await handler(apiGatewayEvent('/posts', 'select=id,title&order=id&limit=1', AUTH));
     assert.equal(result.statusCode, 200);
     assert.equal(JSON.parse(result.body)[0]?.title, 'Intro to PostgREST');
   });
@@ -61,7 +75,7 @@ describe('AWS Lambda adapter (hono/aws-lambda)', () => {
     const { handler } = (await import('../examples/aws-lambda/handler.ts')) as unknown as {
       handler: LambdaHandler;
     };
-    const result = await handler(apiGatewayEvent('/missing'));
+    const result = await handler(apiGatewayEvent('/missing', '', AUTH));
     assert.equal(result.statusCode, 404);
     assert.equal(JSON.parse(result.body).code, 'PGRST205');
   });
@@ -103,7 +117,9 @@ describe('Express 5 adapter', () => {
     try {
       await new Promise<void>((resolve) => httpServer.once('listening', () => resolve()));
       const { port } = httpServer.address() as AddressInfo;
-      const response = await fetch(`http://127.0.0.1:${port}${MOUNT}/posts?select=id,title&order=id&limit=1`);
+      const response = await fetch(`http://127.0.0.1:${port}${MOUNT}/posts?select=id,title&order=id&limit=1`, {
+        headers: AUTH,
+      });
       assert.equal(response.status, 200);
       assert.equal(((await response.json()) as { title: string }[])[0]?.title, 'Intro to PostgREST');
     } finally {
@@ -119,7 +135,7 @@ describe('Fastify 5 adapter', () => {
     try {
       const response = await (server as unknown as {
         inject: (opts: { method: string; url: string }) => Promise<{ statusCode: number; json: () => any }>;
-      }).inject({ method: 'GET', url: '/api/posts?select=id,title&order=id&limit=1' });
+      }).inject({ method: 'GET', url: '/api/posts?select=id,title&order=id&limit=1', headers: AUTH });
       assert.equal(response.statusCode, 200);
       assert.equal(response.json()[0]?.title, 'Intro to PostgREST');
     } finally {
@@ -129,16 +145,36 @@ describe('Fastify 5 adapter', () => {
 });
 
 describe('fetch-handler mount semantics (Bun / Deno / Workers)', () => {
+  // Close the examples' pools so the process can exit once the tests finish.
+  after(async () => {
+    for (const file of ['../examples/express/server.ts', '../examples/fastify/server.ts']) {
+      try {
+        const mod = (await import(file)) as { dispose?: () => Promise<void> };
+        await mod.dispose?.();
+      } catch {
+        // A module that was never loaded has nothing to close.
+      }
+    }
+  });
+
   it('strips the mount prefix and keeps the query string', async () => {
     const { mountAt, rebaseRequest } = await import('../examples/_shared/mount.ts');
-    const { createDemoApp } = await import('../examples/_shared/demo.ts');
+    const { createAnygrest } = await import('../src/app.ts');
+    const { seedDemo } = await import('../src/demo.ts');
+    const { createSqliteKnex } = await import('../src/db/sqlite.ts');
 
-    const app = await createDemoApp();
-    const response = await mountAt(app.fetch, { prefix: '/api' })(
-      new Request('http://localhost/api/posts?select=id&order=id&limit=1'),
-    );
-    assert.equal(response.status, 200);
-    assert.equal(((await response.json()) as { id: number }[])[0]?.id, 1);
+    const knex = createSqliteKnex();
+    await seedDemo(knex);
+    const app = await createAnygrest({ knex, dialect: 'sqlite' });
+    try {
+      const response = await mountAt(app.fetch, { prefix: '/api' })(
+        new Request('http://localhost/api/posts?select=id&order=id&limit=1'),
+      );
+      assert.equal(response.status, 200);
+      assert.equal(((await response.json()) as { id: number }[])[0]?.id, 1);
+    } finally {
+      await app.close();
+    }
 
     const rebased = rebaseRequest(new Request('http://localhost/api/?select=id', { method: 'POST' }), {
       prefix: '/api',

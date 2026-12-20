@@ -16,7 +16,7 @@ for the per-engine gaps.
 | `PUT` | `/:table?…` | Upsert one row addressed by primary key. |
 | `DELETE` | `/:table?…` | Delete the rows matching the filters (`return=representation` returns them). |
 | `OPTIONS` | `/:table` | `200` with `Allow` from what the table can do (a read-only view has no write methods). CORS preflight is answered `200` for any path. |
-| `GET` | `/` | OpenAPI (Swagger 2.0) document generated from the schema cache. |
+| `GET` | `/` | OpenAPI (Swagger 2.0) document generated from the schema cache, when `openapi: true` (off by default). |
 | `GET\|POST` | `/rpc/:name` | Stored procedure. `DELETE`/`PUT` are `405 PGRST101`. |
 
 ## `select`

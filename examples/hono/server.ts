@@ -1,9 +1,14 @@
 // Hono itself: compose anygrest with your own routes.
 import { Hono } from 'hono';
 import { logger } from 'hono/logger';
-import { createDemoAnygrest, type Anygrest } from '../_shared/demo.ts';
+import { createAnygrest, type Anygrest } from '../../src/app.ts';
+import { connectDatabase } from '../../src/db/knex.ts';
 
 export const MOUNT = '/api';
+
+const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
+const secret = process.env.JWT_SECRET;
+if (!secret) throw new Error('JWT_SECRET is required (see examples/postgres/schema.sql for the database).');
 
 const app = new Hono();
 app.use('*', logger());
@@ -11,23 +16,29 @@ app.use('*', logger());
 // Your own routes can live next to the generated API.
 app.get('/health', (c) => c.json({ ok: true }));
 
-const anygrest = await createDemoAnygrest();
+const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url });
+const anygrest: Anygrest = await createAnygrest(
+  { knex, dialect },
+  {
+    jwt: { secret, roleClaimKey: '$.role' },
+    cors: {
+      allowedOrigins: [
+        'http://localhost:3000',
+      ],
+    },
+  },
+);
 
 // `anygrest.app` is a plain `(Request) => Response` handler, not a Hono
 // instance, so it is mounted the way any other fetch handler is: strip the
 // prefix from the URL, then dispatch.
 app.all(`${MOUNT}/*`, (c) => {
-  const url = new URL(c.req.url);
-  url.pathname = url.pathname.slice(MOUNT.length) || '/';
-  return anygrest.app.fetch(new Request(url, c.req.raw));
+  const reqUrl = new URL(c.req.url);
+  reqUrl.pathname = reqUrl.pathname.slice(MOUNT.length) || '/';
+  return anygrest.app.fetch(new Request(reqUrl, c.req.raw));
 });
 
-// Hono's `/api/*` does not match `/api` itself, so serve the OpenAPI document
-// at the mount point too. `openapiAsync()` applies the same privilege
-// filtering as `GET /`; the synchronous `openapi` getter cannot.
-app.get(MOUNT, async (c) => c.json(await anygrest.openapiAsync()));
-
-/** Closes the sqlite pool (tests / graceful shutdown). */
+/** Closes the database pool (tests / graceful shutdown). */
 export const dispose = (): Promise<void> => anygrest.close();
 
 export { app };

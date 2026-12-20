@@ -12,7 +12,7 @@ curl http://localhost:3000/
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `openapi` | `true` | Serve the document at `GET /`. `false` makes the root `404 PGRST126`. |
+| `openapi` | `false` | Serve the document at `GET /`. Off by default (`GET /` is unauthenticated and publishes the schema); without it the root is `404 PGRST125` (not routed). |
 | `openApiMode` | `'follow-privileges'` | `follow-privileges` lists only what the request's role may use; `ignore-privileges` lists every relation of the served schema (see the warning below); `disabled` answers the root with `404 PGRST126`. |
 | `openApiTitle` | schema comment, else `PostgREST API` | `info.title`. |
 | `openApiDescription` | schema comment, else a default sentence | `info.description`. |
@@ -53,7 +53,7 @@ never listed in the document, not even with `ignore-privileges`.
 
 ## Reading the document from code
 
-`anygrest.openapi` is the synchronous document, or `null` when `openapi: false`.
+`anygrest.openapi` is the synchronous document, or `null` unless `openapi: true`.
 Because it cannot run privilege queries, in the default `follow-privileges` mode
 it is an **empty** document; use `await anygrest.openapiAsync()`, which applies
 the same privilege filtering and comments as `GET /` (there is no request role,

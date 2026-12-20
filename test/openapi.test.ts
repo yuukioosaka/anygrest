@@ -204,7 +204,7 @@ describe('GET / and openapiAsync on SQLite', () => {
     database = { knex: createSqliteKnex(), dialect: 'sqlite' };
     await database.knex.raw('CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT)');
     await database.knex.raw('CREATE TABLE secrets (id INTEGER PRIMARY KEY, token TEXT)');
-    anygrest = await createAnygrest(database, {});
+    anygrest = await createAnygrest(database, { openapi: true });
     app = anygrest.app;
   });
 
@@ -220,6 +220,7 @@ describe('GET / and openapiAsync on SQLite', () => {
 
   it('hides tables outside the tables allowlist even with ignore-privileges', async () => {
     const restricted = await createAnygrest(database, {
+      openapi: true,
       openApiMode: 'ignore-privileges',
       tables: ['posts'],
     });
@@ -317,7 +318,7 @@ describe('GET / caches the generated document', () => {
   before(async () => {
     database = { knex: createSqliteKnex(), dialect: 'sqlite' };
     await database.knex.raw('CREATE TABLE posts (id INTEGER PRIMARY KEY, title TEXT)');
-    anygrest = await createAnygrest(database, { openApiMode: 'ignore-privileges' });
+    anygrest = await createAnygrest(database, { openapi: true, openApiMode: 'ignore-privileges' });
   });
 
   after(async () => {
@@ -381,7 +382,7 @@ describe('GET / caches the generated document', () => {
     // distinct document objects show the rebuild (a cache hit returns a copy
     // of the stored JSON, which is a new object too — but the cache size
     // stays 0 and the build runs again).
-    const uncached = await createAnygrest(database, { openApiMode: 'ignore-privileges', openApiCacheMaxEntries: 0 });
+    const uncached = await createAnygrest(database, { openapi: true, openApiMode: 'ignore-privileges', openApiCacheMaxEntries: 0 });
     const first = await uncached.fetch(new Request('http://localhost/'));
     assert.equal(first.status, 200);
     await first.json();
@@ -395,7 +396,7 @@ describe('GET / caches the generated document', () => {
   });
 
   it('a fresh reload() drops documents of the old schema cache', async () => {
-    const cached = await createAnygrest(database, { openApiMode: 'ignore-privileges' });
+    const cached = await createAnygrest(database, { openapi: true, openApiMode: 'ignore-privileges' });
     const first = await cached.fetch(new Request('http://localhost/'));
     assert.equal(first.status, 200);
     assert.deepEqual(tableNames((await first.json()) as Doc), ['extra', 'posts']);
@@ -418,7 +419,7 @@ describe('GET / caches the generated document', () => {
       anonymousRole: 'anon',
       required: true,
     };
-    const byRole = await createAnygrest(database, { openApiMode: 'ignore-privileges', jwt });
+    const byRole = await createAnygrest(database, { openapi: true, openApiMode: 'ignore-privileges', jwt });
     // Sign HS256 tokens by hand (node:crypto) so the test does not depend on
     // anygrest's own JWT helpers.
     const { createHmac } = await import('node:crypto');

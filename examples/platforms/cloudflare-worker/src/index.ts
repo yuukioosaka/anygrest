@@ -1,13 +1,14 @@
 // Cloudflare Workers: the Hono app's fetch handler is the default export.
 //
-// Workers have no Node `net`/`fs`, so the `sqlite3` driver used by the other
+// Workers have no Node `net`/`fs`, so the `pg` driver used by the other
 // examples cannot run here. Use a Workers-compatible driver instead:
 //   * D1 through Kysely's D1 adapter (or `kysely-d1`),
 //   * Postgres/MySQL over HTTP: Neon serverless driver, `@planetscale/database`,
 //   * or a proxy to a Node service.
 // `createKnex` below is the only function that has to change.
+import type { Knex } from 'knex';
 import { Hono } from 'hono';
-import { createAnygrest, type Anygrest, type Knex } from '../../../_shared/demo.ts';
+import { createAnygrest, type Anygrest } from '../../../../src/app.ts';
 
 export interface Env {
   /** Bind your database here (see wrangler.toml). */
@@ -23,14 +24,23 @@ async function createKnex(_env: Env): Promise<Knex> {
   // Example only: swap in a Workers-reachable database.
   throw new Error(
     'Configure a Workers-compatible database driver (D1 / Neon / PlanetScale) in createKnex(). ' +
-      'The in-memory sqlite3 driver cannot run inside workerd.',
+      'The Node pg driver cannot run inside workerd.',
   );
 }
 
 function getInstance(env: Env): Promise<{ anygrest: Anygrest; knex: Knex }> {
   instance ??= (async () => {
     const knex = await createKnex(env);
-    const anygrest = await createAnygrest({ knex, dialect: 'postgres' });
+    const anygrest = await createAnygrest(
+      { knex, dialect: 'postgres' },
+      {
+        cors: {
+          allowedOrigins: [
+            'http://localhost:3000',
+          ],
+        },
+      },
+    );
     return { anygrest, knex };
   })();
   return instance;
