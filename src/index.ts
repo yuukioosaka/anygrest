@@ -91,6 +91,7 @@ export {
   matchRoute,
   type HookAbort,
   type HookContext,
+  type HookFilter,
   type HookDialect,
   type HookRouteContext,
   type Hooks,

@@ -16,6 +16,14 @@ const anygrest = await createAnygrest(database, {
     beforeRequest: async (ctx) => {
       if (ctx.path === '/posts' && ctx.method === 'POST') throw hookError(429, 'RATE1', 'slow down');
     },
+    // On a table request (read or write), after the query is parsed and the
+    // JWT verified: return filters to AND onto the WHERE clause (e.g. a
+    // per-user row scope derived from `ctx.claims.sub`).
+    beforeRead: async (ctx) => {
+      if (ctx.resource === 'orders' && typeof ctx.claims?.sub === 'string') {
+        return [{ column: 'sales_rep', value: `eq.${ctx.claims.sub}` }];
+      }
+    },
     // On a table read, inside the request's transaction, after the rows were fetched.
     afterRead: async (ctx, rows) => rows.map((row) => ({ ...row, email: '***' })),
     // On a table write, before the statement runs: validate or rewrite the payload.
@@ -46,14 +54,49 @@ const anygrest = await createAnygrest(database, {
 | Hook | When it runs | Receives | Returns |
 | --- | --- | --- | --- |
 | `beforeRequest` | Before JWT / profile / routing | `HookContext` | A `Response` to short-circuit (e.g. 429), or nothing to continue |
+| `beforeRead` | After the query is parsed and the JWT verified, before any table read or write runs | `HookContext` (with `claims`, `resource`, `query`), `QueryAST` | Filters (`{ column, value }[]`) to AND onto the query; nothing to leave it unchanged |
 | `afterRead` | After a table read (inside the request transaction) | `HookContext`, `rows` | The rows to send (filter or shape them) |
 | `afterRead` (RPC) | After a routine result | `HookContext`, `rows` | The rows to send (set-returning routines only) |
 | `beforeWrite` | Before an insert / update / upsert / replace / delete | `HookContext`, `WritePayload` | The payload to use (validate or rewrite) |
 | `afterWrite` | After a write, with the rows it returns | `HookContext`, `rows` | The rows to send |
 | `afterResponse` | After the response is built (errors included) | `HookContext`, `Response` | The response to send (errors are ignored) |
 
-Hook order: `beforeRequest` → JWT / profile / route → `afterRead` (reads) or
-`beforeWrite` → statement → `afterWrite` → response → `afterResponse`.
+Hook order: `beforeRequest` → JWT / profile / route → parse → `beforeRead` →
+`afterRead` (reads) or `beforeWrite` → statement → `afterWrite` → response →
+`afterResponse`.
+
+### `beforeRead` filters
+
+`beforeRead` is how a host enforces row scoping without database policies: the
+hook sees the verified JWT claims and the parsed query, and returns filters
+that anygrest ANDs onto the query's `WHERE` clause. Each filter is written the
+way a query string writes it (`{ column: 'sales_rep', value: 'eq.tanaka' }`,
+`in.(a,b)`, `is.null`, `data->>key`, `comments.body` for an embed's column):
+
+- The filters go through the request's filter grammar and schema validation, so
+  a bad value is `PGRST100` and an unknown column is `PGRST204`, before the
+  database is touched.
+- They apply to `count`, `limit`/`offset`, `Range`, embeds (when the key is
+  `<embed>.<column>`), and to writes: the rows a `PATCH`/`DELETE` may touch are
+  the intersection of the client's filter and the hook's. A `PUT` names its row
+  by primary key only (`PGRST105`), so its write selection keeps the key
+  filter and the hook's filters reach the read-back query.
+- They run for the whole request, so `afterRead`/`beforeWrite`/`afterWrite` see
+  the query with the hook's filters already applied.
+- Returning nothing leaves the query as the client sent it; throwing refuses
+  the request (e.g. `hookError(403, ...)` when the claims lack a `sub`).
+- `beforeRead` also runs for `OPTIONS` (it answers metadata without reading
+  rows) and for every table route, including `HEAD`.
+
+```ts
+// Scope every read and write of `orders` to the caller's own rows.
+beforeRead: (ctx) => {
+  if (ctx.resource !== 'orders') return;
+  const sub = ctx.claims?.sub;
+  if (typeof sub !== 'string') throw hookError(403, 'PGRST300', 'sub claim required');
+  return [{ column: 'sales_rep', value: `eq.${sub}` }];
+},
+```
 
 ### `HookContext`
 

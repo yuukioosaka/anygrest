@@ -30,11 +30,13 @@ import {
   matchRoute,
   type CompiledRoute,
   type HookContext,
+  type HookFilter,
   type HookRouteContext,
   type Hooks,
   type Routes,
   type Row,
 } from './hooks.js';
+import { applyHookFilters } from './query/hook-filters.js';
 import {
   DEFAULT_SCHEMA,
   assertOracleIdentifier,
@@ -1677,6 +1679,14 @@ async function handleRequest(
       // the statement is explained instead of executed, and the response is
       // the plan body with the plan `Content-Type`.
       const planRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled === true);
+      // `hooks.beforeRead`: the verified claims are known and the query is
+      // parsed, so the hook may AND extra filters (e.g. from `claims.sub`)
+      // onto `query.filters` before the plan, the `count` and the page see it.
+      if (options.hooks?.beforeRead) {
+        const hookContext = hookContextFor(state, { knex: database.knex, dialect: database.dialect }, 'table', tableName);
+        const added = await options.hooks.beforeRead({ ...hookContext, query }, query);
+        applyHookFilters(query, added as HookFilter[] | undefined, schema);
+      }
       if (planRequest !== null) {
         return inTransaction(state, async (handle) => {
           markPhase(state, 'plan');
@@ -1761,6 +1771,16 @@ async function handleRequest(
         ? { columns: mutation.base.columns }
         : {}),
     };
+    // `hooks.beforeRead` also covers writes: the same filters bound the rows
+    // a `PATCH`/`DELETE` may touch (and are validated before the write runs).
+    // A `PUT` names its row by primary key only (`PGRST105`), so it gets the
+    // hook's filters on its read-back query, not on its key selection.
+    if (options.hooks?.beforeRead) {
+      const hookContext = hookContextFor(state, { knex: database.knex, dialect: database.dialect }, 'table', tableName);
+      const added = await options.hooks.beforeRead({ ...hookContext, query }, query);
+      applyHookFilters(query, added as HookFilter[] | undefined, schema);
+      if (mutation.kind !== 'replace') mutation.base.filters = query.filters;
+    }
     const maximum = options.maxRows;
     // With `db-tx-allow-override` off, `tx=` is accepted but never read
     // (`Preferences.hs:135`), so it must not reach `Preference-Applied`.
