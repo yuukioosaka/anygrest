@@ -71,7 +71,6 @@ with a message naming the variable:
 | `ANYGREST_SCHEMA` | `public` | `context.schema` (`db-schemas`). |
 | `PGRST_DB_TX_ROLLBACK_ALL` | off | `true` rolls every request's transaction back unless it asked to commit. |
 | `PGRST_DB_TX_ALLOW_OVERRIDE` | on | `false` ignores `Prefer: tx=commit\|rollback`. |
-
 | `MAX_INSERT_ROWS` | unset | `maxInsertRows`: rows per insert statement (positive integer). |
 | `ANYGREST_EXTRA_SEARCH_PATH` | unset | `context.extraSearchPath`, comma-separated. |
 | `ANYGREST_SCHEMAS` | unset | `schemas`, comma-separated. |
