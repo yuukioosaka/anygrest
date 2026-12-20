@@ -43,7 +43,7 @@ config and all wiring):
 | Express 5 | [`examples/express`](../examples/express) | `server.use('/api', getRequestListener(fetch))` |
 | Fastify 5 | [`examples/fastify`](../examples/fastify) | catch-all `'/api/*'` route |
 | Next.js (App Router) | [`examples/nextjs`](../examples/nextjs) | `app/api/anygrest/[[...path]]/route.ts` |
-| AWS Lambda (API Gateway) | [`examples/aws-lambda`](../examples/aws-lambda) | `handle()` from `hono/aws-lambda` + SAM template |
+| AWS Lambda (API Gateway) | [`examples/aws-lambda`](../examples/aws-lambda) | `handle()` from `@hono/aws-lambda` + SAM template |
 | Bun | [`examples/bun`](../examples/bun) | `Bun.serve({ fetch: app.fetch })` |
 | Deno | [`examples/deno`](../examples/deno) | `Deno.serve({ fetch: app.fetch })` |
 | Cloudflare Workers | [`examples/platforms/cloudflare-worker`](../examples/platforms/cloudflare-worker) | `export default { fetch }` + `wrangler.toml` |
