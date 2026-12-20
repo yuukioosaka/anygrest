@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.10 (2026-12-20)
+
+### Fixed
+
+- **`@hono/node-server` was still a runtime dependency in 0.8.9.** It is removed from `dependencies` again (it stays a devDependency for the Docker launcher and examples); the npm package's only runtime dependency is `knex`.
+
 ## 0.8.9 (2026-12-20)
 
 ### Changed
