@@ -1,50 +1,166 @@
-name: Docker
+name: Build and push anygrest image
 
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even if the image tag already exists"
+        type: boolean
+        default: false
+
+env:
+  IMAGE_NAME: ${{ vars.DOCKERHUB_IMAGE || 'anygrest' }}
 
 permissions:
   contents: read
 
 jobs:
-  publish:
-    name: build and push to Docker Hub
+  check:
     runs-on: ubuntu-latest
+    environment: prod
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      build: ${{ steps.resolve.outputs.build }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the tag matches package.json
+      - name: Resolve the release version
+        id: resolve
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          FORCE: ${{ inputs.force }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          version="$(node -p 'require("./package.json").version')"
-          if [ "$tag" != "$version" ]; then
-            echo "Tag $GITHUB_REF_NAME does not match package version $version" >&2
+          set -euo pipefail
+
+          if [ -z "${DOCKERHUB_USERNAME:-}" ] || [ -z "${DOCKERHUB_TOKEN:-}" ]; then
+            echo "::error::DOCKERHUB_USERNAME / DOCKERHUB_TOKEN are not set. Add them as secrets on the 'prod' environment (Settings > Environments > prod > Environment secrets)."
             exit 1
           fi
 
-      - uses: docker/setup-buildx-action@v3
+          version="$(node -p 'require("./package.json").version')"
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="${REF_NAME#v}"
+            if [ "$tag" != "$version" ]; then
+              echo "::error::Tag $REF_NAME does not match package version $version"
+              exit 1
+            fi
+          fi
+          echo "version=v${version}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/login-action@v3
+          # Ask the registry rather than the Docker Hub API: the Hub API needs
+          # a token with read scope and rate-limits aggressively, whereas the
+          # registry is authoritative for the exact tag we are about to push.
+          #
+          # We authenticate so a private repo is distinguishable from a missing
+          # one. Anonymous requests answer 401 for both, which would make a
+          # private repo rebuild every time forever.
+          repo="${DOCKERHUB_USERNAME}/${IMAGE_NAME}"
+          token=$(curl -fsS \
+            --user "${DOCKERHUB_USERNAME}:${DOCKERHUB_TOKEN}" \
+            "https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull" \
+            | jq -r .token)
+
+          code=$(curl -sS -o /dev/null -w '%{http_code}' \
+            -H "Authorization: Bearer ${token}" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.docker.distribution.manifest.v2+json' \
+            "https://registry-1.docker.io/v2/${repo}/manifests/v${version}")
+
+          case "$code" in
+            200)
+              echo "image ${repo}:v${version} already exists on Docker Hub"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              ;;
+            404)
+              echo "image ${repo}:v${version} not found, will build"
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::unexpected registry response ${code} for ${repo}:v${version}"
+              exit 1
+              ;;
+          esac
+
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "force rebuild requested"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    environment: prod
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/anygrest
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+      - name: Delete existing image tags
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
 
-      - uses: docker/build-push-action@v6
+          # The Hub API takes the JWT from /v2/users/login/, not HTTP Basic.
+          # Sending base64(user:token) as Basic always answers 401 here, even
+          # when the credentials are correct.
+          jwt=$(curl -fsS \
+            -X POST \
+            -H 'Content-Type: application/json' \
+            -d "{\"username\":\"${DOCKERHUB_USERNAME}\",\"password\":\"${DOCKERHUB_TOKEN}\"}" \
+            https://hub.docker.com/v2/users/login/ \
+            | jq -r .token)
+
+          # Deleting a manifest (or the latest tag) keeps the old tag pointing at
+          # a stale image, so remove every tag that will be overwritten.
+          for tag in "$VERSION" latest; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -X DELETE \
+              -H "Authorization: JWT ${jwt}" \
+              "https://hub.docker.com/v2/repositories/${DOCKERHUB_USERNAME}/${IMAGE_NAME}/tags/${tag}/")
+
+            case "$code" in
+              202|204)
+                echo "deleted ${IMAGE_NAME}:${tag}"
+                ;;
+              404)
+                echo "tag ${IMAGE_NAME}:${tag} does not exist, nothing to delete"
+                ;;
+              401|403)
+                echo "::error::not authorised to delete ${IMAGE_NAME}:${tag} (HTTP ${code}). Check that DOCKERHUB_USERNAME is the account that owns the repository and that DOCKERHUB_TOKEN is one of its access tokens."
+                exit 1
+                ;;
+              *)
+                echo "::error::failed to delete ${IMAGE_NAME}:${tag} (HTTP ${code})"
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
         with:
           context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ needs.check.outputs.version }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest
