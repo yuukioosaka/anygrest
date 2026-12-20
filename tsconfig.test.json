@@ -9,7 +9,6 @@
     "examples/**/node_modules",
     "examples/nextjs/app/**",
     "examples/nextjs/next.config.ts",
-    "examples/nextjs/lib/seed.ts",
     "examples/bun/**",
     "examples/deno/**",
     "examples/platforms/cloudflare-worker/**",

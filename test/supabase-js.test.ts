@@ -110,7 +110,7 @@ const port = (): number => boundPort;
 before(async () => {
   database = { knex: createSqliteKnex(), dialect: 'sqlite' };
   await seedDemo(database.knex);
-  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose' });
+  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose', openapi: true });
 
   const fetch = mountAt(anygrest.app.fetch, { prefix: MOUNT });
   const bound = await new Promise<number>((resolve, reject) => {

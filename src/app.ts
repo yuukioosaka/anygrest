@@ -194,7 +194,10 @@ export interface JwtOptions {
 }
 
 export interface AnygrestOptions {
-  /** Expose the schema cache over `GET /` as OpenAPI. Default: true. */
+  /**
+   * Expose the schema cache over `GET /` as OpenAPI. Default: false.
+   * `GET /` is unauthenticated and publishes the schema, so it is opt-in.
+   */
   openapi?: boolean;
   /**
    * Provider tool layer that stands in front of PostgREST and caches failing
@@ -543,7 +546,7 @@ export interface Anygrest {
   schema: SchemaCache;
   /** The schema this instance serves (`Accept-Profile` / `Content-Profile`). */
   readonly schemaName: string;
-  /** OpenAPI document, or `null` when `options.openapi === false`. */
+  /** OpenAPI document, or `null` unless `options.openapi === true`. */
   openapi: Record<string, unknown> | null;
   /** Re-reads table metadata from the database. */
   reload(): Promise<void>;
@@ -955,7 +958,7 @@ export async function createAnygrest(
       // `OADisabled` first, so the root is refused whatever resource it would
       // have been (`ApiRequest.hs:180-183`) — `404 PGRST126`, body emptied by
       // the router for `HEAD`.
-      if (route.mode === 'disabled') {
+      if (route.mode === 'disabled' || options.openapi !== true) {
         return errorResponse(measured, openApiDisabled(), options.debug === true);
       }
       // `getAction` maps `GET`/`HEAD` of the schema to `ActSchemaRead`
@@ -1032,7 +1035,7 @@ export async function createAnygrest(
     },
     // `POST /` is not a route (`_ -> Left InvalidResourcePath`), and without
     // `openapi` the root is not served at all; both are `PGRST125`.
-    openapi: options.openapi !== false,
+    openapi: options.openapi === true,
     pathPrefix,
     // The root, `/<table>` and `/rpc/<name>` all have routes, so a request that
     // reaches this answer has a path `getResource` cannot serve — a
@@ -1110,7 +1113,7 @@ export async function createAnygrest(
       // empty document (no tables, no routines) and `openapiAsync()` / `GET /`
       // return the filtered one. In `ignore-privileges` mode it reports the
       // cache as is, with the `tables` allowlist applied by `buildOpenApi`.
-      if (options.openapi === false) return null;
+      if (options.openapi !== true) return null;
       void loadOpenApiMeta(database, schema);
       if (openApiModeOf(options.openApiMode) === 'follow-privileges') {
         return buildOpenApi(emptySchema(schema), null, options);
@@ -1121,7 +1124,7 @@ export async function createAnygrest(
       return openApiCache.size;
     },
     async openapiAsync() {
-      if (options.openapi === false) return null;
+      if (options.openapi !== true) return null;
       const mode = openApiModeOf(options.openApiMode);
       // No request is in scope here, so the privilege checks run as the
       // connection's role (and fail closed if the query errors). `tables`

@@ -12,7 +12,7 @@ const anygrest = await createAnygrest(database, options);
 | `anygrest.app` | Same function as `fetch` |
 | `anygrest.schema` | The introspected schema cache (tables, columns, keys, relations) |
 | `anygrest.schemaName` | The default schema this instance serves |
-| `anygrest.openapi` | The OpenAPI document, or `null` when `openapi: false`. It is synchronous: under the default `openApiMode: 'follow-privileges'` it is an **empty** document (privileges cannot be checked synchronously); call `await anygrest.openapiAsync()` for the filtered document with comments |
+| `anygrest.openapi` | The OpenAPI document, or `null` unless `openapi: true`. It is synchronous: under the default `openApiMode: 'follow-privileges'` it is an **empty** document (privileges cannot be checked synchronously); call `await anygrest.openapiAsync()` for the filtered document with comments |
 | `await anygrest.reload()` | Re-introspect after DDL changes (always introspects; never writes a snapshot) |
 | `await anygrest.close()` | Destroy the Knex pool (graceful shutdown, tests) |
 
@@ -33,7 +33,7 @@ thing upstream.
 | `authenticate` | `(req: Request) => boolean \| Promise<boolean>` | — | Called for every request; return `false` for `401 PGRST302` (`WWW-Authenticate: Bearer`). |
 | `preRequest` | `string` | — | SQL routine run inside every request's transaction before the request (`db-pre-request`). |
 | `serverTiming` | `boolean` | `true` | Send `Server-Timing` (`server-timing-enabled`). |
-| `openapi` | `boolean` | `true` | Serve the OpenAPI (Swagger 2.0) document at `GET /`. |
+| `openapi` | `boolean` | `false` | Serve the OpenAPI (Swagger 2.0) document at `GET /`. Off by default: `GET /` is unauthenticated and publishes the schema; set `true` to expose it. |
 | `openApiMode` | `'follow-privileges' \| 'ignore-privileges' \| 'disabled'` | `'follow-privileges'` | Which tables/routines `GET /` lists. `follow-privileges` lists only what the request's role may use (fails closed — an error or an engine that cannot filter lists nothing); `ignore-privileges` lists every relation of the served schema with its column types and comments, anonymously; `disabled` is `404 PGRST126`. `tables` applies in both modes. |
 | `openApiCacheMaxEntries` | `number` | `32` | **anygrest extension**: entries of the generated-document cache for `GET /` / `openapiAsync()`, keyed by schema-cache content digest, `openApiMode` and role (never shared across roles); `reload()` clears it. `0` disables the cache. See [openapi.md](openapi.md#caching). |
 | `openApiTitle` | `string` | schema comment, else `PostgREST API` | `info.title` of `GET /`. |

@@ -34,20 +34,22 @@ const anygrest: Anygrest = await createAnygrest(
   {
     jwt: {
       secret,
-      anonymousRole: 'anon',
       roleClaimKey: '$.role',
-      // Like PostgREST, a token is optional: without one the request runs as
-      // `anon`. Set `required: true` to reject anonymous calls.
-      required: false,
+      // No `anonymousRole`: like PostgREST, tokenless requests are rejected
+      // (401 PGRST302). Add one (e.g. `'anon'`) to allow anonymous reads.
+    },
+    cors: {
+      allowedOrigins: [
+        'http://localhost:3000',
+      ],
     },
   },
 );
 
 const port = Number(process.env.PORT ?? 3000);
-serve({ fetch: anygrest.fetch, port }, (info) => {
+serve({ fetch: anygrest.fetch, port, hostname: '127.0.0.1' }, (info) => {
   console.log(`anygrest (${dialect}) on http://localhost:${info.port}`);
-  console.log('  anon:  curl "http://localhost:%d/posts?select=id,title"', info.port);
-  console.log('  user:  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d/posts"', info.port);
+  console.log('  curl -H "Authorization: Bearer $TOKEN" "http://localhost:%d/posts?select=id,title"', info.port);
 });
 
 export { anygrest };

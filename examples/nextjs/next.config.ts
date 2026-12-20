@@ -23,8 +23,6 @@ const nextConfig: NextConfig = {
   // for any other bundler that honours this option.
   serverExternalPackages: [
     'knex',
-    'sqlite3',
-    'better-sqlite3',
     'pg',
     'mysql2',
     'mysql',

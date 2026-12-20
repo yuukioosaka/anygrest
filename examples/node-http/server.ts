@@ -1,16 +1,32 @@
 // Plain Node.js HTTP server — no framework at all.
 import { createServer } from 'node:http';
 import { getRequestListener } from '@hono/node-server';
-import { createDemoAnygrest } from '../_shared/demo.ts';
+import { createAnygrest } from '../../src/app.ts';
+import { connectDatabase } from '../../src/db/knex.ts';
 
 export const MOUNT = '';
 
-const anygrest = await createDemoAnygrest();
+const url = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost/app';
+const secret = process.env.JWT_SECRET;
+if (!secret) throw new Error('JWT_SECRET is required (see examples/postgres/schema.sql for the database).');
+
+const { knex, dialect } = connectDatabase({ client: 'postgres', connection: url });
+const anygrest = await createAnygrest(
+  { knex, dialect },
+  {
+    jwt: { secret, roleClaimKey: '$.role' },
+    cors: {
+      allowedOrigins: [
+        'http://localhost:3000',
+      ],
+    },
+  },
+);
 
 // `getRequestListener` adapts `app.fetch` to `(IncomingMessage, ServerResponse)`.
 export const server = createServer(getRequestListener(anygrest.app.fetch));
 
-/** Closes the sqlite pool (tests / graceful shutdown). */
+/** Closes the database pool (tests / graceful shutdown). */
 export const dispose = (): Promise<void> => anygrest.close();
 
 if (process.env.ANYGREST_SERVE !== 'false') {

@@ -30,7 +30,7 @@ before(async () => {
   await database.knex.raw(`INSERT INTO "odd/name" (id, label) VALUES (1, 'one'), (2, 'two')`);
   await database.knex.raw('CREATE TABLE "odd name" (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
   await database.knex.raw(`INSERT INTO "odd name" (id, label) VALUES (1, 'one')`);
-  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose' });
+  anygrest = await createAnygrest(database, { maxRows: 100, clientErrorVerbosity: 'verbose', openapi: true });
 });
 
 after(async () => {
@@ -196,7 +196,7 @@ describe('routing: pathPrefix', () => {
   let prefixed: Anygrest;
 
   before(async () => {
-    prefixed = await createAnygrest(database, { maxRows: 100, pathPrefix: ['rest/v1'] });
+    prefixed = await createAnygrest(database, { maxRows: 100, pathPrefix: ['rest/v1'], openapi: true });
   });
 
   async function callPrefixed(path: string, init: RequestInit = {}) {
@@ -285,7 +285,7 @@ describe('routing: schemas (db-schemas)', () => {
   before(async () => {
     // SQLite has one schema (`main`); naming it exercises the same lookup a
     // multi-schema server takes.
-    multi = await createAnygrest(database, { maxRows: 100, schemas: ['main'], clientErrorVerbosity: 'verbose' });
+    multi = await createAnygrest(database, { maxRows: 100, schemas: ['main'], clientErrorVerbosity: 'verbose', openapi: true });
   });
 
   it('serves a request whose profile names an exposed schema', async () => {
