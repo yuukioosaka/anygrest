@@ -102,7 +102,7 @@ const anygrest = await createAnygrest(
 serve({ fetch: anygrest.fetch, port: 3000, hostname: '127.0.0.1' });
 ```
 
-The dev launcher (`src/server.ts`, `npm start`) reads every `createAnygrest`
+The bundled server (`src/server-node.ts`, `npx anygrest serve`) reads every `createAnygrest`
 option from the environment (see the table in [Getting started](getting-started.md)).
 It binds every interface (`serve({ port })`); put it behind a reverse proxy or set
 `HOST` in a container. For a public deployment configure it through the environment

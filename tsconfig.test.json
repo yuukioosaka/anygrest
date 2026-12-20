@@ -4,7 +4,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler"
   },
-  "include": ["src/**/*.ts", "test/**/*.ts", "examples/**/*.ts"],
+  "include": ["src/**/*.ts", "docker/**/*.ts", "test/**/*.ts", "examples/**/*.ts"],
   "exclude": [
     "examples/**/node_modules",
     "examples/nextjs/app/**",

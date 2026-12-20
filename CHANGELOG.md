@@ -3,6 +3,13 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.9 (2026-12-20)
+
+### Changed
+
+- **The Docker launcher lives in `docker/`.** `src/server.ts` and `src/server-env.ts` moved to `docker/server.ts` and `docker/server-env.ts`; the npm package has no `server.ts`, no Hono dependency, and no `parse*` exports. The Dockerfile compiles `docker/server.ts` against Hono's `@hono/node-server` (installed only in the image build) and runs `node docker/server.js`.
+- **`npm start` / `npm run dev` now run `src/server-node.ts`** (the `node:http` server, no Hono), which reads the same environment variables and seeds the demo SQLite database. `@hono/node-server` is no longer a devDependency.
+
 ## 0.8.8 (2026-12-20)
 
 ### Changed

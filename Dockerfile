@@ -6,7 +6,7 @@
 #
 # DATABASE_URL / JWT_SECRET / PORT / ANYGREST_DEBUG / MAX_ROWS / MAX_BODY_BYTES
 # / ANYGREST_SCHEMA / PGRST_DB_TX_ROLLBACK_ALL / PGRST_DB_TX_ALLOW_OVERRIDE are
-# read from the environment at startup (see src/server.ts).
+# read from the environment at startup (see docker/server.ts).
 
 FROM node:26-alpine AS build
 WORKDIR /app
@@ -17,7 +17,12 @@ RUN npm ci
 
 COPY tsconfig.json tsconfig.base.json ./
 COPY src ./src
-RUN npm run build
+COPY docker ./docker
+# Hono is a devDependency (the npm package needs no framework); the image
+# installs it only to build the Docker-only launcher.
+RUN npm install --no-save hono@^4.6.14 \
+    && npx tsc docker/server.ts --outDir dist-docker --rootDir . --module nodenext --moduleResolution nodenext --target es2022 --strict --skipLibCheck --declaration false \
+    && npm run build
 
 # Production dependencies only, with optional native drivers built for Alpine.
 FROM node:26-alpine AS deps
@@ -34,6 +39,7 @@ ENV NODE_ENV=production \
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
+COPY --from=build /app/dist-docker/docker ./docker
 COPY package.json ./
 
 # Run as an unprivileged user.
@@ -42,4 +48,4 @@ USER anygrest
 
 EXPOSE 3000
 
-CMD ["node", "dist/src/server.js"]
+CMD ["node", "docker/server.js"]

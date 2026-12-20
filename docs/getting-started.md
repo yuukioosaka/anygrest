@@ -56,9 +56,10 @@ SQLite needs no server at all; `createSqliteKnex('./app.db')` (also exported)
 opens a file and creates it on first write. For a zero-config demo,
 `npm run dev` starts a seeded in-memory SQLite server on port 3000.
 
-The dev server (`src/server.ts`, `npm start` / `npm run dev`) is configured by
-environment variables, each parsed strictly — a malformed value fails the start
-with a message naming the variable:
+The bundled server (`src/server-node.ts`, `npx anygrest serve` from an install;
+`npm start` / `npm run dev` in this repository) is configured by environment
+variables, each parsed strictly — a malformed value fails the start with a
+message naming the variable:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
