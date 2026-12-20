@@ -12,6 +12,7 @@ import type { Knex } from 'knex';
 import tedious from 'tedious';
 import type { DbHandle, Dialect } from './knex.js';
 import { AnygrestError } from '../errors.js';
+import { expressionDefaultSql, isDefaultValue } from '../sql/write.js';
 import { PLAN_OPTIONS, type PlanFormat, type PlanOption, type PlanRequest } from '../http/plan-media.js';
 
 /** A plan node in the common shape (a subset of PostgreSQL's `EXPLAIN` node). */
@@ -320,9 +321,36 @@ function inlineMssqlBindings(sql: string, bindings: readonly unknown[]): string 
   return out;
 }
 
+/** A PostgreSQL array literal for `val`, as the `pg` driver writes it. */
+function pgArrayLiteral(val: readonly unknown[]): string {
+  let result = '{';
+  for (let i = 0; i < val.length; i += 1) {
+    if (i > 0) result += ',';
+    const item = val[i];
+    if (item == null) result += 'NULL';
+    else if (Array.isArray(item)) result += pgArrayLiteral(item);
+    else if (item instanceof Uint8Array || Buffer.isBuffer(item)) result += `\\\\x${Buffer.from(item).toString('hex')}`;
+    else if (typeof item === 'object' && !(item instanceof Date)) result += `"${JSON.stringify(item).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+    else result += `"${String(inlinePgScalar(item)).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
+  }
+  return result + '}';
+}
+
+/** The text of a scalar literal (no surrounding quotes) for the array literal. */
+function inlinePgScalar(value: unknown): string {
+  if (typeof value === 'boolean') return value ? 't' : 'f';
+  if (value instanceof Date) return value.toISOString().replace('T', ' ').replace('Z', '+00:00');
+  return String(value);
+}
+
 /**
  * Replaces knex's `?` placeholders with PostgreSQL-family literals. CockroachDB's
  * `EXPLAIN ANALYZE` refuses placeholders ("EXPLAIN does not support placeholders").
+ *
+ * The values are the ones the write layer binds: `DEFAULT` (the symbol-marked
+ * default placeholder), an expression default (server-created), a JSON object
+ * (the driver sends its text), and the usual scalars. Anything else is quoted
+ * as text, the way the driver would send it.
  */
 function inlinePgBindings(sql: string, bindings: readonly unknown[]): string {
   let index = 0;
@@ -342,11 +370,23 @@ function inlinePgBindings(sql: string, bindings: readonly unknown[]): string {
     }
     if (!inString && ch === '?') {
       const value = bindings[index++];
+      const expression = expressionDefaultSql(value);
       if (value === null || value === undefined) out += 'NULL';
       else if (typeof value === 'number' || typeof value === 'bigint') out += String(value);
       else if (typeof value === 'boolean') out += value ? 'true' : 'false';
-      else if (value instanceof Date) out += `'${value.toISOString().replace('T', ' ').replace('Z', '')}'`;
+      else if (isDefaultValue(value)) {
+        // The `DEFAULT` keyword, as `renderDefaults` writes it: a cast the
+        // placeholder carried (`?::json`) would make `DEFAULT::json` a syntax
+        // error, so drop it.
+        out += 'DEFAULT';
+        const rest = /^::?\s*[A-Za-z_][\w ]*/u.exec(sql.slice(i + 1));
+        if (rest) i += rest[0].length;
+      }
+      else if (expression !== null) out += `(${expression})`;
+      else if (value instanceof Date) out += `'${value.toISOString().replace('T', ' ').replace('Z', '+00:00')}'`;
       else if (value instanceof Uint8Array || Buffer.isBuffer(value)) out += `'\\x${Buffer.from(value as Uint8Array).toString('hex')}'`;
+      else if (Array.isArray(value)) out += `'${pgArrayLiteral(value).replace(/'/g, "''")}'`;
+      else if (typeof value === 'object') out += `'${JSON.stringify(value).replace(/'/g, "''")}'`;
       else out += `'${String(value).replace(/'/g, "''")}'`;
       continue;
     }

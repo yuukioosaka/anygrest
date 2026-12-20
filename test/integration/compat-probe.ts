@@ -622,18 +622,20 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
     ],
     // A function is the only callable object (a procedure has no result), and
     // it cannot return a result set.
-    // Dropping the function drops its grants, so `web_user` (the probe's
-    // token role) has to be granted EXECUTE again.
+    // Dropping the function drops its grants, so the fixture's roles (`web_user`
+    // the probe's token role, `app_reader` and `authenticator`) get EXECUTE again.
     mysql: [
       'drop function if exists `add`',
       'create function `add`(a int, b int) returns int deterministic no sql return a + b',
       'grant execute on function app.`add` to web_user',
+      'grant execute on function app.`add` to app_reader',
       "grant execute on function app.`add` to 'authenticator'@'%'",
     ],
     mariadb: [
       'drop function if exists `add`',
       'create function `add`(a int, b int) returns int deterministic no sql return a + b',
       'grant execute on function app.`add` to web_user',
+      'grant execute on function app.`add` to app_reader',
       "grant execute on function app.`add` to 'authenticator'@'%'",
     ],
     // `add` is a reserved word, hence the brackets; an inline table-valued

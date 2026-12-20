@@ -621,8 +621,13 @@ function isExpressionDefault(value: unknown): value is ExpressionDefault {
   return typeof value === 'object' && value !== null && expressionDefaults.has(value as ExpressionDefault);
 }
 
+/** The SQL of a server-created expression default, or `null` for any other value. */
+export function expressionDefaultSql(value: unknown): string | null {
+  return isExpressionDefault(value) ? value.sql : null;
+}
+
 /** The default a missing column takes (`NULL` when it declares none). */
-function plannedDefault(column: TableMeta['columns'][number]): unknown {
+export function plannedDefault(column: TableMeta['columns'][number]): unknown {
   const declared = column.defaultValue;
   if (declared === null || declared === undefined) return null;
   // A default that is no literal (`now()`, `nextval(…)`) is written as SQL. The

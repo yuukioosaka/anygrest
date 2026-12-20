@@ -6,6 +6,7 @@ import { explainFor } from '../src/db/explain.ts';
 import { connectDatabase, type Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
+import { DEFAULT_VALUE, plannedDefault } from '../src/sql/write.ts';
 
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
 const PG_URL = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost:55432/app';
@@ -368,6 +369,25 @@ describe('explain on CockroachDB', () => {
       { format: 'json', options: ['analyze'], for: 'application/json' },
     );
     assert.equal(calls[0], "EXPLAIN ANALYZE select id from posts where id = 1 and published = true and title = 'it''s'");
+  });
+
+  it('inlines DEFAULT, expression defaults, JSON objects, arrays and UTC dates', async () => {
+    const { database, calls } = stubDatabase('cockroachdb', () => [{ info: 'plan' }]);
+    const explainer = explainFor('cockroachdb')!;
+    const expression = plannedDefault({ name: 'created_at', defaultValue: 'now()' } as never);
+    const date = new Date('2020-01-02T03:04:05.006Z');
+    await explainer.explain(
+      database,
+      {
+        sql: 'insert into posts (id, title, doc, tags, created_at) values (?, ?, ?, ?, ?)',
+        bindings: [DEFAULT_VALUE, { a: "it's" }, [1, 'x'], date, expression],
+      },
+      { format: 'json', options: ['analyze'], for: 'application/json' },
+    );
+    assert.equal(
+      calls[0],
+      `EXPLAIN ANALYZE insert into posts (id, title, doc, tags, created_at) values (DEFAULT, '{"a":"it''s"}', '{"1","x"}', '2020-01-02 03:04:05.006+00:00', (now()))`,
+    );
   });
 });
 
