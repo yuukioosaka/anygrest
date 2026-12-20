@@ -39,10 +39,7 @@ function token(role = 'anon'): string {
 
 const AUTH = { authorization: `Bearer ${token()}` };
 
-type LambdaHandler = (
-  event: unknown,
-  context?: unknown,
-) => Promise<{ statusCode: number; body: string; isBase64Encoded?: boolean }>;
+type LambdaHandler = (event: unknown, context?: unknown) => Promise<{ statusCode: number; body: string }>;
 
 function apiGatewayEvent(path: string, search = '', headers: Record<string, string> = {}): unknown {
   return {
@@ -66,14 +63,14 @@ function apiGatewayEvent(path: string, search = '', headers: Record<string, stri
   };
 }
 
-describe('AWS Lambda adapter', () => {
+describe('AWS Lambda adapter (hono/aws-lambda)', () => {
   it('serves API Gateway payload v2 events', async () => {
     const { handler } = (await import('../examples/aws-lambda/handler.ts')) as unknown as {
       handler: LambdaHandler;
     };
     const result = await handler(apiGatewayEvent('/posts', 'select=id,title&order=id&limit=1', AUTH));
     assert.equal(result.statusCode, 200);
-    assert.equal(JSON.parse(result.isBase64Encoded ? Buffer.from(result.body, 'base64').toString() : result.body)[0]?.title, 'Intro to PostgREST');
+    assert.equal(JSON.parse(result.body)[0]?.title, 'Intro to PostgREST');
   });
 
   it('returns PostgREST errors for unknown tables', async () => {
@@ -82,7 +79,7 @@ describe('AWS Lambda adapter', () => {
     };
     const result = await handler(apiGatewayEvent('/missing', '', AUTH));
     assert.equal(result.statusCode, 404);
-    assert.equal(JSON.parse(result.isBase64Encoded ? Buffer.from(result.body, 'base64').toString() : result.body).code, 'PGRST205');
+    assert.equal(JSON.parse(result.body).code, 'PGRST205');
   });
 });
 
