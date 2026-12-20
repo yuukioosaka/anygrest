@@ -216,7 +216,7 @@ change with its own verification; do them in order unless noted.
 - [x] **T15. Redshift explainer** — `EXPLAIN` text as-is; `+json` wraps the
   text in `{ "Plan": { "Node Type": "text" } }`; `analyze` → `406 PGRST107`.
   Unit test with a stubbed driver result.
-- [ ] **T16. Contract test suite** — `test/explain.test.ts`: media type and
+- [x] **T16. Contract test suite** — `test/explain.test.ts`: media type and
   `Content-Type` echo, unknown options ignored, `for` variants, writes, RPC,
   disabled 406, per-engine normalized shape. This is the regression gate for
   T2–T15.

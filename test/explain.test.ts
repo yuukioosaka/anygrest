@@ -117,6 +117,65 @@ describe('explain (application/vnd.pgrst.plan)', () => {
     assert.equal(explainFor('postgres')?.analyze, true);
     assert.equal(explainFor('redshift')?.analyze, false);
   });
+
+  it('plans an insert without executing it', async () => {
+    const before = await plan('/users?select=id&name=eq.never%20inserted', 'application/json');
+    const res = await plan('/users', 'application/vnd.pgrst.plan+json', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'never inserted' }),
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('content-type'), 'application/vnd.pgrst.plan+json; for="application/json"; charset=utf-8');
+    assert.equal(Array.isArray(res.body), true);
+    const afterInsert = await plan('/users?select=id&name=eq.never%20inserted', 'application/json');
+    assert.equal((afterInsert.body as unknown[]).length, 0);
+    assert.equal(Array.isArray(before.body), true);
+  });
+
+  it('plans an update, delete and replace without executing them', async () => {
+    const patch = await plan('/users?id=eq.1', 'application/vnd.pgrst.plan+json', {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'never updated' }),
+    });
+    assert.equal(patch.status, 200);
+    assert.equal(patch.headers.get('content-type'), 'application/vnd.pgrst.plan+json; for="application/json"; charset=utf-8');
+
+    const del = await plan('/users?id=eq.1', 'application/vnd.pgrst.plan+json', { method: 'DELETE' });
+    assert.equal(del.status, 200);
+    assert.equal(Array.isArray(del.body), true);
+
+    const put = await plan('/users?id=eq.1', 'application/vnd.pgrst.plan+json', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'never replaced' }),
+    });
+    assert.equal(put.status, 200);
+    assert.equal(Array.isArray(put.body), true);
+
+    const row = await plan('/users?id=eq.1', 'application/json');
+    assert.equal(row.status, 200);
+    assert.notEqual((row.body as Array<{ name?: string }>)[0]?.name, 'never updated');
+    assert.notEqual((row.body as Array<{ name?: string }>)[0]?.name, 'never replaced');
+  });
+
+  it('plans a count query with Prefer: count=exact', async () => {
+    const res = await plan('/users', 'application/vnd.pgrst.plan+json', { headers: { prefer: 'count=exact' } });
+    assert.equal(res.status, 200);
+    assert.equal(Array.isArray(res.body), true);
+    assert.ok((res.body as unknown[]).length > 0);
+  });
+
+  it('plans the object representation requested by for=', async () => {
+    const res = await plan('/users?id=eq.1', 'application/vnd.pgrst.plan+json; for="application/vnd.pgrst.object+json"');
+    assert.equal(res.status, 200);
+    assert.equal(
+      res.headers.get('content-type'),
+      'application/vnd.pgrst.plan+json; for="application/vnd.pgrst.object+json"; charset=utf-8',
+    );
+    assert.equal(Array.isArray(res.body), true);
+  });
 });
 
 describe('explain on MSSQL', { skip: MSSQL_URL === undefined }, () => {
