@@ -81,6 +81,7 @@ with a message naming the variable:
 | `ANYGREST_PATH_PREFIX` | unset | `pathPrefix`, comma-separated segments (e.g. `rest,v1`). |
 | `ANYGREST_TABLES` | all | `tables`, comma-separated names. |
 | `ANYGREST_DB_AGGREGATES` | off | `true` enables aggregate selects. |
+| `ANYGREST_DB_PLAN_ENABLED` | off | `true` enables the query-plan media type (`406 PGRST107` when off). |
 | `ANYGREST_SERVER_TIMING` | on | `false` disables `Server-Timing`. |
 | `ANYGREST_CLIENT_ERROR_VERBOSITY` | `minimal` | `minimal`, `normal` or `verbose`. |
 | `ANYGREST_URL_USE_LEGACY_TARGET_NAMES` | on | `false` rejects legacy target names. |

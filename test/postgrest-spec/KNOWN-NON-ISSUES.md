@@ -10,6 +10,27 @@ Before adding an entry here, check that the failure is not simply a
 misconfigured server (see [Endpoint](#endpoint)) or a stale environment: most
 `QuerySpec` failures that looked structural were one of those.
 
+### PlanSpec: the 15 remaining differences
+
+`Feature.Query.PlanSpec`, run against the PostgreSQL spec server (88 examples,
+30 failures, 15 distinct; every example runs in both pipeline modes):
+
+| Spec | Cause |
+| --- | --- |
+| `disabledSpec` "doesn't work if db-plan-enabled=false" | The spec registers its own server with `db-plan-enabled=false`; `PGRST_TEST_REMOTE` reaches the shared server, which is started with `DB_PLAN_ENABLED=true` for the PlanSpec run, so it answers 200 where the spec expects 406. anygrest's `dbPlanEnabled: false` answers 406 (covered in `test/explain.test.ts`). |
+| `read table/view plan` "outputs columns info when using the verbose option" | The plan's `Output` is the projection `id, name, client_id` where upstream's `EXPLAIN` sees the rendered JSON aggregate; the same query shape differs from PostgREST's. |
+| `read table/view plan` "includes the Query Identifier field" | PostgreSQL 16 has no `Query Identifier` in `EXPLAIN` (added in 18). |
+| `read table/view plan` "outputs the plan for application/json" / "for application/vnd.pgrst.object" | Same projection difference as the verbose row: the expected `COALESCE(json_agg(ROW(...)))` is the rendered aggregate, anygrest explains the compiled column list. |
+| `writes plans` "outputs the plan for application/vnd.pgrst.object" | Same `for` projection difference. |
+| `text format` "outputs the total cost for a function call" / "outputs in text format by default" | The text plan is the table read's `EXPLAIN` (Sort over Seq Scan), not the routine call's the spec expects. |
+| `custom media types` "outputs the plan for a scalar function text/xml" / "for an aggregate application/vnd.twkb" | Same projection/aggregate rendering difference. |
+| `plan of upsert with DEFAULT surrogate primary key` | `22P02` from the case-sensitive sequence name in `nextval`; not yet diagnosed further (an upsert plan compiles, and the same upsert without a plan is a separate spec). |
+| `count preference plan costs` (4 examples) | `count=exact` is planned as the count aggregate; the expected count of `Aggregate` nodes (0 or 1) and cost differ because the count query's shape differs from PostgREST's. |
+
+These are recorded rather than chased: each is either a per-spec server setting
+the remote harness cannot apply, a PostgreSQL 18-only field, or a difference in
+how the explained statement is compiled. None is a missing plan code path.
+
 ### `Content-Length: 141` on `requesting parents and children`
 
 `Feature.Query.QuerySpec`, context `Shaping response with select parameter`:

@@ -55,6 +55,10 @@ grant insert, update, delete on schema::dbo to anon;
 -- refuses an object-level `GRANT EXECUTE` ("not compatible with object").
 grant execute on schema::dbo to web_user;
 grant execute on schema::dbo to anon;
+-- `SET SHOWPLAN_XML ON` / `SET STATISTICS XML ON` (the Explain media type)
+-- need the database `SHOWPLAN` permission, not a schema grant.
+grant showplan to web_user;
+grant showplan to anon;
 go
 
 -- `authenticator` reads the catalogue with `SELECT` on the schema (schema

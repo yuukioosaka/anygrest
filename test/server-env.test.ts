@@ -157,6 +157,7 @@ describe('server environment parsing', () => {
         ANYGREST_OPENAPI_VERSION: '1.2.3',
         ANYGREST_TABLES: 'users,posts',
         ANYGREST_DB_AGGREGATES: 'true',
+        ANYGREST_DB_PLAN_ENABLED: 'false',
         ANYGREST_SERVER_TIMING: 'false',
         ANYGREST_CLIENT_ERROR_VERBOSITY: 'verbose',
         ANYGREST_PRE_REQUEST: 'pre',
@@ -204,6 +205,7 @@ describe('server environment parsing', () => {
         openApiVersion: '1.2.3',
         tables: ['users', 'posts'],
         dbAggregates: true,
+        dbPlanEnabled: false,
         serverTiming: false,
         clientErrorVerbosity: 'verbose',
         preRequest: 'pre',
@@ -225,8 +227,15 @@ describe('server environment parsing', () => {
       assert.deepEqual(options, { debug: false, maxRows: 1000 });
     });
 
+    it('ANYGREST_DB_PLAN_ENABLED defaults to off and accepts true/false', () => {
+      assert.equal(parseServerOptions({}).dbPlanEnabled, undefined);
+      assert.equal(parseServerOptions({ ANYGREST_DB_PLAN_ENABLED: 'true' }).dbPlanEnabled, true);
+      assert.equal(parseServerOptions({ ANYGREST_DB_PLAN_ENABLED: '0' }).dbPlanEnabled, false);
+    });
+
     it('refuses a malformed value with the variable name', () => {
       assert.throws(() => parseServerOptions({ ANYGREST_OPENAPI: 'maybe' }), /ANYGREST_OPENAPI/);
+      assert.throws(() => parseServerOptions({ ANYGREST_DB_PLAN_ENABLED: 'maybe' }), /ANYGREST_DB_PLAN_ENABLED/);
       assert.throws(() => parseServerOptions({ JWT_ALGORITHMS: 'HS999' }), /JWT_ALGORITHMS/);
       assert.throws(() => parseServerOptions({ ANYGREST_CLIENT_ERROR_VERBOSITY: 'loud' }), /ANYGREST_CLIENT_ERROR_VERBOSITY/);
       assert.throws(() => parseServerOptions({ MAX_INSERT_ROWS: '0' }), /MAX_INSERT_ROWS/);

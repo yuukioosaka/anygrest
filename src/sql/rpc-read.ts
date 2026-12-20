@@ -1788,11 +1788,17 @@ export interface RpcReadOptions {
   count?: 'exact' | 'planned' | 'estimated';
   /** `true` when the function returns at most one row. */
   single: boolean;
+  /** The plan media type: explain the call's statement instead of executing it. */
+  explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>;
+  /** The explained plan when `explain` was passed. */
+  plan?: unknown;
 }
 
 export interface RpcReadResult {
   rows: Record<string, unknown>[];
   count: number | null;
+  /** The explained plan when `explain` was passed. */
+  plan?: unknown;
   /** Every row the filters select, whatever the request's `limit` (a singular bound). */
   total: number;
 }
@@ -1932,6 +1938,17 @@ export async function readCall(
   if (limit !== undefined) qb.limit(limit);
   if (options.offset !== undefined) qb.offset(options.offset);
 
+  if (options.explain !== undefined) {
+    const compiled = qb.toSQL();
+    const plan = await options.explain({ sql: compiled.sql, bindings: compiled.bindings as readonly unknown[] });
+    if (options.count) {
+      const countQuery = database.knex.from(source).select(database.knex.raw('1 as ??', ['pgrst_count']));
+      applyFilters(countQuery, options.filters, readOptions);
+      const countCompiled = countQuery.toSQL();
+      await options.explain({ sql: countCompiled.sql, bindings: countCompiled.bindings as readonly unknown[] });
+    }
+    return { rows: [], count: null, total: 0, plan };
+  }
   const rows = ((await qb) as Record<string, unknown>[]).map(
     (row) => caseInsensitiveKeys(row) as Record<string, unknown>,
   );

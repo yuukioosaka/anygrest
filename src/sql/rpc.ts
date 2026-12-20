@@ -66,6 +66,8 @@ export interface RpcResult {
   negotiation?: { relation?: string; returnType?: string; defaultSelect: boolean };
   /** How many rows the call produced (the total for `Prefer: count=`). */
   total: number | null;
+  /** The explained plan when `explain` was passed. */
+  plan?: unknown;
 }
 
 /** What a `POST /rpc/:name` body contributes beyond the query string. */
@@ -102,6 +104,8 @@ export interface RpcOptions extends RpcBody {
   offset?: number;
   /** Hard cap on the page (PostgREST `db-max-rows`), applied to the result rows. */
   maxRows?: number;
+  /** The plan media type: explain the call's statement instead of executing it. */
+  explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>;
 }
 
 /**
@@ -204,6 +208,10 @@ export async function callFunction(
   // `CallReadPlan`), so its result is never read as rows.
   if ((match.fn.returnType ?? '').toLowerCase() === 'void') {
     const call = buildCall(database, match, schema.schema, 't', true);
+    if (options.explain !== undefined) {
+      const plan = await options.explain({ sql: call.sql, bindings: call.bindings as readonly unknown[] });
+      return { rows: [], scalar: false, void: true, single: true, total: null, plan };
+    }
     await database.knex.raw(call.sql, call.bindings as never[]);
     return { rows: [], scalar: false, void: true, single: true, total: null };
   }
@@ -305,6 +313,7 @@ export async function callFunction(
             ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
             ...(options.count ? { count: options.count } : {}),
             single,
+            ...(options.explain ? { explain: options.explain } : {}),
           },
           { name, columns: names.map((column) => ({ name: column })), setReturning: true, unnamed: true },
         );
@@ -322,6 +331,7 @@ export async function callFunction(
           single: false,
           negotiation,
           total: result.count ?? null,
+          ...(result.plan !== undefined ? { plan: result.plan } : {}),
         };
       }
       if (callRow) {
@@ -329,6 +339,10 @@ export async function callFunction(
         // `OUT`/`INOUT` parameters (`funcReturnsSingleComposite`,
         // `QueryBuilder.hs:240`), and rendering it is what `asJsonSingleF`
         // (`Query/SqlFragment.hs:232-236`) does for one row.
+        if (options.explain !== undefined) {
+          const plan = await options.explain({ sql: call.sql, bindings: call.bindings as readonly unknown[] });
+          return { rows: [], scalar: false, void: false, single: true, negotiation, total: null, plan };
+        }
         const rows = await callRows(database, call, match);
         if (single && rows.length !== 1) {
           throw new AnygrestError(
@@ -348,6 +362,10 @@ export async function callFunction(
         };
       }
       if (!pseudo && !unnamedRows) {
+        if (options.explain !== undefined) {
+          const plan = await options.explain({ sql: call.sql, bindings: call.bindings as readonly unknown[] });
+          return { rows: [], scalar: !callRow, void: false, single: true, negotiation, total: null, plan };
+        }
         const rows = await rawCall(database, call, match.fn.returnType);
         // A composite-returning function yields no row when it returns NULL
         // (RpcSpec.hs): a singular request needs one row to coerce, and a
@@ -405,6 +423,7 @@ export async function callFunction(
           ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
           ...(options.count ? { count: options.count } : {}),
           single,
+          ...(options.explain ? { explain: options.explain } : {}),
         },
         scalarTable(match.fn),
       );
@@ -427,6 +446,7 @@ export async function callFunction(
         ...(media !== undefined ? { media } : {}),
         negotiation,
         total: result.count ?? null,
+        ...(result.plan !== undefined ? { plan: result.plan } : {}),
       };
     }
     // A filter may name a stored or a computed column of the returned row type.
@@ -462,6 +482,7 @@ export async function callFunction(
         ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
         ...(options.count ? { count: options.count } : {}),
         single,
+        ...(options.explain ? { explain: options.explain } : {}),
       },
       table,
       schema,
@@ -491,6 +512,7 @@ export async function callFunction(
       single: object || singleRow,
       negotiation,
       total: options.count ? result.count : result.rows.length,
+      ...(result.plan !== undefined ? { plan: result.plan } : {}),
     };
   } catch (error) {
     if (error instanceof AnygrestError) throw error;
@@ -891,10 +913,12 @@ async function readCallEmbeds(
       ...(page.offset !== undefined ? { offset: page.offset } : {}),
       ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
       ...(options.count ? { count: options.count } : {}),
+      ...(options.explain ? { explain: options.explain } : {}),
     },
   );
   return {
     rows: result.rows,
+    ...(result.plan !== undefined ? { plan: result.plan } : {}),
     scalar: false,
     void: false,
     // A call that answers one composite (`singleRow`) sends that row as one

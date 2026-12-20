@@ -113,11 +113,15 @@ export interface ReadOptions {
    * target, which the request may not select).
    */
   extraColumns?: string[];
+  /** The plan media type: explain the read's statement instead of running it. */
+  explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>;
 }
 
 export interface ReadResult {
   rows: Record<string, unknown>[];
   count: number | null;
+  /** The explained plan when `explain` was passed (never set for a normal read). */
+  plan?: unknown;
   /**
    * Effective `limit` (after `db-max-rows`), `null` when the read was not
    * paged; the number of rows actually served is `rows.length`. Together with
@@ -168,6 +172,8 @@ interface Constraints {
    * off by default): with it off every aggregate is `PGRST123`.
    */
   dbAggregates?: boolean;
+  /** The plan media type: explain the statement instead of executing it. */
+  explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>;
 }
 
 interface EntityOptions {
@@ -334,7 +340,7 @@ export async function executeRead(
       ...(options.extraColumns ? { extraColumns: options.extraColumns } : {}),
       ...(options.source ? { source: options.source } : {}),
     },
-    constraints,
+    { ...constraints, ...(options.explain ? { explain: options.explain } : {}) },
   );
 }
 
@@ -1636,6 +1642,19 @@ async function readEntity(
   if (limit !== undefined) qb.limit(limit);
   if (options.offset !== undefined) qb.offset(options.offset);
 
+  if (constraints.explain !== undefined) {
+    // The query-plan media type: the statement the read would run is
+    // explained instead of executed (`EXPLAIN` on the compiled SQL).
+    const compiled = qb.toSQL();
+    const result = await constraints.explain({ sql: compiled.sql, bindings: compiled.bindings as readonly unknown[] });
+    if (options.count !== undefined) {
+      const countQuery = knex(table.name).select(knex.raw('1 as ??', ['pgrst_count']));
+      applyFilters(countQuery, filters, filterOptions);
+      const countCompiled = countQuery.toSQL();
+      await constraints.explain({ sql: countCompiled.sql, bindings: countCompiled.bindings as readonly unknown[] });
+    }
+    return { rows: [], count: null, plan: result } as ReadResult & { plan: unknown };
+  }
   const rows = (await qb) as Record<string, unknown>[];
   foldKeys(rows);
   const relations = select.filter((node): node is RelationNode => node.kind === 'relation');

@@ -39,12 +39,17 @@ PostgREST has no equivalent of:
   details are not leaked unless `'normal'`/`'verbose'` is set (PostgREST
   defaults to `verbose`).
 
-## Not implemented
+## Query plans
 
 - **`explain` / `explain analyze`** — PostgREST's query-plan media type
   `application/vnd.pgrst.plan` (postgrest-js `explain()`, with or without
-  `analyze`) is answered `406 PGRST107` before any SQL runs, on every engine.
-  See the **Explain** rows of [compatibility.md](compatibility.md).
+  `analyze`) is served on every engine. PostgreSQL returns `EXPLAIN` unchanged;
+  the other engines map their native plan onto the same top-level shape
+  (`[{ Plan: { Node Type, … } }]`), using the text plan where the engine has
+  no JSON plan. `options=analyze` is answered `406 PGRST107` on Redshift and
+  SQLite, which have no equivalent. `dbPlanEnabled` defaults to `false`, as
+  PostgREST's `db-plan-enabled` does; see the **Explain** rows of
+  [compatibility.md](compatibility.md).
 
 ## API surface
 

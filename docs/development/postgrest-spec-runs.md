@@ -28,6 +28,11 @@ commits and every later read asserts against drifted rows, which reads as
 hundreds of unrelated failures: `items` came back `[]` because an earlier spec
 had rewritten it to `0` and `11111`.
 
+The query-plan media type is off by default (`dbPlanEnabled: false`, as in
+PostgREST). To run `PlanSpec`, start the server with `DB_PLAN_ENABLED=true`
+(the spec server example's switch) so the shared server offers the plan; the
+plan specs themselves register their own server with the setting on.
+
 ## Result
 
 **2688 examples, 568 failures, 2 pending.** Every example runs twice, once per
@@ -45,7 +50,7 @@ Most of what fails cannot pass against one long-running server:
 
 | Spec | Distinct | Symptom |
 | --- | --- | --- |
-| `PlanSpec` | 41 | `?select=…` plan output is a PostgreSQL `EXPLAIN` document; with `db-plan-enabled=false` upstream answers 406 and anygrest 409. |
+| `PlanSpec` | 15 | 88 examples (44 per pipeline mode), 30 failures; the 15 distinct ones are listed below. |
 | `QuerySpec` | 3 | see below |
 | `ErrorSpec` | 6 | `details`/`hint` text differs from `pg`'s. |
 | `CustomMediaSpec` | 4 | custom media types on embeds. |

@@ -18,6 +18,8 @@ import {
   type KeySet,
 } from './auth/jwt.js';
 import { defineSafeProperty, dialectFamily, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
+import { explainFor, type ExplainResult } from './db/explain.js';
+import { decodePlanMediaType, planContentType, type PlanRequest } from './http/plan-media.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -105,6 +107,7 @@ import {
   JSON_MEDIA_TYPES,
   sameMediaType,
   stripNulls,
+  parseHttpAccept,
   type CorsOptions,
   type MediaType,
   type PageRange,
@@ -264,6 +267,12 @@ export interface AnygrestOptions {
    * `PGRST123`.
    */
   dbAggregates?: boolean;
+  /**
+   * Offer the query-plan media type `application/vnd.pgrst.plan`
+   * (PostgREST `db-plan-enabled`, off by default). With it off the plan media
+   * type is not offered and the request answers `406 PGRST107`.
+   */
+  dbPlanEnabled?: boolean;
   /**
    * Send `Server-Timing` with the measured phases (PostgREST
    * `server-timing-enabled`, on by default).
@@ -946,7 +955,7 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows);
+      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows, options.dbPlanEnabled === true);
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -1228,6 +1237,71 @@ function decodePathSegment(segment: string): string {
 /** The media type an `Accept` header asks for on a table route. */
 function responseMediaType(state: RequestState): MediaType {
   return negotiateMediaType(state.request.headers.get('accept'), JSON_MEDIA_TYPES);
+}
+
+/**
+ * The plan media type an `Accept` asks for (`MTVndPlan`, `MediaType.hs`), or
+ * `null` when the request does not ask for one. With the plan disabled the
+ * type is not offered, so a request naming only it is `406 PGRST107` here.
+ */
+function planRequestOf(accept: string | null, enabled: boolean): PlanRequest | null {
+  for (const entry of parseHttpAccept(accept)) {
+    const plan = decodePlanMediaType(entry);
+    if (plan !== null) {
+      if (!enabled) throw AnygrestError.unsupportedMediaType([entry]);
+      return plan;
+    }
+  }
+  return null;
+}
+
+/**
+ * Explains the statement a read would run and returns the plan result (the
+ * explainer's body plus the `Content-Type` metadata).
+ */
+async function explainStatement(
+  handle: DbHandle,
+  schema: SchemaCache,
+  tableName: string,
+  query: QueryAST,
+  plan: PlanRequest,
+  readOptions: Parameters<typeof executeRead>[4],
+): Promise<{ plan: PlanRequest; result: ExplainResult }> {
+  const explainer = explainFor(handle.dialect);
+  if (explainer === null) throw AnygrestError.unsupportedMediaType([`application/vnd.pgrst.plan+${plan.format}`]);
+  const result = await executeRead(handle, schema, tableName, query, {
+    ...readOptions,
+    explain: (statement) => explainer.explain(handle, statement, plan),
+  });
+  return { plan, result: (result.plan as ExplainResult | undefined) ?? { format: plan.format, body: [] } };
+}
+
+/** Runs a statement through the dialect explainer. */
+async function explainWith(
+  handle: DbHandle,
+  statement: { sql: string; bindings?: readonly unknown[] },
+  plan: PlanRequest,
+): Promise<ExplainResult> {
+  const explainer = explainFor(handle.dialect);
+  if (explainer === null) throw AnygrestError.unsupportedMediaType([`application/vnd.pgrst.plan+${plan.format}`]);
+  return explainer.explain(handle, statement, plan);
+}
+
+/** The HTTP response of a query plan: the plan `Content-Type` and body. */
+function planResponse(state: RequestState, explained: { plan: PlanRequest; result: ExplainResult }, head: boolean): Response {
+  const headers = new Headers({ 'content-type': planContentType(explained.plan) });
+  const body = explained.result.body;
+  const response =
+    explained.plan.format === 'json'
+      ? jsonResponse(body, { status: 200, headers })
+      : textPlanResponse(typeof body === 'string' ? body : Array.isArray(body) ? body.map((line) => String(line)).join('\n') : String(body), headers);
+  return head ? headResponse(response) : response;
+}
+
+function textPlanResponse(text: string, headers: Headers): Response {
+  const bytes = new TextEncoder().encode(text);
+  headers.set('content-length', String(bytes.byteLength));
+  return new Response(bytes, { status: 200, headers });
 }
 
 /**
@@ -1600,6 +1674,23 @@ async function handleRequest(
       }
       markPhase(state, 'parse');
       if (query.count) state.vars.countApplied = query.count;
+      // The plan media type (`application/vnd.pgrst.plan`, `db-plan-enabled`):
+      // the statement is explained instead of executed, and the response is
+      // the plan body with the plan `Content-Type`.
+      const planRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled === true);
+      if (planRequest !== null) {
+        return inTransaction(state, async (handle) => {
+          markPhase(state, 'plan');
+          markPhase(state, 'transaction');
+          const plan = await explainStatement(handle, schema, tableName, query, planRequest, {
+            maxRows: options.maxRows,
+            ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
+            offset: window.offset,
+            ...(window.limit !== undefined ? { limit: window.limit } : {}),
+          });
+          return planResponse(state, plan, method === 'HEAD');
+        });
+      }
       return inTransaction(state, async (handle) => {
         markPhase(state, 'plan');
         markPhase(state, 'transaction');
@@ -1654,6 +1745,7 @@ async function handleRequest(
     }
     rejectInvalidPreferences(mutation.base.prefer);
     markPhase(state, 'parse');
+    const writePlanRequest = planRequestOf(state.request.headers.get('accept'), options.dbPlanEnabled === true);
 
     const query: QueryAST = {
       table: tableName,
@@ -1691,6 +1783,9 @@ async function handleRequest(
       schema,
       ...(maximum !== undefined ? { maxRows: maximum } : {}),
       ...(options.maxInsertRows !== undefined ? { maxInsertRows: options.maxInsertRows } : {}),
+      ...(writePlanRequest !== null
+        ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) }
+        : {}),
     });
 
     // The status of an insert is the create (`201`) or, for a
@@ -1764,13 +1859,17 @@ async function handleRequest(
           );
           rows = payload.rows ?? rows;
         }
+        const writeCtx = writeContext(handle);
         const result = await insertRows(
-          writeContext(handle),
+          writeCtx,
           table,
           rows,
           query,
           mutation.base.prefer,
         );
+        if (writePlanRequest !== null) {
+          return planResponse(state, { plan: writePlanRequest, result: (writeCtx.lastExplain as ExplainResult | undefined) ?? { format: writePlanRequest.format, body: [] } }, false);
+        }
         if (options.hooks?.afterWrite) {
           const context = hookContextFor(state, handle, 'table', tableName);
           result.rows = await options.hooks.afterWrite({ ...context, query }, result.rows);
@@ -1788,8 +1887,16 @@ async function handleRequest(
           const payload = await options.hooks.beforeWrite({ ...context, query, body: patch }, { op: 'update', patch });
           patch = payload.patch ?? patch;
         }
+        const updateCtx: { database: DbHandle; schema: SchemaCache; maxRows?: number; explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<ExplainResult>; lastExplain?: ExplainResult } = {
+          database: handle,
+          schema,
+          ...(maximum !== undefined ? { maxRows: maximum } : {}),
+          ...(writePlanRequest !== null
+            ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) }
+            : {}),
+        };
         const written = await updateRows(
-          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          updateCtx,
           table,
           patch,
           query,
@@ -1798,12 +1905,18 @@ async function handleRequest(
           state.request.headers.get('prefer'),
           Object.keys(patch),
         );
+        if (writePlanRequest !== null) {
+          return { ...written, planResult: updateCtx.lastExplain };
+        }
         if (options.hooks?.afterWrite) {
           const context = hookContextFor(state, handle, 'table', tableName);
           written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
         }
         return written;
       });
+      if (writePlanRequest !== null) {
+        return planResponse(state, { plan: writePlanRequest, result: ((result as unknown as { planResult?: ExplainResult }).planResult) ?? { format: writePlanRequest.format, body: [] } }, false);
+      }
       const written = writeResponse({
         kind: 'update',
         table,
@@ -1827,19 +1940,26 @@ async function handleRequest(
           );
           rows = payload.rows ?? rows;
         }
+        const replaceCtx: { database: DbHandle; schema: SchemaCache; maxInsertRows?: number; explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>; lastExplain?: unknown } = { ...writeContext(handle), ...(writePlanRequest !== null ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) } : {}) };
         const written = await replaceRows(
-          writeContext(handle),
+          replaceCtx,
           table,
           rows,
           query,
           mutation.base.prefer,
         );
+        if (writePlanRequest !== null) {
+          return { ...written, planResult: replaceCtx.lastExplain };
+        }
         if (options.hooks?.afterWrite) {
           const context = hookContextFor(state, handle, 'table', tableName);
           written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
         }
         return written;
       });
+      if (writePlanRequest !== null) {
+        return planResponse(state, { plan: writePlanRequest, result: ((result as unknown as { planResult?: ExplainResult }).planResult) ?? { format: writePlanRequest.format, body: [] } }, false);
+      }
       // `201` when the row was inserted, `200` when it replaced one
       // (`Response.hs:148-164`, the `PUT` arm).
       return insertResponse(result);
@@ -1850,20 +1970,34 @@ async function handleRequest(
         const context = hookContextFor(state, handle, 'table', tableName);
         await options.hooks.beforeWrite({ ...context, query, body: {} }, { op: 'delete' });
       }
+      const deleteCtx: { database: DbHandle; schema: SchemaCache; maxRows?: number; explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<ExplainResult>; lastExplain?: ExplainResult } = {
+        database: handle,
+        schema,
+        ...(maximum !== undefined ? { maxRows: maximum } : {}),
+        ...(writePlanRequest !== null
+          ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) }
+          : {}),
+      };
       const written = await deleteRows(
-        { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+        deleteCtx,
         table,
         query,
         mutation.base.prefer,
         // `Prefer: handling`/`max-affected` until g6 parses them.
         state.request.headers.get('prefer'),
       );
+      if (writePlanRequest !== null) {
+        return { ...written, planResult: deleteCtx.lastExplain };
+      }
       if (options.hooks?.afterWrite) {
         const context = hookContextFor(state, handle, 'table', tableName);
         written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
       }
       return written;
     });
+    if (writePlanRequest !== null) {
+      return planResponse(state, { plan: writePlanRequest, result: ((result as unknown as { planResult?: ExplainResult }).planResult) ?? { format: writePlanRequest.format, body: [] } }, false);
+    }
     const written = writeResponse({
       kind: 'delete',
       table,
@@ -2040,6 +2174,7 @@ async function handleRpc(
   hooks: Hooks | undefined,
   bodyLimit: BodyLimit,
   maxRows: number | undefined,
+  dbPlanEnabled = false,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
@@ -2100,6 +2235,7 @@ async function handleRpc(
   // the rows the call yields), so only the `Range` header can name its range,
   // and `parseRangeHeader` already refused an offside one (`ApiRequest.hs:232`).
   markPhase(state, 'parse');
+  const planRequest = planRequestOf(accept, dbPlanEnabled);
   markPhase(state, 'plan');
   if (preferHeader.count) state.vars.countApplied = preferHeader.count;
   // A routine call is `ActRoutine`, which is always a database action
@@ -2143,6 +2279,7 @@ async function handleRpc(
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(maxRows !== undefined ? { maxRows } : {}),
         ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
+        ...(planRequest !== null ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, planRequest) } : {}),
       },
     );
     // `hooks.afterRead` also sees the rows a routine call returned, inside the
@@ -2153,6 +2290,9 @@ async function handleRpc(
     }
     return called;
   }, { mode: txMode });
+  if (planRequest !== null) {
+    return planResponse(state, { plan: planRequest, result: (result.plan as ExplainResult | undefined) ?? { format: planRequest.format, body: [] } }, method === 'HEAD');
+  }
   // The routine's result is negotiated like a table's (`Plan/Negotiate.hs:56-85`):
   // its rows under the relation they are read from, a scalar under the domain
   // type it returns. A composite result answers rows, so it only offers JSON,

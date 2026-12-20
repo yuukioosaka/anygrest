@@ -156,6 +156,10 @@ const anygrest: Anygrest = await createAnygrest(
     // `AggregateFunctionsSpec` runs with `db-aggregates-enabled` on; only its
     // "disallowed" half asserts the default, so the flag defaults to on here.
     dbAggregates: process.env.DB_AGGREGATES_ENABLED !== 'false',
+    // `db-plan-enabled` is off by default (as in PostgREST). PlanSpec
+    // registers its own server with it on; the shared spec server is started
+    // with `DB_PLAN_ENABLED=true` when the plan specs are run.
+    ...(process.env.DB_PLAN_ENABLED === 'true' ? { dbPlanEnabled: true } : {}),
     // The PostgREST spec suite expects `GET /` to serve the document by
     // default; anygrest turns it off unless asked for.
     openapi: true,
