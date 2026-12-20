@@ -1,0 +1,13 @@
+.git
+.github
+node_modules
+dist
+examples
+test
+*.log
+*.txt
+.DS_Store
+schema-cache.json
+schemaCache.json
+.env
+.env.*

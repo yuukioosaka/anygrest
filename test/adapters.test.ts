@@ -24,6 +24,8 @@ import type { AddressInfo } from 'node:net';
 process.env.ANYGREST_SERVE = 'false';
 // A well-known test secret is fine here: the tests only ever verify tokens.
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
+// The examples connect to PostgreSQL prepared with examples/postgres/schema.sql.
+process.env.DATABASE_URL ??= 'postgres://authenticator:authenticator@localhost:55432/app';
 
 /** HS256 token the examples accept (no `anonymousRole`: every request needs one). */
 function token(role = 'anon'): string {
@@ -134,7 +136,7 @@ describe('Fastify 5 adapter', () => {
     const { server, dispose } = await import('../examples/fastify/server.ts');
     try {
       const response = await (server as unknown as {
-        inject: (opts: { method: string; url: string }) => Promise<{ statusCode: number; json: () => any }>;
+        inject: (opts: { method: string; url: string; headers?: Record<string, string> }) => Promise<{ statusCode: number; json: () => any }>;
       }).inject({ method: 'GET', url: '/api/posts?select=id,title&order=id&limit=1', headers: AUTH });
       assert.equal(response.statusCode, 200);
       assert.equal(response.json()[0]?.title, 'Intro to PostgREST');

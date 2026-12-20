@@ -102,12 +102,12 @@ const anygrest = await createAnygrest(
 serve({ fetch: anygrest.fetch, port: 3000, hostname: '127.0.0.1' });
 ```
 
-The dev launcher (`src/server.ts`, `npm start`) reads a subset of the options
-from the environment (`PORT`, `DATABASE_URL`, `ANYGREST_SCHEMA`, `MAX_ROWS`,
-`MAX_BODY_BYTES`, `PGRST_DB_TX_ROLLBACK_ALL`, `PGRST_DB_TX_ALLOW_OVERRIDE`,
-`ANYGREST_DEBUG`). It binds every interface (`serve({ port })`) and has no JWT
-or CORS setting, so for a public deployment construct `createAnygrest` in your
-own entry point as above instead of running the launcher directly.
+The dev launcher (`src/server.ts`, `npm start`) reads every `createAnygrest`
+option from the environment (see the table in [Getting started](getting-started.md)).
+It binds every interface (`serve({ port })`); put it behind a reverse proxy or set
+`HOST` in a container. For a public deployment configure it through the environment
+(`CORS_ALLOWED_ORIGINS`, `JWT_SECRET`, `ANYGREST_OPENAPI=false`) or construct
+`createAnygrest` in your own entry point as above.
 
 ## What is already safe by default
 

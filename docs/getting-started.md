@@ -72,6 +72,43 @@ with a message naming the variable:
 | `PGRST_DB_TX_ROLLBACK_ALL` | off | `true` rolls every request's transaction back unless it asked to commit. |
 | `PGRST_DB_TX_ALLOW_OVERRIDE` | on | `false` ignores `Prefer: tx=commit\|rollback`. |
 
+| `MAX_INSERT_ROWS` | unset | `maxInsertRows`: rows per insert statement (positive integer). |
+| `ANYGREST_EXTRA_SEARCH_PATH` | unset | `context.extraSearchPath`, comma-separated. |
+| `ANYGREST_SCHEMAS` | unset | `schemas`, comma-separated. |
+| `ANYGREST_READ_ONLY` | off | `true` refuses every write (`405 PGRST117`). |
+| `ANYGREST_PRE_REQUEST` | unset | `preRequest` SQL function. |
+| `ANYGREST_CACHE_CONTROL` | `no-store` | `cacheControl`; `none` sends no header. |
+| `ANYGREST_TRUST_FORWARDED_FOR` | off | `true` trusts `X-Forwarded-For`. |
+| `ANYGREST_PATH_PREFIX` | unset | `pathPrefix`, comma-separated segments (e.g. `rest,v1`). |
+| `ANYGREST_TABLES` | all | `tables`, comma-separated names. |
+| `ANYGREST_DB_AGGREGATES` | off | `true` enables aggregate selects. |
+| `ANYGREST_SERVER_TIMING` | on | `false` disables `Server-Timing`. |
+| `ANYGREST_CLIENT_ERROR_VERBOSITY` | `minimal` | `minimal`, `normal` or `verbose`. |
+| `ANYGREST_URL_USE_LEGACY_TARGET_NAMES` | on | `false` rejects legacy target names. |
+| `ANYGREST_LOG_LEVEL` | `error` | `crit`, `error`, `warn`, `info` or `debug`. |
+| `ANYGREST_TRACE_HEADER` | unset | `traceHeader` request header name. |
+| `CORS_ALLOWED_ORIGINS` | any origin | `cors.allowedOrigins`, comma-separated. |
+| `CORS_MAX_AGE` | `86400` | `cors.maxAge` in seconds. |
+| `JWT_SECRET` | unset | `jwt.secret` (HS* shared secret). Setting any `JWT_*` turns JWT on. |
+| `JWT_PUBLIC_KEY` | unset | `jwt.publicKey` (PEM; `\n` escapes become newlines). |
+| `JWT_ALGORITHMS` | default | `jwt.algorithms`, comma-separated (e.g. `RS256,ES256`). |
+| `JWT_AUDIENCE` | unset | `jwt.audience`, comma-separated. |
+| `JWT_ANONYMOUS_ROLE` | unset | `jwt.anonymousRole` (`db-anon-role`). |
+| `JWT_ROLE_CLAIM_KEY` | `$.role` | `jwt.roleClaimKey`. |
+| `JWT_REQUIRED` | on | `jwt.required`; `false` is the legacy tokenless switch. |
+| `JWT_ROLES` | unset | `jwt.roles` as `claim=role` pairs, comma-separated. |
+| `JWT_CACHE_MAX_ENTRIES` | off | `jwt.cacheMaxEntries`. |
+| `ANYGREST_OPENAPI` | off | `openapi`: `true` serves `GET /` (the schema document). |
+| `ANYGREST_OPENAPI_MODE` | `follow-privileges` | `openApiMode`: `follow-privileges`, `ignore-privileges` or `disabled`. |
+| `ANYGREST_OPENAPI_SERVER_PROXY_URI` | unset | `openApiServerProxyUri`. |
+| `ANYGREST_OPENAPI_CACHE_MAX_ENTRIES` | `32` | `openApiCacheMaxEntries`. |
+| `ANYGREST_OPENAPI_SECURITY_ACTIVE` | off | `openApiSecurityActive`. |
+| `ANYGREST_ROOT_SPEC` | unset | `rootSpec` routine. |
+| `ANYGREST_OPENAPI_TITLE` / `_DESCRIPTION` / `_VERSION` | schema comment | `openApiTitle` / `openApiDescription` / `openApiVersion`. |
+| `ANYGREST_SCHEMA_CACHE_PATH` | `./schema-cache.json` | `schemaCache.path`. |
+| `ANYGREST_SCHEMA_CACHE_LOAD` | off | `schemaCache.load`. |
+| `ANYGREST_SCHEMA_CACHE_SAVE` | off | `schemaCache.save`. |
+
 ## 3. Create the handler
 
 ```ts

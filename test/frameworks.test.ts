@@ -16,6 +16,8 @@ import { createHmac } from 'node:crypto';
 
 // A well-known test secret is fine here: the tests only ever verify tokens.
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
+// The examples connect to PostgreSQL prepared with examples/postgres/schema.sql.
+process.env.DATABASE_URL ??= 'postgres://authenticator:authenticator@localhost:55432/app';
 
 /** HS256 token the example accepts (no `anonymousRole`: every request needs one). */
 function token(role = 'anon'): string {
@@ -74,15 +76,17 @@ describe('framework adapters (mounted under a prefix)', () => {
   });
 
   it('supports insert and delete with Prefer headers', async () => {
+    // `posts` (not `users`): the example schema only grants `anon` writes on
+    // `posts`, and the token below runs as `anon`.
     const created = await call(
-      '/users',
-      post('/users', { name: 'Adapter', email: `adapter-${Date.now()}@example.com` }, 'return=representation'),
+      '/posts',
+      post('/posts', { title: `Adapter ${Date.now()}`, user_id: 1, published: true }, 'return=representation'),
     );
     assert.equal(created.status, 201);
     const id = (created.body as Array<{ id: number }>)[0]!.id;
 
     const deleted = await anygrestRequest(
-      new Request(`${BASE}/users?id=eq.${id}`, {
+      new Request(`${BASE}/posts?id=eq.${id}`, {
         method: 'DELETE',
         headers: { ...AUTH, prefer: 'return=representation,count=exact' },
       }),
