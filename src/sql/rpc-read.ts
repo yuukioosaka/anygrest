@@ -96,7 +96,13 @@ export interface RpcQuery {
  * `pRequestFilter isRpcRead` on `GET`/`HEAD` and stays an argument on `POST`,
  * except for the text-search operators (`QueryParams.hs:158-160`).
  */
-export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, schema: SchemaCache, name: string): RpcQuery {
+export function rpcQueryParameters(
+  search: URLSearchParams,
+  isRpcRead: boolean,
+  schema: SchemaCache,
+  name: string,
+  dbAggregates?: boolean,
+): RpcQuery {
   const args = new Map<string, string>();
   const variadic = new Map<string, string[]>();
   const ftsArgs = new Set<string>();
@@ -140,7 +146,7 @@ export function rpcQueryParameters(search: URLSearchParams, isRpcRead: boolean, 
     suggested,
     keys,
     ftsArgs,
-    select: parseRpcSelect(selectParam),
+    select: parseRpcSelect(selectParam, dbAggregates),
     ...(selectParam === null ? {} : { selectText: selectParam }),
     selectExplicit,
     filters: parseRpcFilters(filterParams),
@@ -200,12 +206,16 @@ function rethrow(error: unknown): never {
   );
 }
 
-export function parseRpcSelect(selectParam: string | null): SelectNode[] {
+/**
+ * Parses an RPC `select`. `dbAggregates` false refuses aggregate items here, so a
+ * routine's result cannot aggregate unless the server enables it.
+ */
+export function parseRpcSelect(selectParam: string | null, dbAggregates?: boolean): SelectNode[] {
   if (selectParam === null || selectParam.trim() === '' || selectParam.trim() === '*') {
     return [{ kind: 'column', column: '*', alias: '*' }];
   }
   try {
-    return parseSelect(selectParam, {});
+    return parseSelect(selectParam, dbAggregates === undefined ? {} : { dbAggregates });
   } catch (error) {
     rethrow(error);
   }

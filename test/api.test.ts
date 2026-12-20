@@ -566,12 +566,32 @@ describe('GET /:table', () => {
   it('rejects aggregates unless the server enables them', async () => {
     // `AggregateFunctionsSpec.hs` "disallowed": `db-aggregates-enabled` is off
     // by default, and both a top-level and an embedded aggregate are refused.
-    const off = await createAnygrest(database, { maxRows: 100 });
-    for (const path of ['/posts?select=count()', '/posts?select=id,comments(count)']) {
+    // A connection of its own: `database` belongs to the suite's server, which
+    // these tests close when they finish.
+    const offDb = { knex: createSqliteKnex(), dialect: 'sqlite' as const };
+    await seedDemo(offDb.knex);
+    const off = await createAnygrest(offDb, { maxRows: 100 });
+    for (const path of [
+      '/posts?select=count()',
+      '/posts?select=id,comments(count)',
+      '/posts?select=total:comments.count()',
+      '/posts?select=id,...comments(count)',
+      '/posts?select=comments(count)&comments.select=id,posts(count)',
+      // The parser refuses an aggregate before any filter is validated, so the
+      // answer does not depend on the rest of the request being valid.
+      '/posts?select=count()&no_such_column=eq.1',
+      '/posts?select=count()&limit=abc',
+    ]) {
       const response = await off.app.fetch(new Request(`http://localhost${path}`));
       assert.equal(response.status, 400, path);
       assert.equal(((await response.json()) as { code: string }).code, 'PGRST123', path);
     }
+    // A plain spread is not an aggregate, and the `count` column of a table
+    // that has one is not the shorthand.
+    const spread = await off.app.fetch(new Request('http://localhost/posts?select=id,...comments(comment_id:id)&order=id&limit=1'));
+    assert.equal(spread.status, 200);
+    await off.close();
+    await offDb.knex.destroy();
   });
 
   it('groups a top-level aggregate by the plain selected columns', async () => {

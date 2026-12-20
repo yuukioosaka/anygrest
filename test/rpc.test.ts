@@ -323,6 +323,12 @@ if (!URL) {
       ]);
     });
 
+    it('refuses an aggregate on a setof-table result unless dbAggregates is on', async () => {
+      const { status, body } = await request('/rpc/users_above?select=count()');
+      assert.equal(status, 400);
+      assert.equal((body as { code: string }).code, 'PGRST123');
+    });
+
     it('filters a setof-table result with arguments and filters mixed (K4)', async () => {
       const { status, body } = await request('/rpc/users_above?published=eq.true&select=name');
       assert.equal(status, 200);

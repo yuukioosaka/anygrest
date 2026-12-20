@@ -292,6 +292,13 @@ export interface ParseOptions {
   hasTable?: (name: string) => boolean;
   /** The table a top-level select reads, for the `isColumn` check. */
   table?: string;
+  /**
+   * Whether aggregate selects are served (`db-aggregates-enabled`, off by
+   * default). With it off the select parser refuses `count()`, `col.sum()`, …
+   * with `PGRST123` before any filter or column is validated, so the feature
+   * stays off even for a request that is also invalid elsewhere.
+   */
+  dbAggregates?: boolean;
   /** Nesting depth of the node being parsed (0 = routed table's select). */
   depth?: number;
   /**
@@ -466,7 +473,7 @@ function parseSelectItem(
   const bare = aliasPart(entry).trim();
   const outerTable = options.table;
   if (bare === 'count' && outerTable && options.isColumn && !options.isColumn(outerTable, 'count')) {
-    return { kind: 'column', column: '', alias: 'count', aggregate: 'count' };
+    return refuseAggregate(options, { kind: 'column', column: '', alias: 'count', aggregate: 'count' });
   }
   // A spread embed (`...projects(name)`) is an embed whose columns are lifted
   // onto the parent row, so it is parsed exactly like one.
@@ -478,7 +485,7 @@ function parseSelectItem(
   // so `...processes()` would become the column it names instead of the empty
   // spread it is. Upstream keeps the two apart by constructor
   // (`ApiRequest/Types.hs:101-121` `SelectField` / `SpreadRelation`).
-  if (!spread && isAggregateItem(aliasPart(entry))) return parseColumnItem(entry);
+  if (!spread && isAggregateItem(aliasPart(entry))) return refuseAggregate(options, parseColumnItem(entry));
   const head = spread ? entry.trimStart().slice(3) : entry;
   const braceIndex = findEmbedBrace(head);
   // A trailing character after the closing brace (`projects(count)'`, as the
@@ -492,9 +499,30 @@ function parseSelectItem(
       options,
       budget,
     );
+    refuseAggregate(options, relation);
     return spread ? { ...relation, spread: true } : relation;
   }
   return parseColumnItem(entry);
+}
+
+/**
+ * An aggregate select (`count()`, `col.sum()`, …) is a disabled feature unless
+ * the server turns it on (`Plan.hs` `validateAggFunctions`,
+ * `db-aggregates-enabled`, off by default): the parser refuses the item with
+ * `PGRST123` before any filter or column of the request is validated, so a
+ * request that is also invalid elsewhere still gets the aggregate answer.
+ */
+function refuseAggregate<T extends SelectNode>(options: ParseOptions, node: T): T {
+  if (options.dbAggregates === false && hasAggregate(node)) {
+    throw new QueryParseError('Use of aggregate functions is not allowed', 400, 'PGRST123');
+  }
+  return node;
+}
+
+/** True when the node, or any embed below it, selects an aggregate. */
+function hasAggregate(node: SelectNode): boolean {
+  if (node.kind === 'column') return node.aggregate !== undefined;
+  return node.children.some(hasAggregate);
 }
 
 /**
@@ -2631,6 +2659,7 @@ export function applyEmbeddings(
     isRelationDepth?: ParseOptions['isRelationDepth'];
     startDepth?: number;
     resolveTable?: ParseOptions['resolveTable'];
+    dbAggregates?: boolean;
   } = {},
 ): void {
   for (const control of controls) {
@@ -2647,6 +2676,7 @@ export function applyEmbeddings(
           ...(options.isRelationDepth ? { isRelationDepth: options.isRelationDepth } : {}),
           ...(options.startDepth !== undefined ? { depth: options.startDepth } : {}),
           ...(options.resolveTable ? { resolveTable: options.resolveTable } : {}),
+          ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
         });
       }
       node.orders = parseOrder(control.order);

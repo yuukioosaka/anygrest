@@ -957,7 +957,19 @@ export async function createAnygrest(
       // A routine is called by `POST`, which `db-read-only` refuses; `GET` on a
       // stable one is a read and is allowed.
       assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schema));
-      return handleRpc(state, schemaFor(state), routine, protocol(state), inTransaction, hookContextFor, options.hooks, bodyLimit, options.maxRows, options.dbPlanEnabled === true);
+      return handleRpc(
+        state,
+        schemaFor(state),
+        routine,
+        protocol(state),
+        inTransaction,
+        hookContextFor,
+        options.hooks,
+        bodyLimit,
+        options.maxRows,
+        options.dbPlanEnabled === true,
+        options.dbAggregates,
+      );
     },
     // A bare `application/json` body would lose its charset; every JSON body
     // here is the PostgREST one, with the charset and an explicit byte length.
@@ -1644,7 +1656,10 @@ async function handleRequest(
 
   try {
     if (method === 'GET' || method === 'HEAD') {
-      const query = parseReadQuery(tableName, search, state.request.headers, schema, preferOptions);
+      const query = parseReadQuery(tableName, search, state.request.headers, schema, {
+        ...preferOptions,
+        ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
+      });
       rejectInvalidPreferences(query);
       // With `url-use-legacy-target-names` off, naming an aliased embed by its
       // relation name is `PGRST108` (`Plan.hs:1105-1108` `findLegacyUsage`).
@@ -2194,6 +2209,7 @@ async function handleRpc(
   bodyLimit: BodyLimit,
   maxRows: number | undefined,
   dbPlanEnabled = false,
+  dbAggregates?: boolean,
 ): Promise<Response> {
   const method = state.request.method.toUpperCase();
   // PostgREST answers `OPTIONS /rpc/:name` without calling the routine, so it
@@ -2298,6 +2314,7 @@ async function handleRpc(
         ...(window.limit !== undefined ? { limit: window.limit } : {}),
         ...(maxRows !== undefined ? { maxRows } : {}),
         ...(argumentKeys !== undefined ? { argumentKeys: argumentKeys.keys } : {}),
+        ...(dbAggregates !== undefined ? { dbAggregates } : {}),
         ...(planRequest !== null ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, planRequest) } : {}),
       },
     );
@@ -2442,7 +2459,7 @@ function customHandlerStatement(
   search: URLSearchParams,
   anyElement = false,
 ): { sql: string; bindings: never[] } {
-  const query = parseReadQuery(relation, search, undefined, schema);
+  const query = parseReadQuery(relation, search, undefined, schema, { dbAggregates: false });
   const quote = (name: string): string => String(database.knex.client.wrapIdentifier(name, {}));
   const handlerSql =
     handler.kind === 'json' || handler.kind === 'csv' || handler.kind === 'geojson' ? '' : `${quote(handler.schema)}.${quote(handler.name)}`;

@@ -3,9 +3,11 @@ import { after, before, describe, it } from 'node:test';
 import { createHmac } from 'node:crypto';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import { explainFor } from '../src/db/explain.ts';
+import { SchemaCache } from '../src/db/schema.ts';
 import { connectDatabase, type Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
+import { callFunction } from '../src/sql/rpc.ts';
 import { DEFAULT_VALUE, plannedDefault } from '../src/sql/write.ts';
 
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
@@ -390,6 +392,46 @@ describe('explain on CockroachDB', () => {
       calls[0],
       `EXPLAIN ANALYZE insert into posts (id, title, doc, tags, created_at) values (DEFAULT, '{"a":"it''s"}', '{"1","x"}', '2020-01-02 03:04:05.006+00:00', (now()))`,
     );
+  });
+});
+
+describe('EXPLAIN and aggregates are off unless enabled', () => {
+  it('still refuses an aggregate on a setof result when EXPLAIN is on but dbAggregates is off', async () => {
+    const db = { knex: createSqliteKnex(), dialect: 'postgres' as const };
+    const table = {
+      name: 'users',
+      kind: 'table',
+      primaryKey: ['id'],
+      forward: [],
+      reverse: [],
+      columns: [
+        { name: 'id', dataType: 'integer', nullable: false, defaultValue: null, isGenerated: false, isPrimaryKey: true, isUnique: true },
+        { name: 'name', dataType: 'text', nullable: false, defaultValue: null, isGenerated: false, isPrimaryKey: false, isUnique: false },
+      ],
+    };
+    const routine = {
+      name: 'users_above',
+      arguments: [{ name: 'min_id', type: 'integer' }],
+      returnType: 'users',
+      setReturning: true,
+      composite: true,
+      volatile: false,
+      variadic: false,
+      hasDefaults: false,
+      requiredCount: 1,
+    };
+    const cache = new SchemaCache(
+      db.knex,
+      'postgres',
+      new Map([['users', table as never]]),
+      new Map([['users_above', [routine as never]]]),
+    );
+    await assert.rejects(
+      () =>
+        callFunction(db, cache, 'users_above', new URLSearchParams('min_id=1&select=count()'), null, 'GET'),
+      (error: { status?: number; code?: string }) => error.status === 400 && error.code === 'PGRST123',
+    );
+    await db.knex.destroy();
   });
 });
 
