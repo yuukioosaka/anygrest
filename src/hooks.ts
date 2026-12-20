@@ -5,8 +5,8 @@
  * Hooks are plain async functions the host provides; the app awaits them at
  * fixed points of a request, in one documented order:
  *
- *   beforeRequest -> (JWT / profile / route) -> beforeWrite / afterRead
- *   -> afterWrite -> afterResponse
+ *   beforeRequest -> (JWT / profile / route / parse) -> beforeRead
+ *   -> beforeWrite / afterRead -> afterWrite -> afterResponse
  *
  * A hook that throws aborts the request with that error (an `AnygrestError`
  * keeps its status and code, a thrown `Response` is answered as is), so
@@ -18,6 +18,10 @@ import type { Claims } from './auth/jwt.js';
 import type { DbHandle, Dialect } from './db/knex.js';
 import type { SchemaCache } from './db/schema.js';
 import { AnygrestError } from './errors.js';
+import type { QueryAST } from './query/ast.js';
+import type { HookFilter } from './query/hook-filters.js';
+
+export type { HookFilter };
 
 /** The row shape hooks and custom routes pass around. */
 export type Row = Record<string, unknown>;
@@ -65,7 +69,12 @@ export interface HookContext {
   database: DbHandle;
   /** The schema cache of the served schema. */
   schemaCache?: SchemaCache;
-  /** Parsed `select`/filter query of a table request, when the hook runs after parsing. */
+  /**
+   * Parsed `select`/filter query of a table request, when the hook runs after
+   * parsing. For `beforeRead` it is the `QueryAST` the read or write will
+   * run (`filters`, `select`, `orders`, ...); `afterRead` and `afterWrite` see
+   * the same object after the read/write.
+   */
   query?: unknown;
   /** The JSON body of a write or routine call, when the hook runs after parsing. */
   body?: unknown;
@@ -79,6 +88,17 @@ export interface Hooks {
    * throw to refuse. `context.database` is the un-transacted connection.
    */
   beforeRequest?: (context: HookContext) => void | Response | Promise<void | Response>;
+  /**
+   * Runs on a table request (read or write) after the query was parsed and
+   * the JWT verified, before the statement runs. `context.query` is the
+   * parsed `QueryAST`; return filters to AND onto its `WHERE` clause (and the
+   * filters of the write, e.g. `{ column: 'sales_rep', value: 'eq.' + sub }`).
+   * They go through the request's filter grammar and are validated against the
+   * schema cache (`PGRST100`/`PGRST204`), so `count`, `limit`/`offset`,
+   * embeds and `PATCH`/`DELETE` row selection all see them. Return nothing to
+   * leave the query as it was; throw to refuse the request.
+   */
+  beforeRead?: (context: HookContext, query: QueryAST) => void | HookFilter[] | Promise<void | HookFilter[]>;
   /**
    * Runs on a table read inside the request's transaction, after the rows
    * were fetched and before the response is rendered. Return the rows to

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { describe, it } from 'node:test';
 import { createAnygrest, type Anygrest, type AnygrestOptions } from '../src/app.ts';
 import type { Database } from '../src/db/knex.ts';
@@ -6,6 +7,8 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { AnygrestError } from '../src/errors.ts';
 import { hookError } from '../src/hooks.ts';
+
+const JWT_SECRET = 'secret-0123456789abcdef0123456789abcdef';
 
 /** A fresh in-memory SQLite app seeded with the demo rows. */
 async function makeApp(options: AnygrestOptions = {}): Promise<{ anygrest: Anygrest; database: Database }> {
@@ -344,6 +347,164 @@ describe('custom routes', () => {
       /routes/,
     );
     await database.knex.destroy();
+  });
+
+  it('beforeRead ANDs the returned filters onto a read before count and paging', async () => {
+    const seen: Array<{ resource?: string; sub?: unknown; kind?: string }> = [];
+    const { anygrest } = await makeApp({
+      jwt: { secret: JWT_SECRET, anonymousRole: 'anon' },
+      hooks: {
+        beforeRead: (context) => {
+          seen.push({ resource: context.resource, sub: context.claims?.sub, kind: context.kind });
+          // A token's claims carry its sub; without a token (the anonymous
+          // role) the hook leaves the query unfiltered.
+          const sub = context.claims?.sub;
+          if (context.resource === 'posts' && typeof sub === 'string') {
+            return [{ column: 'user_id', value: `eq.${sub}` }];
+          }
+          return undefined;
+        },
+      },
+    });
+    const token = (payload: Record<string, unknown>) => {
+      const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+      const body = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc(payload)}`;
+      return `${body}.${createHmac('sha256', JWT_SECRET).update(body).digest('base64url')}`;
+    };
+    try {
+      const response = await anygrest.fetch(
+        new Request('http://localhost/posts?select=id,user_id&order=id', {
+          headers: {
+            Authorization: `Bearer ${token({ sub: '1', role: 'anon' })}`,
+            Prefer: 'count=exact',
+          },
+        }),
+      );
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('content-range'), '0-1/2');
+      assert.deepEqual(await json(response), [{ id: 1, user_id: 1 }, { id: 2, user_id: 1 }]);
+      assert.ok(seen.some((entry) => entry.resource === 'posts' && entry.sub === '1' && entry.kind === 'table'));
+
+      // The client's own filter is AND-ed with the hook's: user 1 asking for user 2's row gets nothing.
+      const combined = await anygrest.fetch(
+        new Request('http://localhost/posts?select=id&user_id=eq.2', {
+          headers: { Authorization: `Bearer ${token({ sub: '1', role: 'anon' })}` },
+        }),
+      );
+      assert.deepEqual(await json(combined), []);
+
+      // Paging applies after the hook filter: limit=1 returns the first own row.
+      const paged = await anygrest.fetch(
+        new Request('http://localhost/posts?select=id&order=id&limit=1', {
+          headers: { Authorization: `Bearer ${token({ sub: '1', role: 'anon' })}` },
+        }),
+      );
+      assert.deepEqual(await json(paged), [{ id: 1 }]);
+
+      // No sub: the hook adds nothing and all three posts are visible.
+      const anonymous = await anygrest.fetch(new Request('http://localhost/posts?select=id&order=id'));
+      assert.deepEqual(await json(anonymous), [{ id: 1 }, { id: 2 }, { id: 3 }]);
+    } finally {
+      await anygrest.close();
+    }
+  });
+
+  it('beforeRead filters also bound PATCH and DELETE', async () => {
+    const { anygrest } = await makeApp({
+      jwt: { secret: JWT_SECRET, anonymousRole: 'anon' },
+      hooks: {
+        beforeRead: (context) =>
+          context.resource === 'posts' && context.claims?.sub !== undefined && context.request.headers.get('x-test-no-hook') === null
+            ? [{ column: 'user_id', value: 'eq.1' }]
+            : undefined,
+      },
+    });
+    try {
+      const token = (payload: Record<string, unknown>) => {
+        const enc = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+        const body = `${enc({ alg: 'HS256', typ: 'JWT' })}.${enc(payload)}`;
+        return `${body}.${createHmac('sha256', JWT_SECRET).update(body).digest('base64url')}`;
+      };
+      const auth = { Authorization: `Bearer ${token({ sub: '1', role: 'anon' })}` };
+      // User 2's post (id 3) is out of reach: the patch changes nothing.
+      const untouched = await anygrest.fetch(
+        new Request('http://localhost/posts?id=eq.3&select=id,title', {
+          method: 'PATCH',
+          headers: { ...auth, 'content-type': 'application/json', prefer: 'return=representation' },
+          body: JSON.stringify({ title: 'hijacked' }),
+        }),
+      );
+      assert.equal(untouched.status, 200);
+      assert.deepEqual(await json(untouched), []);
+
+      // Read the row back without the hook filter (the hook would hide it too).
+      const still = await anygrest.fetch(new Request('http://localhost/posts?id=eq.3&select=title'));
+      assert.deepEqual(await json(still), [{ title: 'On Computable Numbers' }]);
+
+      // The same delete removes nothing; a post of user 1 is deleted.
+      const deleted = await anygrest.fetch(new Request('http://localhost/posts?id=eq.2', { method: 'DELETE', headers: auth }));
+      assert.equal(deleted.status, 204);
+      const remaining = await anygrest.fetch(new Request('http://localhost/posts?select=id&order=id', { headers: auth }));
+      // Still filtered by the hook: only user 1's remaining post is visible.
+      assert.deepEqual(await json(remaining), [{ id: 1 }]);
+      const all = await anygrest.fetch(
+        new Request('http://localhost/posts?select=id&order=id', { headers: { 'x-test-no-hook': '1' } }),
+      );
+      assert.deepEqual(await json(all), [{ id: 1 }, { id: 3 }]);
+    } finally {
+      await anygrest.close();
+    }
+  });
+
+  it('beforeRead filters are validated like request filters (PGRST100 / PGRST204)', async () => {
+    let returned: Array<{ column: string; value: string }> | undefined;
+    const { anygrest } = await makeApp({
+      hooks: { beforeRead: () => (returned ? returned : undefined) },
+    });
+    try {
+      returned = [{ column: 'no_such_column', value: 'eq.1' }];
+      const unknownColumn = await anygrest.fetch(new Request('http://localhost/posts?select=id'));
+      assert.equal(unknownColumn.status, 400);
+      assert.equal(((await json(unknownColumn)) as { code: string }).code, 'PGRST204');
+
+      returned = [{ column: 'id', value: 'bogus' }];
+      const badValue = await anygrest.fetch(new Request('http://localhost/posts?select=id'));
+      assert.equal(badValue.status, 400);
+      assert.equal(((await json(badValue)) as { code: string }).code, 'PGRST100');
+
+      returned = [{ column: 'comments.body', value: 'eq.great' }];
+      const unknownEmbed = await anygrest.fetch(new Request('http://localhost/posts?select=id'));
+      assert.equal(unknownEmbed.status, 400);
+      assert.equal(((await json(unknownEmbed)) as { code: string }).code, 'PGRST204');
+
+      returned = [{ column: 'id', value: 'gt.0' }, { column: 'user_id', value: 'eq.1' }];
+      const ok = await anygrest.fetch(new Request('http://localhost/posts?select=id&order=id'));
+      assert.equal(ok.status, 200);
+      assert.deepEqual(await json(ok), [{ id: 1 }, { id: 2 }]);
+    } finally {
+      await anygrest.close();
+    }
+  });
+
+  it('beforeRead filters apply to the rows an insert reads back', async () => {
+    const { anygrest } = await makeApp({
+      hooks: {
+        beforeRead: () => [{ column: 'user_id', value: 'eq.2' }],
+      },
+    });
+    try {
+      const inserted = await anygrest.fetch(
+        new Request('http://localhost/posts?select=id,user_id', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', prefer: 'return=representation' },
+          body: JSON.stringify({ user_id: 2, title: 'Owned by 2' }),
+        }),
+      );
+      assert.equal(inserted.status, 201);
+      assert.deepEqual(await json(inserted), [{ id: 4, user_id: 2 }]);
+    } finally {
+      await anygrest.close();
+    }
   });
 
   it('passes the route kind and no claims on an unauthenticated request', async () => {
