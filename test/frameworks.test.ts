@@ -76,15 +76,17 @@ describe('framework adapters (mounted under a prefix)', () => {
   });
 
   it('supports insert and delete with Prefer headers', async () => {
+    // `posts` (not `users`): the example schema only grants `anon` writes on
+    // `posts`, and the token below runs as `anon`.
     const created = await call(
-      '/users',
-      post('/users', { name: 'Adapter', email: `adapter-${Date.now()}@example.com` }, 'return=representation'),
+      '/posts',
+      post('/posts', { title: `Adapter ${Date.now()}`, user_id: 1, published: true }, 'return=representation'),
     );
     assert.equal(created.status, 201);
     const id = (created.body as Array<{ id: number }>)[0]!.id;
 
     const deleted = await anygrestRequest(
-      new Request(`${BASE}/users?id=eq.${id}`, {
+      new Request(`${BASE}/posts?id=eq.${id}`, {
         method: 'DELETE',
         headers: { ...AUTH, prefer: 'return=representation,count=exact' },
       }),
