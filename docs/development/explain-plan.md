@@ -152,3 +152,81 @@ Every engine returns the same top-level shape, aligned with PostgREST:
 - The `for` parameter means the plan must be built from the statement for that
   representation, not from the already-compiled default query; the compile
   step has to run per plan request.
+
+## 6. TODO (implementation tasks)
+
+Ordered work items for implementing this plan. Each item is one commit-sized
+change with its own verification; do them in order unless noted.
+
+- [ ] **T1. Options and config** — add `dbPlanEnabled` to the server options
+  (`src/server-env.ts`, `ANYGREST_DB_PLAN_ENABLED`, default on) and document
+  it in `docs/options.md`. Verify: `test/server-env.test.ts` covers default,
+  `true`, `false` and invalid values.
+- [ ] **T2. Plan media type parser** — `src/http/plan-media.ts`: parse
+  `Accept: application/vnd.pgrst.plan`, `+text`, `+json` with `options=` and
+  `for=`; normalize `for` through the existing `Accept` decoder; canonical
+  option order and dedupe; ignore unknown options. Unit tests for every
+  parameter form (case, quotes, trailing `;`, unknown option, missing `for`).
+- [ ] **T3. Content-Type builder** — emit
+  `application/vnd.pgrst.plan+{json|text}; for="<canonical for>"; options=...; charset=utf-8`
+  (options omitted when empty), matching `toMime` in PostgREST. Unit tests.
+- [ ] **T4. Explainer interface and factory** — `src/db/explain.ts`:
+  `DialectExplainer` (`explain(sql, options) -> { format, body }`),
+  `explainFor(dialect)`, capability flags per engine (estimate / analyze /
+  options supported). Factory tests per dialect.
+- [ ] **T5. PostgreSQL explainer** — `EXPLAIN (FORMAT JSON|TEXT, [ANALYZE,]
+  [VERBOSE,] [SETTINGS,] [BUFFERS,] [WAL])` on the compiled statement; return
+  the native document unchanged; `+text` returns the text rows. Integration
+  tests against the compose PostgreSQL: `Total Cost`, `WAL Records`,
+  `Shared Hit Blocks`, `Query Identifier`, `Output` in verbose mode.
+- [ ] **T6. Negotiation in reads** — `src/app.ts` `readResponse`: when the
+  negotiated media type is a plan type, compile the statement for the `for`
+  representation and route it through the explainer instead of executing the
+  read. Cover `for="application/vnd.pgrst.object+json"` and
+  `for="text/xml"` (custom media handler). Verify against the existing
+  `PlanSpec` cases for reads and views.
+- [ ] **T7. Negotiation in writes** — same path for `POST`/`PATCH`/`DELETE`/
+  `PUT` (upsert) with `Prefer: return=representation` and `return=minimal`;
+  a plan must not execute the write (no `options=analyze`). Verify against
+  `PlanSpec` "writes plans".
+- [ ] **T8. RPC and count interaction** — explain routine calls and the
+  `count=exact`/`count=planned` count aggregate inside the plan (PostgREST
+  wraps the count query in `EXPLAIN`). Verify against `PlanSpec`
+  "function plan" and "count preference plan costs".
+- [ ] **T9. Disabled plan** — when `dbPlanEnabled` is off, do not offer the
+  plan type: answer `406 PGRST107` for reads, RPC and writes. Verify against
+  `disabledSpec` in `PlanSpec`.
+- [ ] **T10. CockroachDB explainer** — text `EXPLAIN (VERBOSE)` and
+  `EXPLAIN ANALYZE`, parse into common nodes for `+json`; ignore `wal`/
+  `buffers`/`settings`. Integration test in the compose stack.
+- [ ] **T11. MySQL and MariaDB explainer** — MySQL `EXPLAIN FORMAT=JSON`,
+  MySQL 8.0.18+ `EXPLAIN ANALYZE`; MariaDB `ANALYZE FORMAT=JSON`. Version
+  check at connection; `analyze` on older versions → `406 PGRST107`. Map to
+  common nodes; fall back to text on parse failure. Integration tests for
+  both dialects.
+- [ ] **T12. MSSQL explainer** — dedicated pool connection with
+  `SET SHOWPLAN_XML ON` (estimate) and `SET STATISTICS XML ON` (analyze),
+  restore/close in `finally`; XML → common nodes. Integration test.
+- [ ] **T13. Oracle explainer** — `EXPLAIN PLAN FOR` + `DBMS_XPLAN.DISPLAY
+  (..., 'JSON')` (19c+), `GATHER_PLAN_STATISTICS` + `DISPLAY_CURSOR` for
+  analyze; fall back to text; map to common nodes. Integration test.
+- [ ] **T14. SQLite explainer** — `EXPLAIN QUERY PLAN` rows to
+  `{ "detail": ... }` nodes; `analyze` → `406 PGRST107`. Unit test with
+  `:memory:`.
+- [ ] **T15. Redshift explainer** — `EXPLAIN` text as-is; `+json` wraps the
+  text in `{ "Plan": { "Node Type": "text" } }`; `analyze` → `406 PGRST107`.
+  Unit test with a stubbed driver result.
+- [ ] **T16. Contract test suite** — `test/explain.test.ts`: media type and
+  `Content-Type` echo, unknown options ignored, `for` variants, writes, RPC,
+  disabled 406, per-engine normalized shape. This is the regression gate for
+  T2–T15.
+- [ ] **T17. Spec harness and docs** — run the ported `PlanSpec` against
+  anygrest; update `test/postgrest-spec/KNOWN-NON-ISSUES.md` and
+  `docs/development/postgrest-spec-runs.md`; update `docs/compatibility.md`
+  (Explain rows, fix the 406/409 claim), `docs/postgrest-differences.md`,
+  `docs/querying.md`, `docs/options.md`.
+
+Dependencies: T1–T4 first; T5 before T6–T9; T6–T9 before T10–T15 (the
+normalized shape is fixed by T16 and reused); T16 after each adapter lands;
+T17 last. If the PR for the plan itself should not carry the checklist,
+split T1–T17 into one PR per group (T1–T4, T5–T9, T10–T15, T16–T17).
