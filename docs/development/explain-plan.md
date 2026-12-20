@@ -127,7 +127,7 @@ Every engine returns the same top-level shape, aligned with PostgREST:
    Reuse the existing `plannedCount` path for `count=planned` (PostgREST wraps
    the count query in `EXPLAIN` too; `count=exact` + plan shows the count
    aggregate in the plan).
-3. `src/server-env.ts` + options: add `dbPlanEnabled` (and decide the default).
+3. `docker/server-env.ts` + options: add `dbPlanEnabled` (and decide the default).
 4. `test/explain.test.ts`: contract tests for media type, `for`, `options`
    echo, unknown-option tolerance, disabled 406, write plans, RPC plans.
 5. `test/integration`: add Explain cases to the engine compose stack.

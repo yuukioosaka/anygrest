@@ -1,5 +1,5 @@
 /**
- * Launcher environment parsing (`src/server-env.ts`, finding H: the dev server
+ * Launcher environment parsing (`docker/server-env.ts`, finding H: the dev server
  * hardcoded `debug: true` and parsed `MAX_BODY_BYTES` with a bare `Number()`).
  *
  * Each setting is parsed strictly: a malformed value fails the start with a
@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, it } from 'node:test';
 
-import { parseDebug, parseMaxBodyBytes, parseMaxRows, parsePort, parseServerOptions } from '../src/server-env.ts';
+import { parseDebug, parseMaxBodyBytes, parseMaxRows, parsePort, parseServerOptions } from '../docker/server-env.ts';
 
 describe('server environment parsing', () => {
   describe('parseMaxBodyBytes', () => {
@@ -92,8 +92,8 @@ describe('server environment parsing', () => {
     });
   });
 
-  describe('src/server.ts wiring', () => {
-    const source = readFileSync(new URL('../src/server.ts', import.meta.url), 'utf8');
+  describe('docker/server.ts wiring', () => {
+    const source = readFileSync(new URL('../docker/server.ts', import.meta.url), 'utf8');
 
     it('does not hardcode debug: true', () => {
       assert.doesNotMatch(source, /\bdebug\s*:\s*true\b/);

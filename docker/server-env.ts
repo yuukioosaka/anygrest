@@ -210,8 +210,8 @@ export function parseEnvEnum<T extends string>(
  * Parses the environment into the `createAnygrest` options the launcher sets.
  * Pure over the env object so the launcher and the tests share one mapping.
  */
-export function parseServerOptions(env: Record<string, string | undefined>): import('./app.js').AnygrestOptions {
-  const options: import('./app.js').AnygrestOptions = {};
+export function parseServerOptions(env: Record<string, string | undefined>): import('../src/app.js').AnygrestOptions {
+  const options: import('../src/app.js').AnygrestOptions = {};
 
   const debug = parseDebug(env.ANYGREST_DEBUG);
   const maxRows = parseMaxRows(env.MAX_ROWS);
@@ -240,7 +240,7 @@ export function parseServerOptions(env: Record<string, string | undefined>): imp
     || env.JWT_ROLE_CLAIM_KEY !== undefined || env.JWT_AUDIENCE !== undefined || env.JWT_ALGORITHMS !== undefined
     || env.JWT_ROLES !== undefined || env.JWT_REQUIRED !== undefined || env.JWT_CACHE_MAX_ENTRIES !== undefined;
   if (hasJwt) {
-    const jwt: NonNullable<import('./app.js').AnygrestOptions['jwt']> = {};
+    const jwt: NonNullable<import('../src/app.js').AnygrestOptions['jwt']> = {};
     if (jwtSecret !== undefined) jwt.secret = parseJwtSecret(jwtSecret);
     if (jwtPublicKey !== undefined) jwt.publicKey = jwtPublicKey;
     const algorithms = parseJwtAlgorithms(env.JWT_ALGORITHMS);

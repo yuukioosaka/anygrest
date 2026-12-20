@@ -1,8 +1,8 @@
-import { serve } from './server-node.js';
-import { createAnygrest } from './app.js';
-import { clientFromUrl, connectDatabase, type DatabaseConfig } from './db/knex.js';
-import { createSqliteKnex } from './db/sqlite.js';
-import { seedDemo } from './demo.js';
+import { serve } from '@hono/node-server';
+import { createAnygrest } from '../src/app.js';
+import { clientFromUrl, connectDatabase, type DatabaseConfig } from '../src/db/knex.js';
+import { createSqliteKnex } from '../src/db/sqlite.js';
+import { seedDemo } from '../src/demo.js';
 import { parsePort, parseServerOptions } from './server-env.js';
 
 // Every setting is parsed strictly before anything connects: a malformed value

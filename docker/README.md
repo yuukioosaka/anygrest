@@ -2,7 +2,7 @@
 
 Repository: https://github.com/yuukioosaka/anygrest
 
-Run the anygrest server (`src/server.ts`) in a container. The image is built
+Run the anygrest server (`src/server-node.ts`) in a container. The image is built
 from the repository root with the [`Dockerfile`](https://github.com/yuukioosaka/anygrest/blob/main/Dockerfile); every
 `createAnygrest` option can be set through environment variables (see
 [docs/getting-started.md](https://github.com/yuukioosaka/anygrest/blob/main/docs/getting-started.md)).
