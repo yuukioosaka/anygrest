@@ -8,7 +8,7 @@ What anygrest can do on each supported engine. **Generated** from live servers b
 a property of the engine or of its type system, not of a missing code path, except
 where the reason says otherwise. The **Explain** rows are measured with the
 query-plan media type enabled (`dbPlanEnabled: true`): it is served on every engine,
-except `options=analyze` where the engine has no analyze equivalent (Redshift, SQLite).
+except `options=analyze` where the engine has no analyze equivalent (SQLite).
 
 | | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |

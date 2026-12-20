@@ -13,7 +13,6 @@ const CLIENTS: Record<Dialect, string> = {
   sqlite: 'sqlite3',
   postgres: 'pg',
   cockroachdb: 'pg',
-  redshift: 'pg',
   mysql: 'mysql2',
   mariadb: 'mysql2',
   mssql: 'mssql',
@@ -49,7 +48,7 @@ describe('dialect normalization', () => {
     assert.equal(normalizeDialect('postgresql'), 'postgres');
     assert.equal(normalizeDialect('PG'), 'postgres');
     assert.equal(normalizeDialect('cockroach'), 'cockroachdb');
-    assert.equal(normalizeDialect('redshift'), 'redshift');
+    assert.equal(normalizeDialect('redshift'), undefined);
     assert.equal(normalizeDialect('mysql2'), 'mysql');
     assert.equal(normalizeDialect('mariadb'), 'mariadb');
     assert.equal(normalizeDialect('mssql'), 'mssql');
@@ -61,7 +60,6 @@ describe('dialect normalization', () => {
 
   it('groups dialects into families', () => {
     assert.equal(dialectFamily('cockroachdb'), 'postgres');
-    assert.equal(dialectFamily('redshift'), 'postgres');
     assert.equal(dialectFamily('mariadb'), 'mysql');
     assert.equal(dialectFamily('mssql'), 'mssql');
     assert.equal(dialectFamily('oracle'), 'oracle');
@@ -149,7 +147,6 @@ describe('filters on MySQL / MSSQL / Oracle', () => {
   it('falls back to LOWER(...) for ilike everywhere but the PostgreSQL family', () => {
     assert.match(build('mssql', 'title=ilike.%25x%25'), /LOWER\(\[title\]\) LIKE LOWER\(/i);
     assert.match(build('oracle', 'title=ilike.%25x%25'), /LOWER\("title"\) LIKE LOWER\(/i);
-    assert.match(build('redshift', 'title=ilike.%25x%25'), /"title" ilike/i);
   });
 
   it('uses the dialect placeholder syntax', () => {
@@ -211,7 +208,7 @@ describe('`any` / `all` quantifiers', () => {
 
 describe('regex match / imatch rendering', () => {
   it('keeps ~ / ~* on the PostgreSQL family', () => {
-    for (const dialect of ['postgres', 'cockroachdb', 'redshift'] as const) {
+    for (const dialect of ['postgres', 'cockroachdb'] as const) {
       assert.match(build(dialect, 'title=match.%5Ex'), /"title" ~ \$\d+/, dialect);
       assert.match(build(dialect, 'title=imatch.%5EX'), /"title" ~\* \$\d+/, dialect);
     }
@@ -287,7 +284,7 @@ describe('regex match / imatch rendering', () => {
 describe('session context support', () => {
   it('is available on every engine except SQLite', () => {
     assert.equal(supportsSessionContext('sqlite'), false);
-    for (const dialect of ['postgres', 'cockroachdb', 'mysql', 'mariadb', 'mssql', 'oracle', 'redshift'] as Dialect[]) {
+    for (const dialect of ['postgres', 'cockroachdb', 'mysql', 'mariadb', 'mssql', 'oracle'] as Dialect[]) {
       assert.equal(supportsSessionContext(dialect), true, dialect);
     }
     assert.throws(() => sessionFor('sqlite'), /SQLite has no session variables/);
@@ -299,7 +296,6 @@ describe('session context support', () => {
     assert.equal(sessionFor('mysql').scope, 'connection');
     assert.equal(sessionFor('mssql').scope, 'connection');
     assert.equal(sessionFor('oracle').scope, 'session');
-    assert.equal(sessionFor('redshift').scope, 'session');
   });
 });
 

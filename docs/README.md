@@ -4,7 +4,7 @@
 
 **Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
 
-anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Redshift / MSSQL / Oracle schema at startup and serves the PostgREST query syntax and HTTP semantics, so [`@supabase/postgrest-js`](https://github.com/supabase/postgrest-js) (and any PostgREST client) works against your own database.
+anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / MSSQL / Oracle schema at startup and serves the PostgREST query syntax and HTTP semantics, so [`@supabase/postgrest-js`](https://github.com/supabase/postgrest-js) (and any PostgREST client) works against your own database.
 
 - TypeScript, ESM, strict mode · [Knex.js](https://knexjs.org/) for SQL
 - No web framework: `createAnygrest()` returns a standards-based `(Request) => Response` handler
@@ -61,7 +61,7 @@ Filters, embeds, aggregates, `Prefer` headers, paging, counts and profiles are t
 
 ## Databases
 
-PostgreSQL · CockroachDB · MySQL · MariaDB · MSSQL · Oracle · Amazon Redshift · SQLite — all through Knex (`connectDatabase()` or your own instance). Per-engine features are measured in [compatibility](compatibility.md); role switching and claims storage are in [authentication](authentication.md#engine-role-switch-and-claims-storage).
+PostgreSQL · CockroachDB · MySQL · MariaDB · MSSQL · Oracle · SQLite — all through Knex (`connectDatabase()` or your own instance). Per-engine features are measured in [compatibility](compatibility.md); role switching and claims storage are in [authentication](authentication.md#engine-role-switch-and-claims-storage).
 
 ## How it works
 

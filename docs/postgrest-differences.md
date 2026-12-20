@@ -46,8 +46,8 @@ PostgREST has no equivalent of:
   `analyze`) is served on every engine. PostgreSQL returns `EXPLAIN` unchanged;
   the other engines map their native plan onto the same top-level shape
   (`[{ Plan: { Node Type, … } }]`), using the text plan where the engine has
-  no JSON plan. `options=analyze` is answered `406 PGRST107` on Redshift and
-  SQLite, which have no equivalent. `dbPlanEnabled` defaults to `false`, as
+  no JSON plan. `options=analyze` is answered `406 PGRST107` on SQLite, which has no
+  equivalent. `dbPlanEnabled` defaults to `false`, as
   PostgREST's `db-plan-enabled` does; see the **Explain** rows of
   [compatibility.md](compatibility.md).
 
@@ -156,8 +156,6 @@ PostgREST has no equivalent of:
   `set_config(…, is_local := true)` equivalent.
 - **SQLite has no session variables**, so `jwt` there authenticates but exposes
   nothing to SQL (**ENGINE**).
-- **Redshift `SET SESSION AUTHORIZATION` needs a superuser**; PostgreSQL's
-  transaction-local role switch does not.
 
 ## See also
 

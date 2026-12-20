@@ -4,7 +4,7 @@
 
 **Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
 
-anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / Redshift / MSSQL / Oracle schema at startup and serves the PostgREST query syntax and HTTP semantics, so `@supabase/postgrest-js` (and any PostgREST client) works against your own database.
+anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / MSSQL / Oracle schema at startup and serves the PostgREST query syntax and HTTP semantics, so `@supabase/postgrest-js` (and any PostgREST client) works against your own database.
 
 - TypeScript, ESM, strict mode · [Knex.js](https://knexjs.org/) for SQL
 - No web framework required: `createAnygrest()` returns a `(Request) => Response` handler
@@ -59,7 +59,7 @@ Reads, writes (`POST`/`PATCH`/`PUT`/`DELETE`), `OPTIONS`, RPC (`/rpc/:name`) and
 
 ## Databases
 
-PostgreSQL · CockroachDB · MySQL · MariaDB · MSSQL · Oracle · Amazon Redshift · SQLite —
+PostgreSQL · CockroachDB · MySQL · MariaDB · MSSQL · Oracle · SQLite —
 all through Knex. Driver names, role switching and claims storage are in the
 [database guides](docs/authentication.md#engine-role-switch-and-claims-storage).
 

@@ -1434,7 +1434,7 @@ export function buildCall(
   const name = owner === undefined ? quoteName(declared) : `${quoteName(owner)}.${quoteName(declared)}`;
   /** The routine as the request would spell it, for error messages. */
   const routine = owner === undefined ? declared : `${owner}.${declared}`;
-  // PostgreSQL has named arguments (`a := 1`); Redshift shares them. CockroachDB,
+  // PostgreSQL has named arguments (`a := 1`). CockroachDB,
   // MySQL/MariaDB, SQL Server and Oracle take positional arguments only, so the
   // order comes from the catalogue's declaration, not from the request order
   // that `declareArguments` may have put `fn.arguments` in.
@@ -1740,8 +1740,6 @@ function engineLabel(dialect: Dialect): string {
       return 'SQL Server';
     case 'oracle':
       return 'Oracle';
-    case 'redshift':
-      return 'Redshift';
     default:
       return 'PostgreSQL';
   }

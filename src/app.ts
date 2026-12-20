@@ -335,7 +335,7 @@ export interface AnygrestOptions {
    * the token's role. Only available on engines with session variables.
    */
   jwt?: JwtOptions;
-  /** Database-side names for the request context (Oracle namespace, Redshift table…). */
+  /** Database-side names for the request context (Oracle namespace, package…). */
   context?: ContextOptions;
   /**
    * SQL function run inside every request's transaction before the request
@@ -1412,7 +1412,6 @@ async function withPreRequest<T>(
   switch (dialect) {
     case 'postgres':
     case 'cockroachdb':
-    case 'redshift':
       statement = `select * from ${routine}()`;
       break;
     case 'mssql':

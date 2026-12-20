@@ -306,7 +306,7 @@ export interface FunctionMeta {
 
 /**
  * Engines that match a relation name without regard to case. PostgreSQL (and
- * CockroachDB / Redshift) keep an unquoted identifier lower-case while a quoted
+ * CockroachDB) keep an unquoted identifier lower-case while a quoted
  * one keeps its spelling, so two relations can differ only in case and the
  * request has to name the one it means.
  */
@@ -343,7 +343,7 @@ export class SchemaCache {
     readonly representations: Map<string, DataRepresentation> = new Map(),
     /**
      * The engine name the cache was read from. `dialect` may be a richer
-     * `DialectInfo` (CockroachDB and Redshift read PostgreSQL's catalogs), so
+     * `DialectInfo` (CockroachDB reads PostgreSQL's catalogs), so
      * the plain name is kept beside it for per-engine decisions.
      */
     readonly dialectName: Dialect = typeof dialect === 'string'
@@ -1867,7 +1867,6 @@ async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOpti
   switch (dialect) {
     case 'postgres':
     case 'cockroachdb':
-    case 'redshift':
       return readPostgresFunctions(db, options);
     case 'mysql':
     case 'mariadb':
@@ -3264,7 +3263,7 @@ interface RawSchema {
  * The engines that compare identifiers without regard to case
  * (`CASE_INSENSITIVE_RELATIONS`) are read with their lower-case REST names, as
  * they always were, and so are the PostgreSQL-family engines whose introspection
- * keeps each name as written (CockroachDB and Redshift read PostgreSQL's
+ * keeps each name as written (CockroachDB reads PostgreSQL's
  * catalogs but report a name folded differently). PostgreSQL keeps every name
  * as `pg_class` spells it (`SchemaCache.hs:101`).
  */
@@ -3294,7 +3293,6 @@ async function readRawSchema(db: Knex, dialect: DialectInfo, options: Introspect
   const name = typeof dialect === 'string' ? dialect : dialect.dialect;
   switch (name) {
     case 'postgres':
-    case 'redshift':
       return readPostgresSchema(db, { schema: options.schema });
     case 'cockroachdb':
       return readPostgresSchema(db, { cockroach: true, schema: options.schema });

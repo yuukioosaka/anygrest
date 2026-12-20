@@ -755,7 +755,6 @@ async function upsertRows(
     switch (database.dialect) {
       case 'postgres':
       case 'cockroachdb':
-      case 'redshift':
       case 'sqlite':
         return upsertWithOnConflictChunked(database, table, rows, prefer, targets, missing, ctx.maxInsertRows);
       case 'mysql':
@@ -1819,7 +1818,7 @@ async function readSelectedRows(
 
 function supportsReturning(database: DatabaseClient): boolean {
   const family = database.dialect;
-  return family === 'postgres' || family === 'cockroachdb' || family === 'redshift' || family === 'sqlite';
+  return family === 'postgres' || family === 'cockroachdb' || family === 'sqlite';
 }
 
 /**
@@ -2783,7 +2782,6 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
       dialect !== undefined
       && dialect !== 'postgres'
       && dialect !== 'cockroachdb'
-      && dialect !== 'redshift'
       && dialect !== 'sqlite'
       && dialect !== 'mysql'
       && dialect !== 'mariadb'

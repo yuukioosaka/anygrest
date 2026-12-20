@@ -174,21 +174,6 @@ function cockroachExplainer(): DialectExplainer {
   };
 }
 
-/** Redshift: text `EXPLAIN` only; analyze is not supported. */
-function redshiftExplainer(): DialectExplainer {
-  return {
-    dialect: 'redshift',
-    options: [],
-    analyze: false,
-    async explain(handle, statement, plan) {
-      if (plan.options.includes('analyze')) throw planNotOffered(plan);
-      const rows = await rawRows(handle, `EXPLAIN ${statement.sql}`, statement.bindings);
-      const text = rows.map((row) => textOf(firstColumn(row))).join('\n');
-      return plan.format === 'text' ? { format: 'text', body: text } : { format: 'json', body: [textPlan(text)] };
-    },
-  };
-}
-
 /** MySQL / MariaDB: `EXPLAIN FORMAT=JSON`, analyze on MySQL 8.0.18+ / MariaDB `ANALYZE FORMAT=JSON`. */
 function mysqlExplainer(dialect: 'mysql' | 'mariadb'): DialectExplainer {
   const supported: PlanOption[] = ['analyze'];
@@ -502,7 +487,6 @@ function sqliteExplainer(): DialectExplainer {
 const EXPLAINERS: Partial<Record<Dialect, () => DialectExplainer>> = {
   postgres: postgresExplainer,
   cockroachdb: cockroachExplainer,
-  redshift: redshiftExplainer,
   mysql: () => mysqlExplainer('mysql'),
   mariadb: () => mysqlExplainer('mariadb'),
   mssql: mssqlExplainer,
