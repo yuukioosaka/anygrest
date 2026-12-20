@@ -43,7 +43,26 @@ jobs:
 
       - run: npm run build
       - run: npm run typecheck
+
+      # The adapter/framework tests run the examples, which connect to PostgreSQL.
+      - name: Start PostgreSQL and load the example schema
+        run: |
+          docker run -d --name anygrest-pg -p 5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=app \
+            postgres:17
+          for i in $(seq 1 30); do
+            docker exec anygrest-pg pg_isready -U postgres -d app && break
+            sleep 1
+          done
+          # The schema creates roles; skip them (they are cluster-wide and the
+          # CI role names may already exist on a reused database).
+          grep -v -E '^(create role|grant anon, web_user)' examples/postgres/schema.sql \
+            | psql "postgres://postgres:postgres@localhost:5432/app" -v ON_ERROR_STOP=1
+
       - run: npm test
+        env:
+          DATABASE_URL: postgres://authenticator:authenticator@localhost:5432/app
+          JWT_SECRET: test-secret-0123456789abcdef0123456789abcdef
 
   # The database suites are a manual step, not a gate.
   #
