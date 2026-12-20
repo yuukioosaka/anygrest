@@ -35,6 +35,12 @@ import type { FilterSchema, ParseOptions } from './parser.js';
 type PreferOptions0 = { allowTxOverride?: boolean };
 
 /**
+ * What `parseReadQuery` reads beyond the header: `db-tx-allow-override` and
+ * `db-aggregates-enabled` (aggregates are off unless the caller sets it).
+ */
+export type ReadQueryOptions = PreferOptions0 & { dbAggregates?: boolean };
+
+/**
  * The path of a request exactly as it was sent, still percent-encoded.
  *
  * wai splits the path before decoding it (`ApiRequest.hs:113` passes
@@ -96,8 +102,8 @@ export function parseRequest(
   headers: Headers,
   body: unknown,
   schema?: SchemaCache,
-  /** `db-tx-allow-override`: whether `Prefer: tx=` is read at all. */
-  options: PreferOptions0 = {},
+  /** `db-tx-allow-override` and `db-aggregates-enabled` for the read plan. */
+  options: ReadQueryOptions = {},
 ): { query: QueryAST | null; mutation: MutationRequest | null; prefer: ReturnType<typeof parsePrefer>; insertedColumns?: string[] } {
   const prefer = parsePrefer(preferHeaderValue(headers), options);
   const upper = method.toUpperCase();
@@ -187,7 +193,7 @@ export function parseReadQuery(  table: string,
   search: URLSearchParams,
   headers?: Headers,
   schema?: Pick<SchemaCache, "table" | "key">,
-  preferOptions: PreferOptions0 = {},
+  preferOptions: ReadQueryOptions = {},
 ): QueryAST {
   const { options, applyControls } = selectOptions(table, schema);
   // A control of an aliased embed (`the_tasks.order` on `the_tasks:tasks`) is
@@ -209,6 +215,9 @@ export function parseReadQuery(  table: string,
   const orderKeys = new Set(sqlOrderControls(search));
   const query = parseQuery(search, {
     ...options,
+    // Aggregates are off unless the server enables them; the parser refuses
+    // them with `PGRST123` before the rest of the request is validated.
+    dbAggregates: preferOptions.dbAggregates === true,
     ...(aliases.size > 0 ? { isControlName: (name: string) => aliases.has(name) } : {}),
     ...(plannedControls.size > 0 || orderKeys.size > 0
       ? {
@@ -747,6 +756,7 @@ function selectOptions(
       ...(options.isRelationDepth ? { isRelationDepth: options.isRelationDepth } : {}),
       ...(depth !== undefined ? { startDepth: depth } : {}),
       ...(options.resolveTable ? { resolveTable: options.resolveTable } : {}),
+      ...(options.dbAggregates !== undefined ? { dbAggregates: options.dbAggregates } : {}),
     });
   };
   return { options, applyControls };

@@ -106,6 +106,8 @@ export interface RpcOptions extends RpcBody {
   maxRows?: number;
   /** The plan media type: explain the call's statement instead of executing it. */
   explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<unknown>;
+  /** Whether the call's `select` may use aggregates (`db-aggregates-enabled`, off by default). */
+  dbAggregates?: boolean;
 }
 
 /**
@@ -135,6 +137,9 @@ export async function callFunction(
 ): Promise<RpcResult> {
   const upper = method.toUpperCase();
   const media = mediaOf(options.contentType ?? null);
+  // Aggregates are off unless the server enables them, whatever else the caller
+  // passes (`RpcOptions` is wider than the request options).
+  const dbAggregates = options.dbAggregates === true;
 
   // PostgREST answers every method but GET/HEAD/POST on a routine with
   // `PGRST101` (`ApiRequest.hs:183-196`).
@@ -143,7 +148,7 @@ export async function callFunction(
   }
 
   const args = {
-    ...requestArguments(query, body, media, options.text ?? null, upper, schema, name),
+    ...requestArguments(query, body, media, options.text ?? null, upper, schema, name, dbAggregates),
     ...(options.singleObject === true ? { singleObject: true } : {}),
     ...(options.argumentKeys !== undefined ? { argumentKeys: options.argumentKeys } : {}),
     ...(options.columnKeys !== undefined ? { columnKeys: options.columnKeys } : {}),
@@ -468,6 +473,7 @@ export async function callFunction(
       page,
       options,
       singleRow,
+      dbAggregates,
     );
     if (embedded !== undefined) return embedded;
     const result = await readCall(
@@ -533,8 +539,9 @@ function requestArguments(
   method: string,
   schema: SchemaCache,
   name: string,
+  dbAggregates?: boolean,
 ): RpcArguments {
-  const parsed = rpcQueryParameters(query, method !== 'POST', schema, name);
+  const parsed = rpcQueryParameters(query, method !== 'POST', schema, name, dbAggregates);
   if (method !== 'POST') {
     return { schema, name, query: parsed, body: { named: new Map(), raw: null, isJsonObject: false }, media, method };
   }
@@ -864,6 +871,7 @@ async function readCallEmbeds(
   options: RpcOptions,
   /** `funcReturnsSingle`: the call answers one composite, sent as one object. */
   singleRow: boolean,
+  dbAggregates: boolean,
 ): Promise<RpcResult | undefined> {
   // A `SETOF` and a single composite are read the same way: the call's rows are
   // the relation's rows either way.
@@ -889,7 +897,13 @@ async function readCallEmbeds(
   const planned =
     controls.readSearch === undefined
       ? undefined
-      : parseReadQuery(rowType.name, callReadSearch(controls), undefined, schema);
+      : parseReadQuery(
+          schema.table(rowType.name) ? rowType.name : schema.schema,
+          callReadSearch(controls),
+          undefined,
+          schema,
+          { dbAggregates },
+        );
   const filters = filterForEntity(planned === undefined ? controls.filters : planned.filters, columns);
   const result = await executeRead(
     database,
@@ -914,6 +928,7 @@ async function readCallEmbeds(
       ...(page.maxRows !== undefined ? { maxRows: page.maxRows } : {}),
       ...(options.count ? { count: options.count } : {}),
       ...(options.explain ? { explain: options.explain } : {}),
+      ...(dbAggregates ? { dbAggregates: true } : {}),
     },
   );
   return {
