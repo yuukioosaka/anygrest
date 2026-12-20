@@ -43,10 +43,25 @@ jobs:
       - run: npm run build
       - run: npm run typecheck
 
+      # The adapter/framework tests run the examples, which connect to PostgreSQL.
+      - name: Start PostgreSQL and load the example schema
+        run: |
+          docker run -d --name anygrest-pg -p 5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=app \
+            postgres:17
+          for i in $(seq 1 30); do
+            docker exec anygrest-pg pg_isready -U postgres -d app && break
+            sleep 1
+          done
+          psql "postgres://postgres:postgres@localhost:5432/app" -v ON_ERROR_STOP=1 -f examples/postgres/schema.sql
+
       # Publishes an artifact that only differs by `dist/`, so the unit suite is
       # worth re-running before it goes out. The integration and PostgREST spec
       # suites are deliberately not part of this gate.
       - run: npm test
+        env:
+          DATABASE_URL: postgres://authenticator:authenticator@localhost:5432/app
+          JWT_SECRET: test-secret-0123456789abcdef0123456789abcdef
 
       # `--provenance` records the commit and workflow that produced the
       # tarball, which needs `id-token: write` and a public repository.
