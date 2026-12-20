@@ -9,6 +9,7 @@
  * no equivalent.
  */
 import type { Knex } from 'knex';
+import tedious from 'tedious';
 import type { DbHandle, Dialect } from './knex.js';
 import { AnygrestError } from '../errors.js';
 import { PLAN_OPTIONS, type PlanFormat, type PlanOption, type PlanRequest } from '../http/plan-media.js';
@@ -205,6 +206,8 @@ function mysqlExplainer(dialect: 'mysql' | 'mariadb'): DialectExplainer {
         return plan.format === 'text' ? { format: 'text', body: text } : { format: 'json', body: [textPlan(text)] };
       }
       const rows = await rawRows(handle, `EXPLAIN FORMAT=JSON ${statement.sql}`, statement.bindings);
+      // MySQL's driver names the single column after the statement (`EXPLAIN`),
+      // so the value is the row's only column, not a named one.
       const value = firstColumn(rows[0] ?? {});
       const parsed = typeof value === 'string' ? JSON.parse(value) : value;
       return plan.format === 'text'
@@ -216,17 +219,85 @@ function mysqlExplainer(dialect: 'mysql' | 'mariadb'): DialectExplainer {
 
 function mysqlPlan(native: unknown): CommonPlanDocument {
   const root = (native ?? {}) as Record<string, unknown>;
-  const queryBlock = root.query_block ?? root.table ?? root;
+  const queryBlock = (root.query_block ?? root) as Record<string, unknown>;
   const plan: PlanNode = { 'Node Type': 'MySQL' };
-  const table = (queryBlock as Record<string, unknown>).table_name ?? (queryBlock as Record<string, unknown>).table;
+  // `query_block` wraps the operation (`ordering_operation`, `grouping_operation`,
+  // …) and the table sits inside it.
+  let tableNode: Record<string, unknown> | undefined = queryBlock;
+  while (tableNode && typeof tableNode.table_name !== 'string' && tableNode.table === undefined) {
+    const nested = Object.values(tableNode).find(
+      (value) => value !== null && typeof value === 'object' && !Array.isArray(value) && ('table' in (value as object) || 'table_name' in (value as object)),
+    ) as Record<string, unknown> | undefined;
+    tableNode = nested ? ((nested.table as Record<string, unknown> | undefined) ?? nested) : undefined;
+  }
+  const table = tableNode?.table_name;
   if (typeof table === 'string') plan['Relation Name'] = table;
-  const cost = (queryBlock as Record<string, unknown>).cost_info as Record<string, unknown> | undefined;
+  const cost = queryBlock.cost_info as Record<string, unknown> | undefined;
   const total = cost?.['query_cost'] ?? cost?.['read_cost'];
   if (total !== undefined && Number.isFinite(Number(total))) plan['Total Cost'] = Number(total);
-  const rows = (queryBlock as Record<string, unknown>).rows_examined_per_scan;
+  const rows = tableNode?.rows_examined_per_scan;
   if (rows !== undefined && Number.isFinite(Number(rows))) plan['Plan Rows'] = Number(rows);
   plan.native = root;
   return { Plan: plan };
+}
+
+type TediousConnection = {
+  execSqlBatch(request: InstanceType<typeof tedious.Request>): void;
+};
+
+/**
+ * Runs a batch on one physical MSSQL connection and collects its rows.
+ * `SET SHOWPLAN_XML`/`SET STATISTICS XML` are session options and only
+ * apply to the connection that issued them; knex's pool may hand the next
+ * query to a different connection, so the plan query must share this one.
+ */
+function tediousBatch(connection: TediousConnection, sql: string): Promise<Array<Record<string, unknown>>> {
+  return new Promise((resolve, reject) => {
+    const rows: Array<Record<string, unknown>> = [];
+    const request = new tedious.Request(sql, (error: Error | null | undefined) => {
+      if (error) reject(error);
+      else resolve(rows);
+    });
+    request.on('row', (columns: Array<{ metadata: { colName: string }; value: unknown }>) => {
+      const row: Record<string, unknown> = {};
+      for (const column of columns) row[column.metadata.colName] = column.value;
+      rows.push(row);
+    });
+    connection.execSqlBatch(request);
+  });
+}
+
+/** Replaces knex's `?` placeholders with SQL literals (SHOWPLAN takes no parameters). */
+function inlineMssqlBindings(sql: string, bindings: readonly unknown[]): string {
+  let index = 0;
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (ch === "'") {
+      // A doubled quote inside a literal stays inside it.
+      if (inString && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (!inString && ch === '?') {
+      const value = bindings[index++];
+      if (value === null || value === undefined) out += 'NULL';
+      else if (typeof value === 'number' || typeof value === 'bigint') out += String(value);
+      else if (typeof value === 'boolean') out += value ? '1' : '0';
+      else if (value instanceof Date) out += `'${value.toISOString().replace('T', ' ').replace('Z', '')}'`;
+      else if (value instanceof Uint8Array || Buffer.isBuffer(value)) out += `0x${Buffer.from(value as Uint8Array).toString('hex')}`;
+      else out += `'${String(value).replace(/'/g, "''")}'`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
 }
 
 /** MSSQL: `SET SHOWPLAN_XML ON` (estimate) and `SET STATISTICS XML ON` (analyze). */
@@ -239,24 +310,35 @@ function mssqlExplainer(): DialectExplainer {
     async explain(handle, statement, plan) {
       const analyze = plan.options.includes('analyze');
       const knex = handle.knex as Knex;
-      // The session options affect the whole connection, so they are set,
-      // used and restored in a `finally`; a dedicated connection would be
-      // ideal, but the pool's transaction handle is the one the request holds.
-      const set = (value: 'ON' | 'OFF', what: 'SHOWPLAN_XML' | 'STATISTICS XML') =>
-        knex.raw(`SET ${what} ${value}`);
-      await set('ON', analyze ? 'STATISTICS XML' : 'SHOWPLAN_XML');
+      const client = (knex as unknown as {
+        client?: { acquireConnection?: () => Promise<unknown>; releaseConnection?: (connection: unknown) => Promise<void> };
+      }).client;
+      const connection = (await client?.acquireConnection?.()) as TediousConnection | undefined;
+      if (!connection) throw new AnygrestError(500, 'PGRST107', 'MSSQL explain requires a pooled connection');
+      const option = analyze ? 'STATISTICS XML' : 'SHOWPLAN_XML';
+      let enabled = false;
       try {
-        const result = statement.bindings === undefined
-          ? await knex.raw(statement.sql)
-          : await knex.raw(statement.sql, statement.bindings as never[]);
-        const rows = Array.isArray(result)
-          ? (result as unknown[]).filter((row): row is Record<string, unknown> => row !== null && typeof row === 'object')
-          : ((result as { rows?: Array<Record<string, unknown>> }).rows ?? []);
-        const xml = rows.map((row) => textOf(isCaseInsensitiveKey(row, 'Microsoft SQL Server 2005 XML Showplan') ?? Object.values(row)[0])).join('\n');
+        // `SET` statements must be the only statement in their batch.
+        await tediousBatch(connection, `SET ${option} ON`);
+        enabled = true;
+        // knex compiles every binding to the T-SQL `?` placeholder; a batch
+        // cannot declare parameters, so the bound values are inlined here.
+        const rows = await tediousBatch(connection, statement.bindings === undefined ? statement.sql : inlineMssqlBindings(statement.sql, statement.bindings));
+        // SQL Server splits a plan wider than one 65,535-byte XML column into
+        // continuation rows with the same column name; join them in order.
+        const parts: string[] = [];
+        for (const row of rows) {
+          for (const value of Object.values(row)) {
+            if (value === null || value === undefined) continue;
+            if (typeof value === 'string' || value instanceof Uint8Array || Buffer.isBuffer(value)) parts.push(textOf(value));
+          }
+        }
+        const xml = parts.join('');
         if (plan.format === 'text') return { format: 'text', body: xml };
         return { format: 'json', body: [mssqlPlan(xml)] };
       } finally {
-        await set('OFF', analyze ? 'STATISTICS XML' : 'SHOWPLAN_XML');
+        if (enabled) await tediousBatch(connection, `SET ${option} OFF`).catch(() => {});
+        await client?.releaseConnection?.(connection);
       }
     },
   };

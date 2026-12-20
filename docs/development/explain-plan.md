@@ -196,21 +196,21 @@ change with its own verification; do them in order unless noted.
 - [x] **T9. Disabled plan** — when `dbPlanEnabled` is off, do not offer the
   plan type: answer `406 PGRST107` for reads, RPC and writes. Verify against
   `disabledSpec` in `PlanSpec`.
-- [ ] **T10. CockroachDB explainer** — text `EXPLAIN (VERBOSE)` and
+- [x] **T10. CockroachDB explainer** — text `EXPLAIN (VERBOSE)` and
   `EXPLAIN ANALYZE`, parse into common nodes for `+json`; ignore `wal`/
   `buffers`/`settings`. Integration test in the compose stack.
-- [ ] **T11. MySQL and MariaDB explainer** — MySQL `EXPLAIN FORMAT=JSON`,
+- [x] **T11. MySQL and MariaDB explainer** — MySQL `EXPLAIN FORMAT=JSON`,
   MySQL 8.0.18+ `EXPLAIN ANALYZE`; MariaDB `ANALYZE FORMAT=JSON`. Version
   check at connection; `analyze` on older versions → `406 PGRST107`. Map to
   common nodes; fall back to text on parse failure. Integration tests for
   both dialects.
-- [ ] **T12. MSSQL explainer** — dedicated pool connection with
+- [x] **T12. MSSQL explainer** — dedicated pool connection with
   `SET SHOWPLAN_XML ON` (estimate) and `SET STATISTICS XML ON` (analyze),
   restore/close in `finally`; XML → common nodes. Integration test.
 - [ ] **T13. Oracle explainer** — `EXPLAIN PLAN FOR` + `DBMS_XPLAN.DISPLAY
   (..., 'JSON')` (19c+), `GATHER_PLAN_STATISTICS` + `DISPLAY_CURSOR` for
   analyze; fall back to text; map to common nodes. Integration test.
-- [ ] **T14. SQLite explainer** — `EXPLAIN QUERY PLAN` rows to
+- [x] **T14. SQLite explainer** — `EXPLAIN QUERY PLAN` rows to
   `{ "detail": ... }` nodes; `analyze` → `406 PGRST107`. Unit test with
   `:memory:`.
 - [ ] **T15. Redshift explainer** — `EXPLAIN` text as-is; `+json` wraps the

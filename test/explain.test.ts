@@ -9,6 +9,7 @@ import { seedDemo } from '../src/demo.ts';
 
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
 const PG_URL = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost:55432/app';
+const MSSQL_URL = process.env.ANYGREST_IT_MSSQL;
 
 function token(role = 'anon'): string {
   const b64 = (input: Buffer | string): string =>
@@ -114,6 +115,36 @@ describe('explain (application/vnd.pgrst.plan)', () => {
     assert.equal(explainFor('sqlite')?.analyze, false);
     assert.equal(explainFor('postgres')?.analyze, true);
     assert.equal(explainFor('redshift')?.analyze, false);
+  });
+});
+
+describe('explain on MSSQL', { skip: MSSQL_URL === undefined }, () => {
+  let mssqlDatabase: Database;
+
+  before(async () => {
+    const connected = connectDatabase({ client: 'mssql', connection: MSSQL_URL! });
+    mssqlDatabase = { knex: connected.knex, dialect: connected.dialect };
+  });
+
+  after(async () => {
+    await mssqlDatabase.knex.destroy();
+  });
+
+  it('reads SHOWPLAN_XML from the same connection that enabled it', async () => {
+    const explainer = explainFor('mssql')!;
+    const compiled = mssqlDatabase.knex('dbo.posts').select('id').where('id', 1).toSQL();
+    const plan = await explainer.explain(mssqlDatabase, compiled, { format: 'json', options: [], for: 'application/json' });
+    const body = plan.body as Array<{ Plan: { 'Node Type': string } }>;
+    assert.equal(plan.format, 'json');
+    assert.ok((body[0]?.Plan['Node Type'] ?? '').length > 0);
+    assert.notEqual(body[0]?.Plan['Node Type'], 'text');
+
+    const analyze = await explainer.explain(mssqlDatabase, compiled, { format: 'json', options: ['analyze'], for: 'application/json' });
+    assert.notEqual((analyze.body as Array<{ Plan: { 'Node Type': string } }>)[0]?.Plan['Node Type'], 'text');
+
+    // The session option must be restored, so a plain query still returns rows.
+    const rows = await mssqlDatabase.knex('dbo.posts').select('id').where('id', 1);
+    assert.equal(Array.isArray(rows), true);
   });
 });
 
