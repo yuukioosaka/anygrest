@@ -1,7 +1,8 @@
 # Explain support plan
 
-Status: planned (not implemented). `Accept: application/vnd.pgrst.plan`
-currently answers `406 PGRST107` on every engine; only `count=planned` uses
+Status: implemented (T1–T17). `dbPlanEnabled` is off by default (PostgREST's
+`db-plan-enabled` default); `Accept: application/vnd.pgrst.plan` answers
+`406 PGRST107` unless it is enabled. `count=planned` still uses
 `EXPLAIN (FORMAT JSON)` on PostgreSQL (`src/sql/read.ts`,
 `DialectCapabilities.explainJson`).
 

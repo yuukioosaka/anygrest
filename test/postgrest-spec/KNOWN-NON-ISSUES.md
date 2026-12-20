@@ -17,7 +17,7 @@ misconfigured server (see [Endpoint](#endpoint)) or a stale environment: most
 
 | Spec | Cause |
 | --- | --- |
-| `disabledSpec` "doesn't work if db-plan-enabled=false" | The spec registers its own server with `db-plan-enabled=false`; `PGRST_TEST_REMOTE` reaches the shared server, which has the plan enabled, so it answers 200 where the spec expects 406. anygrest's `dbPlanEnabled: false` answers 406 (covered in `test/explain.test.ts`). |
+| `disabledSpec` "doesn't work if db-plan-enabled=false" | The spec registers its own server with `db-plan-enabled=false`; `PGRST_TEST_REMOTE` reaches the shared server, which is started with `DB_PLAN_ENABLED=true` for the PlanSpec run, so it answers 200 where the spec expects 406. anygrest's `dbPlanEnabled: false` answers 406 (covered in `test/explain.test.ts`). |
 | `read table/view plan` "outputs columns info when using the verbose option" | The plan's `Output` is the projection `id, name, client_id` where upstream's `EXPLAIN` sees the rendered JSON aggregate; the same query shape differs from PostgREST's. |
 | `read table/view plan` "includes the Query Identifier field" | PostgreSQL 16 has no `Query Identifier` in `EXPLAIN` (added in 18). |
 | `read table/view plan` "outputs the plan for application/json" / "for application/vnd.pgrst.object" | Same projection difference as the verbose row: the expected `COALESCE(json_agg(ROW(...)))` is the rendered aggregate, anygrest explains the compiled column list. |

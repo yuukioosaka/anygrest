@@ -57,12 +57,22 @@ describe('explain (application/vnd.pgrst.plan)', () => {
     const offDb = { knex: createSqliteKnex(), dialect: 'sqlite' as const };
     await seedDemo(offDb.knex);
     const off = await createAnygrest(offDb, { maxRows: 100 });
-    const response = await off.app.fetch(
-      new Request('http://localhost/users', { headers: { accept: 'application/vnd.pgrst.plan+json' } }),
-    );
-    assert.equal(response.status, 406);
-    const body = (await response.json()) as { code: string };
-    assert.equal(body.code, 'PGRST107');
+    const accept = { accept: 'application/vnd.pgrst.plan+json' };
+    for (const init of [
+      { method: 'GET' },
+      { method: 'POST', headers: { ...accept, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }) },
+      { method: 'PATCH', headers: { ...accept, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'x' }) },
+      { method: 'DELETE', headers: accept },
+      { method: 'POST', headers: accept },
+    ] as RequestInit[]) {
+      const path = init.method === 'POST' && init.body === undefined ? '/rpc/whatever' : '/users';
+      const response = await off.app.fetch(
+        new Request(`http://localhost${path}`, { ...init, headers: { ...(init.headers as Record<string, string>), ...accept } }),
+      );
+      assert.equal(response.status, 406, `${init.method} ${path}`);
+      const body = (await response.json()) as { code: string };
+      assert.equal(body.code, 'PGRST107');
+    }
     await off.close?.();
   });
 
@@ -334,6 +344,32 @@ function stubDatabase(dialect: Database['dialect'], respond: (sql: string) => un
   } as unknown as Database;
   return { database, calls };
 }
+
+describe('explain on CockroachDB', () => {
+  it('writes ANALYZE as a bare keyword, not inside the option list', async () => {
+    const { database, calls } = stubDatabase('cockroachdb', () => [{ info: 'plan' }]);
+    const explainer = explainFor('cockroachdb')!;
+    await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: [], for: 'application/json' });
+    assert.equal(calls[0], 'EXPLAIN select id from posts');
+    await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: ['analyze'], for: 'application/json' });
+    assert.equal(calls[1], 'EXPLAIN ANALYZE select id from posts');
+    await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: ['analyze', 'verbose'], for: 'application/json' });
+    assert.equal(calls[2], 'EXPLAIN ANALYZE (VERBOSE) select id from posts');
+    await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: ['verbose'], for: 'application/json' });
+    assert.equal(calls[3], 'EXPLAIN (VERBOSE) select id from posts');
+  });
+
+  it('inlines bindings for EXPLAIN ANALYZE, which refuses placeholders', async () => {
+    const { database, calls } = stubDatabase('cockroachdb', () => [{ info: 'plan' }]);
+    const explainer = explainFor('cockroachdb')!;
+    await explainer.explain(
+      database,
+      { sql: 'select id from posts where id = ? and published = ? and title = ?', bindings: [1, true, "it's"] },
+      { format: 'json', options: ['analyze'], for: 'application/json' },
+    );
+    assert.equal(calls[0], "EXPLAIN ANALYZE select id from posts where id = 1 and published = true and title = 'it''s'");
+  });
+});
 
 describe('explain on Redshift', () => {
   it('returns EXPLAIN text as-is and wraps it for +json', async () => {

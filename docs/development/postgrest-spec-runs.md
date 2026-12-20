@@ -28,6 +28,11 @@ commits and every later read asserts against drifted rows, which reads as
 hundreds of unrelated failures: `items` came back `[]` because an earlier spec
 had rewritten it to `0` and `11111`.
 
+The query-plan media type is off by default (`dbPlanEnabled: false`, as in
+PostgREST). To run `PlanSpec`, start the server with `DB_PLAN_ENABLED=true`
+(the spec server example's switch) so the shared server offers the plan; the
+plan specs themselves register their own server with the setting on.
+
 ## Result
 
 **2688 examples, 568 failures, 2 pending.** Every example runs twice, once per

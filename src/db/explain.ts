@@ -156,11 +156,17 @@ function cockroachExplainer(): DialectExplainer {
     analyze: true,
     async explain(handle, statement, plan) {
       const options = supportedOptions(plan, supported);
-      const parts: string[] = [];
-      if (options.includes('analyze')) parts.push('ANALYZE');
-      if (options.includes('verbose')) parts.push('VERBOSE');
-      const sql = `EXPLAIN ${parts.length > 0 ? `(${parts.join(', ')}) ` : ''}${statement.sql}`;
-      const rows = await rawRows(handle, sql, statement.bindings);
+      // CockroachDB only accepts `ANALYZE` as a bare keyword after `EXPLAIN`,
+      // not inside the option list (`EXPLAIN (ANALYZE)` is a syntax error).
+      // `VERBOSE` goes in the list after the keyword: `EXPLAIN ANALYZE (VERBOSE)`.
+      const verbose = options.includes('verbose') ? ' (VERBOSE)' : '';
+      const sql = options.includes('analyze')
+        ? `EXPLAIN ANALYZE${verbose} ${statement.sql}`
+        : `EXPLAIN${verbose} ${statement.sql}`;
+      const analyze = options.includes('analyze');
+      const rows = analyze && statement.bindings !== undefined
+        ? await rawRows(handle, inlinePgBindings(sql, statement.bindings))
+        : await rawRows(handle, sql, statement.bindings);
       const text = rows.map((row) => Object.values(row).map((value) => textOf(value)).join(' ')).join('\n');
       return plan.format === 'text' ? { format: 'text', body: text } : { format: 'json', body: [textPlan(text)] };
     },
@@ -306,6 +312,41 @@ function inlineMssqlBindings(sql: string, bindings: readonly unknown[]): string 
       else if (typeof value === 'boolean') out += value ? '1' : '0';
       else if (value instanceof Date) out += `'${value.toISOString().replace('T', ' ').replace('Z', '')}'`;
       else if (value instanceof Uint8Array || Buffer.isBuffer(value)) out += `0x${Buffer.from(value as Uint8Array).toString('hex')}`;
+      else out += `'${String(value).replace(/'/g, "''")}'`;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/**
+ * Replaces knex's `?` placeholders with PostgreSQL-family literals. CockroachDB's
+ * `EXPLAIN ANALYZE` refuses placeholders ("EXPLAIN does not support placeholders").
+ */
+function inlinePgBindings(sql: string, bindings: readonly unknown[]): string {
+  let index = 0;
+  let out = '';
+  let inString = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i]!;
+    if (ch === "'") {
+      if (inString && sql[i + 1] === "'") {
+        out += "''";
+        i += 1;
+        continue;
+      }
+      inString = !inString;
+      out += ch;
+      continue;
+    }
+    if (!inString && ch === '?') {
+      const value = bindings[index++];
+      if (value === null || value === undefined) out += 'NULL';
+      else if (typeof value === 'number' || typeof value === 'bigint') out += String(value);
+      else if (typeof value === 'boolean') out += value ? 'true' : 'false';
+      else if (value instanceof Date) out += `'${value.toISOString().replace('T', ' ').replace('Z', '')}'`;
+      else if (value instanceof Uint8Array || Buffer.isBuffer(value)) out += `'\\x${Buffer.from(value as Uint8Array).toString('hex')}'`;
       else out += `'${String(value).replace(/'/g, "''")}'`;
       continue;
     }

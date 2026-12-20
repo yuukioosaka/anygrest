@@ -79,8 +79,10 @@ function engines(): Engine[] {
       env,
       client,
       connection: () => ({ connectionString: url(env) }),
-      claims: { sub: 'user-1', email: 'ada@example.com', role: 'app_reader' },
-      anonymousRole: 'app_reader',
+      // `web_user` is the write role (the live suite's token role); `app_reader`
+      // is SELECT only and answers 401 on the write probes.
+      claims: { sub: 'user-1', email: 'ada@example.com', role: 'web_user' },
+      anonymousRole: 'web_user',
     });
   }
   if (url('ANYGREST_IT_MSSQL')) {
@@ -620,13 +622,19 @@ async function setupTypes(knex: Knex, engine: Engine): Promise<EngineProbe> {
     ],
     // A function is the only callable object (a procedure has no result), and
     // it cannot return a result set.
+    // Dropping the function drops its grants, so `web_user` (the probe's
+    // token role) has to be granted EXECUTE again.
     mysql: [
       'drop function if exists `add`',
       'create function `add`(a int, b int) returns int deterministic no sql return a + b',
+      'grant execute on function app.`add` to web_user',
+      "grant execute on function app.`add` to 'authenticator'@'%'",
     ],
     mariadb: [
       'drop function if exists `add`',
       'create function `add`(a int, b int) returns int deterministic no sql return a + b',
+      'grant execute on function app.`add` to web_user',
+      "grant execute on function app.`add` to 'authenticator'@'%'",
     ],
     // `add` is a reserved word, hence the brackets; an inline table-valued
     // function is SQL Server's set-returning routine.
@@ -769,7 +777,10 @@ async function main(): Promise<void> {
     };
     const anygrest: Anygrest = await createAnygrest(
       { knex: connected.knex, dialect: connected.dialect },
-      { jwt, context: (engine.context ?? {}) as never, debug: process.env.COMPAT_DEBUG === '1' },
+      // The probe measures engine capability, so the plan media type and OpenAPI
+      // are on here even though both server defaults are off: the Explain probe
+      // needs `dbPlanEnabled`, and the root probe measures the OpenAPI document.
+      { jwt, context: (engine.context ?? {}) as never, debug: process.env.COMPAT_DEBUG === '1', dbPlanEnabled: true, openapi: true },
     );
     const headers = { authorization: `Bearer ${sign(engine.claims)}` };
 

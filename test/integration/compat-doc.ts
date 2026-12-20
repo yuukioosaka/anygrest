@@ -77,9 +77,9 @@ lines.push(
   '`yes` means a real request against that engine returned a successful response.',
   '`no` means the feature could not be served, and the reasons table says why. A `no` is',
   'a property of the engine or of its type system, not of a missing code path, except',
-  'where the reason says otherwise. `no` on every engine (the **Explain** rows) means',
-  'anygrest does not implement the feature at all: PostgREST\'s query-plan media type',
-  '`application/vnd.pgrst.plan` is answered `406 PGRST107` before any SQL runs.',
+  'where the reason says otherwise. The **Explain** rows are measured with the',
+  'query-plan media type enabled (`dbPlanEnabled: true`): it is served on every engine,',
+  'except `options=analyze` where the engine has no analyze equivalent (Redshift, SQLite).',
 );
 flush();
 

@@ -1,15 +1,14 @@
 # Database compatibility
 
 What anygrest can do on each supported engine. **Generated** from live servers by
-`npm run compat:probe` (measurement) and `npm run compat:doc` (this page) on 2026-12-13; do not hand-edit.
+`npm run compat:probe` (measurement) and `npm run compat:doc` (this page) on 2026-12-20; do not hand-edit.
 
 `yes` means a real request against that engine returned a successful response.
 `no` means the feature could not be served, and the reasons table says why. A `no` is
 a property of the engine or of its type system, not of a missing code path, except
-where the reason says otherwise. The **Explain** rows are hand-maintained: the
-query-plan media type `application/vnd.pgrst.plan` is served by every engine except
-where `options=analyze` has no engine equivalent (Redshift and SQLite, answered
-`406 PGRST107`).
+where the reason says otherwise. The **Explain** rows are measured with the
+query-plan media type enabled (`dbPlanEnabled: true`): it is served on every engine,
+except `options=analyze` where the engine has no analyze equivalent (Redshift, SQLite).
 
 | | PostgreSQL | CockroachDB | MySQL | MariaDB | MSSQL | Oracle |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -60,8 +59,6 @@ where `options=analyze` has no engine equivalent (Redshift and SQLite, answered
 | cs (array contains) |  |  | refused by name (PGRST100) | refused by name (PGRST100) | the engine has no array type (its JSON has no containment operator) | the engine has no array type (its JSON has no containment operator) |
 | adj (range adjacent) |  | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type | the engine has no range type |
 | set-returning routine |  | no such routine in the fixture | the engine has no routine that returns a result set | the engine has no routine that returns a result set |  |  |
-| explain (Accept: application/vnd.pgrst.plan) |  |  |  |  |  |  |
-| explain analyze (options=analyze) |  |  |  |  |  |  |
 
 ### Fixture objects a target cannot create
 
@@ -112,8 +109,8 @@ on MySQL, where the schema is the database). The status code and the code
 - **upsert (merge-duplicates)** — ON CONFLICT on the PostgreSQL family, ON DUPLICATE KEY on MySQL/MariaDB, MERGE on MSSQL / Oracle
 - **routines (RPC)** — each engine's catalog is read; arguments are positional outside PostgreSQL
 - **set-returning routine** — PostgreSQL SETOF a table type, SQL Server a table-valued function, Oracle a pipelined function
-- **explain (Accept: application/vnd.pgrst.plan)** — PostgreSQL matches PostgREST; the other engines map their native plan onto the common node shape (text plan where the engine has no JSON plan)
-- **explain analyze (options=analyze)** — supported wherever the engine can execute the statement for its plan (not Redshift or SQLite: 406 PGRST107)
+- **explain (Accept: application/vnd.pgrst.plan)** — EXPLAIN of the compiled statement (PostgreSQL EXPLAIN, per-engine mapping elsewhere)
+- **explain analyze (options=analyze)** — EXPLAIN ANALYZE (engines without an analyze equivalent answer 406 PGRST107)
 - Every engine shares the same fixture tables; the JSON / array / range columns are
   created per engine in that engine's own spelling, so a `no` there reflects the type
   system rather than the fixture.
@@ -127,7 +124,7 @@ on MySQL, where the schema is the database). The status code and the code
 The matrix above answers "can this engine do it". The table below answers a
 different question: does the response *match PostgREST* on that engine. It replays
 the engine-independent subset of the upstream spec suite
-(46 cases, measured 2026-12-13).
+(46 cases, measured 2026-12-19).
 
 | engine | pass | fail | not applicable |
 | --- | ---: | ---: | ---: |
