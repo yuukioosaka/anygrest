@@ -5080,11 +5080,9 @@ const ORACLE_FK_SQL = `
   JOIN all_cons_columns ac ON ac.owner = a.owner AND ac.constraint_name = a.constraint_name
   JOIN all_cons_columns rcc ON rcc.owner = a.owner AND rcc.constraint_name = a.r_constraint_name AND rcc.position = ac.position
   JOIN all_constraints r ON r.owner = a.owner AND r.constraint_name = a.r_constraint_name
+  LEFT JOIN all_views v ON v.owner = a.owner AND v.view_name = a.table_name
   WHERE a.constraint_type = 'R' AND a.owner = ${ORACLE_SCOPE}
-    AND NOT EXISTS (
-      SELECT 1 FROM all_views v
-      WHERE v.owner = a.owner AND v.view_name = a.table_name
-    )
+    AND v.view_name IS NULL
 `;
 
 const ORACLE_VIEW_KEY_DEPS_SQL = `
@@ -5188,19 +5186,16 @@ async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
   const fkRows = await queryRows<ForeignKeyRow & { targetConstraint?: string }>(db, ORACLE_FK_SQL, [scope]);
   const relations = await readCatalogue(db, 'oracle', scope);
 
-  // The unique index lookup is separate so the main query stays cheap.
+  // The unique index lookup is separate so the main query stays cheap. It
+  // starts from the constraint (a handful of rows) instead of correlating
+  // `all_tab_columns` with an `EXISTS` subquery, which Oracle plans as a
+  // full-catalogue scan per column (seconds on a 200-table schema).
   const uniqueRows = await queryRows<{ table: string; name: string }>(
     db,
-    `SELECT t.table_name AS "table", t.column_name AS "name"
-     FROM all_tab_columns t
-     WHERE t.owner = ${ORACLE_SCOPE} AND EXISTS (
-       SELECT 1
-       FROM all_constraints c
-       JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name AND cc.table_name = c.table_name
-       WHERE c.constraint_type = 'U'
-         AND cc.table_name = t.table_name
-         AND cc.column_name = t.column_name
-     )`,
+    `SELECT cc.table_name AS "table", cc.column_name AS "name"
+     FROM all_constraints c
+     JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name AND cc.table_name = c.table_name
+     WHERE c.owner = ${ORACLE_SCOPE} AND c.constraint_type = 'U'`,
     [scope],
   );
   const unique = new Set(uniqueRows.map((row) => `${row.table}.${row.name}`));
