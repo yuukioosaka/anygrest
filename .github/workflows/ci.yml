@@ -54,10 +54,9 @@ jobs:
             docker exec anygrest-pg pg_isready -U postgres -d app && break
             sleep 1
           done
-          # The schema creates roles; skip them (they are cluster-wide and the
-          # CI role names may already exist on a reused database).
-          grep -v -E '^(create role|grant anon, web_user)' examples/postgres/schema.sql \
-            | psql "postgres://postgres:postgres@localhost:5432/app" -v ON_ERROR_STOP=1
+          # The schema creates roles, grants and RLS; it is idempotent enough for a
+          # fresh CI container, so apply it as-is.
+          psql "postgres://postgres:postgres@localhost:5432/app" -v ON_ERROR_STOP=1 -f examples/postgres/schema.sql
 
       - run: npm test
         env:
