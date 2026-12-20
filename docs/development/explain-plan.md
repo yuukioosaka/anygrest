@@ -158,42 +158,42 @@ Every engine returns the same top-level shape, aligned with PostgREST:
 Ordered work items for implementing this plan. Each item is one commit-sized
 change with its own verification; do them in order unless noted.
 
-- [ ] **T1. Options and config** — add `dbPlanEnabled` to the server options
+- [x] **T1. Options and config** — add `dbPlanEnabled` to the server options
   (`src/server-env.ts`, `ANYGREST_DB_PLAN_ENABLED`, default on) and document
   it in `docs/options.md`. Verify: `test/server-env.test.ts` covers default,
   `true`, `false` and invalid values.
-- [ ] **T2. Plan media type parser** — `src/http/plan-media.ts`: parse
+- [x] **T2. Plan media type parser** — `src/http/plan-media.ts`: parse
   `Accept: application/vnd.pgrst.plan`, `+text`, `+json` with `options=` and
   `for=`; normalize `for` through the existing `Accept` decoder; canonical
   option order and dedupe; ignore unknown options. Unit tests for every
   parameter form (case, quotes, trailing `;`, unknown option, missing `for`).
-- [ ] **T3. Content-Type builder** — emit
+- [x] **T3. Content-Type builder** — emit
   `application/vnd.pgrst.plan+{json|text}; for="<canonical for>"; options=...; charset=utf-8`
   (options omitted when empty), matching `toMime` in PostgREST. Unit tests.
-- [ ] **T4. Explainer interface and factory** — `src/db/explain.ts`:
+- [x] **T4. Explainer interface and factory** — `src/db/explain.ts`:
   `DialectExplainer` (`explain(sql, options) -> { format, body }`),
   `explainFor(dialect)`, capability flags per engine (estimate / analyze /
   options supported). Factory tests per dialect.
-- [ ] **T5. PostgreSQL explainer** — `EXPLAIN (FORMAT JSON|TEXT, [ANALYZE,]
+- [x] **T5. PostgreSQL explainer** — `EXPLAIN (FORMAT JSON|TEXT, [ANALYZE,]
   [VERBOSE,] [SETTINGS,] [BUFFERS,] [WAL])` on the compiled statement; return
   the native document unchanged; `+text` returns the text rows. Integration
   tests against the compose PostgreSQL: `Total Cost`, `WAL Records`,
   `Shared Hit Blocks`, `Query Identifier`, `Output` in verbose mode.
-- [ ] **T6. Negotiation in reads** — `src/app.ts` `readResponse`: when the
+- [x] **T6. Negotiation in reads** — `src/app.ts` `readResponse`: when the
   negotiated media type is a plan type, compile the statement for the `for`
   representation and route it through the explainer instead of executing the
   read. Cover `for="application/vnd.pgrst.object+json"` and
   `for="text/xml"` (custom media handler). Verify against the existing
   `PlanSpec` cases for reads and views.
-- [ ] **T7. Negotiation in writes** — same path for `POST`/`PATCH`/`DELETE`/
+- [x] **T7. Negotiation in writes** — same path for `POST`/`PATCH`/`DELETE`/
   `PUT` (upsert) with `Prefer: return=representation` and `return=minimal`;
   a plan must not execute the write (no `options=analyze`). Verify against
   `PlanSpec` "writes plans".
-- [ ] **T8. RPC and count interaction** — explain routine calls and the
+- [x] **T8. RPC and count interaction** — explain routine calls and the
   `count=exact`/`count=planned` count aggregate inside the plan (PostgREST
   wraps the count query in `EXPLAIN`). Verify against `PlanSpec`
   "function plan" and "count preference plan costs".
-- [ ] **T9. Disabled plan** — when `dbPlanEnabled` is off, do not offer the
+- [x] **T9. Disabled plan** — when `dbPlanEnabled` is off, do not offer the
   plan type: answer `406 PGRST107` for reads, RPC and writes. Verify against
   `disabledSpec` in `PlanSpec`.
 - [ ] **T10. CockroachDB explainer** — text `EXPLAIN (VERBOSE)` and
