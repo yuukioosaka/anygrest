@@ -1888,8 +1888,16 @@ async function handleRequest(
           const payload = await options.hooks.beforeWrite({ ...context, query, body: patch }, { op: 'update', patch });
           patch = payload.patch ?? patch;
         }
+        const updateCtx: { database: DbHandle; schema: SchemaCache; maxRows?: number; explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<ExplainResult>; lastExplain?: ExplainResult } = {
+          database: handle,
+          schema,
+          ...(maximum !== undefined ? { maxRows: maximum } : {}),
+          ...(writePlanRequest !== null
+            ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) }
+            : {}),
+        };
         const written = await updateRows(
-          { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+          updateCtx,
           table,
           patch,
           query,
@@ -1898,12 +1906,18 @@ async function handleRequest(
           state.request.headers.get('prefer'),
           Object.keys(patch),
         );
+        if (writePlanRequest !== null) {
+          return { ...written, planResult: updateCtx.lastExplain };
+        }
         if (options.hooks?.afterWrite) {
           const context = hookContextFor(state, handle, 'table', tableName);
           written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
         }
         return written;
       });
+      if (writePlanRequest !== null) {
+        return planResponse(state, { plan: writePlanRequest, result: ((result as unknown as { planResult?: ExplainResult }).planResult) ?? { format: writePlanRequest.format, body: [] } }, false);
+      }
       const written = writeResponse({
         kind: 'update',
         table,
@@ -1927,19 +1941,26 @@ async function handleRequest(
           );
           rows = payload.rows ?? rows;
         }
+        const replaceCtx = writeContext(handle);
         const written = await replaceRows(
-          writeContext(handle),
+          replaceCtx,
           table,
           rows,
           query,
           mutation.base.prefer,
         );
+        if (writePlanRequest !== null) {
+          return { ...written, planResult: replaceCtx.lastExplain };
+        }
         if (options.hooks?.afterWrite) {
           const context = hookContextFor(state, handle, 'table', tableName);
           written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
         }
         return written;
       });
+      if (writePlanRequest !== null) {
+        return planResponse(state, { plan: writePlanRequest, result: ((result as unknown as { planResult?: ExplainResult }).planResult) ?? { format: writePlanRequest.format, body: [] } }, false);
+      }
       // `201` when the row was inserted, `200` when it replaced one
       // (`Response.hs:148-164`, the `PUT` arm).
       return insertResponse(result);
@@ -1950,20 +1971,34 @@ async function handleRequest(
         const context = hookContextFor(state, handle, 'table', tableName);
         await options.hooks.beforeWrite({ ...context, query, body: {} }, { op: 'delete' });
       }
+      const deleteCtx: { database: DbHandle; schema: SchemaCache; maxRows?: number; explain?: (statement: { sql: string; bindings: readonly unknown[] }) => Promise<ExplainResult>; lastExplain?: ExplainResult } = {
+        database: handle,
+        schema,
+        ...(maximum !== undefined ? { maxRows: maximum } : {}),
+        ...(writePlanRequest !== null
+          ? { explain: (statement: { sql: string; bindings: readonly unknown[] }) => explainWith(handle, statement, writePlanRequest) }
+          : {}),
+      };
       const written = await deleteRows(
-        { database: handle, schema, ...(maximum !== undefined ? { maxRows: maximum } : {}) },
+        deleteCtx,
         table,
         query,
         mutation.base.prefer,
         // `Prefer: handling`/`max-affected` until g6 parses them.
         state.request.headers.get('prefer'),
       );
+      if (writePlanRequest !== null) {
+        return { ...written, planResult: deleteCtx.lastExplain };
+      }
       if (options.hooks?.afterWrite) {
         const context = hookContextFor(state, handle, 'table', tableName);
         written.rows = await options.hooks.afterWrite({ ...context, query }, written.rows);
       }
       return written;
     });
+    if (writePlanRequest !== null) {
+      return planResponse(state, { plan: writePlanRequest, result: ((result as unknown as { planResult?: ExplainResult }).planResult) ?? { format: writePlanRequest.format, body: [] } }, false);
+    }
     const written = writeResponse({
       kind: 'delete',
       table,
