@@ -152,7 +152,7 @@ getting-started-docker.md     Docker で anygrest を起動するチュートリ
 | `docs/querying.md` | ガイド | 利用者 | `select` / フィルタ演算子 / `and`/`or` / `order` / `limit`/`offset` / `Range` / `count` / embed / `Prefer` ヘッダ。PostgREST との同一性を断言し、差分は差分文書へリンク |
 | `docs/authentication.md` | ガイド | 利用者 | JWT の設定、`role` と `db-anon-role`、`db-pre-request`、リクエストコンテキスト（セッション変数）のエンジン別設定 |
 | `docs/hardening.md` | ガイド | 利用者 | インターネット公開時の設定チェックリスト（JWT、`readOnly`、`tables`、`cors`、上限、OpenAPI、TLS、既知の制限）と強化済みデプロイ例 |
-| `docs/rls.md` | ガイド | 利用者 | エンジン別の行レベルセキュリティ設定例（PostgreSQL・SQL Server・Oracle・MySQL/MariaDB・SQLite・CockroachDB）、書き込み拒否、注意点 |
+| `docs/rls.md` | ガイド | 利用者 | エンジン別の行レベルセキュリティ設定例（PostgreSQL・SQL Server・Oracle・MySQL/MariaDB・CockroachDB）、書き込み拒否、注意点 |
 | `docs/extensions/schema-cache.md` | 独自機能 | 利用者 | `schemaCache` の保存・ロード・`bundled`・複数スキーマ・CI での生成方法 |
 | `docs/extensions/hooks.md` | 独自機能 | 利用者 | `hooks` 5 種の実行順・コンテキスト・`hookError`・`routes`・トランザクション上の注意 |
 | `docs/deployment.md` | ガイド | 利用者 | Node HTTP / Express / Fastify / Hono / Next.js / Bun / Deno / AWS Lambda / Cloudflare Workers / Vercel の最小コードと `examples/` への対応表 |
