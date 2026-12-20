@@ -195,40 +195,49 @@ function bindEachPlaceholder(sql: string): (schema: string) => string[] {
 }
 
 export const ORACLE_RELATIONS_SQL = `
-  SELECT k.name AS "table",
-         k.kind AS kind,
-         CASE WHEN k.kind IN ('view', 'foreign table') AND EXISTS (
-           SELECT 1 FROM all_views v
-           WHERE v.owner = ${oracleScope} AND v.view_name = k.name AND v.read_only = 'N'
-         ) THEN 1 ELSE 0 END AS insertable,
-         CASE WHEN k.kind IN ('view', 'foreign table') AND EXISTS (
-           SELECT 1 FROM all_views v
-           WHERE v.owner = ${oracleScope} AND v.view_name = k.name AND v.read_only = 'N'
-         ) THEN 1 ELSE 0 END AS updatable,
-         CASE WHEN k.kind IN ('view', 'foreign table') AND EXISTS (
-           SELECT 1 FROM all_views v
-           WHERE v.owner = ${oracleScope} AND v.view_name = k.name AND v.read_only = 'N'
-         ) THEN 1 ELSE 0 END AS deletable
-  FROM (
-    SELECT t.table_name AS name,
-           CASE
-             WHEN EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = t.owner AND m.mview_name = t.table_name)
-               THEN 'materialized view'
-             WHEN EXISTS (SELECT 1 FROM all_views v WHERE v.owner = t.owner AND v.view_name = t.table_name)
-               THEN 'view'
-             ELSE 'table'
-           END AS kind
-    FROM all_tables t
-    WHERE t.owner = ${oracleScope}
-    UNION
-    SELECT v.view_name AS name,
-           CASE WHEN EXISTS (SELECT 1 FROM all_mviews m WHERE m.owner = v.owner AND m.mview_name = v.view_name)
-                THEN 'materialized view' ELSE 'view' END AS kind
-    FROM all_views v
-    WHERE v.owner = ${oracleScope}
-      AND NOT EXISTS (SELECT 1 FROM all_tables t WHERE t.owner = v.owner AND t.table_name = v.view_name)
-  ) k
-  ORDER BY k.name
+  WITH
+    tables AS (
+      SELECT t.table_name AS name, t.owner
+      FROM all_tables t
+      WHERE t.owner = ${oracleScope}
+    ),
+    views AS (
+      SELECT v.view_name AS name, v.owner, v.read_only
+      FROM all_views v
+      WHERE v.owner = ${oracleScope}
+    ),
+    mviews AS (
+      SELECT m.mview_name AS name, m.owner
+      FROM all_mviews m
+      WHERE m.owner = ${oracleScope}
+    ),
+    relations AS (
+      SELECT t.name, t.owner,
+             CASE
+               WHEN mv.name IS NOT NULL THEN 'materialized view'
+               WHEN v.name IS NOT NULL THEN 'view'
+               ELSE 'table'
+             END AS kind,
+             CASE WHEN v.read_only = 'N' THEN 1 ELSE 0 END AS writable
+      FROM tables t
+      LEFT JOIN views v ON v.owner = t.owner AND v.name = t.name
+      LEFT JOIN mviews mv ON mv.owner = t.owner AND mv.name = t.name
+      UNION
+      SELECT v.name, v.owner,
+             CASE WHEN mv.name IS NOT NULL THEN 'materialized view' ELSE 'view' END AS kind,
+             CASE WHEN v.read_only = 'N' THEN 1 ELSE 0 END AS writable
+      FROM views v
+      LEFT JOIN tables t ON t.owner = v.owner AND t.name = v.name
+      LEFT JOIN mviews mv ON mv.owner = v.owner AND mv.name = v.name
+      WHERE t.name IS NULL
+    )
+  SELECT r.name AS "table",
+         r.kind AS kind,
+         CASE WHEN r.kind IN ('view', 'foreign table') AND r.writable = 1 THEN 1 ELSE 0 END AS insertable,
+         CASE WHEN r.kind IN ('view', 'foreign table') AND r.writable = 1 THEN 1 ELSE 0 END AS updatable,
+         CASE WHEN r.kind IN ('view', 'foreign table') AND r.writable = 1 THEN 1 ELSE 0 END AS deletable
+  FROM relations r
+  ORDER BY r.name
 `;
 
 /**

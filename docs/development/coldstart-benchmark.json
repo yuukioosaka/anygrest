@@ -1,0 +1,264 @@
+{
+  "generatedAt": "2026-12-20T02:46:07.694Z",
+  "tables": 200,
+  "rows": {
+    "first": 5000,
+    "next4": 1000,
+    "rest": 50
+  },
+  "schemaStats": {
+    "tables": 200,
+    "columns": 2687,
+    "foreignKeys": 266,
+    "indexes": 727
+  },
+  "rounds": 5,
+  "results": [
+    {
+      "engine": "postgres",
+      "schema": "bench",
+      "url": "postgres://bench_ro:bench@localhost:55432/app",
+      "reachable": true,
+      "rounds": 5,
+      "tables": 200,
+      "functions": 0,
+      "schemaStats": {
+        "tables": 200,
+        "columns": 2687,
+        "foreignKeys": 266,
+        "indexes": 727
+      },
+      "introspect": {
+        "median": 707,
+        "min": 631.2,
+        "max": 722.3,
+        "runs": [
+          721.7,
+          652.4,
+          722.3,
+          707,
+          631.2
+        ]
+      },
+      "cached": {
+        "median": 78.7,
+        "min": 55.3,
+        "max": 83.2,
+        "runs": [
+          78.7,
+          78.9,
+          74.2,
+          83.2,
+          55.3
+        ]
+      },
+      "snapshotBytes": 1429344,
+      "speedup": 9
+    },
+    {
+      "engine": "mysql",
+      "schema": "bench",
+      "url": "mysql://bench_ro:bench@localhost:53306/bench",
+      "reachable": true,
+      "rounds": 5,
+      "tables": 200,
+      "functions": 0,
+      "schemaStats": {
+        "tables": 200,
+        "columns": 2687,
+        "foreignKeys": 266,
+        "indexes": 727
+      },
+      "introspect": {
+        "median": 369.5,
+        "min": 362.2,
+        "max": 377.7,
+        "runs": [
+          369.5,
+          377.7,
+          362.2,
+          366.7,
+          371.4
+        ]
+      },
+      "cached": {
+        "median": 30.3,
+        "min": 24.6,
+        "max": 31.8,
+        "runs": [
+          31.5,
+          28,
+          31.8,
+          30.3,
+          24.6
+        ]
+      },
+      "snapshotBytes": 988389,
+      "speedup": 12.2
+    },
+    {
+      "engine": "mariadb",
+      "schema": "bench",
+      "url": "mysql://bench_ro:bench@localhost:53307/bench",
+      "reachable": true,
+      "rounds": 5,
+      "tables": 200,
+      "functions": 0,
+      "schemaStats": {
+        "tables": 200,
+        "columns": 2687,
+        "foreignKeys": 266,
+        "indexes": 727
+      },
+      "introspect": {
+        "median": 437.3,
+        "min": 430.8,
+        "max": 443.9,
+        "runs": [
+          443.9,
+          430.8,
+          438.7,
+          437.3,
+          432.3
+        ]
+      },
+      "cached": {
+        "median": 31.1,
+        "min": 29.5,
+        "max": 39.9,
+        "runs": [
+          29.5,
+          34,
+          39.9,
+          31.1,
+          30.6
+        ]
+      },
+      "snapshotBytes": 1297601,
+      "speedup": 14.1
+    },
+    {
+      "engine": "mssql",
+      "schema": "dbo",
+      "url": "sqlserver://bench_ro:Bench!Passw0rd@localhost:51433/bench?encrypt=false",
+      "reachable": true,
+      "rounds": 5,
+      "tables": 200,
+      "functions": 0,
+      "schemaStats": {
+        "tables": 200,
+        "columns": 2687,
+        "foreignKeys": 266,
+        "indexes": 727
+      },
+      "introspect": {
+        "median": 610.6,
+        "min": 588,
+        "max": 628.3,
+        "runs": [
+          588,
+          620.6,
+          610.6,
+          628.3,
+          589.7
+        ]
+      },
+      "cached": {
+        "median": 30.1,
+        "min": 29.5,
+        "max": 34,
+        "runs": [
+          30.1,
+          29.5,
+          30.9,
+          34,
+          30.1
+        ]
+      },
+      "snapshotBytes": 1301196,
+      "speedup": 20.3
+    },
+    {
+      "engine": "oracle",
+      "schema": "BENCH",
+      "url": "oracle://bench_ro:bench@localhost:51521/FREEPDB1",
+      "reachable": true,
+      "rounds": 5,
+      "tables": 200,
+      "functions": 0,
+      "schemaStats": {
+        "tables": 200,
+        "columns": 2687,
+        "foreignKeys": 266,
+        "indexes": 727
+      },
+      "introspect": {
+        "median": 606.5,
+        "min": 588.8,
+        "max": 616.2,
+        "runs": [
+          616.2,
+          606.5,
+          588.8,
+          612,
+          594.6
+        ]
+      },
+      "cached": {
+        "median": 33.1,
+        "min": 30.1,
+        "max": 65.7,
+        "runs": [
+          65.7,
+          41.2,
+          33.1,
+          32,
+          30.1
+        ]
+      },
+      "snapshotBytes": 1303233,
+      "speedup": 18.3
+    },
+    {
+      "engine": "sqlite",
+      "schema": "main",
+      "url": "C:\\Users\\yuuki\\AppData\\Local\\Temp\\anygrest-bench-UxdOq1\\bench.sqlite",
+      "reachable": true,
+      "rounds": 5,
+      "tables": 200,
+      "functions": 0,
+      "schemaStats": {
+        "tables": 200,
+        "columns": 2687,
+        "foreignKeys": 266,
+        "indexes": 727
+      },
+      "introspect": {
+        "median": 155.3,
+        "min": 154.4,
+        "max": 198.7,
+        "runs": [
+          170.6,
+          198.7,
+          155.3,
+          154.7,
+          154.4
+        ]
+      },
+      "cached": {
+        "median": 37.9,
+        "min": 32.1,
+        "max": 45.4,
+        "runs": [
+          40.3,
+          45.4,
+          32.1,
+          36.4,
+          37.9
+        ]
+      },
+      "snapshotBytes": 1305283,
+      "speedup": 4.1
+    }
+  ]
+}
