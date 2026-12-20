@@ -19,6 +19,7 @@ npm install anygrest knex pg   # swap pg for sqlite3 / mysql2 / mssql / oracledb
 | If you want to… | Read |
 | --- | --- |
 | get a first request working (SQLite / PostgreSQL) | [docs/getting-started.md](docs/getting-started.md) |
+| run anygrest with Docker | [docs/getting-started-docker.md](docs/getting-started-docker.md) |
 | pass any option to `createAnygrest()` | [docs/options.md](docs/options.md) |
 | write queries (filters, embeds, `Prefer`, paging, RPC) | [docs/querying.md](docs/querying.md) |
 | authenticate with JWT and expose claims to SQL | [docs/authentication.md](docs/authentication.md) |
@@ -30,7 +31,7 @@ npm install anygrest knex pg   # swap pg for sqlite3 / mysql2 / mssql / oracledb
 
 | Area | Documents |
 | --- | --- |
-| **Guides** | [Getting started](docs/getting-started.md) · [Options](docs/options.md) · [Querying](docs/querying.md) · [Authentication](docs/authentication.md) · [Row-level security](docs/rls.md) · [Hardening](docs/hardening.md) · [Deployment](docs/deployment.md) |
+| **Guides** | [Getting started](docs/getting-started.md) · [Getting started with Docker](docs/getting-started-docker.md) · [Options](docs/options.md) · [Querying](docs/querying.md) · [Authentication](docs/authentication.md) · [Row-level security](docs/rls.md) · [Hardening](docs/hardening.md) · [Deployment](docs/deployment.md) |
 | **Reference** | [Errors](docs/errors.md) · [OpenAPI](docs/openapi.md) · [Compatibility matrix](docs/compatibility.md) · [PostgREST differences](docs/postgrest-differences.md) |
 | **anygrest extensions** | [Schema cache snapshots](docs/extensions/schema-cache.md) · [Hooks and custom routes](docs/extensions/hooks.md) |
 | **Examples** | [`examples/`](examples) — one runnable setup per framework |
