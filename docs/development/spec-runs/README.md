@@ -1,8 +1,9 @@
 # spec-runs
 
 Logs of the upstream PostgREST spec suite (`postgrest/test/spec`, Haskell)
-against the running anygrest servers, saved so the failures can be re-read and
-aggregated without re-running.
+against the running anygrest servers. They are written here so failures can be
+re-read and aggregated without re-running; the files are git-ignored and stay
+local to each checkout.
 
 Write a run with `test/postgrest-spec/run-spec.ps1` (all engines by default):
 
@@ -12,7 +13,8 @@ pwsh -NoProfile -File .\test\postgrest-spec\run-spec.ps1 -Engines mysql,mssql,or
 ```
 
 Each file is `<engine>-<match|full>-<date>.log`; `SUMMARY.txt` collects the
-one-line totals.
+one-line totals. Both are ignored by `.gitignore` (`*.log` and the directory's
+`SUMMARY.txt`).
 
 The runs in this directory are reproducible: the fixture the suite writes to is
 rolled back per request (`PGRST_DB_TX_ROLLBACK_ALL=true`) and, with `-Restart`,

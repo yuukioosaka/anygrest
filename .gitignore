@@ -2,7 +2,6 @@ node_modules/
 dist/
 .next/
 *.log
-!docs/development/spec-runs/*.log
 *.tsbuildinfo
 test-results/
 nul
@@ -21,3 +20,6 @@ examples/**/schema-cache.json
 schema-cache.json
 
 .dockerhubpat.txt
+
+# Generated spec-suite summary (logs are covered by *.log)
+docs/development/spec-runs/SUMMARY.txt

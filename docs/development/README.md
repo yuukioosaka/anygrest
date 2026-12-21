@@ -7,12 +7,9 @@ not user documentation. The user-facing docs start at the
 
 | File | What it is |
 | --- | --- |
-| [`requirements.md`](requirements.md) | Original specification (early state) |
-| [`todo.md`](todo.md) | Working notes and remaining tasks |
 | [`features.md`](features.md) | Feature-by-feature implementation status, measured against PostgREST v17 (dated record) |
-| [`rpc-handover.md`](rpc-handover.md) | Handover notes for RPC work |
 | [`postgrest-spec-runs.md`](postgrest-spec-runs.md) | How to run the upstream PostgREST spec suite; per-engine results |
-| [`spec-runs/`](spec-runs/README.md) | Raw spec-suite logs and `SUMMARY.txt` |
+| [`spec-runs/`](spec-runs/README.md) | How to write and read local spec-suite logs (not committed) |
 | [`cross-spec-results.json`](cross-spec-results.json) | Result of `npm run spec:cross` (46 engine-independent cases × 6 engines) |
 | [`compat-matrix.json`](compat-matrix.json) | Raw measurement behind [compatibility.md](../compatibility.md) (`npm run compat:probe`) |
 | [`coldstart-benchmark.json`](coldstart-benchmark.json) | Cold-start benchmark: `createAnygrest` with introspection vs. loading a saved `schemaCache` snapshot, on a 200-table schema (`test/benchmark/coldstart.ts`) |
@@ -72,7 +69,7 @@ DDL statement at a time takes about an hour on a single node.
 The upstream PostgREST spec suite is not part of CI; its recipe is in
 [test/postgrest-spec/README.md](../../test/postgrest-spec/README.md).
 Logs are written by `test/postgrest-spec/run-spec.ps1` to
-`docs/development/spec-runs/`.
+`docs/development/spec-runs/` (git-ignored; see [`spec-runs/README.md`](spec-runs/README.md)).
 
 ## Related
 
