@@ -7,6 +7,8 @@ All notable changes to this project are documented here. This file starts at
 
 ### Changed
 
+- **`SECURITY-REVIEW.md` re-reviewed (2026-12-21).** Open findings were re-checked against the current code with current line numbers, and a public-exposure re-review added N1–N14 (one HIGH: `serve()`'s node bridge buffers the whole request body; five MEDIUM: MSSQL EXPLAIN connection state and binding inlining, custom routes under `readOnly`, CSV formula prefixes, per-request JWKS parsing, CORS `*` with credentials) plus a priority list.
+
 - **Repository cleanup.** Removed leftover working files and superseded maintainer notes: `.cm.txt`, `.commitmsg.txt`, `docs/development/todo.md`, `docs/development/rpc-handover.md`, `docs/development/requirements.md`, the committed spec-run logs under `docs/development/spec-runs/` (logs are now git-ignored and written locally by `run-spec.ps1`), and the implemented design memo at the end of `docs/README.md`.
 
 - **Aggregates (`dbAggregates`) and EXPLAIN plans (`dbPlanEnabled`) are off unless enabled.** The defaults were already off; an aggregate in a read's `select` (top-level, embedded, spread or shorthand `count`) is now refused by the query parser with `400 PGRST123` before any filter or column is validated, and the same refusal applies to a routine result's `select` on `/rpc/:name` (`callFunction` treats an unset `dbAggregates` as off). `dbPlanEnabled` stays opt-in as well (`406 PGRST107` when off).
