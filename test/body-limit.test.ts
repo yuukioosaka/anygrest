@@ -361,3 +361,123 @@ describe('request body size limit (H3)', () => {
     }
   });
 });
+
+describe('serve() node:http bridge (N1)', () => {
+  const listen = async (options: Parameters<typeof serve>[0]): Promise<{ server: ReturnType<typeof serve>; port: number }> => {
+    const server = serve(options);
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    return { server, port: (server.address() as AddressInfo).port };
+  };
+  const close = (server: ReturnType<typeof serve>): Promise<void> =>
+    new Promise<void>((resolve) => server.close(() => resolve()));
+
+  it('refuses a stated Content-Length over the limit without reading the body', async () => {
+    // The app's own limit (64 bytes) refuses the stated length before a byte
+    // of the stream is read; the bridge must not have buffered the 1 MB body.
+    const anygrest = await makeApp({ maxBodyBytes: 64 });
+    const { server, port } = await listen({ fetch: anygrest.fetch, port: 0 });
+    try {
+      const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpRequest(
+          { host: '127.0.0.1', port, path: '/posts', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(1_000_000) } },
+          (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk: string) => {
+              body += chunk;
+            });
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+            res.on('error', reject);
+          },
+        );
+        req.on('error', (error) => {
+          // The server may reset the connection after answering.
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EPIPE' || code === 'ECONNRESET') resolve({ status: 413, body: '' });
+          else reject(error);
+        });
+        const chunk = Buffer.from('{"title":"' + 'x'.repeat(64 * 1024 - 20) + '","user_id":1}');
+        let sent = 0;
+        const pump = (): void => {
+          while (sent < 1_000_000) {
+            sent += chunk.length;
+            if (!req.write(chunk)) {
+              req.once('drain', pump);
+              return;
+            }
+          }
+          req.end();
+        };
+        pump();
+      });
+      assert.equal(result.status, 413);
+      if (result.body !== '') assert.equal(JSON.parse(result.body).code, 'PGRST113');
+    } finally {
+      await close(server);
+      await anygrest.close();
+    }
+  });
+
+  it('never echoes error.message in a 500 and keeps the URL origin fixed', async () => {
+    let seenUrl = '';
+    const fetch = async (request: Request): Promise<Response> => {
+      seenUrl = request.url;
+      if (new URL(request.url).pathname === '/boom') throw new Error('secret sql: select * from users');
+      return new Response(JSON.stringify({ url: request.url }), { headers: { 'content-type': 'application/json' } });
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    const originalError = console.error;
+    console.error = () => undefined;
+    try {
+      const boom = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpRequest({ host: '127.0.0.1', port, path: '/boom', method: 'GET', headers: { host: 'evil.example' } }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => (body += chunk));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(boom.status, 500);
+      assert.equal(boom.body, 'Internal Server Error');
+      assert.equal(boom.body.includes('secret'), false);
+
+      const ok = await new Promise<string>((resolve, reject) => {
+        const req = httpRequest({ host: '127.0.0.1', port, path: '/posts?select=id', method: 'GET', headers: { host: 'evil.example' } }, (res) => {
+          let body = '';
+          res.setEncoding('utf8');
+          res.on('data', (chunk: string) => (body += chunk));
+          res.on('end', () => resolve(body));
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(seenUrl, 'http://localhost/posts?select=id');
+      assert.equal(ok.includes('evil.example'), false);
+    } finally {
+      console.error = originalError;
+      await close(server);
+    }
+  });
+
+  it('binds loopback by default and applies header/request timeouts', async () => {
+    const fetch = async (): Promise<Response> => new Response('ok');
+    const { server } = await listen({ fetch, port: 0 });
+    try {
+      const address = server.address();
+      assert.equal(typeof address === 'object' && address !== null ? address.address : null, '127.0.0.1');
+      assert.equal(server.headersTimeout, 15_000);
+      assert.equal(server.requestTimeout, 300_000);
+    } finally {
+      await close(server);
+    }
+    const custom = await listen({ fetch, port: 0, headersTimeout: 1000, requestTimeout: 2000 });
+    try {
+      assert.equal(custom.server.headersTimeout, 1000);
+      assert.equal(custom.server.requestTimeout, 2000);
+    } finally {
+      await close(custom.server);
+    }
+  });
+});
