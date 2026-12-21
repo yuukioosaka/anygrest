@@ -2,7 +2,7 @@
 
 - **Scope:** `src/**`, `examples/**`, `.github/workflows/**`, `test/**`, `sql/**`, `docs/**`, `scripts/**`, `package.json` / `package-lock.json`, Docker files
 - **First review:** commit `5ff4934` (main, v0.8.2), 2026-12-19 — static analysis only. Findings #1–#11 (priority HIGH/MEDIUM and follow-up MEDIUM) were fixed in `9458506`, `824cdd1` and `4eb9c22` and removed from the table below; their remediation notes live in git history and the CHANGELOG (0.8.3–0.8.8).
-- **Re-review:** commit `f289cba` (2026-12-21), ahead of public-internet exposure — static review of `src/**`, `docker/`, `examples/`, `.github/workflows/**`, focused on SQL injection, denial of service, authentication/authorization, HTTP handling, plain bugs, and supply chain. Each open finding below was re-checked against the current code; line numbers are from the re-review.
+- **Re-review:** commit `f289cba` (2026-12-21; N1 fixed afterwards), ahead of public-internet exposure — static review of `src/**`, `docker/`, `examples/`, `.github/workflows/**`, focused on SQL injection, denial of service, authentication/authorization, HTTP handling, plain bugs, and supply chain. Each open finding below was re-checked against the current code; line numbers are from the re-review.
 - **Method:** Ten parallel review categories:
   1. SQL injection and query construction
   2. Authentication and JWT handling
@@ -14,7 +14,7 @@
   8. Sensitive data exposure, caching, information disclosure
   9. Connection/session management, transaction isolation, state leakage
   10. Web/API abuse, business logic, protocol-level issues
-- **Result:** No exploitable SQL injection reachable from a client request, no JWT verification bypass, no code injection / dynamic code loading, no header injection, SSRF, XXE, template injection, or prototype pollution. Open findings: 1 HIGH, 6 MEDIUM, 37 LOW. #24 is fixed; #25 and #42 are partially mitigated; the rest still reproduce in the current code. The re-review added N1–N14: N3 and N10 are the same root causes as #16 and #28 (current line numbers); N8, N9, N11 and N12 extend #25, #42, #27 and #26; N1, N2, N4–N7, N13 and N14 are new.
+- **Result:** No exploitable SQL injection reachable from a client request, no JWT verification bypass, no code injection / dynamic code loading, no header injection, SSRF, XXE, template injection, or prototype pollution. Open findings: 6 MEDIUM, 37 LOW (N1, the HIGH `serve()` finding, is fixed — see the remediation note below). #24 is fixed; #25 and #42 are partially mitigated; the rest still reproduce in the current code. The re-review added N1–N14: N3 and N10 are the same root causes as #16 and #28 (current line numbers); N8, N9, N11 and N12 extend #25, #42, #27 and #26; N1, N2, N4–N7, N13 and N14 are new.
 
 ## Findings
 
@@ -52,7 +52,6 @@
 | 41 | LOW | src/log.ts, src/app.ts | 120-128, 2905-2915 | Access log records query string (tokens in query would be exposed) | 9/10 |
 | 42 | LOW | src/sql/rpc.ts, src/sql/rpc-read.ts, src/hooks.ts | 1048; 380, 1184; 204 | Direct property assignment instead of `defineSafeProperty` (not exploitable) — partially fixed, see N9 | 6/10 |
 | 43 | LOW | src/errors.ts | 621-622 | `RAISE PGRST` `status_text` with CR/LF makes `new Response` throw | 6/10 |
-| N1 | HIGH | src/server-node.ts | 77-133, 47-61, 170 | `serve()`'s `node:http` bridge buffers the whole request body with `readBody` before building the `Request`, bypassing the streaming 10 MiB limit in `http/body-limit.ts` (one chunked upload can OOM the process); the catch returns `error.message` in a 500; the URL is built from the raw `Host` header; `hostname` defaults to all interfaces; no `headersTimeout`/`requestTimeout` | 9/10 |
 | N2 | MEDIUM | src/db/explain.ts | 384-425, 277-381, 151-200 | MSSQL explainer takes a second pooled connection and runs `SET SHOWPLAN_XML ON`; the `OFF` failure is swallowed, so a pooled connection can stay in SHOWPLAN mode for the next request. `inlineMssqlBindings`/`inlinePgBindings` inline values with naive `'`-only escaping. MySQL/Cockroach `EXPLAIN ANALYZE` executes the statement (including writes and RPCs). Only reachable with `dbPlanEnabled: true` | 8/10 |
 | N3 | MEDIUM | src/app.ts | 1044-1056 | Custom route handlers (`routes`) run inside `inTransaction` with no mode (a writable transaction) and never call `assertWritableReadAllowed`, so `readOnly: true` is not enforced for them (same root cause as #16) | 8/10 |
 | N4 | MEDIUM | src/http/response.ts | 150-155 | `csvField` quotes/escapes but does not neutralize leading `= + - @` TAB/CR, so stored data exported as CSV can run as a formula in Excel/Sheets | 7/10 |
@@ -69,12 +68,15 @@
 
 ## Priority for public exposure (2026-12-21)
 
-1. **N1** — `serve()` buffers the whole body (OOM), echoes `error.message`, trusts `Host`, binds all interfaces and has no timeouts. Stream the body through the 10 MiB limit, return an opaque 500, ignore `Host` for URL construction, bind `127.0.0.1` by default, set `headersTimeout`/`requestTimeout`.
-2. **N6, #31, #32** — CORS `*` with credentials; MySQL `ssl=require` disables certificate verification; MSSQL `trustServerCertificate` defaults to true.
-3. **N3/#16, #17** — `readOnly: true` is not enforced for custom routes, and table GET/HEAD run in a writable transaction.
-4. **N5, #13, #43, #15** — key set re-parsed per request; JWT cache skips `exp` re-validation; `stripHttpReason` allows CR/LF; claim paths use `in` (prototype lookup).
-5. **N2, N4, #23, #26/N12, #22** — MSSQL explain connection/SHOWPLAN restoration and binding inlining; CSV formula neutralization; query timeouts; `in.(…)` cap; embed row bounds.
-6. **#12, #20, #34, #40, #41** — bind address, `Server-Timing` default, hooks on the raw pool, security headers, query string in access logs.
+1. **N6, #31, #32** — CORS `*` with credentials; MySQL `ssl=require` disables certificate verification; MSSQL `trustServerCertificate` defaults to true.
+2. **N3/#16, #17** — `readOnly: true` is not enforced for custom routes, and table GET/HEAD run in a writable transaction.
+3. **N5, #13, #43, #15** — key set re-parsed per request; JWT cache skips `exp` re-validation; `stripHttpReason` allows CR/LF; claim paths use `in` (prototype lookup).
+4. **N2, N4, #23, #26/N12, #22** — MSSQL explain connection/SHOWPLAN restoration and binding inlining; CSV formula neutralization; query timeouts; `in.(…)` cap; embed row bounds.
+5. **#12, #20, #34, #40, #41** — bind address, `Server-Timing` default, hooks on the raw pool, security headers, query string in access logs.
+
+## Remediation notes (after the re-review)
+
+- **N1 (HIGH) — fixed.** `src/server-node.ts` streams the request body to the handler (the `maxBodyBytes` limit is enforced on the stream, so an oversized upload is never buffered), streams responses back, builds the URL on a fixed local origin (never `Host`), answers handler errors with an opaque `500`, binds `127.0.0.1` by default (`hostname` option; `HOST` for `npm start`), and sets `headersTimeout` (15 s) / `requestTimeout` (300 s). `limitRequestBody` refuses a stated `Content-Length` over the limit before the body is read, so a host that hands the stream through untouched cannot buffer it.
 
 ## Verified protections (summary)
 

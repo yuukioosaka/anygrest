@@ -174,6 +174,13 @@ export function limitRequestBody(request: Request, limit: BodyLimit, lazy = fals
   if (!Number.isFinite(maxBytes) || request.body === null) return request;
   const source = request.body;
   const declared = declaredLength(request);
+  // A stated length over the limit is refused before the stream is touched:
+  // a host that hands the stream through untouched (the `node:http` bridge)
+  // must not be able to read an oversized body into memory, and the answer is
+  // the same `413 PGRST113` `refuseOversizedBody` gives.
+  if (declared !== null && declared > maxBytes) {
+    return withBodyGetter(request, () => refusedBody(maxBytes));
+  }
   if (lazy && declared !== null && declared <= maxBytes) {
     // This is a normal request body that the app's own readers will consume.
     // The app reads through {@link readRequestBody}, which enforces the limit
@@ -280,6 +287,15 @@ export async function drainRequestBody(request: Request): Promise<void> {
       // Already released by `cancel()`; releasing twice is harmless.
     }
   }
+}
+
+/** A body that fails with `413 PGRST113` as soon as it is read. */
+function refusedBody(maxBytes: number): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      controller.error(AnygrestError.payloadTooLarge(maxBytes));
+    },
+  });
 }
 
 /** Reads and discards a stream's remainder, bounded to a fixed chunk count. */

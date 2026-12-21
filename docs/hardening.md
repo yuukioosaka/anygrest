@@ -99,13 +99,16 @@ const anygrest = await createAnygrest(
 );
 
 // Listen on the loopback/private interface only; the proxy is the public edge.
-serve({ fetch: anygrest.fetch, port: 3000, hostname: '127.0.0.1' });
+serve({ fetch: anygrest.fetch, port: 3000 }); // the default bind is 127.0.0.1
 ```
 
 The bundled server (`src/server-node.ts`, `npx anygrest serve`) reads every `createAnygrest`
 option from the environment (see the table in [Getting started](getting-started.md)).
-It binds every interface (`serve({ port })`); put it behind a reverse proxy or set
-`HOST` in a container. For a public deployment configure it through the environment
+It binds loopback (`127.0.0.1`) unless `HOST` is set (`HOST=0.0.0.0` in a container);
+put it behind a reverse proxy for public traffic. `serve()` also streams request
+bodies through the `maxBodyBytes` limit, ignores the `Host` header when building
+the request URL, answers handler errors with an opaque `500`, and applies
+`headersTimeout` (15 s) and `requestTimeout` (300 s) by default. For a public deployment configure it through the environment
 (`CORS_ALLOWED_ORIGINS`, `JWT_SECRET`, `ANYGREST_OPENAPI=false`) or construct
 `createAnygrest` in your own entry point as above.
 

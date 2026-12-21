@@ -1109,13 +1109,15 @@ export async function createAnygrest(
     fetch: async (request) => {
       const response = await dispatch({ request });
       // A refused request (an oversized body, a 401 that arrived with one) may
-      // still have an unread body: consume and discard it before answering, so
-      // the response can be written and a proxy in between does not reset the
-      // connection. The app's own readers already consumed what they read; a
-      // request that was refused before reading (the `Content-Length` check,
-      // auth, routing) is the one this drains.
+      // still have an unread body: consume and discard what is already in
+      // flight before answering, so the response can be written and a proxy in
+      // between does not reset the connection. The app's own readers already
+      // consumed what they read; a request that was refused before reading
+      // (the `Content-Length` check, auth, routing) is the one this drains.
+      // The drain runs in the background: a client that stopped sending (or
+      // never sends the rest) must not hold the error response back.
       if (response.status >= 400 && request.body !== null && !request.bodyUsed) {
-        await drainRequestBody(request);
+        void drainRequestBody(request).catch(() => undefined);
       }
       return response;
     },

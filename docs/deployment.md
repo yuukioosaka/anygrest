@@ -124,14 +124,14 @@ With no framework at all, `anygrest/server` ships a small `node:http` server
 that needs no extra dependency:
 
 ```ts
-import { serve } from 'anygrest/server'; // `serve({ fetch, port, hostname })`
+import { serve } from 'anygrest/server'; // `serve({ fetch, port, hostname, headersTimeout, requestTimeout })`
 import { createAnygrest, createSqliteKnex } from 'anygrest';
 
 const anygrest = await createAnygrest(
   { knex: createSqliteKnex('./app.db'), dialect: 'sqlite' },
   { pathPrefix: ['rest', 'v1'] },
 );
-serve({ fetch: anygrest.fetch, port: 3000 });
+serve({ fetch: anygrest.fetch, port: 3000 }); // binds 127.0.0.1; pass hostname: '0.0.0.0' to expose it
 ```
 
 ## Exposing the API to the internet
