@@ -13,7 +13,15 @@ import { createAnygrest, type Anygrest, type AnygrestApp } from '../src/app.ts';
 import { connectDatabase } from '../src/db/knex.ts';
 import type { DialectInfo } from '../src/db/knex.ts';
 import type { TableMeta } from '../src/db/schema.ts';
-import { pgJsonTemporal, rowSerializer, serializeValue } from '../src/sql/serialize.ts';
+import {
+  isCompositeType,
+  isPostgresFamily,
+  pgJsonTemporal,
+  rowSerializer,
+  serializerFor,
+  serializeValue,
+  serializeWrittenRow,
+} from '../src/sql/serialize.ts';
 
 function tableOf(dataTypes: Record<string, string>): TableMeta {
   return {
@@ -329,3 +337,156 @@ describe('boolean serialization on engines without a boolean type (unit)', () =>
   });
 });
 
+
+describe('serialization helpers (unit)', () => {
+  const computedTable = (
+    columns: Array<{ name: string; dataType?: string }>,
+    computedColumns: Array<{ name: string; returnType?: string }> = [],
+  ): TableMeta => ({ name: 't', columns, computedColumns } as unknown as TableMeta);
+
+  it('serializes a table by its columns and its computed columns', () => {
+    const table = computedTable(
+      [{ name: 'id', dataType: 'bigint' }, { name: 'label', dataType: 'text' }, { name: 'bare' }],
+      [{ name: 'total', returnType: 'numeric' }],
+    );
+    const row: Record<string, unknown> = { id: '5', label: 'x', bare: '1', total: '1.50', other: '1' };
+    rowSerializer('postgres', table)(row);
+    assert.deepEqual(row, { id: 5, label: 'x', bare: '1', total: 1.5, other: '1' });
+  });
+
+  it('leaves rows alone when the table is missing or knows no convertible type', () => {
+    const row = { a: '5' };
+    serializerFor(undefined)(row);
+    rowSerializer('postgres', undefined)(row);
+    assert.deepEqual(row, { a: '5' });
+
+    const unknown = computedTable([{ name: 'a', dataType: 'uuid' }]);
+    serializerFor(unknown)(row);
+    assert.deepEqual(row, { a: '5' });
+  });
+
+  it('keeps an array column as the text the engine wrote', () => {
+    const row = serialize(
+      {
+        a: 'text[]',
+        b: 'boolean[]',
+        c: 'integer[]',
+        d: 'numeric[]',
+        e: 'timestamp[]',
+        f: 'bytea[]',
+        g: 'uuid[]',
+        h: 'tsvector',
+      },
+      {
+        a: '{x,y}',
+        b: '{t,f}',
+        c: '{1,2}',
+        d: '{1.5,2}',
+        e: '{"2025-01-01 10:00:00+00"}',
+        f: '{a,b}',
+        g: '{u}',
+        h: 'x',
+      },
+    );
+    assert.deepEqual(row, {
+      a: '{x,y}',
+      b: '{t,f}',
+      c: '{1,2}',
+      d: '{1.5,2}',
+      e: '{"2025-01-01 10:00:00+00"}',
+      f: '{a,b}',
+      g: '{u}',
+      h: 'x',
+    });
+  });
+
+  it('lets the projected type win over the column type and drops a projection with no kind', () => {
+    const table = tableOf({ id: 'text', n: 'integer' });
+    const row: Record<string, unknown> = { id: '5', n: '7' };
+    serializerFor(table, new Map([['id', 'bigint'], ['n', 'uuid']]))(row);
+    assert.deepEqual(row, { id: 5, n: '7' });
+  });
+
+  it('uses the column type for a name the projection does not mention', () => {
+    const table = tableOf({ id: 'bigint', n: 'integer' });
+    const row: Record<string, unknown> = { id: '5', n: '7', extra: '1' };
+    serializerFor(table, new Map([['id', 'text']]))(row);
+    assert.deepEqual(row, { id: '5', n: 7, extra: '1' });
+  });
+
+  it('types a lifted name by the child column rather than the table column of that name', () => {
+    const table = tableOf({ n: 'integer', tags: 'text' });
+    const row: Record<string, unknown> = { n: '5', tags: '{a}' };
+    serializerFor(table, null, new Map([['n', 'bigint'], ['tags', 'uuid']]))(row);
+    assert.deepEqual(row, { n: 5, tags: '{a}' });
+  });
+
+  it('reads json text back as the value it spells and leaves a parsed value alone', () => {
+    assert.deepEqual(serializeValue({ dataType: 'jsonb' }, { a: 1 }), { a: 1 });
+    assert.equal(serializeValue({ dataType: 'jsonb' }, '42'), 42);
+    assert.deepEqual(serializeValue({ dataType: 'jsonb' }, '{"a":[4,5]}'), { a: [4, 5] });
+    assert.equal(serializeValue({ dataType: 'jsonb' }, 'not json'), 'not json');
+  });
+
+  it('leaves a null text value alone and treats an empty type as no type', () => {
+    assert.equal(serializeValue({ dataType: 'tsvector' }, null), null);
+    assert.equal(serializeValue({ dataType: '' }, '5'), '5');
+    assert.equal(serializeValue(undefined, '5'), '5');
+  });
+
+  it('converts SQL Server bigint text for the columns and computed columns that declare it', () => {
+    const table = computedTable(
+      [{ name: 'id', dataType: 'bigint' }, { name: 'name', dataType: 'nvarchar' }, { name: 'plain' }],
+      [{ name: 'total', returnType: 'money' }],
+    );
+    const row: Record<string, unknown> = { id: '5', name: 'x', plain: '5', total: '1.50', other: '7' };
+    rowSerializer('mssql', table)(row);
+    assert.deepEqual(row, { id: 5, name: 'x', plain: '5', total: 1.5, other: '7' });
+
+    const plain = computedTable([{ name: 'name', dataType: 'nvarchar' }]);
+    const untouched = { name: 'x' };
+    rowSerializer('mssql', plain)(untouched);
+    assert.deepEqual(untouched, { name: 'x' });
+  });
+
+  it('turns a numeric boolean column and computed column into true and false', () => {
+    const table = computedTable(
+      [{ name: 'flag', dataType: 'tinyint(1)' }, { name: 'n', dataType: 'int' }, { name: 'x' }],
+      [{ name: 'computed', returnType: 'number(1)' }],
+    );
+    const row: Record<string, unknown> = { flag: 1, n: 1, x: 'y', computed: '0', other: 1 };
+    rowSerializer({ dialect: 'mysql' }, table)(row);
+    assert.deepEqual(row, { flag: true, n: 1, x: 'y', computed: false, other: 1 });
+
+    const plain = computedTable([{ name: 'n', dataType: 'int' }]);
+    const untouched = { n: 1 };
+    rowSerializer('mariadb', plain)(untouched);
+    assert.deepEqual(untouched, { n: 1 });
+  });
+
+  it('treats the postgres family and the cockroach flag as PostgreSQL', () => {
+    assert.equal(isPostgresFamily('postgres'), true);
+    assert.equal(isPostgresFamily('postgresql'), true);
+    assert.equal(isPostgresFamily('pg'), true);
+    assert.equal(isPostgresFamily('cockroachdb'), true);
+    assert.equal(isPostgresFamily({ dialect: 'postgres', cockroach: true }), true);
+    assert.equal(isPostgresFamily('mysql'), false);
+    assert.equal(isPostgresFamily({ dialect: 'mysql' }), false);
+  });
+
+  it('recognises a schema-qualified composite type name', () => {
+    assert.equal(isCompositeType('test.complex'), true);
+    assert.equal(isCompositeType(' integer '), false);
+    assert.equal(isCompositeType(undefined), false);
+  });
+
+  it('serializes the row a write returned on the PostgreSQL family only', () => {
+    const table = tableOf({ id: 'bigint' });
+    const row: Record<string, unknown> = { id: '5' };
+    serializeWrittenRow('postgres', table, row);
+    assert.deepEqual(row, { id: 5 });
+    const untouched: Record<string, unknown> = { id: '5' };
+    serializeWrittenRow('mysql', table, untouched);
+    assert.deepEqual(untouched, { id: '5' });
+  });
+});

@@ -9,6 +9,7 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import { callFunction } from '../src/sql/rpc.ts';
 import { DEFAULT_VALUE, plannedDefault } from '../src/sql/write.ts';
+import type { PlanRequest } from '../src/http/plan-media.ts';
 
 process.env.JWT_SECRET ??= 'test-secret-0123456789abcdef0123456789abcdef';
 const PG_URL = process.env.DATABASE_URL ?? 'postgres://authenticator:authenticator@localhost:55432/app';
@@ -482,5 +483,280 @@ describe('explain on MariaDB', () => {
     const result = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: ['analyze'], for: 'application/json' });
     assert.equal(calls[0], 'ANALYZE FORMAT=JSON select id from posts');
     assert.equal((result.body as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan['Relation Name'], 'posts');
+  });
+});
+
+const jsonPlan = (format: 'json' | 'text', options: PlanRequest['options'] = []): PlanRequest => ({
+  format,
+  options,
+  for: 'application/json',
+});
+
+describe('explainFor dialect coverage (stubbed drivers)', () => {
+  it('returns an explainer for every dialect that can explain, and null for one that cannot', () => {
+    for (const dialect of ['postgres', 'cockroachdb', 'mysql', 'mariadb', 'mssql', 'oracle', 'sqlite'] as const) {
+      assert.notEqual(explainFor(dialect), null, dialect);
+    }
+    assert.equal(explainFor('unknown' as never), null);
+  });
+
+  it('plans PostgreSQL in text and JSON form, reading either a string or a parsed document', async () => {
+    const explainer = explainFor('postgres')!;
+    const text = stubDatabase('postgres', () => [{ 'QUERY PLAN': 'Seq Scan on posts' }]);
+    const textResult = await explainer.explain(text.database, { sql: 'select id from posts' }, jsonPlan('text'));
+    assert.deepEqual(textResult, { format: 'text', body: ['Seq Scan on posts'] });
+    assert.equal(text.calls[0], 'EXPLAIN (FORMAT TEXT) select id from posts');
+
+    const stringPlan = stubDatabase('postgres', () => [{ 'QUERY PLAN': JSON.stringify([{ Plan: { 'Node Type': 'Seq Scan' } }]) }]);
+    const parsed = await explainer.explain(stringPlan.database, { sql: 'select id from posts', bindings: [1] }, jsonPlan('json'));
+    assert.deepEqual(parsed, { format: 'json', body: [{ Plan: { 'Node Type': 'Seq Scan' } }] });
+
+    const documentPlan = stubDatabase('postgres', () => [{ 'QUERY PLAN': [{ Plan: { 'Node Type': 'Index Scan' } }] }]);
+    const direct = await explainer.explain(documentPlan.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    assert.deepEqual(direct, { format: 'json', body: [{ Plan: { 'Node Type': 'Index Scan' } }] });
+
+    const empty = stubDatabase('postgres', () => []);
+    const none = await explainer.explain(empty.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    assert.deepEqual(none, { format: 'json', body: [] });
+  });
+
+  it('passes every PostgreSQL option through in canonical order', async () => {
+    const { database, calls } = stubDatabase('postgres', () => [{ 'QUERY PLAN': '[]' }]);
+    await explainFor('postgres')!.explain(
+      database,
+      { sql: 'select 1' },
+      jsonPlan('json', ['analyze', 'verbose', 'settings', 'buffers', 'wal']),
+    );
+    assert.equal(calls[0], 'EXPLAIN (FORMAT JSON, ANALYZE, VERBOSE, SETTINGS, BUFFERS, WAL) select 1');
+  });
+
+  it('renders a CockroachDB plan as text or as a single text node', async () => {
+    const explainer = explainFor('cockroachdb')!;
+    const text = stubDatabase('cockroachdb', () => [{ info: 'scan posts', count: 3 }]);
+    const textResult = await explainer.explain(text.database, { sql: 'select id from posts' }, jsonPlan('text'));
+    assert.deepEqual(textResult, { format: 'text', body: 'scan posts 3' });
+    const json = stubDatabase('cockroachdb', () => [{ info: 'scan posts' }]);
+    const jsonResult = await explainer.explain(json.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    assert.deepEqual(jsonResult, { format: 'json', body: [{ Plan: { 'Node Type': 'text', detail: 'scan posts' } }] });
+  });
+
+  it('explains CockroachDB ANALYZE in text and JSON form', async () => {
+    const explainer = explainFor('cockroachdb')!;
+    const text = stubDatabase('cockroachdb', () => [{ info: 'scan posts' }]);
+    const textResult = await explainer.explain(text.database, { sql: 'select id from posts' }, jsonPlan('text', ['analyze']));
+    assert.equal(text.calls[0], 'EXPLAIN ANALYZE select id from posts');
+    assert.deepEqual(textResult, { format: 'text', body: 'scan posts' });
+    const json = stubDatabase('cockroachdb', () => [{ info: 'scan posts' }]);
+    const jsonResult = await explainer.explain(json.database, { sql: 'select id from posts' }, jsonPlan('json', ['analyze']));
+    assert.equal(json.calls[0], 'EXPLAIN ANALYZE select id from posts');
+    assert.deepEqual(jsonResult, { format: 'json', body: [{ Plan: { 'Node Type': 'text', detail: 'scan posts' } }] });
+  });
+  it('inlines CockroachDB ANALYZE bindings for every scalar, array and object kind', async () => {
+    const { database, calls } = stubDatabase('cockroachdb', () => [{ info: 'plan' }]);
+    const explainer = explainFor('cockroachdb')!;
+    const nested = [[1, null], Buffer.from([0xab])];
+    await explainer.explain(
+      database,
+      {
+        sql: 'select * from t where a = ? and b = ? and c = ? and d = ? and e = ? and f = ? and g = ? and h = ? and i = ? and j = ?',
+        bindings: [null, 5n, false, "it's", nested, { a: 1 }, Buffer.from([0x01]), [true, new Date('2020-01-02T03:04:05.006Z')], "quoted 'value'", undefined],
+      },
+      jsonPlan('json', ['analyze']),
+    );
+    const sql = calls[0]!;
+    assert.match(sql, /a = NULL/);
+    assert.match(sql, /b = 5/);
+    assert.match(sql, /c = false/);
+    assert.match(sql, /d = 'it''s'/);
+    assert.match(sql, /e = '\{\{"1",NULL\},\\\\xab\}'/);
+    assert.match(sql, /f = '\{"a":1\}'/);
+    assert.match(sql, /g = '\\x01'/);
+    assert.match(sql, /h = '\{"t","2020-01-02 03:04:05.006\+00:00"\}'/);
+    assert.match(sql, /i = 'quoted ''value'''/);
+    assert.match(sql, /j = NULL/);
+  });
+
+  it('inlines CockroachDB DEFAULT bindings without a trailing type cast', async () => {
+    const { database, calls } = stubDatabase('cockroachdb', () => [{ info: 'plan' }]);
+    const explainer = explainFor('cockroachdb')!;
+    await explainer.explain(
+      database,
+      { sql: "insert into t (a, b) values (?::json, ?) -- '?' is not a placeholder", bindings: [DEFAULT_VALUE, 1] },
+      jsonPlan('json', ['analyze']),
+    );
+    assert.equal(
+      calls[0],
+      "EXPLAIN ANALYZE insert into t (a, b) values (DEFAULT, 1) -- '?' is not a placeholder",
+    );
+  });
+
+  it('reads a driver result shaped as { rows } and renders a non-string plan value as JSON text', async () => {
+    const explainer = explainFor('mysql')!;
+    const wrapped = stubDatabase('mysql', () => ({ rows: [{ EXPLAIN: '-> Index scan on posts' }] }));
+    const jsonResult = await explainer.explain(wrapped.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    assert.deepEqual(jsonResult, { format: 'json', body: [{ Plan: { 'Node Type': 'text', detail: '-> Index scan on posts' } }] });
+
+    const objectValue = stubDatabase('mysql', () => ({ rows: [{ EXPLAIN: { nested: true } }] }));
+    const textResult = await explainer.explain(objectValue.database, { sql: 'select id from posts' }, jsonPlan('text'));
+    assert.deepEqual(textResult, { format: 'text', body: '{"nested":true}' });
+  });
+
+  it('keeps a doubled single quote inside a CockroachDB SQL literal when inlining bindings', async () => {
+    const { database, calls } = stubDatabase('cockroachdb', () => [{ info: 'plan' }]);
+    const explainer = explainFor('cockroachdb')!;
+    await explainer.explain(
+      database,
+      { sql: "select 'it''s ?' as text, id from posts where id = ?", bindings: [7] },
+      jsonPlan('json', ['analyze']),
+    );
+    assert.equal(calls[0], "EXPLAIN ANALYZE select 'it''s ?' as text, id from posts where id = 7");
+  });
+
+  it('reads MySQL EXPLAIN ANALYZE as text and as JSON', async () => {
+    const explainer = explainFor('mysql')!;
+    const text = stubDatabase('mysql', () => [{ EXPLAIN: '-> Index scan on posts' }]);
+    const textResult = await explainer.explain(text.database, { sql: 'select id from posts' }, jsonPlan('text', ['analyze']));
+    assert.equal(text.calls[0], 'EXPLAIN ANALYZE select id from posts');
+    assert.deepEqual(textResult, { format: 'text', body: '-> Index scan on posts' });
+    const json = stubDatabase('mysql', () => [{ EXPLAIN: '-> Index scan on posts' }]);
+    const jsonResult = await explainer.explain(json.database, { sql: 'select id from posts' }, jsonPlan('json', ['analyze']));
+    assert.deepEqual(jsonResult, { format: 'json', body: [{ Plan: { 'Node Type': 'text', detail: '-> Index scan on posts' } }] });
+  });
+  it('maps MySQL cost_info.read_cost and query_block-less documents', async () => {
+    const explainer = explainFor('mysql')!;
+    const readCost = {
+      query_block: {
+        cost_info: { read_cost: '12.5' },
+        grouping_operation: { table: { table_name: 'posts', rows_examined_per_scan: '4' } },
+      },
+    };
+    const one = stubDatabase('mysql', () => [{ EXPLAIN: JSON.stringify(readCost) }]);
+    const result = await explainer.explain(one.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    const plan = (result.body as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+    assert.equal(plan['Total Cost'], 12.5);
+    assert.equal(plan['Plan Rows'], 4);
+    assert.equal(plan['Relation Name'], 'posts');
+
+    const flat = stubDatabase('mysql', () => [{ EXPLAIN: { table_name: 'posts', cost_info: { query_cost: 'not-a-number' } } }]);
+    const flatResult = await explainer.explain(flat.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    const flatPlan = (flatResult.body as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan;
+    assert.equal(flatPlan['Relation Name'], 'posts');
+    assert.equal(flatPlan['Total Cost'], undefined);
+
+    const none = stubDatabase('mysql', () => [{ EXPLAIN: '{}' }]);
+    const noneResult = await explainer.explain(none.database, { sql: 'select id from posts' }, jsonPlan('json'));
+    assert.equal((noneResult.body as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan['Relation Name'], undefined);
+  });
+
+  it('reads MariaDB ANALYZE in text form and non-string plans directly', async () => {
+    const explainer = explainFor('mariadb')!;
+    const text = stubDatabase('mariadb', () => [{ EXPLAIN: { query_block: { table: { table_name: 'posts' } } } }]);
+    const result = await explainer.explain(text.database, { sql: 'select id from posts' }, jsonPlan('text', ['analyze']));
+    assert.equal(result.format, 'text');
+    assert.match(String(result.body), /query_block/);
+
+    const native = stubDatabase('mariadb', () => [{ EXPLAIN: { query_block: { table: { table_name: 'posts' } } } }]);
+    const json = await explainer.explain(native.database, { sql: 'select id from posts' }, jsonPlan('json', ['analyze']));
+    assert.equal((json.body as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan['Relation Name'], 'posts');
+  });
+
+  it('explains MSSQL through one pooled connection, inlining bindings and restoring the session option', async () => {
+    const explainer = explainFor('mssql')!;
+    const executed: string[] = [];
+    const released: unknown[] = [];
+    const columns = [
+      { metadata: { colName: 'Microsoft SQL Server 2005 XML Showplan' }, value: '<ShowPlanXML><RelOp PhysicalOp="Clustered Index Scan" EstimateRows="2" /></ShowPlanXML>' },
+      { metadata: { colName: 'ignored' }, value: null },
+    ];
+    type FakeRequest = {
+      sqlTextOrProcedure: string;
+      on: (event: string, listener: (value: unknown) => void) => void;
+      emit: (event: string, value?: unknown) => void;
+      callback: (error?: Error | null) => void;
+    };
+    const finish = (request: FakeRequest, rows: unknown[]) => {
+      if (!request.sqlTextOrProcedure.startsWith('SET ')) for (const row of rows) request.emit('row', row);
+      request.callback(null);
+    };
+    const connection = {
+      execSqlBatch(request: FakeRequest) {
+        executed.push(request.sqlTextOrProcedure);
+        finish(request, [columns]);
+      },
+    };
+    const database = {
+      dialect: 'mssql',
+      knex: {
+        client: {
+          acquireConnection: async () => connection,
+          releaseConnection: async (value: unknown) => {
+            released.push(value);
+          },
+        },
+      },
+    } as unknown as Database;
+    const compiled = {
+      sql: "select * from posts where id = ? and title = ? and ok = ? and n = ? and d = ? and b = ? and x = ? and s = 'it''s ?'",
+      bindings: [1, "a'b", true, 2n, new Date('2020-01-02T03:04:05.006Z'), Buffer.from([0xde, 0xad]), null],
+    };
+    const json = await explainer.explain(database, compiled, jsonPlan('json'));
+    assert.equal(executed[0], 'SET SHOWPLAN_XML ON');
+    assert.equal(
+      executed[1],
+      "select * from posts where id = 1 and title = 'a''b' and ok = 1 and n = 2 and d = '2020-01-02 03:04:05.006' and b = 0xdead and x = NULL and s = 'it''s ?'",
+    );
+    assert.equal(executed[2], 'SET SHOWPLAN_XML OFF');
+    const plan = (json.body as Array<{ Plan: { 'Node Type': string; 'Plan Rows': number } }>)[0]!.Plan;
+    assert.equal(plan['Node Type'], 'Clustered Index Scan');
+    assert.equal(plan['Plan Rows'], 2);
+    assert.deepEqual(released, [connection]);
+
+    executed.length = 0;
+    const text = await explainer.explain(database, { sql: 'select 1' }, jsonPlan('text', ['analyze']));
+    assert.equal(executed[0], 'SET STATISTICS XML ON');
+    assert.equal(executed[2], 'SET STATISTICS XML OFF');
+    assert.equal(text.format, 'text');
+    assert.match(String(text.body), /ShowPlanXML/);
+
+    // An XML document without RelOp nodes stays text.
+    const noRelOp = {
+      ...connection,
+      execSqlBatch(request: FakeRequest) {
+        finish(request, [[{ metadata: { colName: 'plan' }, value: '<ShowPlanXML />' }]]);
+      },
+    };
+    const noRelOpDatabase = {
+      dialect: 'mssql',
+      knex: { client: { acquireConnection: async () => noRelOp, releaseConnection: async () => {} } },
+    } as unknown as Database;
+    const plain = await explainer.explain(noRelOpDatabase, { sql: 'select 1' }, jsonPlan('json'));
+    assert.deepEqual(plain.body, [{ Plan: { 'Node Type': 'text', detail: '<ShowPlanXML />' } }]);
+  });
+
+  it('answers 500 PGRST107 for MSSQL explain when no pooled connection is available', async () => {
+    const database = { dialect: 'mssql', knex: { client: {} } } as unknown as Database;
+    await assert.rejects(
+      () => explainFor('mssql')!.explain(database, { sql: 'select 1' }, jsonPlan('json')),
+      (error: { status?: number; code?: string }) => error.status === 500 && error.code === 'PGRST107',
+    );
+  });
+
+  it('reads Oracle DBMS_XPLAN output case-insensitively in text and JSON form', async () => {
+    const explainer = explainFor('oracle')!;
+    const rows = [
+      { PLAN_TABLE_OUTPUT: 'Plan hash value: 1' },
+      { PLAN: 'SELECT STATEMENT' },
+      { OTHER: '  TABLE ACCESS FULL POSTS' },
+      { PLAN_TABLE_OUTPUT: null },
+    ];
+    const { database, calls } = stubDatabase('oracle', (sql) => (/^EXPLAIN PLAN FOR/.test(sql) ? [] : rows));
+    const json = await explainer.explain(database, { sql: 'select id from posts' }, jsonPlan('json', ['analyze']));
+    assert.equal(calls[0], 'EXPLAIN PLAN FOR /*+ GATHER_PLAN_STATISTICS */ select id from posts');
+    assert.deepEqual(json.body, [
+      { Plan: { 'Node Type': 'text', detail: 'Plan hash value: 1\nSELECT STATEMENT\n  TABLE ACCESS FULL POSTS' } },
+    ]);
+    const text = stubDatabase('oracle', (sql) => (/^EXPLAIN PLAN FOR/.test(sql) ? [] : rows));
+    const textResult = await explainer.explain(text.database, { sql: 'select id from posts' }, jsonPlan('text'));
+    assert.deepEqual(textResult, { format: 'text', body: 'Plan hash value: 1\nSELECT STATEMENT\n  TABLE ACCESS FULL POSTS' });
   });
 });

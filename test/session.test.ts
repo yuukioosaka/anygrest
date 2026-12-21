@@ -18,6 +18,8 @@ import {
   PostgresSession,
   guardDisposedConnections,
   parseCookies,
+  sessionFor,
+  supportsSessionContext,
   withRequestContext,
   type DialectSession,
   type RequestContext,
@@ -794,5 +796,338 @@ describe('cookie parsing', () => {
   it('parses the Cookie header into an object', () => {
     assert.deepEqual(parseCookies({ cookie: 'a=1; b=two%20words' }), { a: '1', b: 'two words' });
     assert.deepEqual(parseCookies({}), {});
+  });
+
+  it('skips parts without a name or an equals sign and keeps malformed escapes verbatim', () => {
+    assert.deepEqual(parseCookies({ cookie: 'novalue; =orphan; a=%E0%A4%A; ok=1' }), { a: '%E0%A4%A', ok: '1' });
+  });
+});
+
+describe('session edge paths', () => {
+  function fakeTrx(rawImpl: (sql: string, bindings?: unknown[]) => unknown): { trx: Knex.Transaction; calls: Call[] } {
+    const calls: Call[] = [];
+    const trx = {
+      raw(sql: string, bindings?: unknown[]) {
+        calls.push({ sql: sql.replace(/\s+/g, ' ').trim(), bindings: bindings ?? [] });
+        return Promise.resolve(rawImpl(sql, bindings));
+      },
+    } as unknown as Knex.Transaction;
+    return { trx, calls };
+  }
+
+  it('accepts a DialectInfo object for supportsSessionContext and sessionFor', () => {
+    assert.equal(supportsSessionContext({ dialect: 'sqlite' } as never), false);
+    assert.equal(supportsSessionContext({ dialect: 'postgres' } as never), true);
+    assert.equal(sessionFor({ dialect: 'mysql' } as never).scope, 'connection');
+  });
+
+  it('begins a read-only transaction only when the mode is read', async () => {
+    const session = new PostgresSession(false);
+    const write = fakeTrx(() => []);
+    await session.begin!(write.trx, 'write');
+    assert.equal(write.calls.length, 0);
+    const read = fakeTrx(() => []);
+    await session.begin!(read.trx, 'read');
+    assert.deepEqual(read.calls.map((call) => call.sql), ['set transaction read only']);
+  });
+
+  it('captures the response GUCs from every driver row shape', async () => {
+    const session = new PostgresSession(false);
+    const capture = async (result: unknown) => session.capture(fakeTrx(() => result).trx);
+    assert.deepEqual(await capture({ rows: [{ headers: '{"x":"1"}', status: '201' }] }), {
+      headers: '{"x":"1"}',
+      status: '201',
+    });
+    assert.deepEqual(await capture([[{ headers: '', status: '202' }]]), { status: '202' });
+    assert.deepEqual(await capture([[]]), {});
+    assert.deepEqual(await capture(null), {});
+    assert.deepEqual(await capture([null]), {});
+  });
+
+  it('retries with anygrest.* GUCs when the server rejects the request.* settings', async () => {
+    const session = new PostgresSession(true);
+    let rejected = false;
+    const { trx, calls } = fakeTrx((sql, bindings) => {
+      if (!rejected && /select set_config/.test(sql)) {
+        rejected = true;
+        const error = new Error('unrecognized configuration parameter "request.jwt.claims"');
+        return Promise.reject(error);
+      }
+      return [];
+    });
+    await session.apply(trx, CONTEXT);
+    const retried = calls.filter((call) => /select set_config/.test(call.sql));
+    assert.equal(retried.length, 2);
+    assert.deepEqual(retried[1]!.bindings.slice(0, 2), ['anygrest.jwt_claims', JSON.stringify(CONTEXT.claims)]);
+    // Unmapped names (timezone) keep their name.
+    assert.deepEqual(retried[1]!.bindings.slice(-2), ['timezone', 'Europe/Berlin']);
+  });
+
+  it('rethrows a setting failure that is not an unknown-setting error', async () => {
+    const session = new PostgresSession(true);
+    const { trx } = fakeTrx(() => Promise.reject(Object.assign(new Error('boom'), { code: 'XX000' })));
+    await assert.rejects(() => session.apply(trx, CONTEXT), /boom/);
+  });
+
+  it('uses the request schema for search_path and defaults to public', async () => {
+    const withSchema = new PostgresSession(false, { schema: 'api' });
+    const calls = await apply(withSchema, { ...CONTEXT, schema: 'other' });
+    assert.deepEqual(calls[0]!.bindings.slice(0, 2), ['search_path', '"other"']);
+    // No timezone on the context: no timezone setting is sent.
+    const noTz = await apply(new PostgresSession(false), { ...CONTEXT, timezone: undefined, schema: undefined });
+    assert.ok(noTz[0]!.bindings.every((binding) => binding !== 'timezone'));
+    // `app.settings.*` from the instance options.
+    const withApp = await apply(new PostgresSession(false, { appSettings: { 'app.settings.tenant': 'acme' } }));
+    assert.ok(withApp[0]!.bindings.includes('app.settings.tenant'));
+  });
+
+  it('retries a CockroachDB aborted transaction only when the error says it was aborted', async () => {
+    const { trx } = fakeTrx(() => Promise.reject(Object.assign(new Error('aborted'), { code: '25P02' })));
+    (trx as unknown as { isCompleted: () => boolean }).isCompleted = () => false;
+    (trx as unknown as { rollback: () => Promise<void> }).rollback = async () => undefined;
+    const aborted = new PostgresSession(true);
+    const pool = { acquireConnection: async () => ({}), releaseConnection: async () => undefined };
+    const knex = {
+      client: pool,
+      transaction: async () => trx,
+    } as unknown as Knex;
+    await assert.rejects(() => withRequestContext(knex, aborted, CONTEXT, async () => 1));
+    // Non-aborted errors are not retried, even on CockroachDB.
+    const fatal = fakeTrx(() => Promise.reject(new Error('syntax error')));
+    (fatal.trx as unknown as { isCompleted: () => boolean }).isCompleted = () => false;
+    (fatal.trx as unknown as { rollback: () => Promise<void> }).rollback = async () => undefined;
+    const knex2 = {
+      client: { acquireConnection: async () => ({}), releaseConnection: async () => undefined },
+      transaction: async () => fatal.trx,
+    } as unknown as Knex;
+    await assert.rejects(() => withRequestContext(knex2, new PostgresSession(true), CONTEXT, async () => 1), /syntax error/);
+    assert.equal(fatal.calls.length, 1);
+  });
+
+  it('runs the plan mode, deferred constraints, capture and rollback options through withRequestContext', async () => {
+    const calls: string[] = [];
+    const trx = {
+      transaction: async () => undefined,
+      raw: async (sql: string) => {
+        calls.push(sql);
+        return [];
+      },
+      commit: async () => {
+        calls.push('COMMIT');
+      },
+      rollback: async () => {
+        calls.push('ROLLBACK');
+      },
+      isCompleted: () => false,
+    };
+    const client = {
+      acquireConnection: async () => ({}),
+      releaseConnection: async () => undefined,
+    };
+    const knex = {
+      client,
+      transaction: async () => trx,
+    } as unknown as Knex;
+    const overrides: unknown[] = [];
+    await withRequestContext(knex, new PostgresSession(false), CONTEXT, async () => 1, {
+      mode: 'read',
+      deferredConstraints: true,
+      rollback: true,
+      capture: (value) => overrides.push(value),
+    });
+    assert.ok(calls.includes('set transaction read only'));
+    assert.ok(calls.includes('SET CONSTRAINTS ALL IMMEDIATE'));
+    assert.ok(calls.includes('ROLLBACK'));
+    assert.equal(overrides.length, 1);
+  });
+
+  it('treats a capture failure that is an unknown setting as no overrides', async () => {
+    const trx = {
+      calls: [] as string[],
+      transaction: async () => undefined,
+      raw(sql: string) {
+        this.calls.push(sql);
+        if (/current_setting/.test(sql)) {
+          return Promise.reject(Object.assign(new Error('unrecognized configuration parameter'), { code: '42704' }));
+        }
+        return Promise.resolve([]);
+      },
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      isCompleted: () => false,
+    };
+    const knex = {
+      client: { acquireConnection: async () => ({}), releaseConnection: async () => undefined },
+      transaction: async () => trx,
+    } as unknown as Knex;
+    const overrides: unknown[] = [];
+    await withRequestContext(knex, new PostgresSession(false), CONTEXT, async () => 1, {
+      capture: (value) => overrides.push(value),
+    });
+    assert.deepEqual(overrides, [{}]);
+  });
+
+  it('discards a connection whose reset succeeded but left dirty state, and guards the pool', async () => {
+    const dirtySession = {
+      scope: 'connection' as const,
+      apply: async () => undefined,
+      reset: async () => undefined,
+      dirty: () => true,
+    };
+    const pool = {
+      validate: () => true,
+    };
+    const connection: Record<string, unknown> = {};
+    const client = {
+      pool,
+      acquireConnection: async () => connection,
+      releaseConnection: async () => undefined,
+    };
+    const trx = {
+      raw: async () => [],
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      isCompleted: () => false,
+      transaction: async () => undefined,
+    };
+    const knex = { client, transaction: async () => trx } as unknown as Knex;
+    await withRequestContext(knex, dirtySession, CONTEXT, async () => 1);
+    assert.equal(connection.__knex__disposed, true);
+    assert.equal((pool as { validate: (c: unknown) => boolean }).validate({ __knex__disposed: true }), false);
+  });
+
+  it('discards a connection whose reset succeeded but left dirty state on the error path too', async () => {
+    const dirtySession = {
+      scope: 'connection' as const,
+      apply: async () => undefined,
+      reset: async () => undefined,
+      dirty: () => true,
+    };
+    const connection: Record<string, unknown> = {};
+    const client = {
+      acquireConnection: async () => connection,
+      releaseConnection: async () => undefined,
+    };
+    const trx = {
+      raw: async () => [],
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      isCompleted: () => false,
+      transaction: async () => undefined,
+    };
+    const knex = { client, transaction: async () => trx } as unknown as Knex;
+    await assert.rejects(
+      withRequestContext(knex, dirtySession, CONTEXT, async () => {
+        throw new Error('boom');
+      }),
+      /boom/,
+    );
+    assert.equal(connection.__knex__disposed, true);
+  });
+
+  it('discards a connection without a releaseConnection hook', async () => {
+    const failingSession = {
+      scope: 'connection' as const,
+      apply: async () => undefined,
+      reset: async () => {
+        throw new Error('reset failed');
+      },
+      dirty: () => false,
+    };
+    const connection: Record<string, unknown> = {};
+    const client = { acquireConnection: async () => connection };
+    const trx = {
+      raw: async () => [],
+      commit: async () => undefined,
+      rollback: async () => undefined,
+      isCompleted: () => false,
+      transaction: async () => undefined,
+    };
+    const knex = { client, transaction: async () => trx } as unknown as Knex;
+    await withRequestContext(knex, failingSession, CONTEXT, async () => 1);
+    assert.equal(connection.__knex__disposed, true);
+  });
+
+  it('does nothing when MySQL, MSSQL or Oracle reset is called without a tracker', async () => {
+    const { trx, calls } = recorder();
+    await new MysqlSession().reset!(trx, undefined);
+    await new MssqlSession().reset!(trx, undefined);
+    await new OracleSession().reset!(trx, undefined);
+    assert.equal(calls.length, 0);
+    const clean = { resetNeeded: false, roleSwitched: false, impersonating: false, keys: [], pendingKeys: new Set<string>(), identifierWritten: false };
+    await new MysqlSession().reset!(trx, { ...clean });
+    assert.equal(calls.length, 0);
+  });
+
+  it('reports dirty state for every connection-scoped engine', async () => {
+    const clean = { resetNeeded: false, roleSwitched: false, impersonating: false, keys: [], pendingKeys: new Set<string>(), identifierWritten: false };
+    assert.equal(new MysqlSession().dirty({ ...clean }), false);
+    assert.equal(new MysqlSession().dirty({ ...clean, resetNeeded: true }), true);
+    assert.equal(new MssqlSession().dirty({ ...clean }), false);
+    assert.equal(new MssqlSession().dirty({ ...clean, impersonating: true }), true);
+    assert.equal(new OracleSession().dirty({ ...clean }), false);
+    assert.equal(new OracleSession().dirty({ ...clean, pendingKeys: new Set(['jwt_claims']) }), true);
+    assert.equal(new OracleSession().dirty({ ...clean, identifierWritten: true }), true);
+    assert.equal(new OracleSession().dirty({ ...clean, roleSwitched: true }), true);
+  });
+
+  it('rejects a MySQL variable reset failure after resetting the role', async () => {
+    const session = new MysqlSession();
+    const tracker = await begin(session);
+    const calls: string[] = [];
+    const trx = {
+      raw(sql: string) {
+        calls.push(sql);
+        if (/SET @jwt_claims = NULL/.test(sql)) return Promise.reject(new Error('access denied'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await assert.rejects(() => session.reset!(trx, tracker), /access denied/);
+    assert.equal(calls[0], 'SET ROLE NONE');
+  });
+
+  it('rejects an Oracle apply failure that is not the missing package', async () => {
+    const { trx } = fakeTrx(() => Promise.reject(new Error('ORA-01031: insufficient privileges')));
+    await assert.rejects(() => new OracleSession().apply(trx, CONTEXT, new OracleSession().track()), /ORA-01031/);
+  });
+
+  it('rejects an Oracle identifier failure other than ORA-28264', async () => {
+    const { trx } = fakeTrx((sql) => {
+      if (/set_value/.test(sql)) {
+        return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+      }
+      if (/SET_IDENTIFIER/.test(sql)) return Promise.reject(new Error('ORA-12899: value too large'));
+      return [];
+    });
+    await assert.rejects(() => new OracleSession().apply(trx, CONTEXT, new OracleSession().track()), /ORA-12899/);
+  });
+
+  it('skips SET ROLE on Oracle when no role is resolved', async () => {
+    const calls = await apply(new OracleSession(), { ...CONTEXT, role: undefined });
+    assert.ok(calls.every((call) => !/SET ROLE/.test(call.sql)));
+  });
+
+  it('still clears the identifier and role when the Oracle context clearing failed', async () => {
+    const session = new OracleSession();
+    const applyTrx = {
+      raw(sql: string) {
+        if (/set_value/.test(sql)) return Promise.reject(new Error('ORA-06550: line 1, column 7: PL/SQL: Statement ignored'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    const tracker = await begin(session, CONTEXT, applyTrx);
+    const calls: string[] = [];
+    const trx = {
+      raw(sql: string) {
+        calls.push(sql);
+        if (/clear_namespace/.test(sql)) return Promise.reject(new Error('ORA-01031: insufficient privileges'));
+        if (/CLEAR_IDENTIFIER/.test(sql)) return Promise.reject(new Error('ORA-01031: insufficient privileges'));
+        if (/SET ROLE NONE/.test(sql)) return Promise.reject(new Error('ORA-01031: insufficient privileges'));
+        return Promise.resolve([]);
+      },
+    } as unknown as Knex.Transaction;
+    await assert.rejects(() => session.reset!(trx, tracker), /ORA-01031/);
+    assert.ok(calls.some((sql) => /CLEAR_IDENTIFIER/.test(sql)));
+    assert.ok(calls.some((sql) => /SET ROLE NONE/.test(sql)));
   });
 });

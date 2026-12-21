@@ -5,7 +5,18 @@ import type { Database } from '../src/db/knex.ts';
 import { introspectSchema, type TableMeta } from '../src/db/schema.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
-import { relationCapabilities, type RelationRow } from '../src/db/introspect/views.ts';
+import {
+  MYSQL_RELATIONS_SQL,
+  MSSQL_OBJECT_COLUMNS_SQL,
+  MSSQL_RELATIONS_SQL,
+  ORACLE_OBJECT_COLUMNS_SQL,
+  ORACLE_RELATIONS_SQL,
+  ORACLE_SCOPE,
+  readRelations,
+  relationCapabilities,
+  viewCatalog,
+  type RelationRow,
+} from '../src/db/introspect/views.ts';
 import { tableAllow } from '../src/http/response.ts';
 
 let database: Database;
@@ -232,5 +243,74 @@ describe('views (introspectSchema surface)', () => {
     } finally {
       await knex.destroy();
     }
+  });
+});
+
+describe('views: the catalogue of each non-PostgreSQL engine', () => {
+  it('returns no catalogue for an engine without view introspection', () => {
+    assert.equal(viewCatalog('sqlite'), undefined);
+    assert.equal(viewCatalog('postgres'), undefined);
+  });
+
+  it('returns the relations SQL for MySQL and SQL Server', () => {
+    assert.equal(viewCatalog('mysql')?.relationsSql, MYSQL_RELATIONS_SQL);
+    assert.equal(viewCatalog('mariadb')?.relationsSql, MYSQL_RELATIONS_SQL);
+    assert.equal(viewCatalog('mysql')?.columnsSql, undefined);
+    assert.equal(viewCatalog('mssql')?.relationsSql, MSSQL_RELATIONS_SQL);
+    assert.equal(viewCatalog('mssql')?.columnsSql, MSSQL_OBJECT_COLUMNS_SQL);
+  });
+
+  it('sizes the Oracle bindings from the placeholders in the SQL', () => {
+    const oracle = viewCatalog('oracle');
+    assert.ok(oracle);
+    assert.equal(oracle.relationsSql, ORACLE_RELATIONS_SQL);
+    assert.equal(oracle.columnsSql, ORACLE_OBJECT_COLUMNS_SQL);
+    const bindings = oracle.relationsBindings!('HR');
+    assert.equal(bindings.length, (ORACLE_RELATIONS_SQL.match(/\?/g) ?? []).length);
+    assert.ok(bindings.length > 0);
+    assert.ok(bindings.every((value) => value === 'HR'));
+    assert.deepEqual(oracle.columnsBindings!('HR'), ['HR']);
+  });
+
+  it('spells the Oracle scope the way the SQL uses it', () => {
+    assert.equal(ORACLE_SCOPE, "COALESCE(NULLIF(?, ''), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'))");
+    assert.equal(ORACLE_RELATIONS_SQL.includes(ORACLE_SCOPE), true);
+    assert.equal(ORACLE_OBJECT_COLUMNS_SQL.includes(ORACLE_SCOPE), true);
+  });
+
+  it('normalises the kind a catalogue reports, in either key spelling', async () => {
+    const rows = [
+      { name: 'a', kind: 'TABLE' },
+      { table: 'b', KIND: 'View' },
+      { name: 'c', kind: 'materialized view' },
+      { name: 'd', kind: 'materialised view' },
+      { name: 'e', kind: 'foreign table' },
+      { name: 'f', kind: 'something else' },
+      { TABLE: 'g' },
+    ];
+    const catalog = viewCatalog('mysql')!;
+    const seen: Array<{ sql: string; bindings: string[] | undefined }> = [];
+    const relations = await readRelations(
+      async (sql, bindings) => {
+        seen.push({ sql, bindings });
+        return rows;
+      },
+      catalog,
+      'db',
+    );
+    assert.deepEqual(
+      relations.map((row) => [row.name, row.kind]),
+      [
+        ['a', 'table'],
+        ['b', 'view'],
+        ['c', 'materialized view'],
+        ['d', 'materialized view'],
+        ['e', 'foreign table'],
+        ['f', 'table'],
+        ['g', 'table'],
+      ],
+    );
+    assert.equal(seen[0]!.sql, catalog.relationsSql);
+    assert.equal(seen[0]!.bindings, undefined);
   });
 });

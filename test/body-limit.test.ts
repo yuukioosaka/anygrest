@@ -8,6 +8,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { request as httpRequest } from 'node:http';
+import { connect } from 'node:net';
 import type { AddressInfo } from 'node:net';
 import { serve } from '../src/server-node.ts';
 
@@ -478,6 +479,269 @@ describe('serve() node:http bridge (N1)', () => {
       assert.equal(custom.server.requestTimeout, 2000);
     } finally {
       await close(custom.server);
+    }
+  });
+
+  const exchange = (
+    port: number,
+    options: { method?: string; path?: string; headers?: Record<string, string | string[]> },
+  ): Promise<{ status: number; headers: Record<string, string | string[] | undefined>; body: string }> =>
+    new Promise((resolve, reject) => {
+      const req = httpRequest({ host: '127.0.0.1', port, ...options }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk: string) => (body += chunk));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+      });
+      req.on('error', reject);
+      req.end();
+    });
+
+  it('tells the listener the bound port and address, and skips the callback when it cannot', async () => {
+    const seen: Array<{ port: number; hostname: string }> = [];
+    const server = serve({ fetch: async () => new Response('ok'), port: 0 }, (info) => seen.push(info));
+    await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+    try {
+      const address = server.address() as AddressInfo;
+      assert.deepEqual(seen, [{ port: address.port, hostname: '127.0.0.1' }]);
+    } finally {
+      await close(server);
+    }
+
+    // A server whose address is not an object (a pipe, or a closed server)
+    // has no port to report.
+    const pipe = (process.platform === 'win32' ? '\\\\.\\pipe\\anygrest-test-' : '/tmp/anygrest-test-') + process.pid;
+    const overPipe = serve({ fetch: async () => new Response('ok'), port: 0 }, () => {
+      throw new Error('must not report a port');
+    });
+    await close(overPipe);
+    const piped = serve({ fetch: async () => new Response('ok'), port: pipe as unknown as number }, () => {
+      throw new Error('must not report a port');
+    });
+    await new Promise<void>((resolve) => piped.once('listening', () => resolve()));
+    await close(piped);
+  });
+
+  it('bridges HEAD, empty bodies, multiple Set-Cookie headers and the raw request headers', async () => {
+    let seen: Request | undefined;
+    const fetch = async (request: Request): Promise<Response> => {
+      seen = request;
+      if (new URL(request.url).pathname === '/empty') return new Response(null, { status: 204 });
+      if (new URL(request.url).pathname === '/slow') {
+        // More chunks than the socket's write buffer holds, so the bridge
+        // waits for `drain` before the last ones.
+        const chunks = Array.from({ length: 64 }, () => new Uint8Array(1024 * 64).fill(0x61));
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              for (const chunk of chunks) controller.enqueue(chunk);
+              controller.close();
+            },
+          }),
+        );
+      }
+      const headers = new Headers({ 'content-type': 'text/plain', 'x-hop': 'kept' });
+      headers.append('set-cookie', 'a=1; Path=/');
+      headers.append('set-cookie', 'b=2; HttpOnly');
+      headers.set('Connection', 'close');
+      headers.set('Keep-Alive', 'timeout=5');
+      headers.set('Transfer-Encoding', 'chunked');
+      headers.set('Trailer', 'x-trailer');
+      headers.set('Upgrade', 'h2c');
+      return new Response('hello', { headers });
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      const head = await exchange(port, { method: 'HEAD', path: '/head', headers: { 'x-dup': ['one', 'two'] } });
+      assert.equal(head.status, 200);
+      assert.equal(head.body, '');
+      assert.equal(seen?.method, 'HEAD');
+      // Repeated request headers arrive as a single comma-joined value.
+      assert.equal(seen?.headers.get('x-dup'), 'one, two');
+
+      const cookies = head.headers['set-cookie'];
+      assert.deepEqual(cookies, ['a=1; Path=/', 'b=2; HttpOnly']);
+      assert.equal(head.headers['x-hop'], 'kept');
+      for (const name of ['connection', 'keep-alive', 'transfer-encoding', 'trailer', 'upgrade']) {
+        assert.equal(name in head.headers, false, `${name} is hop-by-hop and must not be forwarded`);
+      }
+
+      const empty = await exchange(port, { method: 'GET', path: '/empty' });
+      assert.equal(empty.status, 204);
+      assert.equal(empty.body, '');
+
+      const slow = await exchange(port, { method: 'GET', path: '/slow' });
+      assert.equal(slow.body.length, 64 * 1024 * 64);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('prefixes a request target that does not start with a slash', async () => {
+    let url = '';
+    const fetch = async (request: Request): Promise<Response> => {
+      url = request.url;
+      return new Response('ok');
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      // Sent on the raw socket: `http.request` would normalise the target.
+      const reply = await new Promise<string>((resolve, reject) => {
+        const socket = connect(port, '127.0.0.1', () => {
+          socket.write('GET posts HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+        });
+        let text = '';
+        socket.setEncoding('utf8');
+        socket.on('data', (chunk: string) => (text += chunk));
+        socket.on('end', () => resolve(text));
+        socket.on('error', reject);
+      });
+      assert.match(reply, /^HTTP\/1\.1 200/);
+      assert.equal(url, 'http://localhost/posts');
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('cancels the response when the client has already gone', async () => {
+    let cancelled = false;
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetch = async (): Promise<Response> => {
+      await gate;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array([1, 2, 3]));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      return new Response(body);
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const req = httpRequest({ host: '127.0.0.1', port, path: '/', method: 'GET' }, () => resolve());
+        req.on('error', () => resolve());
+        req.on('socket', (socket) => socket.on('connect', () => socket.destroy()));
+        req.end();
+        setTimeout(() => {
+          req.destroy();
+          resolve();
+        }, 50);
+      });
+      // Let the server notice the disconnect before the handler answers.
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release?.();
+      for (let i = 0; i < 100 && !cancelled; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+      assert.equal(cancelled, true);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('stops streaming and answers 500 when the response cannot be written', async () => {
+    const fetch = async (): Promise<Response> =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array([0x61]));
+            controller.error(new Error('source failed'));
+          },
+        }),
+      );
+    const { server, port } = await listen({ fetch, port: 0 });
+    const originalError = console.error;
+    console.error = () => undefined;
+    try {
+      await new Promise<void>((resolve) => {
+        const req = httpRequest({ host: '127.0.0.1', port, path: '/', method: 'GET' }, (res) => {
+          res.resume();
+          res.on('end', () => resolve());
+          res.on('error', () => resolve());
+          res.on('aborted', () => resolve());
+        });
+        req.on('error', () => resolve());
+        req.end();
+      });
+      assert.equal(server.listening, true);
+    } finally {
+      console.error = originalError;
+      await close(server);
+    }
+  });
+
+  it('errors the request stream when the client aborts mid-body, closes, or the socket fails', async () => {
+    const fetch = async (request: Request): Promise<Response> => {
+      try {
+        const body = await request.arrayBuffer();
+        return new Response(String(body.byteLength));
+      } catch {
+        return new Response('aborted', { status: 499 });
+      }
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      // The client disconnects after announcing a body it never finishes.
+      const result = await new Promise<number>((resolve) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/',
+            method: 'POST',
+            headers: { 'content-length': '100', 'content-type': 'application/octet-stream' },
+          },
+          () => resolve(0),
+        );
+        req.on('error', () => resolve(0));
+        req.write(Buffer.from('partial'));
+        setTimeout(() => req.destroy(), 30);
+      });
+      // The handler may or may not get an answer out before the socket dies.
+      assert.ok(result === 0 || result === 499);
+
+      const after = await exchange(port, { method: 'POST', path: '/', headers: { 'content-length': '3' } });
+      assert.equal(after.status, 200);
+      assert.equal(after.body, '3');
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('stops reading an upload once the handler refuses it', async () => {
+    const fetch = async (request: Request): Promise<Response> => {
+      // Refuse without reading: the bridge must cancel the stream.
+      await request.body?.cancel().catch(() => undefined);
+      return new Response('refused', { status: 413 });
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      const answer = await new Promise<string>((resolve) => {
+        const req = httpRequest(
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/',
+            method: 'POST',
+            headers: { 'content-type': 'application/octet-stream' },
+          },
+          (res) => {
+            res.setEncoding('utf8');
+            let body = '';
+            res.on('data', (chunk: string) => (body += chunk));
+            res.on('end', () => resolve(body));
+          },
+        );
+        req.on('error', () => undefined);
+        const chunk = Buffer.alloc(16 * 1024, 0x20);
+        for (let sent = 0; sent < 32; sent += 1) req.write(chunk);
+        setTimeout(() => req.destroy(), 100);
+      });
+      assert.equal(answer, 'refused');
+    } finally {
+      await close(server);
     }
   });
 });

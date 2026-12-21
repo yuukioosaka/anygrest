@@ -66,4 +66,45 @@ describe('plan media type', () => {
     assert.equal(canonicalMediaType('application/vnd.pgrst.array+json;nulls=stripped'), 'application/vnd.pgrst.array+json;nulls=stripped');
     assert.equal(canonicalMediaType('application/vnd.twkb'), 'application/vnd.twkb');
   });
+
+  it('keeps the canonical name of every media type it knows', () => {
+    for (const [input, expected] of [
+      ['application/geo+json', 'application/geo+json'],
+      ['application/openapi+json', 'application/openapi+json'],
+      ['application/x-www-form-urlencoded', 'application/x-www-form-urlencoded'],
+      ['application/octet-stream', 'application/octet-stream'],
+      ['text/csv', 'text/csv'],
+      ['text/plain', 'text/plain'],
+      ['text/xml', 'text/xml'],
+      ['application/vnd.pgrst.object', 'application/vnd.pgrst.object+json'],
+    ] as const) {
+      assert.equal(canonicalMediaType(input), expected, input);
+    }
+  });
+
+  it('lowercases a for value that is not a media type', () => {
+    assert.equal(canonicalMediaType(' Not A Type '), 'not a type');
+    assert.equal(decodePlanMediaType('application/vnd.pgrst.plan; for="not a type"')?.for, 'not a type');
+  });
+
+  it('accepts spaces around parameters and ignores a malformed tail', () => {
+    assert.deepEqual(decodePlanMediaType('application/vnd.pgrst.plan ; options = analyze|wal ; for = "text/csv";'), {
+      format: 'text',
+      options: ['analyze', 'wal'],
+      for: 'text/csv',
+    });
+    assert.equal(decodePlanMediaType('application/vnd.pgrst.plan; for="application/json"')?.for, 'application/json');
+    // A parameter without a value, with an empty name, an unterminated quote or
+    // a trailing word is dropped; the entry itself is still a plan type.
+    assert.deepEqual(decodePlanMediaType('application/vnd.pgrst.plan; key'), {
+      format: 'text',
+      options: [],
+      for: 'application/json',
+    });
+    assert.deepEqual(decodePlanMediaType('application/vnd.pgrst.plan; =v')?.options, []);
+    assert.deepEqual(decodePlanMediaType('application/vnd.pgrst.plan; a="unterminated')?.options, []);
+    assert.deepEqual(decodePlanMediaType('application/vnd.pgrst.plan; options=analyze foo')?.options, ['analyze']);
+    assert.equal(decodePlanMediaType('app lication/json'), null);
+    assert.equal(decodePlanMediaType('application/js on'), null);
+  });
 });
