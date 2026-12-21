@@ -170,7 +170,8 @@ async function handle(
  * The request body as a web `ReadableStream`, fed by the `node:http` request.
  * Nothing is buffered here: the handler reads (or refuses) the stream itself.
  * A client that disconnects mid-body errors the stream; an oversized body is
- * answered by the handler's own limit and the rest of the upload is discarded.
+ * answered by the handler's own limit and the rest of the upload is stopped
+ * (`cancel`) instead of being drained.
  */
 function toWebStream(req: IncomingMessage, res: ServerResponse): ReadableStream<Uint8Array> {
   let onData: ((chunk: Buffer) => void) | undefined;
@@ -184,7 +185,7 @@ function toWebStream(req: IncomingMessage, res: ServerResponse): ReadableStream<
     if (onData !== undefined) req.off('data', onData);
     if (onEnd !== undefined) req.off('end', onEnd);
     if (onError !== undefined) req.off('error', onError);
-    if (onClose !== undefined) req.off('close', onClose);
+    if (onClose !== undefined) res.off('close', onClose);
   };
   return new ReadableStream<Uint8Array>({
     start(controller) {
@@ -192,7 +193,6 @@ function toWebStream(req: IncomingMessage, res: ServerResponse): ReadableStream<
         try {
           controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
         } catch {
-          // The stream was cancelled or errored by the handler: stop reading.
           detach();
           req.pause();
           return;
@@ -237,10 +237,6 @@ function toWebStream(req: IncomingMessage, res: ServerResponse): ReadableStream<
       // The handler refused the body (e.g. 413): stop reading the rest of the
       // upload instead of draining an unbounded stream.
       req.pause();
-      // An unread body makes the connection unusable for keep-alive, so the
-      // response ends the connection rather than letting the next request
-      // inherit the rest of this upload.
-      res.setHeader('connection', 'close');
     },
   });
 }

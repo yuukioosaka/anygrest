@@ -378,41 +378,41 @@ describe('serve() node:http bridge (N1)', () => {
     const { server, port } = await listen({ fetch: anygrest.fetch, port: 0 });
     try {
       const result = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        // The client announces 1 MB and writes a bounded prefix, then stops:
+        // the server must answer 413 without waiting for the rest.
         const req = httpRequest(
-          { host: '127.0.0.1', port, path: '/posts', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(1_000_000) } },
+          {
+            host: '127.0.0.1',
+            port,
+            path: '/posts',
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'content-length': String(1_000_000) },
+          },
           (res) => {
-            let body = '';
             res.setEncoding('utf8');
+            let body = '';
             res.on('data', (chunk: string) => {
               body += chunk;
+              // The client stopped writing, so the response body never ends:
+              // finish once the error body has arrived.
+              if (body.includes('PGRST113')) {
+                resolve({ status: res.statusCode ?? 0, body });
+                res.destroy();
+              }
             });
-            res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
             res.on('error', reject);
           },
         );
-        req.on('error', (error) => {
-          // The server may reset the connection after answering.
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'EPIPE' || code === 'ECONNRESET') resolve({ status: 413, body: '' });
-          else reject(error);
-        });
-        const chunk = Buffer.from('{"title":"' + 'x'.repeat(64 * 1024 - 20) + '","user_id":1}');
-        let sent = 0;
-        const pump = (): void => {
-          while (sent < 1_000_000) {
-            sent += chunk.length;
-            if (!req.write(chunk)) {
-              req.once('drain', pump);
-              return;
-            }
-          }
-          req.end();
-        };
-        pump();
+        req.on('error', () => undefined);
+        const chunk = Buffer.alloc(16 * 1024, 0x20);
+        for (let sent = 0; sent < 256 * 1024; sent += chunk.length) {
+          if (!req.write(chunk)) break;
+        }
       });
       assert.equal(result.status, 413);
-      if (result.body !== '') assert.equal(JSON.parse(result.body).code, 'PGRST113');
+      assert.equal(JSON.parse(result.body).code, 'PGRST113');
     } finally {
+      server.closeAllConnections?.();
       await close(server);
       await anygrest.close();
     }
