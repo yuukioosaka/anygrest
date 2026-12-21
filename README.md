@@ -46,7 +46,7 @@ import { createAnygrest } from 'anygrest';
 
 const anygrest = await createAnygrest(
   { knex: knex({ client: 'pg', connection: process.env.DATABASE_URL }), dialect: 'postgres' },
-  { maxRows: 1000, pathPrefix: ['rest', 'v1'] },
+  { pathPrefix: ['rest', 'v1'] },
 );
 serve({ fetch: anygrest.fetch, port: 3000 });
 ```
