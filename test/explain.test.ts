@@ -396,6 +396,38 @@ describe('explain on CockroachDB', () => {
   });
 });
 
+describe('explain on MySQL text plans', () => {
+  it('returns a text plan when the driver returns a native string', async () => {
+    const { database } = stubDatabase('mysql', () => [{ EXPLAIN: '-> Filter: (posts.id = 1)\n    -> Table scan on posts' }]);
+    const explainer = explainFor('mysql')!;
+    const text = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'text', options: [], for: 'application/json' });
+    assert.deepEqual(text, { format: 'text', body: '-> Filter: (posts.id = 1)\n    -> Table scan on posts' });
+    const analyzeText = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'text', options: ['analyze'], for: 'application/json' });
+    assert.deepEqual(analyzeText, { format: 'text', body: '-> Filter: (posts.id = 1)\n    -> Table scan on posts' });
+    const analyzeJson = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: ['analyze'], for: 'application/json' });
+    assert.equal(analyzeJson.format, 'json');
+    const mariadb = explainFor('mariadb')!;
+    const { database: mariaDb } = stubDatabase('mariadb', () => [{ 'ANALYZE': '{"query_block":{"select_id":1}}' }]);
+    const mariaText = await mariadb.explain(mariaDb, { sql: 'select 1' }, { format: 'text', options: ['analyze'], for: 'application/json' });
+    assert.equal(mariaText.format, 'text');
+    const mariaJson = await mariadb.explain(mariaDb, { sql: 'select 1' }, { format: 'json', options: ['analyze'], for: 'application/json' });
+    assert.equal(mariaJson.format, 'json');
+  });
+});
+
+describe('explain on CockroachDB text plans', () => {
+  it('returns the plan text and JSON-wraps it', async () => {
+    const { database } = stubDatabase('cockroachdb', () => [{ info: 'scan posts' }, { info: 'filter' }]);
+    const explainer = explainFor('cockroachdb')!;
+    const text = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'text', options: [], for: 'application/json' });
+    assert.deepEqual(text, { format: 'text', body: 'scan posts\nfilter' });
+    const json = await explainer.explain(database, { sql: 'select id from posts' }, { format: 'json', options: [], for: 'application/json' });
+    assert.equal(json.format, 'json');
+    assert.equal(JSON.stringify(json.body).includes('scan posts'), true);
+    assert.equal(JSON.stringify(json.body).includes('filter'), true);
+  });
+});
+
 describe('EXPLAIN and aggregates are off unless enabled', () => {
   it('still refuses an aggregate on a setof result when EXPLAIN is on but dbAggregates is off', async () => {
     const db = { knex: createSqliteKnex(), dialect: 'postgres' as const };

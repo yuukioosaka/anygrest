@@ -102,11 +102,14 @@ describe('access log (Logger/Apache.hs)', () => {
 
   it('logAccess writes the line only when the level admits the status', () => {
     const lines: string[] = [];
-    logAccess((line) => lines.push(line), 'error', record);
+    const logger = (line: string): void => {
+      lines.push(line);
+    };
+    logAccess(logger, 'error', record);
     assert.deepEqual(lines, []);
-    logAccess((line) => lines.push(line), 'error', { ...record, status: 503 });
+    logAccess(logger, 'error', { ...record, status: 503 });
     assert.equal(lines.length, 1);
-    assert.match(lines[0]!, /" 503 26 /);
+    assert.match(String(lines[0]), /" 503 26 /);
   });
 
   it('stderrLogger writes the line to stderr with a trailing newline', () => {

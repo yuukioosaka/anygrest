@@ -3,7 +3,7 @@ import { after, before, describe, it } from 'node:test';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
 import type { Database } from '../src/db/knex.ts';
-import type { SchemaCache } from '../src/db/schema.ts';
+import type { ComputedRelationMeta, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../src/db/schema.ts';
 import { AnygrestError } from '../src/errors.ts';
 import { parseQuery } from '../src/query/parser.ts';
 import {
@@ -12,11 +12,6 @@ import {
   handlerStatement,
   missingRelationHint,
   type ComputedJoin,
-  type ComputedRelationMeta,
-  type LegacyHandler,
-  type RelationMeta,
-  type RelationReference,
-  type TableMeta,
 } from '../src/sql/read.ts';
 
 const column = (name: string, dataType = 'text'): TableMeta['columns'][number] =>
@@ -241,8 +236,8 @@ describe('computed relation helpers', () => {
     const embedded = [{ id: 1, child: [{ id: 2, hidden: true }], other: [{ id: 3, hidden: true }] }];
     stripUnrequested(embedded, [
       { kind: 'column', column: 'id', alias: 'id' },
-      { kind: 'relation', alias: 'child', table: 'child', children: [{ kind: 'column', column: 'id', alias: 'id' }] },
-      { kind: 'relation', alias: 'other', table: 'other', children: [{ kind: 'column', column: '*', alias: '*' }] },
+      { kind: 'relation', alias: 'child', table: 'child', joinType: 'left', orders: [], children: [{ kind: 'column', column: 'id', alias: 'id' }] },
+      { kind: 'relation', alias: 'other', table: 'other', joinType: 'left', orders: [], children: [{ kind: 'column', column: '*', alias: '*' }] },
     ]);
     assert.deepEqual(embedded, [{ id: 1, child: [{ id: 2 }], other: [{ id: 3, hidden: true }] }]);
   });

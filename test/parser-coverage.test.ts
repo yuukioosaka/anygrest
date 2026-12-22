@@ -119,36 +119,36 @@ describe('select parsing details', () => {
 
   it('reads the bare count shorthand when the table has no count column', () => {
     const nodes = parseSelect('count', { table: 'posts', isColumn: (_table, name) => name !== 'count' });
-    const node = nodes[0] as ColumnNode;
-    assert.equal(node.aggregate, 'count');
-    assert.equal(node.alias, 'count');
+    const [node] = nodes as ColumnNode[];
+    assert.equal(node?.aggregate, 'count');
+    assert.equal(node?.alias, 'count');
   });
 
   it('reads the bare count as a column when the table has one', () => {
     const nodes = parseSelect('count', { table: 'posts', isColumn: () => true });
-    const node = nodes[0] as ColumnNode;
-    assert.equal(node.aggregate, undefined);
-    assert.equal(node.column, 'count');
+    const [node] = nodes as ColumnNode[];
+    assert.equal(node?.aggregate, undefined);
+    assert.equal(node?.column, 'count');
   });
 
   it('reads an aggregate on a column', () => {
     const [node] = parseSelect('total:amount.sum()::text') as ColumnNode[];
-    assert.equal(node.aggregate, 'sum');
-    assert.equal(node.alias, 'total');
-    assert.equal(node.cast, 'text');
-    assert.equal(node.column, 'amount');
+    assert.equal(node?.aggregate, 'sum');
+    assert.equal(node?.alias, 'total');
+    assert.equal(node?.cast, 'text');
+    assert.equal(node?.column, 'amount');
   });
 
   it('reads an aggregate without a cast', () => {
     const [node] = parseSelect('amount.avg()') as ColumnNode[];
-    assert.equal(node.aggregate, 'avg');
-    assert.equal(node.cast, undefined);
+    assert.equal(node?.aggregate, 'avg');
+    assert.equal(node?.cast, undefined);
   });
 
   it('reads an aggregate on an empty column as the count of all rows', () => {
     const [node] = parseSelect('count()') as ColumnNode[];
-    assert.equal(node.aggregate, 'count');
-    assert.equal(node.column, '');
+    assert.equal(node?.aggregate, 'count');
+    assert.equal(node?.column, '');
   });
 
   it('reads a cast after a JSON access and after a column', () => {
@@ -162,15 +162,15 @@ describe('select parsing details', () => {
 
   it('reads a qualified column name', () => {
     const [node] = parseSelect('tsearch.tsearch_to_tsvector') as ColumnNode[];
-    assert.equal(node.column, 'tsearch.tsearch_to_tsvector');
-    assert.equal(node.qualifiedName, 'tsearch.tsearch_to_tsvector');
+    assert.equal(node?.column, 'tsearch.tsearch_to_tsvector');
+    assert.equal(node?.qualifiedName, 'tsearch.tsearch_to_tsvector');
   });
 
   it('reads a quoted alias and a cast written before the aggregate', () => {
     const [node] = parseSelect('total:amount::int.sum()') as ColumnNode[];
-    assert.equal(node.aggregate, 'sum');
-    assert.equal(node.inputCast, 'int');
-    assert.equal(node.outputCast, undefined);
+    assert.equal(node?.aggregate, 'sum');
+    assert.equal(node?.inputCast, 'int');
+    assert.equal(node?.cast, undefined);
   });
 
   it('reads a spread with a cardinality hint', () => {
@@ -201,18 +201,18 @@ describe('select parsing details', () => {
 
   it('reads a quoted column name with a cast', () => {
     const [node] = parseSelect('"a::b"::int') as ColumnNode[];
-    assert.equal(node.column, 'a::b');
-    assert.equal(node.cast, 'int');
+    assert.equal(node?.column, 'a::b');
+    assert.equal(node?.cast, 'int');
   });
 
   it('reads a quoted column name with an embedded quote', () => {
     const [node] = parseSelect('"a""b"') as ColumnNode[];
-    assert.equal(node.column, 'a"b');
+    assert.equal(node?.column, 'a"b');
   });
 
   it('reads a column with an escaped quote inside the quoted name', () => {
     const [node] = parseSelect('"a\\"b"') as ColumnNode[];
-    assert.equal(node.column, 'a"b');
+    assert.equal(node?.column, 'a"b');
   });
 
   it('reads a JSON path with a quoted key', () => {

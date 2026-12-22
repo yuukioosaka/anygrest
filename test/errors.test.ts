@@ -4,6 +4,18 @@ import { AnygrestError, errorResponseInit, errorVerbosity, isConnectionError, ma
 
 const translate = (error: unknown) => translateDbError(error, 'postgres');
 
+describe('oracle error number parsing', () => {
+  it('reads the number from errorNum, the code or the message text', async () => {
+    const { oracleSqlState, matchOracleColumn } = await import('../src/errors/oracle.ts');
+    assert.deepEqual(matchOracleColumn('ORA-00904: "users.nope": invalid identifier'), { table: null, column: 'users.nope' });
+    assert.equal(matchOracleColumn('ORA-00001: unique constraint'), null);
+    assert.equal(oracleSqlState({ errorNum: 904 }), '42703');
+    assert.equal(oracleSqlState({ code: 'ORA-00001: x' }), '23505');
+    assert.equal(oracleSqlState('ORA-00942: table or view does not exist' as never), '42P01');
+    assert.equal(oracleSqlState({ errorNum: 'x' }), null);
+  });
+});
+
 describe('client error verbosity default', () => {
   it('defaults to minimal (unlike PostgREST verbose)', () => {
     assert.equal(errorVerbosity(undefined), 'minimal');
@@ -706,9 +718,9 @@ describe("RAISE sqlstate 'PGRST' parsing failures", () => {
   it('answers PGRST121 when MESSAGE is not a JSON object with code and message', () => {
     for (const message of ['not json', '[]', '{"code":"X"}', '{"message":"m"}', '{"code":1,"message":"m"}']) {
       const error = raise(message, JSON.stringify({ status: 400, headers: {} }));
-      assert.equal(error.status, 500, message);
-      assert.equal(error.code, 'PGRST121', message);
-      assert.match(error.details ?? '', /Invalid JSON value for MESSAGE/);
+      assert.equal(error.status, 500, String(message));
+      assert.equal(error.code, 'PGRST121', String(message));
+      assert.match(String(error.details ?? ''), /Invalid JSON value for MESSAGE/);
       assert.match(error.hint ?? '', /MESSAGE must be a JSON object/);
     }
   });
@@ -721,8 +733,8 @@ describe("RAISE sqlstate 'PGRST' parsing failures", () => {
     assert.match(missing.hint ?? '', /DETAIL must be a JSON object/);
     for (const detail of ['not json', '[]', '{"status":"x","headers":{}}', '{"status":400}', '{"status":400,"headers":[]}']) {
       const error = raise(msg, detail);
-      assert.equal(error.code, 'PGRST121', detail);
-      assert.match(error.details ?? '', /Invalid JSON value for DETAIL/);
+      assert.equal(error.code, 'PGRST121', String(detail));
+      assert.match(String(error.details ?? ''), /Invalid JSON value for DETAIL/);
     }
   });
 

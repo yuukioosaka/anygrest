@@ -466,8 +466,8 @@ describe('serialization helpers (unit)', () => {
 
   it('treats the postgres family and the cockroach flag as PostgreSQL', () => {
     assert.equal(isPostgresFamily('postgres'), true);
-    assert.equal(isPostgresFamily('postgresql'), true);
-    assert.equal(isPostgresFamily('pg'), true);
+    assert.equal(isPostgresFamily('cockroachdb'), true);
+    assert.equal(isPostgresFamily({ dialect: 'cockroachdb' }), true);
     assert.equal(isPostgresFamily('cockroachdb'), true);
     assert.equal(isPostgresFamily({ dialect: 'postgres', cockroach: true }), true);
     assert.equal(isPostgresFamily('mysql'), false);

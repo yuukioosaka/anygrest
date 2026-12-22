@@ -18,7 +18,7 @@ function tableOf(over: Partial<TableMeta> = {}): TableMeta {
 }
 
 function prefs(header: string): WritePreferences {
-  return parsePrefer(new URLSearchParams([['prefer', header]]));
+  return parsePrefer(`prefer=${header}`);
 }
 
 const base = {

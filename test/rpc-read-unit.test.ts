@@ -485,36 +485,24 @@ describe('RPC argument resolution', () => {
     const csvBody = bodyArguments('a\n1', 'csv');
     assert.equal(csvBody.raw, '{"a":"1"}');
     assert.equal(csvBody.named.get('a'), '1');
-    const csvMatch = resolveFunction(
-      cache,
-      'take_csv',
-      {
-        schema: cache,
-        name: 'take_csv',
-        query: rpcQueryParameters(new URLSearchParams(), false, cache, 'take_csv'),
-        body: { ...csvBody, named: new Map(), written: undefined },
-        media: 'csv',
-        method: 'POST',
-        argumentKeys: [],
-      },
-      'POST',
+    assert.throws(
+      () =>
+        resolveFunction(
+          cache,
+          'take_csv',
+          {
+            schema: cache,
+            name: 'take_csv',
+            query: rpcQueryParameters(new URLSearchParams(), false, cache, 'take_csv'),
+            body: csvBody,
+            media: 'csv',
+            method: 'POST',
+          },
+          'POST',
+        ),
+      (error: AnygrestError) =>
+        error.code === 'PGRST202' && /with parameter a, but no matches/.test(String(error.details ?? '')),
     );
-    assert.equal(csvMatch.raw, '{"a":"1"}');
-    const emptyCsv = resolveFunction(
-      cache,
-      'take_csv',
-      {
-        schema: cache,
-        name: 'take_csv',
-        query: rpcQueryParameters(new URLSearchParams(), false, cache, 'take_csv'),
-        body: bodyArguments('a\n', 'csv'),
-        media: 'csv',
-        method: 'POST',
-        argumentKeys: [],
-      },
-      'POST',
-    );
-    assert.equal(emptyCsv.raw, '{}');
   });
 
   it('answers 300 PGRST203 when several single-unnamed-parameter routines fit', () => {
@@ -869,19 +857,19 @@ describe('RPC argument resolution', () => {
 
   it('builds the no-routine error for every media and parameter count', () => {
     const cache = schema([], [], new Map());
-    const text = noRpcError(cache, 'f', [], { method: 'POST', media: 'text' }, []);
-    assert.equal(text.message, 'Could not find the function public.f in the schema cache');
+    const text = noRpcError(cache, 'f', [], { method: 'POST' as const, media: 'text' }, []);
+    assert.equal(String(text.message), 'Could not find the function public.f in the schema cache');
     assert.equal(text.hint, null);
-    const xml = noRpcError(cache, 'f', [], { method: 'POST', media: 'xml' }, []);
-    assert.match(xml.details ?? '', /single unnamed xml parameter/);
-    const bytea = noRpcError(cache, 'f', [], { method: 'POST', media: 'bytea' }, []);
-    assert.match(bytea.details ?? '', /single unnamed bytea parameter/);
-    const json = noRpcError(cache, 'f', [], { method: 'POST', media: 'json' }, []);
-    assert.match(json.details ?? '', /without parameters or with a single unnamed json\/jsonb parameter/);
-    const two = noRpcError(cache, 'f', ['a', 'b'], { method: 'POST', media: 'json' }, []);
-    assert.match(two.details ?? '', /with parameters a, b or with a single unnamed json\/jsonb parameter/);
-    const one = noRpcError(cache, 'f', ['a'], { method: 'GET', media: 'json' }, []);
-    assert.match(one.details ?? '', /with parameter a, but no matches/);
+    const xml = noRpcError(cache, 'f', [], { method: 'POST' as const, media: 'xml' }, []);
+    assert.match(String(xml.details ?? ''), /single unnamed xml parameter/);
+    const bytea = noRpcError(cache, 'f', [], { method: 'POST' as const, media: 'bytea' }, []);
+    assert.match(String(bytea.details ?? ''), /single unnamed bytea parameter/);
+    const json = noRpcError(cache, 'f', [], { method: 'POST' as const, media: 'json' }, []);
+    assert.match(String(json.details ?? ''), /without parameters or with a single unnamed json\/jsonb parameter/);
+    const two = noRpcError(cache, 'f', ['a', 'b'], { method: 'POST' as const, media: 'json' }, []);
+    assert.match(String(two.details ?? ''), /with parameters a, b or with a single unnamed json\/jsonb parameter/);
+    const one = noRpcError(cache, 'f', ['a'], { method: 'GET' as const, media: 'json' }, []);
+    assert.match(String(one.details ?? ''), /with parameter a, but no matches/);
   });
 
   it('hints the closest routine name or parameter list', () => {

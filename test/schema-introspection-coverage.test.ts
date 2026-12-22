@@ -692,7 +692,7 @@ it('handles two many-to-many pairs over one junction table', () => {
         assert.equal(raised.details.length, 2);
         for (const detail of raised.details) {
           assert.equal(detail.cardinality, 'one-to-many');
-          assert.match(detail.relationship, /^first_second_id_[12]_fkey using second\(id\) and first\(second_id_[12]\)$/);
+          assert.match(String(detail.relationship), /^first_second_id_[12]_fkey using second\(id\) and first\(second_id_[12]\)$/);
         }
         return true;
       },

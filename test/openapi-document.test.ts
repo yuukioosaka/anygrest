@@ -330,7 +330,10 @@ describe('buildOpenApi: table path items', () => {
       targetTable: 'clients',
       targetColumn: 'id',
       cardinality: 'many',
-      columns: ['client_id', 'tenant_id'],
+      columns: [
+        { column: 'client_id', foreignColumn: 'id' },
+        { column: 'tenant_id', foreignColumn: 'tenant_id' },
+      ],
     };
     const posts = table('posts', [column('client_id', { dataType: 'integer' })], { forward: [composite] });
     const doc = build(cacheWith([posts, table('clients', [column('id', { dataType: 'integer' })])]));
@@ -475,7 +478,7 @@ describe('buildOpenApi: routine path items', () => {
       type: 'array',
     });
     const post = item.post as { parameters: Record<string, unknown>[] };
-    const schema = (post.parameters[0] as { schema: { properties: Record<string, Record<string, unknown>> } }).schema;
+    const schema = (post.parameters[0] as { schema: { properties: Record<string, Record<string, unknown>>; required?: unknown } }).schema;
     // A variadic parameter's items are the array type itself.
     assert.deepEqual(schema.properties.values!.items, { type: 'array' });
     assert.deepEqual(schema.required, ['factor']);

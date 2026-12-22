@@ -11,6 +11,7 @@ import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { SchemaCache, type TableMeta } from '../src/db/schema.ts';
 import { AnygrestError } from '../src/errors.ts';
 import { parseQuery } from '../src/query/parser.ts';
+import { parseRequest } from '../src/query/request.ts';
 import {
   applyOrderTerms,
   embedNullCondition,
@@ -153,26 +154,27 @@ describe('computed relationships over SQLite', () => {
 describe('related orders and json paths', () => {
 
   it('handles ambient filters and paths', async () => {
-    const query = parseQuery(new URLSearchParams('select=id,name,posts(id)'));
-    const condition = { kind: 'condition', column: 'title', operator: 'eq', value: 'first', negated: false } as never;
-    const result = await executeRead(database, anygrest.schema, 'owners', query, {
-      ambientFilters: new Map([['posts', condition]]),
-      ambientLogic: new Map([['posts', [condition]]]),
-      ambientFilterPaths: new Map([['posts.title', ['posts', 'title']]]),
-    });
+    const search = new URLSearchParams('select=id,name,posts(id,comments(id))&posts.title=eq.first&posts.comments.body=eq.a&or=(posts.title.eq.first)');
+    const { query } = parseRequest('owners', 'GET', search, new Headers(), null, anygrest.schema);
+    assert.ok(query !== null);
+    assert.equal(query.ambientFilters?.has('posts'), true);
+    assert.deepEqual(query.ambientFilterPaths?.get('posts'), ['posts', 'comments']);
+    const result = await executeRead(database, anygrest.schema, 'owners', query);
     assert.equal(result.rows.length, 2);
     assert.deepEqual((result.rows[0]!.posts as Array<{ id: number }>).map((post) => post.id), [1]);
   });
 
   it('applies ambient logic and paths without an ambient filter', async () => {
-    const query = parseQuery(new URLSearchParams('select=id,name,posts(id)'));
-    const condition = { kind: 'condition', column: 'title', operator: 'eq', value: 'first', negated: false } as never;
-    const result = await executeRead(database, anygrest.schema, 'owners', query, {
-      ambientLogic: new Map([['posts', [condition]]]),
-      ambientFilterPaths: new Map([['posts.title', ['posts', 'title']]]),
+    const search = new URLSearchParams('select=id,name,posts(id)&or=(posts.title.eq.first)');
+    const { query } = parseRequest('owners', 'GET', search, new Headers(), null, anygrest.schema);
+    assert.ok(query !== null);
+    const result = await executeRead(database, anygrest.schema, 'owners', {
+      ...query,
+      ambientFilters: undefined,
+      ambientLogic: new Map([['posts', [{ kind: 'condition', column: 'title', operator: 'eq', value: 'first', negated: false }]]]),
     });
     assert.equal(result.rows.length, 2);
-    assert.deepEqual((result.rows[0]!.posts as Array<{ id: number }>).map((post) => post.id), [1, 2]);
+    assert.deepEqual((result.rows[0]!.posts as Array<{ id: number }>).map((post) => post.id), [1]);
   });
 
   it('orders by a json path', async () => {
