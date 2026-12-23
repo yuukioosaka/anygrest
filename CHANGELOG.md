@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.12 (2026-12-24)
+
+### Fixed
+
+- **Code review findings in writes, reads, RPC types and request parsing.** `Prefer: max-affected` is enforced from parsed preferences (and on inserts, unless `handling=lenient`); composite primary keys are read back and restricted by the full key tuple; bounded mutations on MySQL/MariaDB/MSSQL use the primary-key row selection; `fillPlaceholders` no longer replaces `?` inside SQL literals, E-strings, dollar quotes or the `??` operator; quoted PostgreSQL type names stay case-sensitive in `validatedType`; payload column names are only folded case-insensitively on folding engines; and `upsertWithOnConflict` no longer adds stray binds without a placeholder (`needsKeyFilter`).
+- **Non-RETURNING insert read-back.** MySQL `insertId` 0 with a payload-supplied string or numeric key is treated as unset; Oracle/MSSQL result rows are matched back to payload rows by key value; MySQL upsert rows without a reported key fall back to the conflict target; `readReturnedRows` returns an empty result rather than reading the whole table when the supplied keys identify no row.
+
+### Changed
+
+- **Dead code removed.** Unreferenced helpers (`typesEqual`, `quoteOracle`, `scalarRow`, `oneColumn`, `rsResult`, `alignColumns`, `withDefaultLiterals`, `columnList`, `deleteReturning`, `idFilter`) and unused locals were removed.
+
 ## 0.8.11 (2026-12-21)
 
 ### Changed
