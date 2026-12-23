@@ -17,8 +17,12 @@ import { applyGucHeaders, applyGucStatus, decodeGucHeaders, decodeGucStatus, san
 import {
   apacheLogLine,
   apacheTimestamp,
+  clientAddress,
+  httpVersionOf,
+  logAccess,
   parseLogLevel,
   shouldLogResponse,
+  stderrLogger,
   type AccessLogRecord,
 } from '../src/log.ts';
 
@@ -94,6 +98,66 @@ describe('access log (Logger/Apache.hs)', () => {
     assert.equal(shouldLogResponse('warn', 200), false);
     assert.equal(shouldLogResponse('info', 200), true);
     assert.equal(shouldLogResponse('debug', 200), true);
+  });
+
+  it('logAccess writes the line only when the level admits the status', () => {
+    const lines: string[] = [];
+    const logger = (line: string): void => {
+      lines.push(line);
+    };
+    logAccess(logger, 'error', record);
+    assert.deepEqual(lines, []);
+    logAccess(logger, 'error', { ...record, status: 503 });
+    assert.equal(lines.length, 1);
+    assert.match(String(lines[0]), /" 503 26 /);
+  });
+
+  it('stderrLogger writes the line to stderr with a trailing newline', () => {
+    const writes: string[] = [];
+    const original = process.stderr.write;
+    process.stderr.write = ((chunk: string | Uint8Array) => {
+      writes.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write;
+    try {
+      stderrLogger('one line');
+    } finally {
+      process.stderr.write = original;
+    }
+    assert.deepEqual(writes, ['one line\n']);
+  });
+
+  it('formats a negative UTC offset with a minus sign', () => {
+    class WestDate extends Date {
+      override getTimezoneOffset(): number {
+        return 540;
+      }
+    }
+    assert.equal(apacheTimestamp(new WestDate(2026, 11, 5, 18, 6, 5)), '05/Dec/2026:18:06:05 -0900');
+  });
+
+  it('clientAddress believes X-Forwarded-For only when trusted and falls back to the socket', () => {
+    const forwarded = new Request('http://localhost/', { headers: { 'x-forwarded-for': '203.0.113.7, 10.0.0.1' } });
+    assert.equal(clientAddress(forwarded, true, '-'), '203.0.113.7');
+    assert.equal(clientAddress(forwarded, false, '-'), '-');
+
+    // An empty X-Forwarded-For falls back to the socket address.
+    const blank = new Request('http://localhost/', { headers: { 'x-forwarded-for': ' , ' } });
+    assert.equal(clientAddress(blank, true, '-'), '-');
+
+    const normalized = Object.assign(new Request('http://localhost/'), {
+      raw: { socket: { remoteAddressNormalized: '127.0.0.1', remoteAddress: '::ffff:127.0.0.1' } },
+    });
+    assert.equal(clientAddress(normalized, false, '-'), '127.0.0.1');
+
+    const bare = Object.assign(new Request('http://localhost/'), { raw: { socket: { remoteAddress: '::1' } } });
+    assert.equal(clientAddress(bare, false, '-'), '::1');
+  });
+
+  it('httpVersionOf reads the raw HTTP version, defaulting to 1.1', () => {
+    assert.equal(httpVersionOf({ httpVersion: '2.0' }), '2.0');
+    assert.equal(httpVersionOf({ httpVersion: '' }), '1.1');
+    assert.equal(httpVersionOf(undefined), '1.1');
   });
 });
 
@@ -399,5 +463,63 @@ describe('response.headers guc end to end (PostgreSQL)', { skip: databaseUrl ===
     assert.equal(mutation.status, 204);
     assert.equal(mutation.headers.get('x-custom-header'), 'mykey=myval');
     await mutation.arrayBuffer();
+  });
+});
+describe('guc branch coverage', () => {
+  it('lets a guc replace content-type and keeps repeated guc names', async () => {
+    const { applyGucHeaders } = await import('../src/http/guc.ts');
+    const base = new Response('{}', { status: 200, headers: { 'content-type': 'application/json', 'x-a': '0' } });
+    const replaced = applyGucHeaders(base, [{ name: 'Content-Type', value: 'text/plain' }]);
+    assert.equal(replaced.headers.get('content-type'), 'text/plain');
+    assert.equal(replaced.headers.get('x-a'), '0');
+    const repeated = applyGucHeaders(new Response('{}'), [
+      { name: 'set-cookie', value: 'a=1' },
+      { name: 'set-cookie', value: 'b=2' },
+    ]);
+    assert.deepEqual(repeated.headers.getSetCookie(), ['a=1', 'b=2']);
+    const added = applyGucHeaders(new Response('{}'), [{ name: 'x-new', value: 'v' }]);
+    assert.equal(added.headers.get('x-new'), 'v');
+  });
+
+  it('keeps the status when the guc matches and drops framing on 204/304', async () => {
+    const { applyGucStatus } = await import('../src/http/guc.ts');
+    const same = new Response('{}', { status: 200 });
+    assert.equal(applyGucStatus(same, 200), same);
+    const noContent = applyGucStatus(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }), 204);
+    assert.equal(noContent.status, 204);
+    assert.equal(noContent.headers.get('content-type'), null);
+    const notModified = applyGucStatus(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }), 304);
+    assert.equal(notModified.status, 304);
+  });
+
+  it('sanitizes raise headers with dropped reasons', async () => {
+    const { sanitizeRaiseHeaders } = await import('../src/http/guc.ts');
+    const result = sanitizeRaiseHeaders({
+      'Content-Type': 'text/plain',
+      'bad name': 'x',
+      'x-bad-value': 'a\nb',
+      'Content-Length': '5',
+      'x-ok': 'yes',
+    });
+    assert.deepEqual(result.headers, { 'x-ok': 'yes' });
+    assert.deepEqual(result.dropped, [
+      { name: 'Content-Type', reason: 'refused' },
+      { name: 'bad name', reason: 'invalid-name' },
+      { name: 'x-bad-value', reason: 'invalid-value' },
+      { name: 'Content-Length', reason: 'refused' },
+    ]);
+  });
+
+  it('decodes guc headers with null, non-array and non-string entries', async () => {
+    const { decodeGucHeaders, decodeGucStatus } = await import('../src/http/guc.ts');
+    assert.deepEqual(decodeGucHeaders(undefined), []);
+    assert.throws(() => decodeGucHeaders('null'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('{}'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('[null]'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('[[]]'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('[{"a": 1}]'), /JSON array/);
+    assert.equal(decodeGucStatus(undefined), null);
+    assert.equal(decodeGucStatus('201 Created'), 201);
+    assert.throws(() => decodeGucStatus('abc'), /status code/);
   });
 });

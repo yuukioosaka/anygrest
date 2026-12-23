@@ -35,6 +35,7 @@
     "start": "node dist/src/server-node.js",
     "typecheck": "tsc -p tsconfig.test.json",
     "test": "node --import tsx --test --test-force-exit test/*.test.ts",
+    "test:coverage": "node --import tsx --experimental-test-coverage --test-coverage-include=\"src/**/*.ts\" --test --test-force-exit test/*.test.ts",
     "test:integration": "node --import tsx test/integration/setup.ts",
     "test:live": "node --import tsx --test test/integration/live.test.ts",
     "compat:probe": "tsx test/integration/compat-probe.ts",

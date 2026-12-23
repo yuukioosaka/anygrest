@@ -13,6 +13,7 @@ import { createAnygrest, headerObject, type Anygrest, type AnygrestApp } from '.
 import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { seedDemo } from '../src/demo.ts';
+import { decodedRoutePath, stripRoutePrefix } from '../src/router.ts';
 
 let database: Database;
 let anygrest: Anygrest;
@@ -81,6 +82,14 @@ describe('routing: the root', () => {
     const { status, body } = await call('/');
     assert.equal(status, 200);
     assert.equal(body.swagger, '2.0');
+  });
+
+  it('answers HEAD / with the document headers and no body', async () => {
+    const response = await anygrest.app.fetch(new Request('http://localhost/', { method: 'HEAD' }));
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') ?? '', /^application\/openapi\+json/);
+    assert.equal(response.headers.get('content-length'), null);
+    assert.equal(await response.text(), '');
   });
 
   // The router matches strictly, exactly like Hono: `//` is an empty first
@@ -344,5 +353,41 @@ describe('routing: forwarded client address', () => {
   it('derives nothing when the chain is empty or absent', () => {
     assert.equal(headerObject(new Headers({ 'x-forwarded-for': '  ' }), true)['x-real-ip'], undefined);
     assert.equal(headerObject(new Headers(), true)['x-real-ip'], undefined);
+  });
+});
+
+describe('routing: stripRoutePrefix', () => {
+  it('returns the path unchanged when no prefix is configured', () => {
+    assert.equal(stripRoutePrefix('/posts', []), '/posts');
+  });
+
+  it('strips the configured prefix and keeps the leading slash', () => {
+    assert.equal(stripRoutePrefix('/rest/v1/posts', ['rest', 'v1']), '/posts');
+    assert.equal(stripRoutePrefix('/rest/v1', ['rest', 'v1']), '/');
+    assert.equal(stripRoutePrefix('/rest/v1/', ['rest', 'v1']), '/');
+  });
+
+  it('reads a path without a leading slash as the same segments', () => {
+    assert.equal(stripRoutePrefix('posts', ['posts']), '/');
+    assert.equal(stripRoutePrefix('posts/id', ['posts']), '/id');
+  });
+
+  it('is null when the path is not under the prefix', () => {
+    assert.equal(stripRoutePrefix('/rest/v2/posts', ['rest', 'v1']), null);
+    assert.equal(stripRoutePrefix('/rest', ['rest', 'v1']), null);
+    assert.equal(stripRoutePrefix('', ['rest']), null);
+    assert.equal(stripRoutePrefix('/', ['rest']), null);
+  });
+});
+
+describe('routing: decodedRoutePath', () => {
+  it('reads the path of a URL without a leading slash in the URL text', () => {
+    assert.equal(decodedRoutePath({ url: 'http://localhost/posts?select=id' } as Request), '/posts');
+  });
+
+  it('decodes the path and drops the query string', () => {
+    assert.equal(decodedRoutePath(new Request('http://localhost/posts?select=id')), '/posts');
+    assert.equal(decodedRoutePath(new Request('http://localhost/odd%20name')), '/odd name');
+    assert.equal(decodedRoutePath(new Request('http://localhost/')), '/');
   });
 });

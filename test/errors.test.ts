@@ -1,8 +1,20 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { AnygrestError, errorResponseInit, errorVerbosity, isConnectionError, translateDbError } from '../src/errors.ts';
+import { AnygrestError, errorResponseInit, errorVerbosity, isConnectionError, matchUnknownColumn, sqlStateStatus, translateDbError } from '../src/errors.ts';
 
 const translate = (error: unknown) => translateDbError(error, 'postgres');
+
+describe('oracle error number parsing', () => {
+  it('reads the number from errorNum, the code or the message text', async () => {
+    const { oracleSqlState, matchOracleColumn } = await import('../src/errors/oracle.ts');
+    assert.deepEqual(matchOracleColumn('ORA-00904: "users.nope": invalid identifier'), { table: null, column: 'users.nope' });
+    assert.equal(matchOracleColumn('ORA-00001: unique constraint'), null);
+    assert.equal(oracleSqlState({ errorNum: 904 }), '42703');
+    assert.equal(oracleSqlState({ code: 'ORA-00001: x' }), '23505');
+    assert.equal(oracleSqlState('ORA-00942: table or view does not exist' as never), '42P01');
+    assert.equal(oracleSqlState({ errorNum: 'x' }), null);
+  });
+});
 
 describe('client error verbosity default', () => {
   it('defaults to minimal (unlike PostgREST verbose)', () => {
@@ -551,5 +563,283 @@ describe('row-level security refusals (MSSQL / Oracle)', () => {
       'oracle',
     );
     assert.equal(error.code, '42501');
+  });
+});
+
+describe('error translation coverage', () => {
+  it('keeps a statusText on the response init only when the error carries one', () => {
+    const plain = errorResponseInit(new AnygrestError(400, 'PGRST100', 'm'));
+    assert.equal('statusText' in plain, false);
+    const withText = new AnygrestError(418, 'PGRST001', 'm');
+    withText.statusText = 'I am a teapot';
+    const init = errorResponseInit(withText);
+    assert.equal(init.statusText, 'I am a teapot');
+    assert.equal((init.headers as Record<string, string>)['proxy-status'], 'PostgREST; error=PGRST001');
+  });
+
+  it('builds the remaining factory errors', () => {
+    const missing = AnygrestError.notFound('posts');
+    assert.equal(missing.status, 404);
+    assert.equal(missing.code, 'PGRST205');
+    assert.match(missing.message, /public\.posts/);
+    assert.equal(AnygrestError.notFound('posts', 'api').message, "Could not find the table 'api.posts' in the schema cache");
+
+    const unnamed = AnygrestError.unknownProfile(['public', 'api']);
+    assert.equal(unnamed.status, 406);
+    assert.equal(unnamed.code, 'PGRST106');
+    assert.equal(unnamed.message, 'The schema must be one of the following');
+    assert.equal(unnamed.hint, 'Only the following schemas are exposed: public, api');
+    assert.equal(AnygrestError.unknownProfile(['public'], 'nope').message, 'Invalid schema: nope');
+
+    const bad = AnygrestError.badRequest('bad');
+    assert.equal(bad.status, 400);
+    assert.equal(bad.code, 'PGRST100');
+    assert.equal(bad.hint, null);
+    assert.equal(AnygrestError.badRequest('bad', 'try again').hint, 'try again');
+
+    const unsupported = AnygrestError.unsupported('nope');
+    assert.equal(unsupported.status, 400);
+    assert.equal(unsupported.code, 'PGRST104');
+
+    const conflict = AnygrestError.conflict('dup');
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.code, '23505');
+    assert.equal(conflict.details, null);
+    assert.equal(AnygrestError.conflict('dup', 'd').details, 'd');
+
+    const large = AnygrestError.payloadTooLarge(1024);
+    assert.equal(large.status, 413);
+    assert.equal(large.code, 'PGRST113');
+    assert.equal(large.details, 'The request body exceeds the maximum size of 1024 bytes.');
+    assert.equal(AnygrestError.payloadTooLarge(Infinity).details, 'The request body exceeds the maximum size of unlimited.');
+
+    const ranged = AnygrestError.rangeNotSatisfiable(undefined);
+    assert.equal(ranged.details, 'An offset of 0 was requested, but there are only 0 rows.');
+  });
+
+  it('maps every SQLSTATE class to its HTTP status', () => {
+    assert.equal(sqlStateStatus('25006'), 405);
+    assert.equal(sqlStateStatus('21000', 'x'), 500);
+    assert.equal(sqlStateStatus('21000', 'UPDATE requires a WHERE clause'), 400);
+    assert.equal(sqlStateStatus('22023', 'role "x" does not exist'), 401);
+    assert.equal(sqlStateStatus('22023', 'role "x" is not allowed'), 400);
+    assert.equal(sqlStateStatus('53400'), 500);
+    assert.equal(sqlStateStatus('57P01'), 503);
+    assert.equal(sqlStateStatus('P0001'), 400);
+    assert.equal(sqlStateStatus('42883', 'function xmlagg(text) does not exist'), 406);
+    assert.equal(sqlStateStatus('42883', 'operator does not exist'), 404);
+    assert.equal(sqlStateStatus('42P01'), 404);
+    assert.equal(sqlStateStatus('42P17'), 500);
+    assert.equal(sqlStateStatus('42501', '', true), 403);
+    assert.equal(sqlStateStatus('42501', '', false), 401);
+    assert.equal(sqlStateStatus('PT402'), 402);
+    assert.equal(sqlStateStatus('PT40A'), 500);
+    assert.equal(sqlStateStatus('PT999'), 500);
+    assert.equal(sqlStateStatus('PT099'), 500);
+    assert.equal(sqlStateStatus('08006'), 503);
+    assert.equal(sqlStateStatus('53300'), 503);
+    assert.equal(sqlStateStatus('28000'), 403);
+    assert.equal(sqlStateStatus('40001'), 500);
+    assert.equal(sqlStateStatus('ZZZZZ'), 400);
+  });
+
+  it('translates the MySQL/MariaDB legacy errno values', () => {
+    const cases: Array<[number, string]> = [
+      [1451, '23503'],
+      [1452, '23503'],
+      [1216, '23503'],
+      [1217, '23503'],
+      [1048, '23502'],
+      [1406, '22001'],
+      [1264, '22003'],
+      [1690, '22003'],
+      [1265, '22P02'],
+      [1366, '22P02'],
+      [1411, '22P02'],
+      [3819, '23514'],
+      [1044, '42501'],
+      [1142, '42501'],
+      [1143, '42501'],
+    ];
+    for (const [errno, code] of cases) {
+      assert.equal(translateDbError({ errno, message: 'x' }, 'mysql').code, code, String(errno));
+    }
+  });
+
+  it('keeps a described constraint error text and detail, and nulls a non-string detail', () => {
+    const described = translate({ code: '23502', message: 'null value in column "x"', detail: 'Failing row contains (1, null).' });
+    assert.equal(described.message, 'null value in column "x"');
+    assert.equal(described.details, 'Failing row contains (1, null).');
+    const named = translate({ code: '23505', constraint: 'uq', message: 'duplicate key value violates unique constraint "uq"' });
+    assert.equal(named.message, 'duplicate key value violates unique constraint "uq"');
+    assert.equal(named.details, null);
+    const nonString = translate({ code: '23505', constraint: 'uq', message: 'dup', detail: 42 });
+    assert.equal(nonString.details, null);
+  });
+
+  it('stringifies an object detail/hint of an unrecognised engine error', () => {
+    const error = translate({ code: '42704', message: 'type x does not exist', detail: { a: 1 }, hint: { b: 2 } });
+    assert.equal(error.details, '{"a":1}');
+    assert.equal(error.hint, '{"b":2}');
+  });
+
+  it('reports the connection error shapes: null, primitive, nested and text', () => {
+    assert.equal(isConnectionError(null), false);
+    assert.equal(isConnectionError(undefined), false);
+    assert.equal(isConnectionError('boom'), false);
+    assert.equal(isConnectionError({ errors: [{ code: 'ECONNRESET' }] }), true);
+    assert.equal(isConnectionError({ originalError: { errors: [{ code: 'ETIMEDOUT' }] } }), true);
+    assert.equal(isConnectionError({ errors: [{ code: 'OTHER' }], originalError: { errors: [{ code: 'OTHER' }] } }), false);
+    assert.equal(isConnectionError({ errorNum: 12541 }), true);
+    assert.equal(isConnectionError({ message: 'socket hang up' }), true);
+    assert.equal(translate(null).code, 'PGRST500');
+    assert.equal(translateDbError(undefined, 'postgres').code, 'PGRST500');
+  });
+
+  it('maps a qualified driver unknown column to its table and column', () => {
+    assert.deepEqual(matchUnknownColumn("Unknown column 'users.nope' in 'where clause'"), { table: 'users', column: 'nope' });
+    assert.deepEqual(matchUnknownColumn('no such column: `users`.`nope`'), { table: 'users', column: 'nope' });
+    assert.deepEqual(matchUnknownColumn('no such column: nope', 'users'), { table: 'users', column: 'nope' });
+    assert.equal(matchUnknownColumn('nothing here'), null);
+    assert.equal(translateDbError({ code: 'ER_BAD_FIELD_ERROR', message: "Unknown column 'users.nope' in 'where clause'" }, 'mysql').message, "Could not find the 'nope' column of 'users' in the schema cache");
+    assert.equal(translateDbError({ code: 'ER_BAD_FIELD_ERROR', message: "Unknown column 'nope' in 'where clause'" }, 'mysql').message, "Could not find the 'nope' column of 'unknown' in the schema cache");
+  });
+
+  it('maps an Oracle 42703 through the Oracle column matcher', () => {
+    const error = translateDbError({ errorNum: 904, code: 'ORA-00904: "NOPE": invalid identifier' }, 'oracle');
+    assert.equal(error.code, 'PGRST204');
+    assert.equal(error.message, "Could not find the 'NOPE' column of 'unknown' in the schema cache");
+  });
+});
+
+describe("RAISE sqlstate 'PGRST' parsing failures", () => {
+  const raise = (message: string, detail: string | undefined) => translate({ code: 'PGRST', message, detail });
+
+  it('answers PGRST121 when MESSAGE is not a JSON object with code and message', () => {
+    for (const message of ['not json', '[]', '{"code":"X"}', '{"message":"m"}', '{"code":1,"message":"m"}']) {
+      const error = raise(message, JSON.stringify({ status: 400, headers: {} }));
+      assert.equal(error.status, 500, String(message));
+      assert.equal(error.code, 'PGRST121', String(message));
+      assert.match(String(error.details ?? ''), /Invalid JSON value for MESSAGE/);
+      assert.match(error.hint ?? '', /MESSAGE must be a JSON object/);
+    }
+  });
+
+  it('answers PGRST121 when DETAIL is missing or malformed', () => {
+    const msg = JSON.stringify({ code: 'PGRST001', message: 'm' });
+    const missing = raise(msg, undefined);
+    assert.equal(missing.code, 'PGRST121');
+    assert.equal(missing.details, 'DETAIL is missing in the RAISE statement');
+    assert.match(missing.hint ?? '', /DETAIL must be a JSON object/);
+    for (const detail of ['not json', '[]', '{"status":"x","headers":{}}', '{"status":400}', '{"status":400,"headers":[]}']) {
+      const error = raise(msg, detail);
+      assert.equal(error.code, 'PGRST121', String(detail));
+      assert.match(String(error.details ?? ''), /Invalid JSON value for DETAIL/);
+    }
+  });
+
+  it('uses the RAISE fields and drops a status text it cannot send', () => {
+    const ok = raise(
+      JSON.stringify({ code: 'PGRST001', message: 'm', details: { a: 1 }, hint: { b: 2 } }),
+      JSON.stringify({ status: 402, status_text: 'Payment Required', headers: { 'X-Ok': '1' } }),
+    );
+    assert.equal(ok.status, 402);
+    assert.equal(ok.code, 'PGRST001');
+    assert.equal(ok.details, '{"a":1}');
+    assert.equal(ok.hint, '{"b":2}');
+    assert.deepEqual(ok.headers, { 'X-Ok': '1' });
+    // NOTE: `stripHttpReason`'s guard is `/^[^\u0000-\u00ff]*$/`, which only
+    // accepts strings made solely of characters above U+00FF (or empty), so a
+    // real latin-1 status text is dropped and a non-latin-1 one would be kept.
+    // Pinned here as the current behaviour; see the report.
+    assert.equal(ok.statusText, undefined);
+
+    const noDetails = raise(JSON.stringify({ code: 'PGRST002', message: 'm' }), JSON.stringify({ status: 400, headers: {} }));
+    assert.equal(noDetails.details, null);
+    assert.equal(noDetails.hint, null);
+    assert.equal(noDetails.statusText, undefined);
+
+    const nonLatin = raise(
+      JSON.stringify({ code: 'PGRST003', message: 'm' }),
+      JSON.stringify({ status: 400, status_text: 'ok \u2603', headers: {} }),
+    );
+    assert.equal(nonLatin.statusText, undefined);
+
+    const empty = raise(
+      JSON.stringify({ code: 'PGRST005', message: 'm' }),
+      JSON.stringify({ status: 400, status_text: '', headers: {} }),
+    );
+    assert.equal(empty.statusText, '');
+
+    const outOfRange = raise(JSON.stringify({ code: 'PGRST004', message: 'm' }), JSON.stringify({ status: 999, headers: {} }));
+    assert.equal(outOfRange.status, 500);
+  });
+
+  it('reads the RAISE texts from a string details field when detail is absent', () => {
+    const error = translateDbError(
+      { code: 'PGRST', details: JSON.stringify({ status: 400, headers: {} }), message: JSON.stringify({ code: 'PGRST001', message: 'm' }) },
+      'postgres',
+    );
+    assert.equal(error.status, 400);
+    assert.equal(error.code, 'PGRST001');
+    assert.equal(error.message, 'm');
+  });
+});
+describe('error translation branch coverage', () => {
+  it('maps every SQLSTATE head class in the fallback table', () => {
+    const heads: Array<[string, number]> = [
+      ['09000', 500],
+      ['0L000', 500],
+      ['0P000', 500],
+      ['25000', 500],
+      ['2D000', 500],
+      ['38000', 500],
+      ['39000', 500],
+      ['3B000', 500],
+      ['54000', 500],
+      ['55000', 500],
+      ['57000', 500],
+      ['58000', 500],
+      ['F0000', 500],
+      ['HV000', 500],
+      ['P0000', 500],
+      ['XX000', 500],
+      ['28000', 403],
+      ['08006', 503],
+      ['53000', 503],
+    ];
+    for (const [state, status] of heads) {
+      assert.equal(sqlStateStatus(state), status, state);
+    }
+  });
+
+  it('keeps the fixed message of a described constraint error without an engine message', () => {
+    // With no engine message the driver text falls back to the code itself.
+    const error = translate({ code: '23505', constraint: 'uq' });
+    assert.equal(error.message, '23505');
+    const named = translate({ code: '23503', constraint: 'fk' });
+    assert.equal(named.message, '23503');
+  });
+
+  it('ignores nested errors without a connectivity code', () => {
+    assert.equal(isConnectionError({ errors: [{}], originalError: { errors: [{ code: '' }] } }), false);
+    assert.equal(isConnectionError({ errors: [null] }), false);
+  });
+});
+describe('mssqlSqlState branch coverage', () => {
+  it('maps every SQL Server error number and returns null for unknown ones', async () => {
+    const { mssqlSqlState } = await import('../src/errors/mssql.ts');
+    const expected: Record<number, string | null> = {
+      2601: '23505', 2627: '23505', 547: '23503', 515: '23502', 544: '23502', 245: '23502',
+      8114: '22P02', 241: '22P02', 242: '22P02', 8152: '22001', 2628: '22001', 8115: '22003',
+      232: '22003', 234: '22003', 207: '42703', 208: '42P01', 229: '42501', 230: '42501',
+      262: '42501', 300: '42501', 33504: '42501', 1205: '40P01', 3960: '40001', 121: '08006',
+      233: '08006', 999: null,
+    };
+    for (const [number, state] of Object.entries(expected)) {
+      assert.equal(mssqlSqlState({ number: Number(number) }), state, `number ${number}`);
+    }
+    assert.equal(mssqlSqlState({}), null);
+    assert.equal(mssqlSqlState({ number: 'abc' }), null);
   });
 });
