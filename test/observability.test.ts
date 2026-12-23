@@ -465,3 +465,61 @@ describe('response.headers guc end to end (PostgreSQL)', { skip: databaseUrl ===
     await mutation.arrayBuffer();
   });
 });
+describe('guc branch coverage', () => {
+  it('lets a guc replace content-type and keeps repeated guc names', async () => {
+    const { applyGucHeaders } = await import('../src/http/guc.ts');
+    const base = new Response('{}', { status: 200, headers: { 'content-type': 'application/json', 'x-a': '0' } });
+    const replaced = applyGucHeaders(base, [{ name: 'Content-Type', value: 'text/plain' }]);
+    assert.equal(replaced.headers.get('content-type'), 'text/plain');
+    assert.equal(replaced.headers.get('x-a'), '0');
+    const repeated = applyGucHeaders(new Response('{}'), [
+      { name: 'set-cookie', value: 'a=1' },
+      { name: 'set-cookie', value: 'b=2' },
+    ]);
+    assert.deepEqual(repeated.headers.getSetCookie(), ['a=1', 'b=2']);
+    const added = applyGucHeaders(new Response('{}'), [{ name: 'x-new', value: 'v' }]);
+    assert.equal(added.headers.get('x-new'), 'v');
+  });
+
+  it('keeps the status when the guc matches and drops framing on 204/304', async () => {
+    const { applyGucStatus } = await import('../src/http/guc.ts');
+    const same = new Response('{}', { status: 200 });
+    assert.equal(applyGucStatus(same, 200), same);
+    const noContent = applyGucStatus(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }), 204);
+    assert.equal(noContent.status, 204);
+    assert.equal(noContent.headers.get('content-type'), null);
+    const notModified = applyGucStatus(new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } }), 304);
+    assert.equal(notModified.status, 304);
+  });
+
+  it('sanitizes raise headers with dropped reasons', async () => {
+    const { sanitizeRaiseHeaders } = await import('../src/http/guc.ts');
+    const result = sanitizeRaiseHeaders({
+      'Content-Type': 'text/plain',
+      'bad name': 'x',
+      'x-bad-value': 'a\nb',
+      'Content-Length': '5',
+      'x-ok': 'yes',
+    });
+    assert.deepEqual(result.headers, { 'x-ok': 'yes' });
+    assert.deepEqual(result.dropped, [
+      { name: 'Content-Type', reason: 'refused' },
+      { name: 'bad name', reason: 'invalid-name' },
+      { name: 'x-bad-value', reason: 'invalid-value' },
+      { name: 'Content-Length', reason: 'refused' },
+    ]);
+  });
+
+  it('decodes guc headers with null, non-array and non-string entries', async () => {
+    const { decodeGucHeaders, decodeGucStatus } = await import('../src/http/guc.ts');
+    assert.deepEqual(decodeGucHeaders(undefined), []);
+    assert.throws(() => decodeGucHeaders('null'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('{}'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('[null]'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('[[]]'), /JSON array/);
+    assert.throws(() => decodeGucHeaders('[{"a": 1}]'), /JSON array/);
+    assert.equal(decodeGucStatus(undefined), null);
+    assert.equal(decodeGucStatus('201 Created'), 201);
+    assert.throws(() => decodeGucStatus('abc'), /status code/);
+  });
+});

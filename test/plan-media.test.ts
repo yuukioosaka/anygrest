@@ -107,4 +107,39 @@ describe('plan media type', () => {
     assert.equal(decodePlanMediaType('app lication/json'), null);
     assert.equal(decodePlanMediaType('application/js on'), null);
   });
+
+});
+describe('postgres explainer with a stubbed driver', () => {
+  it('returns text plans, JSON plans and every supported option without a live database', async () => {
+    const { explainFor } = await import('../src/db/explain.ts');
+    const statements: string[] = [];
+    const handle = {
+      knex: {
+        raw: async (sql: string): Promise<unknown> => {
+          statements.push(sql);
+          if (sql.includes('FORMAT TEXT')) return [[{ 'QUERY PLAN': 'Seq Scan' }]];
+          return [{ 'QUERY PLAN': JSON.stringify([{ Plan: { 'Node Type': 'Seq Scan' } }]) }];
+        },
+      },
+    } as never;
+    const explainer = explainFor('postgres')!;
+    const text = await explainer.explain(handle, { sql: 'select 1', bindings: [] }, { format: 'text', options: [] } as never);
+    assert.equal(text.format, 'text');
+    assert.deepEqual(text.body, ['{"QUERY PLAN":"Seq Scan"}']);
+    const json = await explainer.explain(handle, { sql: 'select 1' }, { format: 'json', options: ['analyze', 'verbose', 'settings', 'buffers', 'wal'] } as never);
+    assert.equal(json.format, 'json');
+    assert.match(statements[1]!, /EXPLAIN \(FORMAT JSON, ANALYZE, VERBOSE, SETTINGS, BUFFERS, WAL\) select 1/);
+    const rawValue = await explainer.explain(
+      { knex: { raw: async () => [{ 'QUERY PLAN': [{ Plan: { 'Node Type': 'Result' } }] }] } } as never,
+      { sql: 'select 1' },
+      { format: 'json', options: [] } as never,
+    );
+    assert.deepEqual(rawValue.body, [{ Plan: { 'Node Type': 'Result' } }]);
+    const empty = await explainer.explain(
+      { knex: { raw: async () => [] } } as never,
+      { sql: 'select 1' },
+      { format: 'json', options: [] } as never,
+    );
+    assert.deepEqual(empty.body, []);
+  });
 });

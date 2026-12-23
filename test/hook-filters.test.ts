@@ -147,3 +147,60 @@ describe('applyHookFilters', () => {
     );
   });
 });
+
+describe('applyHookFilters edge branches', () => {
+  let knex: Knex;
+  let schema: SchemaCache;
+  before(async () => { ({ knex, schema } = await demo()); });
+  after(async () => { await knex.destroy(); });
+
+  it('keeps a resolved logic group with a condition and a negated group', () => {
+    const query = postsQuery();
+    applyHookFilters(query, [{ column: 'or', value: '(id.eq.1,not.and(id.gt.0,id.lt.5))' }], schema);
+    const node = query.filters;
+    assert.equal(node?.kind, 'logic');
+    const children = node?.kind === 'logic' ? node.children : [];
+    assert.equal(children.length, 2);
+    assert.equal(children[1]?.kind, 'logic');
+    assert.equal(children[1]?.kind === 'logic' && children[1].negated, true);
+  });
+
+  it('refuses a whole-embed null test nested in a logic group', () => {
+    assert.throws(
+      () => applyHookFilters(postsQuery(), [{ column: 'and', value: '(id.eq.1,comments.is.null)' }], schema),
+      (error: unknown) => (error as { code: string }).code === 'PGRST204',
+    );
+    assert.throws(
+      () => applyHookFilters(postsQuery(), [{ column: 'not.or', value: '(comments.is.null)' }], schema),
+      (error: unknown) => (error as { code: string }).code === 'PGRST204',
+    );
+  });
+
+  it('skips the whole-embed check for a dotted key that looks like an embed', () => {
+    const query = postsQuery();
+    applyHookFilters(query, [{ column: 'comments.body', value: 'is.null' }], schema);
+    assert.equal(query.filters?.kind, 'condition');
+  });
+
+  it('leaves a filter with an explicit jsonPath or cast untouched', () => {
+    const castNode: FilterNode = { kind: 'condition', column: 'id', operator: 'eq', value: '1', raw: '1', cast: 'text' };
+    const castQuery = postsQuery(castNode);
+    applyHookFilters(castQuery, [{ column: 'id', value: 'eq.1' }], schema);
+    assert.equal(castQuery.filters?.kind, 'logic');
+    const node: FilterNode = {
+      kind: 'condition',
+      column: 'title',
+      operator: 'eq',
+      value: 'x',
+      raw: 'x',
+      jsonPath: { operations: [{ kind: 'text', operand: { key: 'a', index: false } }] },
+    };
+    const query = postsQuery(node);
+    applyHookFilters(query, [{ column: 'id', value: 'eq.1' }], schema);
+    assert.equal(query.filters?.kind, 'logic');
+    const parsedWithPath: FilterNode = { kind: 'condition', column: 'title', operator: 'eq', value: 'x', raw: 'x', jsonPath: { operations: [{ kind: 'text', operand: { key: 'a', index: false } }] }, cast: 'text' };
+    const withPath = postsQuery(parsedWithPath);
+    applyHookFilters(withPath, [{ column: 'id', value: 'eq.1' }], schema);
+    assert.equal(withPath.filters?.kind, 'logic');
+  });
+});

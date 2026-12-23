@@ -492,3 +492,83 @@ describe('media handler tables', () => {
     assert.equal(types.every((type) => contentTypeOf(type).length > 0), true);
   });
 });
+describe('finish, serverTimings and negotiatedByProfile branches', () => {
+  it('orders server timings by phase and skips unmeasured phases', async () => {
+    const { serverTimings } = await import('../src/http/response.ts');
+    assert.deepEqual(serverTimings({ response: 2, jwt: 1 }), [['jwt', 1], ['response', 2]]);
+    assert.deepEqual(serverTimings({}), []);
+  });
+
+  it('finish keeps existing cache-control and vary headers and adds content-profile', async () => {
+    const { finish } = await import('../src/http/response.ts');
+    const request = new Request('http://localhost/posts', { headers: { origin: 'http://example.com' } });
+    const response = new Response('{}', { status: 200, headers: { 'cache-control': 'private', vary: 'X-Custom' } });
+    const finished = finish(request, response, {
+      cors: { allowOrigin: '*' },
+      cacheControl: null,
+      schemaName: 'public',
+      negotiatedByProfile: true,
+    } as never);
+    assert.equal(finished.headers.get('cache-control'), 'private');
+    assert.equal(finished.headers.get('vary'), 'X-Custom');
+    assert.equal(finished.headers.get('content-profile'), 'public');
+    assert.ok(finished.headers.get('access-control-allow-origin'));
+    const defaulted = finish(new Request('http://localhost/posts'), new Response('{}'), {
+      cors: undefined,
+      schemaName: 'public',
+      negotiatedByProfile: false,
+    } as never);
+    assert.equal(defaulted.headers.get('cache-control'), 'no-store');
+    assert.equal(defaulted.headers.get('content-profile'), null);
+    assert.ok(defaulted.headers.get('vary'));
+  });
+
+  it('treats PATCH, PUT and DELETE as writes for the profile header', async () => {
+    const { negotiatedByProfile } = await import('../src/http/response.ts');
+    for (const method of ['PATCH', 'PUT', 'DELETE']) {
+      assert.equal(negotiatedByProfile(method, new Headers({ 'content-profile': 'other' }), ['public', 'other']), true);
+      assert.equal(negotiatedByProfile(method, new Headers(), ['public']), false);
+    }
+    assert.equal(negotiatedByProfile('OPTIONS', new Headers({ 'accept-profile': 'other' }), ['public', 'other']), true);
+  });
+});
+describe('response helper branches', () => {
+  it('builds empty responses, strips nulls recursively and detects preflight', async () => {
+    const { emptyResponse, stripNulls, isPreflight, readOnlyAllow, tableAllow, parseRangeHeader, rangeStatus } = await import('../src/http/response.ts');
+    const empty = emptyResponse(204, new Headers({ 'x-a': '1' }));
+    assert.equal(empty.status, 204);
+    assert.equal(empty.headers.get('x-a'), '1');
+    assert.deepEqual(stripNulls({ a: null, b: [1, null, { c: null, d: 2 }] }), { b: [1, null, { d: 2 }] });
+    assert.equal(stripNulls(null), null);
+    assert.equal(isPreflight(new Request('http://localhost', { method: 'OPTIONS', headers: { origin: 'http://x' } })), true);
+    assert.equal(isPreflight(new Request('http://localhost', { method: 'OPTIONS' })), false);
+    assert.equal(readOnlyAllow({} as never), 'OPTIONS,GET,HEAD');
+    const table = { name: 'posts', readOnly: false, insertable: true, updatable: true, deletable: true, primaryKey: ['id'] };
+    assert.match(tableAllow({ table: () => table } as never, 'posts'), /PUT/);
+    const noKey = { ...table, primaryKey: [] };
+    assert.doesNotMatch(tableAllow({ table: () => noKey } as never, 'posts'), /PUT/);
+    const autoView = { ...table, primaryKey: [], autoUpdatable: true };
+    assert.match(tableAllow({ table: () => autoView } as never, 'posts'), /PUT/);
+    assert.match(tableAllow({ table: () => ({ ...table, readOnly: true }) } as never, 'posts'), /^OPTIONS,GET,HEAD$/);
+    assert.equal(tableAllow({ table: () => undefined } as never, 'missing'), 'OPTIONS,GET,HEAD,POST,PUT,PATCH,DELETE');
+    assert.throws(() => parseRangeHeader(new Request('http://localhost', { headers: { range: '5-2' } })), /not satisfiable/);
+    const read = rangeStatus(0, 1, null, false);
+    assert.equal(read.status, 200);
+    const partial = rangeStatus(0, 1, 3, true);
+    assert.equal(partial.status, 206);
+  });
+
+  it('adds trace and server-timing headers in finish', async () => {
+    const { finish } = await import('../src/http/response.ts');
+    const request = new Request('http://localhost/posts', { headers: { 'x-trace': 'abc', origin: 'http://x' } });
+    const finished = finish(request, new Response('{}', { status: 200 }), {
+      cors: undefined,
+      cacheControl: 'no-store',
+      serverTiming: true,
+    } as never, { traceHeader: 'x-trace', serverTiming: [['jwt', 1.2345]] });
+    assert.equal(finished.headers.get('x-trace'), 'abc');
+    assert.equal(finished.headers.get('server-timing'), 'jwt;dur=1.234');
+    const noTrace = finish(new Request('http://localhost/posts'), new Response('{}'), { cors: undefined } as never, { traceHeader: 'x-trace' });
+    assert.equal(noTrace.headers.get('x-trace'), null);
+  });
+});

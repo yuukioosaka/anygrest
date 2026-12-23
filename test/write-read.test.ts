@@ -248,4 +248,21 @@ describe('assertReplaceRequest extra branches', () => {
     assert.doesNotThrow(() => assertReplaceRequest(meta, { filters } as never, [{ a: 1 }]));
     assert.doesNotThrow(() => assertReplaceRequest(meta, { filters } as never, []));
   });
+
+  it('rejects a payload value that does not match the URL primary key', () => {
+    const meta = tableOf({ primaryKey: ['a', 'b'] });
+    const filters = {
+      kind: 'logic',
+      operator: 'and',
+      negated: false,
+      children: [
+        { kind: 'condition', column: 'a', operator: 'eq', value: '1', raw: '1' },
+        { kind: 'condition', column: 'b', operator: 'eq', value: 'x', raw: 'x' },
+      ],
+    };
+    assert.throws(
+      () => assertReplaceRequest(meta, { filters } as never, [{ a: 2 }]),
+      (error: { code: string }) => error.code === 'PGRST115',
+    );
+  });
 });

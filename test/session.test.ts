@@ -1131,3 +1131,13 @@ describe('session edge paths', () => {
     assert.ok(calls.some((sql) => /SET ROLE NONE/.test(sql)));
   });
 });
+describe('session branch coverage', () => {
+  it('builds a session for a dialect object and handles an unknown family', async () => {
+    const { sessionFor, supportsSessionContext } = await import('../src/db/session.ts');
+    const postgres = sessionFor({ dialect: 'postgres', cockroach: true });
+    assert.equal(postgres.scope, 'transaction');
+    assert.equal(supportsSessionContext({ dialect: 'postgres' }), true);
+    assert.equal(supportsSessionContext('sqlite'), false);
+    assert.equal(supportsSessionContext({ dialect: 'sqlite' }), false);
+  });
+});

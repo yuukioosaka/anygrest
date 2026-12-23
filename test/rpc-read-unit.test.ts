@@ -1088,6 +1088,56 @@ describe('RPC call SQL per dialect', () => {
     assert.deepEqual(call.bindings, []);
   });
 
+  it('types json_to_record columns from a numeric-typed JSON body', () => {
+    const amount = fn({
+      name: 'charge',
+      arguments: [{ name: 'amount', type: 'numeric(10,2)' }, { name: 'label', type: 'text' }],
+      requiredCount: 2,
+    });
+    const cache = schema([amount]);
+    const match = resolveFunction(
+      cache,
+      'charge',
+      {
+        schema: cache,
+        name: 'charge',
+        query: rpcQueryParameters(new URLSearchParams(), false, cache, 'charge'),
+        body: bodyArguments('{"amount":1.5,"label":"x"}', 'json'),
+        media: 'json',
+        method: 'POST',
+      },
+      'POST',
+    );
+    const call = buildCall(db('postgres'), match, 'public');
+    assert.match(call.sql, /json_to_record/);
+    assert.match(call.sql, /"amount" numeric\(10,2\)/);
+  });
+
+  it('binds a JSON body positionally on MySQL', () => {
+    const amount = fn({
+      name: 'charge',
+      arguments: [{ name: 'amount', type: 'numeric' }, { name: 'label', type: 'text' }],
+      requiredCount: 2,
+    });
+    const cache = schema([amount]);
+    const match = resolveFunction(
+      cache,
+      'charge',
+      {
+        schema: cache,
+        name: 'charge',
+        query: rpcQueryParameters(new URLSearchParams(), false, cache, 'charge'),
+        body: bodyArguments('{"amount":1.5,"label":"x"}', 'json'),
+        media: 'json',
+        method: 'POST',
+      },
+      'POST',
+    );
+    const call = buildCall(db('mysql', 'mysql2'), match, 'public');
+    assert.match(call.sql, /`charge`\(/);
+    assert.deepEqual(call.bindings, [1.5, 'x']);
+  });
+
   it('binds array, json and variadic arguments with a cast', () => {
     const total = fn({
       name: 'total',
@@ -1740,5 +1790,192 @@ describe('RPC read over the call result', () => {
     );
     assert.equal(statements.length, 2);
     assert.match(statements[1]!, /select 1 as "pgrst_count"/);
+  });
+
+  it('counts the rows of a singular read from the window total and reports 406', async () => {
+    const dbHandle = queryDb('postgres', () => [
+      { id: 1, name: 'Ada', pgrst_total: '3' },
+      { id: 2, name: 'Alan', pgrst_total: '3' },
+    ]);
+    const cache = schema([routine], [users]);
+    const match = resolveFunction(cache, 'users_above', matchQueryString(new URLSearchParams('min_id=1'), cache, 'users_above'), 'GET');
+    const call = buildCall(dbHandle, match, 'public');
+    await assert.rejects(
+      readCall(
+        dbHandle,
+        call,
+        {
+          select: [
+            { kind: 'column', column: 'id', alias: 'id' },
+            { kind: 'column', column: 'name', alias: 'name' },
+          ],
+          filters: null,
+          orders: [],
+          single: true,
+        },
+        { name: 'users', columns: users.columns, setReturning: true },
+        cache,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof AnygrestError);
+        assert.equal(error.status, 406);
+        assert.equal(error.code, 'PGRST116');
+        assert.match(String(error.details ?? ''), /3 rows/);
+        return true;
+      },
+    );
+  });
+
+  it('serializes a scalar json result as text and filters the all-NULL row of a scalar call', async () => {
+    const jsonFn = fn({ name: 'total', returnType: 'jsonb' });
+    const scalar = table('total', ['value']);
+    const dbHandle = queryDb('postgres', () => [{ value: '{"A":1}' }]);
+    const cache = schema([jsonFn], [scalar]);
+    const match = resolveFunction(cache, 'total', matchQueryString(new URLSearchParams(), cache, 'total'), 'GET');
+    const call = buildCall(dbHandle, match, 'public');
+    const result = await readCall(
+      dbHandle,
+      call,
+      {
+        select: [{ kind: 'column', column: 'value', alias: 'value' }],
+        filters: null,
+        orders: [],
+        single: false,
+      },
+      { name: 'total', columns: [{ name: 'value', dataType: 'jsonb' }], setReturning: false },
+      cache,
+    );
+    assert.deepEqual(result.rows, [{ value: { A: 1 } }]);
+    assert.equal(result.total, 1);
+
+    const nullDb = queryDb('postgres', () => [{ value: null }]);
+    const nullResult = await readCall(
+      nullDb,
+      buildCall(nullDb, match, 'public'),
+      {
+        select: [{ kind: 'column', column: 'value', alias: 'value' }],
+        filters: null,
+        orders: [],
+        single: false,
+      },
+      { name: 'total', columns: [{ name: 'value', dataType: 'jsonb' }], setReturning: false },
+      cache,
+    );
+    assert.deepEqual(nullResult.rows, []);
+  });
+
+  it('projects every column by number for an unnamed set-returning record', async () => {
+    const record = { name: 'f', columns: [{ name: 'f1' }, { name: 'f2' }], unnamed: true };
+    assert.deepEqual(
+      rpcProjection(record, [{ kind: 'column', column: 'f1', alias: 'first' }, { kind: 'column', column: 'f2', alias: 'second' }]).map((item) => [item.column, item.as]),
+      [['f1', 'first'], ['f2', 'second']],
+    );
+    const dbHandle = db('postgres');
+    const cache = schema([routine], [users]);
+    const match = resolveFunction(cache, 'users_above', matchQueryString(new URLSearchParams('min_id=1'), cache, 'users_above'), 'GET');
+    const call = buildCall(dbHandle, match, 'public');
+    const statements: string[] = [];
+    await readCall(
+      dbHandle,
+      call,
+      {
+        select: [{ kind: 'column', column: 'f1', alias: 'f1' }],
+        filters: null,
+        orders: [],
+        single: false,
+        explain: async (statement) => {
+          statements.push(statement.sql);
+          return 'plan';
+        },
+      },
+      { name: 'users', columns: [{ name: 'f1' }, { name: 'f2' }], setReturning: true, unnamed: true },
+      cache,
+    );
+    assert.match(statements[0]!, /select "f1" as "t" from/);
+  });
+
+  it('reads a composite return type as one row', async () => {
+    const compositeFn = fn({ name: 'task_row', returnType: 'tasks', composite: true });
+    const tasks = table('tasks', ['id', 'name', 'done']);
+    const dbHandle = queryDb('postgres', () => [{ id: 1, name: 'Windows 7', done: true }]);
+    const cache = schema([compositeFn], [tasks]);
+    const match = resolveFunction(cache, 'task_row', matchQueryString(new URLSearchParams(), cache, 'task_row'), 'GET');
+    const call = buildCall(dbHandle, match, 'public');
+    const result = await readCall(
+      dbHandle,
+      call,
+      {
+        select: [{ kind: 'column', column: '*', alias: '*' }],
+        filters: null,
+        orders: [],
+        single: false,
+      },
+      { name: 'tasks', columns: tasks.columns, singleObject: true },
+      cache,
+    );
+    assert.equal(result.rows.length, 1);
+    assert.equal(result.rows[0]!.id, '1');
+    assert.equal(result.rows[0]!.name, 'Windows 7');
+  });
+});
+
+describe('RPC argument matching', () => {
+  it('rejects a call that omits a required parameter', () => {
+    const routine = fn({
+      name: 'add',
+      arguments: [
+        { name: 'a', type: 'integer' },
+        { name: 'b', type: 'integer' },
+      ],
+      requiredCount: 2,
+    });
+    const cache = schema([routine]);
+    assert.throws(
+      () => resolveFunction(cache, 'add', matchQueryString(new URLSearchParams('a=1'), cache, 'add'), 'GET'),
+      (error: unknown) => {
+        assert.equal((error as { code: string }).code, 'PGRST202');
+        return true;
+      },
+    );
+  });
+
+  it('binds only the parameters a JSON body names, in declaration order', () => {
+    const routine = fn({
+      name: 'greet',
+      arguments: [
+        { name: 'a', type: 'text' },
+        { name: 'b', type: 'text' },
+      ],
+      requiredCount: 2,
+    });
+    const cache = schema([routine]);
+    const match = resolveFunction(
+      cache,
+      'greet',
+      {
+        schema: cache,
+        name: 'greet',
+        query: rpcQueryParameters(new URLSearchParams(), false, cache, 'greet'),
+        body: bodyArguments('{"b":"x","a":"y"}', 'json'),
+        media: 'json',
+        method: 'POST',
+      },
+      'POST',
+    );
+    assert.deepEqual(match.declared?.map((argument) => argument.name), ['a', 'b']);
+    assert.deepEqual([...match.named], [['a', 'y'], ['b', 'x']]);
+  });
+});
+describe('validatedType', () => {
+  it('accepts geometry, network and text search base types', async () => {
+    const { validatedType } = await import('../src/sql/rpc-types.ts');
+    for (const type of ['point', 'line', 'lseg', 'box', 'path', 'polygon', 'circle', 'geometry', 'geography', 'inet', 'cidr', 'bit varying', 'tsvector', 'int4range', 'pg_snapshot', 'bytea']) {
+      assert.equal(validatedType(type), type);
+    }
+    assert.equal(validatedType('integer[]'), 'integer[]');
+    assert.equal(validatedType('numeric(8,2)'), 'numeric(8,2)');
+    assert.equal(validatedType('public.color'), 'public.color');
+    assert.equal(validatedType('bad type!'), null);
+    assert.equal(validatedType(null), null);
   });
 });

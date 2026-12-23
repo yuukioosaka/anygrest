@@ -318,6 +318,8 @@ describe('request body size limit (H3)', () => {
     assert.equal(bodyLimitError(own), own);
     assert.equal(bodyLimitError({ status: 413, code: 1, toJSON: () => ({}) }), null);
     assert.equal(bodyLimitError({ status: 413, code: 'PGRST113' }), null);
+    assert.equal(bodyLimitError(null), null);
+    assert.equal(bodyLimitError('413'), null);
     assert.equal(bodyLimitError({ status: 413, code: 'PGRST113', toJSON: 'no' }), null);
     assert.equal(bodyLimitError('nope'), null);
     assert.equal(bodyLimitError(null), null);
@@ -872,5 +874,122 @@ describe('serve() node:http bridge (N1)', () => {
     } finally {
       await close(server);
     }
+  });
+
+  it('skips undefined request headers and forwards empty-body responses', async () => {
+    let seen: Request | undefined;
+    const fetch = async (request: Request): Promise<Response> => {
+      seen = request;
+      if (new URL(request.url).pathname === '/empty') return new Response(null, { status: 204 });
+      return new Response('ok');
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      const reply = await exchange(port, { method: 'GET', path: '/x' });
+      assert.equal(reply.status, 200);
+      assert.equal(seen?.headers.get('x-missing'), null);
+      const empty = await exchange(port, { method: 'GET', path: '/empty' });
+      assert.equal(empty.status, 204);
+      assert.equal(empty.body, '');
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('ignores a response body cancelled after the client already went away', async () => {
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetch = async (): Promise<Response> => {
+      await gate;
+      return new Response(new ReadableStream<Uint8Array>({ start() {} }));
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const socket = connect(port, '127.0.0.1', () => {
+          socket.write('GET / HTTP/1.1\r\nHost: x\r\n\r\n');
+          setTimeout(() => { socket.destroy(); resolve(); }, 50);
+        });
+        socket.on('error', reject);
+      });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release?.();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(server.listening, true);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('ends the response cleanly when the client goes away mid-stream', async () => {
+    const chunks = Array.from({ length: 64 }, () => new Uint8Array(1024 * 64).fill(0x61));
+    let release: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const fetch = async (): Promise<Response> => {
+      await gate;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          async pull(controller) {
+            await new Promise((resolve) => setTimeout(resolve, 2));
+            const next = chunks.pop();
+            if (next) controller.enqueue(next);
+            else controller.close();
+          },
+        }),
+      );
+    };
+    const { server, port } = await listen({ fetch, port: 0 });
+    const originalError = console.error;
+    const errors: unknown[] = [];
+    console.error = (...args: unknown[]) => { errors.push(args); };
+    try {
+      const req = httpRequest({ host: '127.0.0.1', port, path: '/', method: 'GET' }, (res) => {
+        res.once('data', () => { res.destroy(); req.destroy(); });
+        res.on('error', () => undefined);
+      });
+      req.on('error', () => undefined);
+      req.end();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      release?.();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal(server.listening, true);
+      assert.equal(errors.length, 0);
+    } finally {
+      console.error = originalError;
+      await close(server);
+    }
+  });
+});
+describe('body limit resolve branches', () => {
+  it('refuses a non-number maxBodyBytes and accepts fractional limits', () => {
+    assert.throws(() => resolveBodyLimit('10' as never), RangeError);
+    assert.deepEqual(resolveBodyLimit(1.5), { maxBytes: 1.5 });
+  });
+});
+describe('body limit reader and drain branches', () => {
+  it('reads an unlimited body as text and bytes', async () => {
+    const limit = resolveBodyLimit(Infinity);
+    assert.equal(await readRequestBody(new Request('http://x', { method: 'POST', body: 'hello' }), limit), 'hello');
+    const bytes = await readRequestBody(new Request('http://x', { method: 'POST', body: new Uint8Array([1, 2, 3]) }), limit, 'bytes');
+    assert.deepEqual([...bytes], [1, 2, 3]);
+    assert.equal(await readRequestBody(new Request('http://x'), limit), '');
+  });
+
+  it('propagates a non-limit error from the body reader', async () => {
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) { controller.error(new Error('socket failed')); },
+    });
+    const request = new Request('http://x', { method: 'POST', body, duplex: 'half' } as RequestInit);
+    await assert.rejects(readRequestBody(request, resolveBodyLimit(10)), /socket failed/);
+  });
+
+  it('drains a body that fails without surfacing the error', async () => {
+    const { drainRequestBody } = await import('../src/http/body-limit.ts');
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) { controller.error(new Error('gone')); },
+    });
+    const request = new Request('http://x', { method: 'POST', body, duplex: 'half' } as RequestInit);
+    await drainRequestBody(request);
+    await drainRequestBody(new Request('http://x'));
   });
 });

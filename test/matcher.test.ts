@@ -212,6 +212,8 @@ describe('matchesFilter: like / ilike', () => {
     assert.equal(evalOp({ v: 'ab' }, 'like', '%b%a%'), false);
     // A mismatch before any wildcard fails immediately.
     assert.equal(evalOp({ v: 'abc' }, 'like', 'abx'), false);
+    assert.equal(evalOp({ v: 'abc' }, 'like', 'b'), false);
+    assert.equal(evalOp({ v: 'abc' }, 'like', 'x_c'), false);
   });
 
   it('is case-insensitive for ilike', () => {

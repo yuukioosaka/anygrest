@@ -471,3 +471,32 @@ describe('an existing Knex instance', () => {
     }
   });
 });
+describe('knex connection branches', () => {
+  it('parses a mysql connection string with ssl verify and query options', async () => {
+    const { connectDatabase } = await import('../src/db/knex.ts');
+    const connected = connectDatabase({
+      client: 'mysql',
+      connection: 'mysql://user:pass@db.example:3307/app?ssl=verify-ca&charset=utf8mb4',
+    });
+    const connection = (connected.knex.client as unknown as { config: { connection: Record<string, unknown> } }).config.connection;
+    assert.deepEqual(connection.ssl, { rejectUnauthorized: true });
+    assert.equal(connection.host, 'db.example');
+    assert.equal(connection.port, 3307);
+    assert.equal(connection.database, 'app');
+    assert.equal(connection.user, 'user');
+    assert.equal(connection.password, 'pass');
+    await connected.knex.destroy();
+  });
+
+  it('parses a postgres connection string without ssl', async () => {
+    const { connectDatabase } = await import('../src/db/knex.ts');
+    const connected = connectDatabase({
+      client: 'postgres',
+      connection: 'postgres://user:pass@db.example:5433/app?sslmode=disable',
+    });
+    const connection = (connected.knex.client as unknown as { config: { connection: Record<string, unknown> } }).config.connection;
+    assert.equal(connection.ssl, false);
+    assert.equal(Number(connection.port), 5433);
+    await connected.knex.destroy();
+  });
+});

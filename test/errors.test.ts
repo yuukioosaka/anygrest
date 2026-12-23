@@ -826,3 +826,20 @@ describe('error translation branch coverage', () => {
     assert.equal(isConnectionError({ errors: [null] }), false);
   });
 });
+describe('mssqlSqlState branch coverage', () => {
+  it('maps every SQL Server error number and returns null for unknown ones', async () => {
+    const { mssqlSqlState } = await import('../src/errors/mssql.ts');
+    const expected: Record<number, string | null> = {
+      2601: '23505', 2627: '23505', 547: '23503', 515: '23502', 544: '23502', 245: '23502',
+      8114: '22P02', 241: '22P02', 242: '22P02', 8152: '22001', 2628: '22001', 8115: '22003',
+      232: '22003', 234: '22003', 207: '42703', 208: '42P01', 229: '42501', 230: '42501',
+      262: '42501', 300: '42501', 33504: '42501', 1205: '40P01', 3960: '40001', 121: '08006',
+      233: '08006', 999: null,
+    };
+    for (const [number, state] of Object.entries(expected)) {
+      assert.equal(mssqlSqlState({ number: Number(number) }), state, `number ${number}`);
+    }
+    assert.equal(mssqlSqlState({}), null);
+    assert.equal(mssqlSqlState({ number: 'abc' }), null);
+  });
+});

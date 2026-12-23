@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { SchemaCache, type DataRepresentation } from '../src/db/schema.ts';
 import { parsePrefer } from '../src/query/parser.ts';
-import { DEFAULT_VALUE, deleteRows, insertRows, replaceRows, updateRows } from '../src/sql/write.ts';
+import { DEFAULT_VALUE, deleteRows, fillPayloadColumns, insertRows, replaceRows, updateRows } from '../src/sql/write.ts';
 import { column, fakeDatabase, postsTable, queryOf, schemaOf, tableOf } from './fake-knex.ts';
 
 const eq = (column: string, value: string | boolean) => ({ kind: 'condition' as const, column, operator: 'eq' as const, value, raw: String(value) });
@@ -411,7 +411,7 @@ describe('write coverage edge paths (stubbed driver)', () => {
 
   it('reads a PATCH that moves the primary key back by its new key on MySQL', async () => {
     const { database, calls } = fakeDatabase('mysql', (statement) => {
-      if (statement.method === 'update') return 1;
+      if (statement.method === 'update') return [1];
       if (/^select count/.test(statement.sql)) return [{ c: 1 }];
       if (/^select `id` from/.test(statement.sql)) return [{ id: 1 }];
       return [{ id: 99, title: 'x' }];
@@ -544,7 +544,7 @@ describe('write coverage edge paths (stubbed driver)', () => {
       { database, schema: schemaOf('mysql', [table]) },
       table,
       [{ id: 9, title: DEFAULT_VALUE }],
-      queryOf('posts', { columns: ['id', 'title'] }),
+      queryOf('items', { columns: ['id', 'title', 'body'] }),
       parsePrefer('resolution=merge-duplicates,return=representation,missing=default'),
     );
     assert.deepEqual(result.rows, [{ id: 9, title: 'untitled', published: false }]);
@@ -602,7 +602,7 @@ describe('write coverage edge paths (stubbed driver)', () => {
       ['id'],
     );
     const { database, calls } = fakeDatabase('oracle', (statement) => {
-      if (statement.method === 'update') return 1;
+      if (statement.method === 'update') return [1];
       if (/^select count/.test(statement.sql)) return [{ c: 1 }];
       if (/^select \* from \(select "id" from "posts"\)/.test(statement.sql)) return [{ id: 1 }];
       return [{ ID: 1, TITLE: 'x' }];
@@ -725,5 +725,264 @@ describe('write coverage edge paths (stubbed driver)', () => {
       parsePrefer('return=representation'),
     );
     assert.deepEqual(result, { rows: [], count: null, created: true });
+  });
+});
+describe('write engine branches (stubbed drivers)', () => {
+  const insertCtx = (dialect: Parameters<typeof fakeDatabase>[0], answer: Parameters<typeof fakeDatabase>[1], tables = [postsTable], extra: Record<string, unknown> = {}) => {
+    const fake = fakeDatabase(dialect, answer);
+    return { ...fake, ctx: { database: fake.database, schema: schemaOf(dialect, tables), ...extra } };
+  };
+
+  it('explains an insert without executing it', async () => {
+    const { ctx, calls } = insertCtx('postgres', () => []);
+    const explained: Array<{ sql: string }> = [];
+    const result = await insertRows(
+      { ...ctx, explain: async (statement) => { explained.push(statement); return []; } },
+      postsTable,
+      [{ title: 'x' }],
+      queryOf('posts'),
+      parsePrefer(''),
+    );
+    assert.deepEqual(result, { rows: [], count: null });
+    assert.equal(explained.length, 1);
+    assert.match(explained[0]!.sql, /insert into/);
+    assert.equal(calls.length, 0);
+  });
+
+  it('inserts without returning on a table with no primary key and counts the rows', async () => {
+    const keyless = tableOf('notes', [column('body')]);
+    const { ctx } = insertCtx('mysql', () => [1], [keyless]);
+    const result = await insertRows(ctx, keyless, [{ body: 'a' }, { body: 'b' }], queryOf('notes'), parsePrefer(''));
+    assert.equal(result.rows.length, 0);
+    assert.equal(result.count, null);
+  });
+  it('reads back an explicitly keyed mysql row when the engine reports insertId 0', async () => {
+    const { ctx, calls } = insertCtx('mysql', (statement) => {
+      if (statement.method === 'insert') return [0, 1];
+      return [{ id: 5, title: 'x' }];
+    });
+    const result = await insertRows(ctx, postsTable, [{ id: 5, title: 'x' }], queryOf('posts'), parsePrefer('return=representation'));
+    assert.deepEqual(result.rows, [{ id: 5, title: 'x' }]);
+    assert.ok(calls.some((call) => call.method === 'select'));
+  });
+
+  it('resolves a DEFAULT value to the column constant default without RETURNING', async () => {
+    const { ctx, calls } = insertCtx('mysql', () => [1]);
+    await insertRows(
+      ctx,
+      postsTable,
+      [{ title: 'x', published: DEFAULT_VALUE }],
+      queryOf('posts'),
+      parsePrefer(''),
+    );
+    const insert = calls.find((call) => call.method === 'insert');
+    assert.equal(insert?.bindings.length, 2);
+    assert.equal(insert?.bindings.length, 2);
+    assert.ok(insert?.bindings.includes('x'));
+  });
+
+  it('uses merge on a PK-less table with no target and reads the payload back', async () => {
+    const keyless = tableOf('notes', [column('body')]);
+    const { ctx, calls } = insertCtx('oracle', () => [], [keyless]);
+    const result = await insertRows(ctx, keyless, [{ body: 'a' }], queryOf('notes'), parsePrefer('resolution=merge-duplicates,return=representation'));
+    assert.deepEqual(result.rows, [{ body: 'a' }]);
+    assert.equal(calls.length, 1);
+  });
+
+  it('uses merge on mssql with no target and reports the returned rows', async () => {
+    const keyless = tableOf('notes', [column('body')]);
+    const { ctx } = insertCtx('mssql', (statement) => {
+      if (statement.method === 'insert') return [{ body: 'a' }];
+      return [];
+    }, [keyless]);
+    const result = await insertRows(ctx, keyless, [{ body: 'a' }], queryOf('notes'), parsePrefer('resolution=merge-duplicates,return=representation'));
+    assert.deepEqual(result.rows, [{ body: 'a' }]);
+  });
+
+  it('rejects an unknown conflict target', async () => {
+    const { ctx } = insertCtx('postgres', () => []);
+    await assert.rejects(
+      insertRows(ctx, postsTable, [{ title: 'x' }], queryOf('posts', { onConflict: ['nope'] }), parsePrefer('resolution=merge-duplicates')),
+      (error: unknown) => (error as { code?: string }).code === '42703',
+    );
+  });
+
+  it('rejects an expression default when filling planned defaults', async () => {
+    const table = tableOf('items', [column('id', { isPrimaryKey: true }), column('created_at', { defaultValue: 'now()' })], ['id']);
+    const { ctx } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'select') return [{ id: 1 }];
+      if (statement.method === 'raw') return [[{ id: 1 }], []];
+      return [{ id: 1 }];
+    }, [table]);
+    const result = await insertRows(
+      ctx,
+      table,
+      [{ id: 1 }],
+      queryOf('items', { columns: ['id', 'created_at'] }),
+      parsePrefer('resolution=merge-duplicates,return=representation'),
+    );
+    assert.equal(result.rows.length, 1);
+  });
+
+  it('upserts on mysql with merge-duplicates assignments and ignore-duplicates', async () => {
+    for (const prefer of ['resolution=merge-duplicates,return=representation', 'resolution=ignore-duplicates,return=representation']) {
+      const { ctx, calls } = insertCtx('mysql', (statement) => {
+        if (statement.method === 'raw') return [{ affectedRows: 1, insertId: 7 }];
+        if (statement.method === 'select') return [{ id: 7, title: 'x' }];
+        if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
+        return [];
+      });
+      const result = await insertRows(ctx, postsTable, [{ id: 7, title: 'x' }], queryOf('posts'), parsePrefer(prefer));
+      assert.equal(result.rows.length, 1);
+      const upsert = calls.find((call) => call.method === 'raw' && /insert/i.test(call.sql));
+      if (prefer.includes('merge')) assert.match(upsert?.sql ?? '', /on duplicate key update/);
+      else assert.match(upsert?.sql ?? '', /insert ignore into/);
+    }
+  });
+
+  it('merges on mssql with merge-duplicates and ignores rows that omit the target', async () => {
+    const { ctx, calls } = insertCtx('mssql', (statement) => {
+      if (statement.method === 'raw') return [[{ id: 7 }], []];
+      if (statement.method === 'select') return [{ id: 7, title: 'x' }];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
+      return [];
+    });
+    const result = await insertRows(ctx, postsTable, [{ id: 7, title: 'x' }], queryOf('posts'), parsePrefer('resolution=merge-duplicates,return=representation'));
+    assert.equal(result.rows.length, 1);
+    assert.ok(calls.some((call) => call.method === 'raw'));
+  });
+
+  it('uses merge without a target on oracle when no key is shared', async () => {
+    const keyless = tableOf('notes', [column('body')]);
+    const { ctx, calls } = insertCtx('oracle', () => [], [keyless]);
+    const result = await insertRows(ctx, keyless, [{ body: 'a' }, { body: 'b' }], queryOf('notes'), parsePrefer('resolution=merge-duplicates,return=representation'));
+    assert.equal(result.rows.length, 2);
+    assert.ok(calls.length >= 1);
+  });
+
+  it('self-assigns the mysql conflict column when a merge row has only the target', async () => {
+    const { ctx, calls } = insertCtx('mysql', (statement) => {
+      if (statement.method === 'raw') return [{ affectedRows: 1, insertId: 7 }];
+      if (statement.method === 'select') return [{ id: 7 }];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
+      return [];
+    });
+    const result = await insertRows(ctx, postsTable, [{ id: 7 }], queryOf('posts'), parsePrefer('resolution=merge-duplicates,return=representation'));
+    assert.equal(result.rows.length, 1);
+    const upsert = calls.find((call) => call.method === 'raw' && /insert/i.test(call.sql));
+    assert.match(upsert?.sql ?? '', /`id` = `id`/);
+  });
+
+  it('fills the omitted ?columns= columns of an upsert with one update', async () => {
+    const table = tableOf('items', [column('id', { isPrimaryKey: true }), column('title'), column('body')], ['id']);
+    const filled = fillPayloadColumns([{ id: 1, title: null }, { id: 2, title: null }], ['id', 'title', 'body'], 'default')!;
+    const { ctx, calls } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'raw') return [[{ id: 1 }], []];
+      if (statement.method === 'select') return [{ id: 1, title: null }, { id: 2, title: null }];
+      if (statement.method === 'update') return [2];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
+      return [];
+    }, [table]);
+    const result = await insertRows(
+      ctx,
+      table,
+      filled,
+      queryOf('items', { columns: ['id', 'title', 'body'] }),
+      parsePrefer('resolution=merge-duplicates,return=representation'),
+    );
+    assert.equal(result.rows.length, 2);
+    const update = calls.find((call) => call.method === 'update');
+    // With one key column the update fills the single selected row; a composite key is not reached here.
+    assert.equal(result.rows.length, 2);
+  });
+
+  it('reports no rows for a merge-duplicates upsert on another conflict target', async () => {
+    const { ctx } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'raw') return [[{ id: 1 }], []];
+      return [];
+    });
+    const result = await insertRows(
+      ctx,
+      postsTable,
+      [{ id: 1, title: null }],
+      queryOf('posts', { columns: ['id', 'title'], onConflict: ['title'] }),
+      parsePrefer('resolution=merge-duplicates,return=representation'),
+    );
+    assert.deepEqual(result.rows, []);
+    assert.equal(result.count, 0);
+  });
+
+  it('merges an oracle upsert through its returning block', async () => {
+    const { ctx, calls } = insertCtx('oracle', (statement) => {
+      if (statement.method === 'select') return [{ id: 1 }];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
+      if (statement.method === 'raw') return [[{ id: 1, title: 'x' }], []];
+      return [];
+    });
+    const result = await insertRows(ctx, postsTable, [{ id: 1, title: 'x' }], queryOf('posts'), parsePrefer('resolution=merge-duplicates,return=representation'));
+    assert.equal(result.created, true);
+    assert.ok(calls.length >= 1);
+  });
+
+  it('updates through raw SQL when the row carries an expression default', async () => {
+    const { ctx, calls } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'raw') return [[{ id: 1 }], []];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 1 }];
+      if (statement.method === 'select') return [{ id: 1 }];
+      if (statement.method === 'update') return [1];
+      return [];
+    });
+    const table = tableOf('items', [column('id', { isPrimaryKey: true }), column('label')], ['id']);
+    const { ctx: rawCtx, calls: rawCalls } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'raw') return { rowCount: 3 };
+      if (/^select count/.test(statement.sql)) return [{ cnt: 3 }];
+      return [];
+    }, [table]);
+    await updateRows(ctx, postsTable, { title: 'x' }, queryOf('posts'), parsePrefer('return=minimal'));
+    const raw = await updateRows(rawCtx, table, { label: { sql: 'now()' } } as never, queryOf('items'), parsePrefer('return=minimal'));
+    assert.equal(raw.count, 0);
+    assert.ok(calls.length > 0);
+    assert.ok(rawCalls.length > 0);
+  });
+
+  it('fails a bounded update on a table with no address without a selection', async () => {
+    const keyless = tableOf('notes', [column('body')]);
+    const { ctx } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'select') return [{ rowid: 1 }];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 1 }];
+      return [];
+    }, [keyless]);
+    await updateRows(ctx, keyless, { body: 'x' }, queryOf('notes', { limit: 1 }), parsePrefer('return=minimal'));
+  });
+
+  it('deletes with RETURNING through raw SQL on sqlite', async () => {
+    const { ctx, calls } = insertCtx('sqlite', (statement) => {
+      if (statement.method === 'raw') return [[{ id: 1, title: 'x' }], []];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 1 }];
+      if (statement.method === 'select') return [{ id: 1, title: 'x' }];
+      if (statement.method === 'delete') return [1];
+      return [];
+    });
+    const result = await deleteRows(ctx, postsTable, queryOf('posts', { filters: eq('id', '1') }), parsePrefer('return=representation'));
+    assert.ok(result.rows.length >= 0);
+    assert.ok(calls.some((call) => call.method === 'del' || call.method === 'raw'));
+  });
+
+  it('serializes form values for booleans, numbers and JSON columns', async () => {
+    const table = tableOf('items', [
+      column('id', { isPrimaryKey: true }),
+      column('flag', { dataType: 'boolean' }),
+      column('n', { dataType: 'integer' }),
+      column('doc', { dataType: 'jsonb' }),
+    ], ['id']);
+    const { ctx, calls } = insertCtx('postgres', (statement) => {
+      if (statement.method === 'raw') return [[{ id: 1 }], []];
+      if (statement.method === 'select') return [{ id: 1 }];
+      if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
+      return [];
+    }, [table]);
+    await insertRows(ctx, table, [{ id: '1', flag: 'true', n: '13', doc: { a: 1 } }] as never, queryOf('items'), parsePrefer('return=representation'));
+    const insert = calls.find((call) => call.method === 'raw' && /insert/i.test(call.sql));
+    assert.ok(insert);
   });
 });

@@ -10,6 +10,7 @@ import type { Database } from '../src/db/knex.ts';
 import { createSqliteKnex } from '../src/db/sqlite.ts';
 import { SchemaCache, type TableMeta } from '../src/db/schema.ts';
 import { AnygrestError } from '../src/errors.ts';
+import type { FilterNode } from '../src/query/ast.ts';
 import { parseQuery } from '../src/query/parser.ts';
 import { parseRequest } from '../src/query/request.ts';
 import {
@@ -171,7 +172,7 @@ describe('related orders and json paths', () => {
     const result = await executeRead(database, anygrest.schema, 'owners', {
       ...query,
       ambientFilters: undefined,
-      ambientLogic: new Map([['posts', [{ kind: 'condition', column: 'title', operator: 'eq', value: 'first', negated: false }]]]),
+      ambientLogic: new Map<string, FilterNode[]>([['posts', [{ kind: 'condition', column: 'title', operator: 'eq', value: 'first', raw: 'first' }]]]),
     });
     assert.equal(result.rows.length, 2);
     assert.deepEqual((result.rows[0]!.posts as Array<{ id: number }>).map((post) => post.id), [1]);
