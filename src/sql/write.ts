@@ -794,10 +794,6 @@ function decideCreated(prefer: PreferOptions, written: number, absent: number): 
   return absent > 0;
 }
 
-function rsResult(count: number | null): number {
-  return count === null ? 0 : count;
-}
-
 /**
  * `shouldCount` (`Preferences.hs:245-247`) for an insert: only `count=exact` and
  * `count=estimated` report a total (`Response.hs:108-113`), unlike an update or
@@ -941,35 +937,6 @@ function withMissing(
     if (column.isGenerated) continue;
     if (missing === 'null' && column.defaultValue !== null && column.defaultValue !== undefined) continue;
     defineSafeProperty(filled, column.name, null);
-  }
-  return filled;
-}
-
-/** `missing=ignore`: every row is reduced to the columns the whole batch has. */
-function alignColumns(rows: Record<string, unknown>[]): Record<string, unknown>[] {
-  if (rows.length <= 1) return rows;
-  const shared = new Set(Object.keys(rows[0]!));
-  for (const row of rows) {
-    for (const key of [...shared]) if (!(key in row)) shared.delete(key);
-  }
-  return rows.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => shared.has(key))));
-}
-
-/**
- * Fills the columns the row leaves out with the constant a column default
- * supplies (PostgREST's `missing=default`, the insert default). An upsert may
- * be identified by such a column, which the payload alone does not carry.
- */
-function withDefaultLiterals(
-  table: TableMeta,
-  row: Record<string, unknown>,
-): Record<string, unknown> {
-  const filled = { ...row };
-  for (const column of table.columns) {
-    if (filled[column.name] !== undefined) continue;
-    const literal = defaultLiteral(column.defaultValue);
-    if (literal === undefined) continue;
-    defineSafeProperty(filled, column.name, literal);
   }
   return filled;
 }
@@ -2380,34 +2347,6 @@ function wrap(database: DatabaseClient, identifier: string): string {
  * report it as an affected-row count instead of the written columns (other
  * than SQLite, whose `RETURNING *` returns rows).
  */
-function columnList(database: DatabaseClient, columns: string[], table?: TableMeta): string {
-  if (columns.length === 1 && columns[0] === '*') {
-    if (!table || database.dialect === 'sqlite') return '*';
-    return table.columns.map((column) => wrap(database, column.name)).join(', ');
-  }
-  return columns.map((column) => wrap(database, column)).join(', ');
-}
-
-/**
- * Executes `DELETE ... RETURNING`.
- *
- * The sqlite3 dialect of Knex silently drops `RETURNING` for deletes, so the
- * statement is completed with raw SQL here. Identifiers are quoted through the
- * Knex client formatter, keeping dialect-specific quoting correct.
- */
-async function deleteReturning(
-  database: DatabaseClient,
-  qb: Parameters<typeof applyFilters>[0],
-  columns: string[],
-  table: TableMeta,
-): Promise<Record<string, unknown>[]> {
-  const { sql, bindings } = qb.toSQL();
-  // `columnize()` reads its first argument as the primary key and would turn
-  // `['*']` into a bare `*`; every column is then spelled out instead.
-  const raw = await database.knex.raw(`${sql} returning ${columnList(database, columns, table)}`, bindings as string[]);
-  return unwrapReturning(raw);
-}
-
 /**
  * Keeps the explicitly selected columns of a returned row, in select order and
  * under their selected aliases (`select=name:` names a column `name`).
@@ -2568,21 +2507,6 @@ function equalityFilter(table: TableMeta, columns: string[], tuples: unknown[][]
   }));
   if (children.length === 1) return children[0]!;
   return { kind: 'logic', operator: 'or', negated: false, children };
-}
-
-function idFilter(
-  qb: Parameters<typeof applyFilters>[0],
-  database: DatabaseClient,
-  table: TableMeta,
-  filters: FilterNode | null,
-  limit: number,
-): void {
-  const pk = primaryKeys(table)[0];
-  if (!pk) return;
-  const sub = database.knex(table.name).select(pk);
-  applyFilters(sub, filters, tableFilterOptions(database, table));
-  sub.limit(limit);
-  qb.whereIn(pk, sub);
 }
 
 async function selectKeys(

@@ -85,12 +85,3 @@ export function validatedType(type: string | null | undefined): string | null {
   return `${rest}${array}`;
 }
 
-/**
- * `true` when two type spellings are the same safe PostgreSQL type. Used to
- * tell an overload on argument type from an ambiguous one.
- */
-export function typesEqual(a: string | null, b: string | null): boolean {
-  const left = validatedType(a);
-  const right = validatedType(b);
-  return left !== null && right !== null && left === right;
-}

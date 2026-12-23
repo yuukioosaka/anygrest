@@ -929,10 +929,6 @@ export class OracleSession implements DialectSession {
   }
 }
 
-function quoteOracle(name: string): string {
-  return `"${name.replace(/"/g, '""')}"`;
-}
-
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------

@@ -185,7 +185,6 @@ export async function callFunction(
   // as `1` and the page is never `206`. A `RETURNS record` is `Single (Composite
   // …)` upstream, which `asJsonSingleF` (`Query/SqlFragment.hs:232-236`) sends as
   // one object, never as an array.
-  const recordReturn = match.fn.returnsRecord === true;
   const singleRow = match.fn.setReturning !== true;
   // A routine with `OUT`/`INOUT` parameters answers one `record` of them, which
   // `funcReturnsSingleComposite` (`QueryBuilder.hs:240`) reads as the call's own
@@ -193,7 +192,6 @@ export async function callFunction(
   // unnamed column has no `pg_attribute` row to name it, so it stays the value
   // it is rather than a row of one column ("returns an object result when
   // there is a single OUT param").
-  const unnamedColumn = match.row?.columns.every((column) => column.name === '') === true;
   // `funcReturnsSingle` (`Catalog/Routine.hs:109-112`) reports the row's page
   // count as `1` only when the routine answers a set of them (`returnsSetOf`
   // false); an `OUT`/`INOUT` ``record`` is a single row of its parameters.
@@ -398,7 +396,7 @@ export async function callFunction(
           // A `Single (Composite …)` renders one object (`asJsonSingleF`,
           // `Query/SqlFragment.hs:232-236`); a `Single (Scalar …)` renders its
           // value, which `asJsonSingleF` takes from `pgrst_scalar`.
-          ...(found.length > 0 ? { rows: firstRow(oneColumn(match, found)) } : { rows: [] }),
+          ...(found.length > 0 ? { rows: firstRow(found) } : { rows: [] }),
           // `rawCall` wraps the result in its one `t` column, so a
           // `RETURNS record` unwraps it the same way a scalar does.
           // An `OUT`/`INOUT` routine is a row of its parameters rather than a
@@ -439,9 +437,7 @@ export async function callFunction(
       // A `json`/`jsonb` value arrives as its text form, which is the document
       // the routine produced; it is handed on as the JSON body itself.
       const document = isJsonType(match.fn.returnType) ? jsonDocument(match.body?.document) : (value: unknown): unknown => value;
-      const rows: Array<Record<string, unknown>> = result.rows.map((row) =>
-        match.fn.setReturning ? { t: document(row[SCALAR_COLUMN]) } : scalarRow(row, document),
-      );
+      const rows: Array<Record<string, unknown>> = result.rows.map((row) => ({ t: document(row[SCALAR_COLUMN]) }));
       return {
         rows,
         scalar: true,
@@ -702,14 +698,6 @@ function scalarTable(fn: FunctionMeta): {
   };
 }
 
-/** `{ pgrst_scalar: 1 }` → `{ t: 1 }`, so each row renders as a bare value. */
-function scalarRow(
-  row: Record<string, unknown>,
-  map: (value: unknown) => unknown = (value) => value,
-): Record<string, unknown> {
-  return { t: map(row[SCALAR_COLUMN]) };
-}
-
 /** `true` for a `json`/`jsonb` return type, whose value is its own document. */
 function isJsonType(type: string | undefined): boolean {
   return /^(?:pg_catalog\.)?jsonb?$/.test((type ?? '').trim().toLowerCase());
@@ -731,30 +719,6 @@ function jsonDocument(body: unknown) {
       return value;
     }
   };
-}
-
-/**
- * A routine with `OUT`/`INOUT` parameters answers one `record` of them
- * (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`), read as the call's
- * one object. A record of a single unnamed column -- one the catalogue
- * cannot name -- is that value alone, so its only field is the value the
- * result renders (a `RETURNS TABLE(a int)` of one column answers its rows
- * instead, since `pg_attribute` names that column).
- */
-function oneColumn(
-  match: ProcMatch,
-  rows: Array<Record<string, unknown>>,
-): Array<Record<string, unknown>> {
-  const columns = match.row?.columns;
-  // A row of `OUT`/`INOUT` parameters is an object even when it holds one
-  // unnamed column: `single_out_param` declares a single `integer` and
-  // answers `{"num_plus_one":6}`, so collapsing it to `pgrst_scalar` would
-  // drop the column name PostgreSQL gave it.
-  if (columns === undefined || columns.length !== 1 || columns[0]!.name !== '' || match.row !== undefined) return rows;
-  return rows.map((row) => {
-    const value = Object.values(row)[0];
-    return { [SCALAR_COLUMN]: value };
-  });
 }
 
 /** `[s]` or `[]`: a `RETURNS NULL` single row drops its empty row. */
