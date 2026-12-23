@@ -380,8 +380,13 @@ export async function insertRows(
       // identifies the row to read back (`Key` is taken from the input for an
       // insert that names it).
       const reported = extractKeyTuples(result, keys);
+      // MSSQL `OUTPUT` and Oracle `RETURNING` rows carry the payload's own
+      // columns, so the key is matched by value when the driver returns the
+      // rows in an order other than the payload's. Only rows with a single key
+      // can be matched that way; without it the reported order is kept.
+      const reportedOrder = matchReportedOrder(reported, written, keys);
       insertedKeyTuples = written.flatMap((row, index) => {
-        const engineTuple = reported[index];
+        const engineTuple = reported[reportedOrder[index]!];
         if (keys.length === 1) {
           const fromPayload = row[keys[0]!];
           const engineKey = engineTuple?.[0];
@@ -1158,7 +1163,14 @@ function upsertWithMysql(
         keys.push([insertIds[index]]);
         continue;
       }
-      if (tuple.length > 0 && tuple.every((value) => value !== undefined && value !== null)) keys.push(tuple);
+      if (tuple.length > 0 && tuple.every((value) => value !== undefined && value !== null)) {
+        keys.push(tuple);
+        continue;
+      }
+      // A row the engine updated rather than inserted reports no `insertId` and
+      // has no primary key in the payload: its conflict target still finds it.
+      const fallback = tuples[index]!;
+      if (fallback.length > 0 && fallback.every((value) => value !== undefined && value !== null)) keys.push(fallback);
     }
     return {
       targets,
@@ -2533,6 +2545,33 @@ function keyResultRows(result: unknown): unknown[] {
     return result.map((item) => (Array.isArray(item) ? item[0] : item));
   }
   return unwrapReturning(result);
+}
+
+/**
+ * The index in `reported` of the key each payload row produced, or the
+ * positional order when the reported rows cannot be matched by key value (a
+ * single key column, every payload row carrying it, and the same number of
+ * reported rows with distinct keys).
+ */
+function matchReportedOrder(reported: unknown[][], written: Record<string, unknown>[], keys: string[]): number[] {
+  const positional = written.map((_, index) => index);
+  if (keys.length !== 1 || reported.length !== written.length) return positional;
+  const key = keys[0]!;
+  const payloadKeys = written.map((row) => {
+    const value = valueOf(row, key);
+    return value === undefined || value === null ? null : String(value);
+  });
+  if (payloadKeys.some((value) => value === null)) return positional;
+  const reportedKeys = reported.map((tuple) => {
+    const value = tuple[0];
+    return value === undefined || value === null ? null : String(value);
+  });
+  if (reportedKeys.some((value) => value === null)) return positional;
+  if (new Set(reportedKeys).size !== reportedKeys.length || new Set(payloadKeys).size !== payloadKeys.length) {
+    return positional;
+  }
+  const byKey = new Map(reportedKeys.map((value, index) => [value!, index]));
+  return payloadKeys.map((value) => byKey.get(value!) ?? positional[payloadKeys.indexOf(value)]!);
 }
 
 function extractKeyTuples(result: unknown, keys: string[]): unknown[][] {
