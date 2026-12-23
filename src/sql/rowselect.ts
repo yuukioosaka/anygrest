@@ -34,8 +34,13 @@ export interface RowSelection {
   rows: Array<Array<unknown>>;
 }
 
-/** Engines where `order`, `offset` and the address sub-query apply to mutations. */
-const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'oracle']);
+/**
+ * Engines where `order`, `offset` and the address sub-query apply to mutations.
+ * MySQL/MariaDB and SQL Server cannot bound a mutation by a row set, so a
+ * bounded write there is refused rather than applied to the rows the filters
+ * match.
+ */
+const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'oracle', 'mysql', 'mariadb', 'mssql']);
 
 /** A mutation is bounded by `limit`, `offset` or `order`. */
 export function boundsMutation(query: QueryAST): boolean {
@@ -171,8 +176,17 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
  * and only the name a `(` introduces is qualified: a group of them is
  * `("a", "b")`, so the closing parenthesis is found rather than assumed.
  */
-export function qualifySelection(predicate: SelectionPredicate, prefix: string | undefined): string {
+export function qualifySelection(
+  predicate: SelectionPredicate,
+  prefix: string | undefined,
+  dialect?: DbHandle['dialect'],
+): string {
   if (prefix === undefined) return predicate.sql;
+  // SQL Server's composite form is `(a = ? and b = ?) or (a = ? and b = ?)`:
+  // every column there is an equality operand, so qualify each one.
+  if (dialect === 'mssql' && / = \?/.test(predicate.sql)) {
+    return predicate.sql.replace(/(^|[\s(])(\[[^\]]+\]|"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?= = \?)/g, (_match, lead: string, column: string) => `${lead}${prefix}.${column}`);
+  }
   let sql = '';
   let index = 0;
   while (index < predicate.sql.length) {

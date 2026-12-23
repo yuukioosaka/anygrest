@@ -92,26 +92,23 @@ describe('PostgreSQL on-conflict writes (stubbed driver)', () => {
   });
 
   it('filters a do-nothing row by its primary key when the conflict target is another column', async () => {
-    const { database } = fakeDatabase('postgres', (statement) => {
+    const { database, calls } = fakeDatabase('postgres', (statement) => {
       if (statement.method === 'raw') return [[], []];
       if (/^select count/.test(statement.sql)) return [{ cnt: 0 }];
       return [];
     });
-    // The statement compares the row's key against `anygrest_existing` without
-    // a placeholder while `upsertWithOnConflict` still binds the key value, so
-    // the driver rejects the binding count: the path builds a `where exists`
-    // filter that never reaches the engine. Recorded here as the current
-    // behaviour (the bug is in `src/sql/write.ts`, not in the test).
-    await assert.rejects(
-      insertRows(
-        { database, schema: schemaOf('postgres', [postsTable]) },
-        postsTable,
-        [{ id: 5, title: 'x' }],
-        queryOf('posts', { onConflict: ['title'] }),
-        parsePrefer('resolution=ignore-duplicates,return=representation'),
-      ),
-      (error: unknown) => (error as { code?: string }).code === 'PGRST500',
+    const result = await insertRows(
+      { database, schema: schemaOf('postgres', [postsTable]) },
+      postsTable,
+      [{ id: 5, title: 'x' }],
+      queryOf('posts', { onConflict: ['title'] }),
+      parsePrefer('resolution=ignore-duplicates,return=representation'),
     );
+    assert.equal(result.created, true);
+    const statement = calls.find((call) => call.method === 'raw')!;
+    assert.match(statement.sql, /where exists \(select 1 from "posts" anygrest_existing where "id" = anygrest_existing."id"\)/);
+    // The key comparison binds nothing: the statement's placeholders match its bindings.
+    assert.equal((statement.sql.match(/\?/g) ?? []).length, statement.bindings?.length ?? 0);
   });
 
   it('reports the rows RETURNING delivered for a do-nothing insert', async () => {
@@ -700,7 +697,7 @@ describe('write coverage edge paths (stubbed driver)', () => {
       queryOf('posts', { select: [{ kind: 'column', column: 'title', alias: 'title' }] }),
       parsePrefer('return=representation'),
     );
-    assert.deepEqual(result, { rows: [], count: null, created: true });
+    assert.deepEqual(result, { rows: [], count: 0, created: true });
   });
 
   it('reports an empty representation for a PUT that names no primary key', async () => {

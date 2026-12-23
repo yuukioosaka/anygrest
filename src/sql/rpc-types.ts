@@ -60,9 +60,31 @@ const QUALIFIED_TYPE = /^(?:[a-z_][a-z0-9_$]*|"[^"]*")(?:\.(?:[a-z_][a-z0-9_$]*|
  * Returns the type text when it is a safe, single type name (optionally with a
  * length/precision modifier and array suffixes), `null` otherwise.
  */
+/** Lower-cases the parts of a type outside double quotes; quoted names are case-sensitive. */
+function lowerUnquoted(type: string): string {
+  let out = '';
+  let index = 0;
+  while (index < type.length) {
+    const quote = type.indexOf('"', index);
+    if (quote === -1) {
+      out += type.slice(index).toLowerCase();
+      break;
+    }
+    out += type.slice(index, quote).toLowerCase();
+    const close = type.indexOf('"', quote + 1);
+    if (close === -1) {
+      out += type.slice(quote);
+      break;
+    }
+    out += type.slice(quote, close + 1);
+    index = close + 1;
+  }
+  return out;
+}
+
 export function validatedType(type: string | null | undefined): string | null {
   if (!type) return null;
-  let rest = type.trim().toLowerCase();
+  let rest = lowerUnquoted(type.trim());
   if (rest === '') return null;
 
   let array = '';
