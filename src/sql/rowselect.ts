@@ -54,7 +54,6 @@ export function boundsMutation(query: QueryAST): boolean {
  */
 export function selectionAddress(database: DbHandle, table: TableMeta): SelectionAddress | null {
   if (table.primaryKey.length > 0) return { kind: 'keys', columns: [...table.primaryKey] };
-  if (database.dialect === 'mysql' || database.dialect === 'mariadb' || database.dialect === 'mssql') return null;
   // `rowid` is SQLite's physical row identifier; it exists on every ordinary
   // table (only `WITHOUT ROWID` tables lack one).
   if (database.dialect === 'sqlite') return { kind: 'rowid', expression: 'rowid' };
@@ -75,7 +74,7 @@ export function selectionAddress(database: DbHandle, table: TableMeta): Selectio
 export function needsRowSelection(database: DbHandle, table: TableMeta, query: QueryAST): boolean {
   if (!boundsMutation(query)) return false;
   if (!BOUNDED_ENGINES.has(database.dialect)) return false;
-  return selectionAddress(database, table) !== null || table.primaryKey.length > 0;
+  return selectionAddress(database, table) !== null;
 }
 
 /** The columns a selection reads for `address`. */
@@ -179,6 +178,11 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
  */
 export function qualifySelection(predicate: SelectionPredicate, prefix: string | undefined): string {
   if (prefix === undefined) return predicate.sql;
+  // SQL Server's composite form is `(a = ? and b = ?) or (a = ? and b = ?)`:
+  // every column there is an equality operand, so qualify each one.
+  if (/ = \?/.test(predicate.sql)) {
+    return predicate.sql.replace(/(^|[\s(])(\[[^\]]+\]|"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?= = \?)/g, (_match, lead: string, column: string) => `${lead}${prefix}.${column}`);
+  }
   let sql = '';
   let index = 0;
   while (index < predicate.sql.length) {

@@ -3460,11 +3460,25 @@ function fillPlaceholders(sql: string, bindings: readonly unknown[]): string {
   let index = 0;
   while (index < sql.length) {
     const char = sql[index]!;
+    // Dollar-quoted strings (`$$...$$`) are copied whole.
+    if (char === '$') {
+      const tag = /^\$[A-Za-z_0-9]*\$/.exec(sql.slice(index));
+      if (tag) {
+        const close = sql.indexOf(tag[0], index + tag[0].length);
+        const end = close === -1 ? sql.length : close + tag[0].length;
+        out += sql.slice(index, end);
+        index = end;
+        continue;
+      }
+    }
     // A quoted string or identifier is copied verbatim: a `?` inside it is data,
     // not a placeholder (`col->>'a?b'`).
     if (char === "'" || char === '"') {
+      // A PostgreSQL `E'...'` escape string may hold a backslash-escaped quote.
+      const escape = char === "'" && /[eE]$/.test(sql.slice(0, index));
       let end = index + 1;
       while (end < sql.length) {
+        if (escape && sql[end] === '\\') { end += 2; continue; }
         if (sql[end] === char) {
           if (sql[end + 1] === char) { end += 2; continue; }
           end += 1;
@@ -3477,7 +3491,7 @@ function fillPlaceholders(sql: string, bindings: readonly unknown[]): string {
       continue;
     }
     if (char === '?') {
-      out += literalOf(bindings[next], `${next + 1}`);
+      out += literalOf(bindings[next], `$${next + 1}`);
       next += 1;
       index += 1;
       continue;

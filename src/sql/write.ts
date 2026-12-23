@@ -436,7 +436,6 @@ export async function insertRows(
   // A singular request fails on any count but 1, whatever `return=` asks for,
   // so the check runs before the representation is chosen (`MainTx.hs:140-145`).
   assertSingular(prefer, total);
-  assertMaxAffected(affectedLimit(prefer, null), total);
   if (!wantsRepresentation) {
     // A `return=headers-only` insert still names its key in the `Location`,
     // which is the first row of the statement's result set
@@ -1140,19 +1139,16 @@ function upsertWithMysql(
       return targets.length === 1 && generated > 0 ? [generated] : tuple;
     });
     const writtenTuples = tuples.filter((_, index) => counts[index]! > 0);
-    const keys = rows.map((row, index) => {
-      const tuple = targets.map((target) => valueOf(row, target));
-      const generated = insertIds[index] ?? 0;
-      const values = targets.length === 1 && tuple.every((value) => value === undefined || value === null) && generated > 0
-        ? [generated]
-        : tuple;
-      return table.primaryKey.map((key) => {
-        const fromPayload = valueOf(row, key);
-        if (fromPayload !== undefined && fromPayload !== null) return fromPayload;
-        const at = targets.indexOf(key);
-        return at >= 0 ? values[at] : undefined;
-      });
-    });
+    // Only the rows the engine wrote are read back by their primary key; a
+    // skipped `insert ignore` row (or a row whose key the engine generated and
+    // did not report) is read back by its conflict target instead.
+    const keys: unknown[][] = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      if (counts[index]! <= 0) continue;
+      const row = rows[index]!;
+      const tuple = table.primaryKey.map((key) => valueOf(row, key));
+      if (tuple.length > 0 && tuple.every((value) => value !== undefined && value !== null)) keys.push(tuple);
+    }
     return {
       targets,
       keys,
@@ -1502,7 +1498,9 @@ export async function updateRows(
     // representation" patches `id=1` to `id=99`), so the new key is read back.
     // A row that moves to a new key carries every key column in the payload.
     const writtenKey = keys.length > 0 && keys.every((key) => Object.prototype.hasOwnProperty.call(values, key))
-      && (keys.length > 1 || typeof values[keys[0]!] === 'string' || typeof values[keys[0]!] === 'number')
+      && (keys.length > 1
+        ? keys.every((key) => values[key] !== undefined && values[key] !== null)
+        : typeof values[keys[0]!] === 'string' || typeof values[keys[0]!] === 'number')
       ? [keys.map((key) => values[key])]
       : null;
     const readKeys = writtenKey ?? (keys.length > 0 ? affectedKeys : undefined);
@@ -1611,13 +1609,17 @@ async function replaceRowsReadBack(
     { ...query, onConflict: primaryKeys(table) },
     { ...prefer, resolution: 'merge-duplicates', returnRepresentation: false },
   );
-  const value = valueOf(single[0] ?? {}, key);
-  if (value === undefined) {
+  const keys = primaryKeys(table);
+  const tuple = keys.map((name) => {
+    const value = valueOf(single[0] ?? {}, name);
+    return value === undefined ? undefined : String(value);
+  });
+  if (tuple.length === 0 || tuple.some((value) => value === undefined)) {
     // Nothing names the row to read: the response is the write's own (empty)
     // rows, with its status.
     return { ...written, rows: [], created: written.created === true };
   }
-  const read = await readReturnedRows(ctx, table, { ...query, filters: null }, [[String(value)]]);
+  const read = await readReturnedRows(ctx, table, { ...query, filters: null }, [tuple]);
   return { rows: read.rows, count: read.count, created: written.created === true };
 }
 
@@ -1744,14 +1746,17 @@ function assertMaxAffected(limit: number | null, affected: number): void {
 
 /**
  * The rows a request may affect under `Prefer: max-affected`; `null` when the
- * preference is absent or not strict. g6's parsed fields win; the raw header is
- * the fallback until app.ts passes them.
+ * preference is absent or lenient. An omitted `handling=` is the strict default,
+ * so `Prefer: max-affected=N` alone is enforced. The parsed fields win; the raw
+ * header is the fallback until app.ts passes them.
  */
 function affectedLimit(prefer: PreferOptions, header: string | null): number | null {
-  if (prefer.handling !== undefined) return prefer.handling === 'strict' && prefer.maxAffected !== undefined ? prefer.maxAffected : null;
+  if (prefer.maxAffected !== undefined) {
+    return prefer.handling === 'lenient' ? null : prefer.maxAffected;
+  }
   if (!header) return null;
   const parts = header.split(',').map((part) => part.trim().toLowerCase());
-  if (!parts.includes('handling=strict')) return null;
+  if (parts.includes('handling=lenient')) return null;
   for (const part of parts) {
     if (!part.startsWith('max-affected=')) continue;
     const value = Number(part.slice('max-affected='.length));
@@ -2492,17 +2497,39 @@ function extractKeys(result: unknown, keys: string[]): Array<string | number> {
   return values;
 }
 
+/**
+ * The per-row items a driver result carries. The drivers without `RETURNING`
+ * answer one result per row (MySQL `insertId`, Oracle `outBinds`, MSSQL
+ * `OUTPUT` rows); knex may wrap each in `[row, fields]` or `[rows, fields]`.
+ * A `[[rows], fields]` single statement is told apart by its second element
+ * holding no key columns.
+ */
+function keyResultRows(result: unknown): unknown[] {
+  if (!Array.isArray(result)) {
+    const wrapped = (result as { rows?: unknown } | null | undefined)?.rows;
+    return Array.isArray(wrapped) ? wrapped : [];
+  }
+  const isRowObject = (item: unknown): boolean => item !== null && typeof item === 'object' && !Array.isArray(item);
+  // A knex `[rows, fields]` wrapper: the first element is a row list and the
+  // second is field metadata (an array of field objects or an empty array).
+  if (result.length === 2 && Array.isArray(result[0]) && Array.isArray(result[1])) {
+    const [first, second] = result as [unknown[], unknown[]];
+    const secondIsFields = second.length === 0 || second.every(isRowObject);
+    if (secondIsFields && first.every(isRowObject)) return first;
+  }
+  // A bare list of scalars: `[insertId, insertId]`.
+  if (result.every((item) => typeof item === 'number' || typeof item === 'string')) return result;
+  // One result per row: each is a row object, a bare scalar, or a `[row, fields]`
+  // pair whose second element is field metadata.
+  if (result.every((item) => typeof item === 'number' || typeof item === 'string' || isRowObject(item)
+    || (Array.isArray(item) && item.length <= 2 && (item.length === 1 || (item[1] !== null && typeof item[1] === 'object' && !Array.isArray(item[1])))))) {
+    return result.flatMap((item) => (Array.isArray(item) ? [item[0]] : [item]));
+  }
+  return unwrapReturning(result);
+}
+
 function extractKeyTuples(result: unknown, keys: string[]): unknown[][] {
-  // The drivers without `RETURNING` answer one result per row, each holding a
-  // row object (`{ insertId }`) or a bare scalar (`insertId`), not a row list.
-  const perRow = Array.isArray(result) && result.length > 0 && result.every((item) => Array.isArray(item) && item.length <= 2);
-  const rows = perRow
-    ? (result as unknown[]).flatMap((item) => {
-      const wrapped = (item as unknown[])[0];
-      if (Array.isArray(wrapped)) return wrapped as unknown[];
-      return [wrapped];
-    })
-    : unwrapReturning(result);
+  const rows = keyResultRows(result);
   const tuples: unknown[][] = [];
   for (const item of rows) {
     if (typeof item === 'number' || typeof item === 'string') {
@@ -2630,8 +2657,9 @@ async function readReturnedRows(
   options: { count?: 'exact' | 'planned' | 'estimated' } = {},
 ): Promise<MutationResult> {
   const pks = primaryKeys(table);
-  const filters = keys && keys.length > 0 && pks.length > 0
-    ? keyFilter(table, keys.map((tuple) => (tuple.length === pks.length ? tuple : [tuple[0]])), pks)
+  const usableKeys = (keys ?? []).filter((tuple) => tuple.length === pks.length);
+  const filters = pks.length > 0 && usableKeys.length > 0
+    ? keyFilter(table, usableKeys, pks)
     : query.filters;
   // The rows come back in the order a read of the same query gives: the
   // request's own `order=` (`UpsertSpec.hs` "works with batch upserts and
