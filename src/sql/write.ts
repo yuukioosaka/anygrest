@@ -387,7 +387,7 @@ export async function insertRows(
           const engineKey = engineTuple?.[0];
           // `0` only counts as unset when the payload named a key of its own;
           // an auto-increment insert never names one, so its `insertId` stands.
-          const reportedUnset = engineKey === 0 && typeof fromPayload === 'number';
+          const reportedUnset = engineKey === 0 && (typeof fromPayload === 'number' || typeof fromPayload === 'string');
           const value = reportedUnset ? fromPayload : (engineKey ?? fromPayload);
           return typeof value === 'string' || typeof value === 'number' ? [[value]] : [];
         }
@@ -1482,7 +1482,7 @@ export async function updateRows(
         );
       } else {
         const predicate = selectionPredicate(database, { address: { kind: 'keys', columns: keys }, rows: affectedKeys });
-        (qb as unknown as { whereRaw(sql: string, bindings?: unknown[]): void }).whereRaw(qualifySelection(predicate, loaders === null ? undefined : UPDATE_ALIAS), predicate.bindings as unknown[]);
+        (qb as unknown as { whereRaw(sql: string, bindings?: unknown[]): void }).whereRaw(qualifySelection(predicate, loaders === null ? undefined : UPDATE_ALIAS, database.dialect), predicate.bindings as unknown[]);
       }
     }
     const updated = await runUpdate(database, qb, values, loaders, ctx.schema.schema, table.name);

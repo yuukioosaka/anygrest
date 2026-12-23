@@ -3490,6 +3490,12 @@ function fillPlaceholders(sql: string, bindings: readonly unknown[]): string {
       index = end;
       continue;
     }
+    if (char === '?' && sql[index + 1] === '?') {
+      // The JSON path `?` operator is not a placeholder.
+      out += '??';
+      index += 2;
+      continue;
+    }
     if (char === '?') {
       out += literalOf(bindings[next], `$${next + 1}`);
       next += 1;
