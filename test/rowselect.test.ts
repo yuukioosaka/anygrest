@@ -70,8 +70,9 @@ describe('needsRowSelection', () => {
     const keyless = table({ primaryKey: [] });
     const bounded = query({ orders: [{ column: 'id', ascending: true }] as QueryAST['orders'] });
     assert.equal(needsRowSelection(lite, keyed, query()), false);
-    assert.equal(needsRowSelection({ ...lite, dialect: 'mysql' }, keyed, bounded), false);
+    assert.equal(needsRowSelection({ ...lite, dialect: 'mysql' }, keyed, bounded), true);
     assert.equal(needsRowSelection({ ...lite, dialect: 'mysql' }, keyless, bounded), false);
+    assert.equal(needsRowSelection({ ...lite, dialect: 'mssql' }, keyed, bounded), true);
     assert.equal(needsRowSelection(lite, keyed, bounded), true);
   });
 });

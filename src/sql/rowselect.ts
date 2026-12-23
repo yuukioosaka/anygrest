@@ -34,8 +34,13 @@ export interface RowSelection {
   rows: Array<Array<unknown>>;
 }
 
-/** Engines where `order`, `offset` and the address sub-query apply to mutations. */
-const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'oracle']);
+/**
+ * Engines where `order`, `offset` and the address sub-query apply to mutations.
+ * MySQL/MariaDB and SQL Server cannot bound a mutation by a row set, so a
+ * bounded write there is refused rather than applied to the rows the filters
+ * match.
+ */
+const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'oracle', 'mysql', 'mariadb', 'mssql']);
 
 /** A mutation is bounded by `limit`, `offset` or `order`. */
 export function boundsMutation(query: QueryAST): boolean {
@@ -49,6 +54,7 @@ export function boundsMutation(query: QueryAST): boolean {
  */
 export function selectionAddress(database: DbHandle, table: TableMeta): SelectionAddress | null {
   if (table.primaryKey.length > 0) return { kind: 'keys', columns: [...table.primaryKey] };
+  if (database.dialect === 'mysql' || database.dialect === 'mariadb' || database.dialect === 'mssql') return null;
   // `rowid` is SQLite's physical row identifier; it exists on every ordinary
   // table (only `WITHOUT ROWID` tables lack one).
   if (database.dialect === 'sqlite') return { kind: 'rowid', expression: 'rowid' };
@@ -69,7 +75,7 @@ export function selectionAddress(database: DbHandle, table: TableMeta): Selectio
 export function needsRowSelection(database: DbHandle, table: TableMeta, query: QueryAST): boolean {
   if (!boundsMutation(query)) return false;
   if (!BOUNDED_ENGINES.has(database.dialect)) return false;
-  return selectionAddress(database, table) !== null;
+  return selectionAddress(database, table) !== null || table.primaryKey.length > 0;
 }
 
 /** The columns a selection reads for `address`. */

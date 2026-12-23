@@ -1752,7 +1752,7 @@ async function handleRequest(
     }
 
     const body = await readJsonBody(state, bodyLimit);
-    const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema, preferOptions);
+    const { mutation } = parseRequest(tableName, method, search, state.request.headers, body, schema, { ...preferOptions, dialect: database.dialect });
     if (!mutation) {
       throw methodNotAllowed(state.request, tableAllow(schema, tableName));
     }

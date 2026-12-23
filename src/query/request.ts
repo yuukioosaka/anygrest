@@ -8,8 +8,8 @@ import type {
   RelationNode,
   SelectNode,
 } from './ast.js';
-import type { RelationMeta, SchemaCache, TableMeta } from '../db/schema.js';
-import { defineSafeProperty } from '../db/knex.js';
+import { isCaseInsensitive, type RelationMeta, type SchemaCache, type TableMeta } from '../db/schema.js';
+import { defineSafeProperty, type Dialect } from '../db/knex.js';
 import { AnygrestError } from '../errors.js';
 import { filterForEntity, filtersFromParams } from '../sql/filters.js';
 import { findFilteredRelation, missingRelationHint } from '../sql/read.js';
@@ -38,7 +38,7 @@ type PreferOptions0 = { allowTxOverride?: boolean };
  * What `parseReadQuery` reads beyond the header: `db-tx-allow-override` and
  * `db-aggregates-enabled` (aggregates are off unless the caller sets it).
  */
-export type ReadQueryOptions = PreferOptions0 & { dbAggregates?: boolean };
+export type ReadQueryOptions = PreferOptions0 & { dbAggregates?: boolean; dialect?: Dialect };
 
 /**
  * The path of a request exactly as it was sent, still percent-encoded.
@@ -125,7 +125,7 @@ export function parseRequest(
   // (`ApiRequest.hs` reads it for `POST` and `PATCH`), so every other key of the
   // body is dropped before it reaches a statement.
   const payloadColumns = upper === 'POST' || upper === 'PATCH'
-    ? payloadColumnNames(table, search.get('columns'), schema, upper === 'PATCH' ? body : undefined)
+    ? payloadColumnNames(table, search.get('columns'), schema, upper === 'PATCH' ? body : undefined, options.dialect)
     : null;
 
   if (upper === 'POST') {
@@ -1761,6 +1761,7 @@ function payloadColumnNames(
   columns: string | null,
   schema: SchemaLookup | undefined,
   body: unknown,
+  dialect?: Dialect,
 ): string[] | null {
   if (columns === null) return null;
   // The list is read like a select's: `*` is every column, and a blank entry is
@@ -1777,14 +1778,17 @@ function payloadColumnNames(
   // A name is the column's own or its folded form: a `?columns=` entry is a
   // field name, compared with the lower-cased catalogue names the schema cache
   // keys a relation by (`Plan.hs:1141-1143` resolves it like a select's).
-  const known = new Set(meta.columns.flatMap((column) => [column.name, column.name.toLowerCase()]));
+  // An engine that folds identifiers (MySQL, MSSQL, Oracle, SQLite) matches a
+  // name without regard to case; PostgreSQL keeps quoted names case-sensitive.
+  const fold = dialect !== undefined && isCaseInsensitive(dialect);
+  const known = new Set(meta.columns.flatMap((column) => (fold ? [column.name, column.name.toLowerCase()] : [column.name])));
   for (const name of items) {
     // `resolveOrError` (`Plan.hs:1141-1143`) reports every unknown name as a
     // missing column of the schema cache.
-    if (!known.has(name) && !known.has(name.toLowerCase())) throw AnygrestError.columnNotFound(table, name);
+    if (!known.has(name) && !(fold && known.has(name.toLowerCase()))) throw AnygrestError.columnNotFound(table, name);
   }
   void body;
-  return items.map((name) => meta.columns.find((column) => column.name.toLowerCase() === name.toLowerCase())?.name ?? name);
+  return items.map((name) => meta.columns.find((column) => (fold ? column.name.toLowerCase() === name.toLowerCase() : column.name === name))?.name ?? name);
 }
 
 /** Splits `?columns=` into field names, unquoting `"..."` CSV fields. */

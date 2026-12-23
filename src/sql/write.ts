@@ -10,6 +10,7 @@ import { assertReplaceRequest, assertSingular } from './write-read.js';
 import { tuplesOf, valueOf } from './values.js';
 import {
   needsRowSelection,
+  qualifySelection,
   type RowSelection,
   type SelectionPredicate,
   selectMutationRows,
@@ -45,7 +46,7 @@ export interface MutationResult {
  */
 interface UpsertWritten {
   targets: string[];
-  keys: Array<string | number>;
+  keys: unknown[][];
   tuples: unknown[][];
   values: Record<string, unknown>[];
   written: number;
@@ -259,9 +260,9 @@ export async function insertRows(
   const wantsRepresentation = prefer.returnRepresentation;
   const batch = existingColumns;
 
-  // The keys the engine reported: one scalar per row for a single-column key,
-  // one tuple of every key column for a composite key.
-  let insertedKeys: Array<string | number> = [];
+  // The keys the engine reported: one tuple of every key column per row, so a
+  // composite key is read back by all of its columns.
+  let insertedKeyTuples: unknown[][] = [];
   // The single row a `return=headers-only` insert names in its `Location`
   // (`locationF` reads the first row of the insert's result set,
   // `SqlFragment.hs:255-266`); the body is empty, so it cannot come from
@@ -324,7 +325,7 @@ export async function insertRows(
         return values;
       });
       const upsert = await upsertRows(ctx, table, resolutionRows, prefer, query.onConflict ?? table.primaryKey, missing);
-      insertedKeys = upsert.keys;
+      insertedKeyTuples = upsert.keys;
       insertedTuples = upsert.tuples;
       conflictTarget = upsert.targets;
       targetTuples = upsert.tuples;
@@ -357,7 +358,7 @@ export async function insertRows(
       );
       // A composite key needs every column, not only the first.
       insertedTuples = tuplesOf(returned.rows, keys).filter((tuple) => tuple.some((value) => value !== undefined));
-      insertedKeys = primaryKeys(table).length > 1 ? [] : extractKeys(returned.rows, keys);
+      insertedKeyTuples = insertedTuples;
       if (returned.rows.length === 1) locationRow = returned.rows[0];
       // An empty payload writes one row of defaults; on a PK-less table that is
       // the one write `RETURNING` cannot report (`returningBatch` skips it).
@@ -368,7 +369,7 @@ export async function insertRows(
       // No key reads the rows back: the body is empty, but the count is the
       // number of rows the engine wrote.
       await insertStatements(database, table, prepared);
-      insertedKeys = [];
+      insertedKeyTuples = [];
       writtenCount = rows.length;
     } else {
       const result = await insertStatements(database, table, prepared);
@@ -378,22 +379,25 @@ export async function insertRows(
       // key any row has. The payload carries the key there, so it is what
       // identifies the row to read back (`Key` is taken from the input for an
       // insert that names it).
-      const reported = extractKeys(result, keys);
-      insertedKeys = written.flatMap((row, index) => {
-        const fromPayload = keys.length === 1 ? row[keys[0]!] : undefined;
-        const engineKey = reported[index];
-        // `0` only counts as unset when the payload named a key of its own;
-        // an auto-increment insert never names one, so its `insertId` stands.
-        const reportedUnset = engineKey === 0 && typeof fromPayload === 'number';
-        const value = reportedUnset ? fromPayload : (engineKey ?? fromPayload);
-        return typeof value === 'string' || typeof value === 'number' ? [value] : [];
+      const reported = extractKeyTuples(result, keys);
+      insertedKeyTuples = written.flatMap((row, index) => {
+        const engineTuple = reported[index];
+        if (keys.length === 1) {
+          const fromPayload = row[keys[0]!];
+          const engineKey = engineTuple?.[0];
+          // `0` only counts as unset when the payload named a key of its own;
+          // an auto-increment insert never names one, so its `insertId` stands.
+          const reportedUnset = engineKey === 0 && typeof fromPayload === 'number';
+          const value = reportedUnset ? fromPayload : (engineKey ?? fromPayload);
+          return typeof value === 'string' || typeof value === 'number' ? [[value]] : [];
+        }
+        const tuple = keys.map((key) => row[key]);
+        return tuple.some((value) => value !== undefined) ? [tuple] : [];
       });
-      writtenCount = insertedKeys.length;
+      writtenCount = insertedKeyTuples.length;
       // Engines without `RETURNING` (MySQL/MariaDB, SQL Server, Oracle) report
-      // the key as a scalar per row; the representation is read back by it.
-      if (keys.length === 1) {
-        insertedTuples = insertedKeys.map((key) => [key]);
-      }
+      // the key per row; the representation is read back by it.
+      insertedTuples = insertedKeyTuples;
     }
     // A resolution inserts its `DEFAULT` values with the statement, which
     // `ON CONFLICT` cannot (`fromJsonBodyF` reads them back, the effect of
@@ -432,6 +436,7 @@ export async function insertRows(
   // A singular request fails on any count but 1, whatever `return=` asks for,
   // so the check runs before the representation is chosen (`MainTx.hs:140-145`).
   assertSingular(prefer, total);
+  assertMaxAffected(affectedLimit(prefer, null), total);
   if (!wantsRepresentation) {
     // A `return=headers-only` insert still names its key in the `Location`,
     // which is the first row of the statement's result set
@@ -495,9 +500,7 @@ export async function insertRows(
       ctx,
       table,
       query,
-      (insertedKeys.length > 0 ? insertedKeys : tuplesByIdentity.map((tuple) => tuple[0])).filter(
-        (value): value is string | number => typeof value === 'string' || typeof value === 'number',
-      ),
+      insertedKeyTuples.length > 0 ? insertedKeyTuples : tuplesByIdentity.map((tuple) => [tuple[0]]),
       { count: prefer.count ?? undefined },
     );
     return { rows: read.rows, count: read.count, created };
@@ -838,7 +841,7 @@ async function upsertWithoutTarget(
   const insertedRows = returned.rows;
   return {
     targets: [],
-    keys: keys.length > 0 ? extractKeys(insertedRows, keys) : [],
+    keys: keys.length > 0 ? extractKeyTuples(insertedRows, keys) : [],
     tuples: [],
     values: insertedRows,
     written: returned.written,
@@ -1015,7 +1018,6 @@ function upsertWithOnConflict(
       const present = keyColumns.filter((key) => row[key] !== undefined);
       if (present.length > 0) {
         const matches = present.map((key) => `${wrap(database, key)} = anygrest_existing.${wrap(database, key)}`);
-        binds.push(...present.map((key) => row[key]));
         statement += ` where exists (select 1 from ${name} anygrest_existing where ${matches.join(' and ')})`;
       }
     }
@@ -1030,14 +1032,14 @@ function upsertWithOnConflict(
       // a skipped row is told apart from a written one.
       const written = results.reduce<number>((count, result) => count + (unwrapReturning(result).length > 0 ? 1 : 0), 0);
       const tuples = returned.length > 0 ? tuplesOf(returned, targets) : tuplesOf(rows, targets);
-      return { targets, keys: extractKeys(returned, returningColumnsForUpsert), tuples, values: returned, written };
+      return { targets, keys: extractKeyTuples(returned, returningColumnsForUpsert), tuples, values: returned, written };
     }
     // A `DO NOTHING` row reports nothing, so the rows `RETURNING` did report are
     // the ones the statement inserted (`affected_rows_f`,
     // `QueryBuilder.hs:143-153`): the representation is built from them alone
     // (`UpsertSpec.hs:216-231`).
     if (action === 'do nothing') {
-      return { targets, keys: extractKeys(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written: returned.length };
+      return { targets, keys: extractKeyTuples(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written: returned.length };
     }
     // `MERGE` engines return nothing; the rows are then read back by their
     // conflict target, and every payload row is assumed written.
@@ -1045,7 +1047,7 @@ function upsertWithOnConflict(
       return { targets, keys: [], tuples: tuplesOf(rows, targets), values: [], written: rows.length };
     }
     const written = returned.length > 0 ? returned.length : rows.length;
-    return { targets, keys: extractKeys(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written };
+    return { targets, keys: extractKeyTuples(returned, keys), tuples: tuplesOf(returned, targets), values: returned, written };
   });
 }
 
@@ -1138,9 +1140,22 @@ function upsertWithMysql(
       return targets.length === 1 && generated > 0 ? [generated] : tuple;
     });
     const writtenTuples = tuples.filter((_, index) => counts[index]! > 0);
+    const keys = rows.map((row, index) => {
+      const tuple = targets.map((target) => valueOf(row, target));
+      const generated = insertIds[index] ?? 0;
+      const values = targets.length === 1 && tuple.every((value) => value === undefined || value === null) && generated > 0
+        ? [generated]
+        : tuple;
+      return table.primaryKey.map((key) => {
+        const fromPayload = valueOf(row, key);
+        if (fromPayload !== undefined && fromPayload !== null) return fromPayload;
+        const at = targets.indexOf(key);
+        return at >= 0 ? values[at] : undefined;
+      });
+    });
     return {
       targets,
-      keys: [],
+      keys,
       tuples: writtenTuples.length > 0 ? writtenTuples : tuples,
       values: [],
       written: written.length,
@@ -1249,23 +1264,27 @@ function upsertWithMerge(
     // was skipped (the matched branch is omitted), which the targets say
     // before the statement runs; every other payload row was written.
     const tuples: unknown[][] = [];
+    const keys: unknown[][] = [];
     let insertedIndex = 0;
     for (let index = 0; index < rows.length; index += 1) {
       const row = rows[index]!;
       if (omitsTarget(row)) {
-        tuples.push(generated[insertedIndex] ?? []);
+        const tuple = generated[insertedIndex] ?? [];
+        tuples.push(tuple);
+        keys.push(table.primaryKey.map((key) => { const value = valueOf(row, key); return value !== undefined ? value : tuple[targets.indexOf(key)]; }));
         insertedIndex += 1;
         continue;
       }
       if (prefer.resolution === 'ignore-duplicates' && existing !== null && existing[index] === true) continue;
       tuples.push(targets.map((target) => valueOf(row, target)));
+      keys.push(table.primaryKey.map((key) => valueOf(row, key)));
     }
     const writtenRows = prefer.resolution === 'ignore-duplicates' && existing !== null
       ? rows.filter((_, index) => existing[index] !== true)
       : rows;
     return {
       targets,
-      keys: [],
+      keys,
       tuples,
       values: [],
       written: written.length === 0 && insertOnly.length === 0 ? 0 : writtenRows.length,
@@ -1393,7 +1412,7 @@ export async function updateRows(
       // naming a column `RETURNING` did not project.
       assertSelectedEmbeds(ctx.schema, table, query.select);
       const selected = result.map((row) => shapeSelected(row, query.select, new Set()));
-      const keyColumn = primaryKeys(table)[0];
+      const keyColumns = primaryKeys(table);
       // `RETURNING` only reports the patched columns and the filters; a select
       // naming others is read back by primary key, exactly like the engines
       // without `RETURNING` do.
@@ -1415,10 +1434,11 @@ export async function updateRows(
       // order the statement happened to write them, so an ordered request is
       // always read back rather than handed the raw result
       // (`QueryLimitedSpec` "max-rows=2 on mutations" orders by `last_name`).
-      if (!keyColumn || (complete && query.orders.length === 0)) return { rows: selected, count };
-      const updated = result
-        .map((row) => (caseInsensitiveKeys(row) as Record<string, unknown>)[keyColumn])
-        .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+      if (keyColumns.length === 0 || (complete && query.orders.length === 0)) return { rows: selected, count };
+      const updated = result.map((row) => {
+        const folded = caseInsensitiveKeys(row) as Record<string, unknown>;
+        return keyColumns.map((key) => (Object.hasOwn(row, key) ? row[key] : folded[key.toLowerCase()]));
+      }).filter((tuple) => tuple.some((value) => value !== undefined));
       // No updated row means nothing to read back. `readReturnedRows` reads
       // the whole table when its key list is empty, which answered a PATCH
       // that matched no row with every row of the table.
@@ -1433,9 +1453,9 @@ export async function updateRows(
 
     // Engines without `RETURNING` re-read the updated rows by the keys that
     // were selected before the statement (the columns may change, the keys not).
-    let affectedKeys: Array<string | number> = [];
+    let affectedKeys: unknown[][] = [];
     if (keys.length > 0) {
-      affectedKeys = selection ? selectedKeys(selection) : await selectKeys(database, table, filters, query.limit, query.orders);
+      affectedKeys = selection ? selectedKeyTuples(selection) : await selectKeyTuples(database, table, filters, query.limit, query.orders);
     }
 
     const qb = database.knex(table.name);
@@ -1444,14 +1464,19 @@ export async function updateRows(
     applyFilters(qb, filters, loaders === null ? selectionOptions : { ...selectionOptions, prefix: UPDATE_ALIAS });
     whereSelection(qb, predicate, loaders === null ? undefined : UPDATE_ALIAS);
     if (keys.length > 0 && affectedKeys.length > 0) {
-      // With the payload joined, the key is named through the target's alias,
-      // as a raw identifier: Knex would read a dotted name as a qualifier of the
-      // alias it derived the rest of the statement with (`update "t" as
-      // "pgrst_tbl"`), which the relation does not have.
-      qb.whereIn(
-        (loaders === null ? keys[0]! : database.knex.raw('??', [`${UPDATE_ALIAS}.${keys[0]!}`])) as string,
-        affectedKeys,
-      );
+      if (keys.length === 1) {
+        // With the payload joined, the key is named through the target's alias,
+        // as a raw identifier: Knex would read a dotted name as a qualifier of the
+        // alias it derived the rest of the statement with (`update "t" as
+        // "pgrst_tbl"`), which the relation does not have.
+        qb.whereIn(
+          (loaders === null ? keys[0]! : database.knex.raw('??', [`${UPDATE_ALIAS}.${keys[0]!}`])) as string,
+          affectedKeys.map((tuple) => tuple[0]) as never[],
+        );
+      } else {
+        const predicate = selectionPredicate(database, { address: { kind: 'keys', columns: keys }, rows: affectedKeys });
+        (qb as unknown as { whereRaw(sql: string, bindings?: unknown[]): void }).whereRaw(qualifySelection(predicate, loaders === null ? undefined : UPDATE_ALIAS), predicate.bindings as unknown[]);
+      }
     }
     const updated = await runUpdate(database, qb, values, loaders, ctx.schema.schema, table.name);
 
@@ -1475,10 +1500,10 @@ export async function updateRows(
     // A payload that writes the primary key itself moves the row to a new key:
     // reading back by the old key finds nothing (`UpdateSpec.hs` "can provide a
     // representation" patches `id=1` to `id=99`), so the new key is read back.
-    const writtenKey = keys.length === 1 && keys[0] !== undefined
-      && Object.prototype.hasOwnProperty.call(values, keys[0])
-      && (typeof values[keys[0]] === 'string' || typeof values[keys[0]] === 'number')
-      ? [values[keys[0]] as string | number]
+    // A row that moves to a new key carries every key column in the payload.
+    const writtenKey = keys.length > 0 && keys.every((key) => Object.prototype.hasOwnProperty.call(values, key))
+      && (keys.length > 1 || typeof values[keys[0]!] === 'string' || typeof values[keys[0]!] === 'number')
+      ? [keys.map((key) => values[key])]
       : null;
     const readKeys = writtenKey ?? (keys.length > 0 ? affectedKeys : undefined);
     const written = await readReturnedRows(ctx, table, query, readKeys);
@@ -1592,7 +1617,7 @@ async function replaceRowsReadBack(
     // rows, with its status.
     return { ...written, rows: [], created: written.created === true };
   }
-  const read = await readReturnedRows(ctx, table, { ...query, filters: null }, [String(value)]);
+  const read = await readReturnedRows(ctx, table, { ...query, filters: null }, [[String(value)]]);
   return { rows: read.rows, count: read.count, created: written.created === true };
 }
 
@@ -1656,10 +1681,20 @@ export async function deleteRows(
       return { rows: [], count: null };
     }
     if (selection === null && keys.length > 0 && wantsRepresentation) {
-      const deletedKeys = deleted
-        .map((row) => row[keys[0]!])
-        .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
-      if (deletedKeys.length > 0) qb.whereIn(keys[0]!, deletedKeys);
+      const deletedTuples = deleted
+        .map((row) => {
+          const folded = caseInsensitiveKeys(row) as Record<string, unknown>;
+          return keys.map((key) => (Object.hasOwn(row, key) ? row[key] : folded[key.toLowerCase()]));
+        })
+        .filter((tuple) => tuple.every((value) => value !== undefined));
+      if (deletedTuples.length > 0) {
+        if (keys.length === 1) {
+          qb.whereIn(keys[0]!, deletedTuples.map((tuple) => tuple[0]) as never[]);
+        } else {
+          const predicate = selectionPredicate(database, { address: { kind: 'keys', columns: keys }, rows: deletedTuples });
+          (qb as unknown as { whereRaw(sql: string, bindings?: unknown[]): void }).whereRaw(predicate.sql, predicate.bindings as unknown[]);
+        }
+      }
     }
     // The driver's affected-row count (`RETURNING` is not usable here without a
     // result set), used when every row of the table was deleted.
@@ -1713,8 +1748,7 @@ function assertMaxAffected(limit: number | null, affected: number): void {
  * the fallback until app.ts passes them.
  */
 function affectedLimit(prefer: PreferOptions, header: string | null): number | null {
-  const { handling, maxRows } = prefer as PreferOptions & { handling?: 'strict' | 'lenient' };
-  if (handling !== undefined) return handling === 'strict' && maxRows !== undefined ? maxRows : null;
+  if (prefer.handling !== undefined) return prefer.handling === 'strict' && prefer.maxAffected !== undefined ? prefer.maxAffected : null;
   if (!header) return null;
   const parts = header.split(',').map((part) => part.trim().toLowerCase());
   if (!parts.includes('handling=strict')) return null;
@@ -1747,12 +1781,10 @@ async function countMatching(
   return Number(value ?? 0);
 }
 
-/** The selected primary-key values, in key order. */
-function selectedKeys(selection: RowSelection | null): Array<string | number> {
-  if (!selection || selection.address.kind !== 'keys' || selection.address.columns.length !== 1) return [];
-  return selection.rows
-    .map((row) => row[0])
-    .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+/** The selected primary-key tuples, in key order. */
+function selectedKeyTuples(selection: RowSelection | null): unknown[][] {
+  if (!selection || selection.address.kind !== 'keys') return [];
+  return selection.rows.map((row) => [...row]);
 }
 
 /**
@@ -2460,6 +2492,33 @@ function extractKeys(result: unknown, keys: string[]): Array<string | number> {
   return values;
 }
 
+function extractKeyTuples(result: unknown, keys: string[]): unknown[][] {
+  // The drivers without `RETURNING` answer one result per row, each holding a
+  // row object (`{ insertId }`) or a bare scalar (`insertId`), not a row list.
+  const perRow = Array.isArray(result) && result.length > 0 && result.every((item) => Array.isArray(item) && item.length <= 2);
+  const rows = perRow
+    ? (result as unknown[]).flatMap((item) => {
+      const wrapped = (item as unknown[])[0];
+      if (Array.isArray(wrapped)) return wrapped as unknown[];
+      return [wrapped];
+    })
+    : unwrapReturning(result);
+  const tuples: unknown[][] = [];
+  for (const item of rows) {
+    if (typeof item === 'number' || typeof item === 'string') {
+      tuples.push([item]);
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const row = item as Record<string, unknown>;
+    const lower = Object.fromEntries(Object.entries(row).map(([name, value]) => [name.toLowerCase(), value]));
+    const tuple = keys.map((key) => (Object.hasOwn(row, key) ? row[key] : lower[key.toLowerCase()]));
+    if (tuple.every((value) => value === undefined)) continue;
+    tuples.push(tuple);
+  }
+  return tuples;
+}
+
 /**
  * The filter that identifies the rows just written, by the conflict target
  * (`on_conflict=` columns, or the primary key):
@@ -2509,24 +2568,25 @@ function equalityFilter(table: TableMeta, columns: string[], tuples: unknown[][]
   return { kind: 'logic', operator: 'or', negated: false, children };
 }
 
-async function selectKeys(
+async function selectKeyTuples(
   database: DatabaseClient,
   table: TableMeta,
   filters: FilterNode | null,
   limit: number | undefined,
   orders: OrderNode[] = [],
-): Promise<Array<string | number>> {
-  const pk = primaryKeys(table)[0];
-  if (!pk) return [];
-  const qb = database.knex(table.name).select(pk);
+): Promise<unknown[][]> {
+  const keys = primaryKeys(table);
+  if (keys.length === 0) return [];
+  const qb = database.knex(table.name).select(keys);
   applyFilters(qb, filters, tableFilterOptions(database, table));
   for (const order of orders) qb.orderBy(order.column, order.ascending ? 'asc' : 'desc');
   if (limit !== undefined) qb.limit(limit);
   const rows = (await qb) as Array<Record<string, unknown>>;
 
-  return rows
-    .map((row) => row[pk])
-    .filter((value): value is string | number => typeof value === 'string' || typeof value === 'number');
+  return rows.map((row) => {
+    const lower = caseInsensitiveKeys(row) as Record<string, unknown>;
+    return keys.map((key) => (Object.hasOwn(row, key) ? row[key] : lower[key.toLowerCase()]));
+  });
 }
 
 async function awaitWithCount(
@@ -2562,24 +2622,26 @@ async function readReturnedRows(
   ctx: WriteContext,
   table: TableMeta,
   query: QueryAST,
-  keys?: Array<string | number>,
+  keys?: unknown[][],
   /**
    * The count the request asked for (`count=exact`), which the read-back
    * reports instead of the `null` an unbounded read leaves out.
    */
   options: { count?: 'exact' | 'planned' | 'estimated' } = {},
 ): Promise<MutationResult> {
-  const pk = primaryKeys(table)[0];
-  const filters = keys && keys.length > 0 && pk ? keyFilter(table, keys.map((key) => [key]), [pk]) : query.filters;
+  const pks = primaryKeys(table);
+  const filters = keys && keys.length > 0 && pks.length > 0
+    ? keyFilter(table, keys.map((tuple) => (tuple.length === pks.length ? tuple : [tuple[0]])), pks)
+    : query.filters;
   // The rows come back in the order a read of the same query gives: the
   // request's own `order=` (`UpsertSpec.hs` "works with batch upserts and
   // embedded resource"), with the primary key appended as its tie-break
   // (`Order.hs:42-46`). Without one, the key list arrives ascending (it is read
   // with an `ORDER BY` of its own), so a select without `order=` reports the
   // rows in primary-key order, which an `IN` list does not.
-  const orders = pk === undefined
+  const orders = pks.length === 0
     ? query.orders
-    : [...query.orders, { column: pk, ascending: true, sourceStart: 0 }];
+    : [...query.orders, ...pks.map((pk) => ({ column: pk, ascending: true, sourceStart: 0 }))];
   // The paging of the request is dropped: `limit`/`offset` decided *which* rows
   // the statement wrote, and that is already settled by the key filter above.
   // Carrying them here paged the answer, so an offset beyond the rows it read
@@ -2610,9 +2672,9 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // A column the row leaves to its default (`fillPayloadColumns`) stays in
     // the statement as the `DEFAULT` keyword.
     if (isDefaultValue(value)) {
-      const named = table.columns.find((candidate) => candidate.name === key) ?? table.columns.find(
-        (candidate) => candidate.name.toLowerCase() === key.toLowerCase(),
-      );
+      const named = table.columns.find((candidate) => candidate.name === key) ?? (dialect !== undefined && isCaseInsensitive(dialect)
+        ? table.columns.find((candidate) => candidate.name.toLowerCase() === key.toLowerCase())
+        : undefined);
       // A generated column takes `DEFAULT` as well: PostgREST sends the
       // keyword for every column `applyDefaults` names (`Plan.hs:1150-1151`),
       // which is how a `?columns=` insert leaves an identity key to the engine
@@ -2631,9 +2693,10 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // The payload names a column as the client writes it, which on an engine
     // that folds identifiers (`isCaseInsensitive`) may differ in case from the
     // catalog's spelling: Oracle reports `OWNER` for a request's `owner`.
-    const column =
-      table.columns.find((candidate) => candidate.name === key) ??
-      table.columns.find((candidate) => candidate.name.toLowerCase() === key.toLowerCase());
+    const column = table.columns.find((candidate) => candidate.name === key) ??
+      (dialect !== undefined && isCaseInsensitive(dialect)
+        ? table.columns.find((candidate) => candidate.name.toLowerCase() === key.toLowerCase())
+        : undefined);
     if (!column) {
       throw new AnygrestError(
         400,

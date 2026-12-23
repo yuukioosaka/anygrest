@@ -186,9 +186,10 @@ describe('RPC argument types (K1)', () => {
     // name is accepted; only statement text is refused.
     assert.equal(validatedType('my_unknown_domain'), 'my_unknown_domain');
     assert.equal(validatedType('test.enum_menagerie_type'), 'test.enum_menagerie_type');
-    // The spelling is case-folded like every other type name; PostgreSQL reads
-    // the quoted part case-sensitively, which is the caller's spelling.
-    assert.equal(validatedType('private."Music"'), 'private."music"');
+    // The quoted part keeps its case: PostgreSQL reads quoted names
+    // case-sensitively, while the unquoted parts are folded.
+    assert.equal(validatedType('private."Music"'), 'private."Music"');
+    assert.equal(validatedType('PRIVATE."Music"'), 'private."Music"');
     assert.equal(validatedType('test.bad type'), null);
     assert.equal(validatedType('a.b; drop table users'), null);
     assert.equal(validatedType('numeric(10,2)[]'), 'numeric(10,2)[]');
