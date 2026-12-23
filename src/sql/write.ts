@@ -1474,7 +1474,7 @@ export async function updateRows(
     // were selected before the statement (the columns may change, the keys not).
     let affectedKeys: unknown[][] = [];
     if (keys.length > 0) {
-      affectedKeys = selection ? selectedKeyTuples(selection) : await selectKeyTuples(database, table, filters, query.limit, query.orders);
+      affectedKeys = selection ? selectedKeyTuples(selection) : await selectKeys(database, table, filters, query.limit, query.orders);
     }
 
     const qb = database.knex(table.name);
@@ -2645,7 +2645,7 @@ function equalityFilter(table: TableMeta, columns: string[], tuples: unknown[][]
   return { kind: 'logic', operator: 'or', negated: false, children };
 }
 
-async function selectKeyTuples(
+async function selectKeys(
   database: DatabaseClient,
   table: TableMeta,
   filters: FilterNode | null,
