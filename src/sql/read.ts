@@ -3475,7 +3475,7 @@ function fillPlaceholders(sql: string, bindings: readonly unknown[]): string {
     // not a placeholder (`col->>'a?b'`).
     if (char === "'" || char === '"') {
       // A PostgreSQL `E'...'` escape string may hold a backslash-escaped quote.
-      const escape = char === "'" && /[eE]$/.test(sql.slice(0, index));
+      const escape = char === "'" && /(?:^|[^A-Za-z0-9_$])[eE]$/.test(sql.slice(0, index));
       let end = index + 1;
       while (end < sql.length) {
         if (escape && sql[end] === '\\') { end += 2; continue; }

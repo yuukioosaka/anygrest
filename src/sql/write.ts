@@ -394,7 +394,7 @@ export async function insertRows(
         const tuple = keys.map((key) => row[key]);
         return tuple.some((value) => value !== undefined) ? [tuple] : [];
       });
-      writtenCount = insertedKeyTuples.length;
+      writtenCount = written.length;
       // Engines without `RETURNING` (MySQL/MariaDB, SQL Server, Oracle) report
       // the key per row; the representation is read back by it.
       insertedTuples = insertedKeyTuples;
@@ -546,6 +546,10 @@ export async function insertRows(
   // that leaves the key out (`locationF`) or a read that found nothing.
   if (keyColumns.length === 0 || replaces || selected.rows.length > 0) {
     return { rows: selected.rows, count: selected.count, created };
+  }
+  if (selected.count === 0 && selected.rows.length === 0) {
+    // A read-back that found nothing has no count either.
+    return { rows: [], count: null, created };
   }
   // The payload of a multi-row insert names no single row.
   const row = written.length === 1 && rowCovers(written[0]!, keyColumns) ? written[0]! : null;
@@ -1600,7 +1604,6 @@ async function replaceRowsReadBack(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
-  const key = primaryKeys(table)[0]!;
   const single = rows.slice(0, 1);
   const written = await insertRows(
     ctx,
@@ -1610,10 +1613,7 @@ async function replaceRowsReadBack(
     { ...prefer, resolution: 'merge-duplicates', returnRepresentation: false },
   );
   const keys = primaryKeys(table);
-  const tuple = keys.map((name) => {
-    const value = valueOf(single[0] ?? {}, name);
-    return value === undefined ? undefined : String(value);
-  });
+  const tuple = keys.map((name) => valueOf(single[0] ?? {}, name));
   if (tuple.length === 0 || tuple.some((value) => value === undefined)) {
     // Nothing names the row to read: the response is the write's own (empty)
     // rows, with its status.
@@ -2510,20 +2510,20 @@ function keyResultRows(result: unknown): unknown[] {
     return Array.isArray(wrapped) ? wrapped : [];
   }
   const isRowObject = (item: unknown): boolean => item !== null && typeof item === 'object' && !Array.isArray(item);
-  // A knex `[rows, fields]` wrapper: the first element is a row list and the
-  // second is field metadata (an array of field objects or an empty array).
-  if (result.length === 2 && Array.isArray(result[0]) && Array.isArray(result[1])) {
-    const [first, second] = result as [unknown[], unknown[]];
-    const secondIsFields = second.length === 0 || second.every(isRowObject);
-    if (secondIsFields && first.every(isRowObject)) return first;
+  const isFieldList = (item: unknown): boolean => Array.isArray(item) && item.every(isRowObject);
+  const isScalar = (item: unknown): boolean => typeof item === 'number' || typeof item === 'string';
+  // A knex `[rows, fields]` wrapper: the second element is field metadata and
+  // the first is a row list or a single row object.
+  if (result.length === 2 && isFieldList(result[1])) {
+    const [first] = result as [unknown, unknown[]];
+    if (Array.isArray(first) && first.every((row) => isRowObject(row) || Array.isArray(row))) return first;
+    if (isRowObject(first)) return [first];
   }
   // A bare list of scalars: `[insertId, insertId]`.
-  if (result.every((item) => typeof item === 'number' || typeof item === 'string')) return result;
-  // One result per row: each is a row object, a bare scalar, or a `[row, fields]`
-  // pair whose second element is field metadata.
-  if (result.every((item) => typeof item === 'number' || typeof item === 'string' || isRowObject(item)
-    || (Array.isArray(item) && item.length <= 2 && (item.length === 1 || (item[1] !== null && typeof item[1] === 'object' && !Array.isArray(item[1])))))) {
-    return result.flatMap((item) => (Array.isArray(item) ? [item[0]] : [item]));
+  if (result.every(isScalar)) return result;
+  // One result per row: each is a scalar, a row object, or a row array.
+  if (result.every((item) => isScalar(item) || isRowObject(item) || Array.isArray(item))) {
+    return result.map((item) => (Array.isArray(item) ? item[0] : item));
   }
   return unwrapReturning(result);
 }
@@ -2534,6 +2534,10 @@ function extractKeyTuples(result: unknown, keys: string[]): unknown[][] {
   for (const item of rows) {
     if (typeof item === 'number' || typeof item === 'string') {
       tuples.push([item]);
+      continue;
+    }
+    if (Array.isArray(item)) {
+      if (item.length === keys.length) tuples.push([...item]);
       continue;
     }
     if (!item || typeof item !== 'object') continue;
@@ -2658,6 +2662,11 @@ async function readReturnedRows(
 ): Promise<MutationResult> {
   const pks = primaryKeys(table);
   const usableKeys = (keys ?? []).filter((tuple) => tuple.length === pks.length);
+  if (keys !== undefined && pks.length > 0 && usableKeys.length === 0) {
+    // A key list was given but none of it addresses a row: nothing to read back
+    // (reading by the request filter could return rows the write never touched).
+    return { rows: [], count: null };
+  }
   const filters = pks.length > 0 && usableKeys.length > 0
     ? keyFilter(table, usableKeys, pks)
     : query.filters;

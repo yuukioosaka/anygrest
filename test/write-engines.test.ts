@@ -697,7 +697,7 @@ describe('write coverage edge paths (stubbed driver)', () => {
       queryOf('posts', { select: [{ kind: 'column', column: 'title', alias: 'title' }] }),
       parsePrefer('return=representation'),
     );
-    assert.deepEqual(result, { rows: [], count: null, created: true });
+    assert.deepEqual(result, { rows: [], count: 0, created: true });
   });
 
   it('reports an empty representation for a PUT that names no primary key', async () => {
