@@ -436,6 +436,8 @@ export async function insertRows(
   // A singular request fails on any count but 1, whatever `return=` asks for,
   // so the check runs before the representation is chosen (`MainTx.hs:140-145`).
   assertSingular(prefer, total);
+  // PostgREST enforces `max-affected` on inserts too (`MainTx.hs:147-152`).
+  assertMaxAffected(affectedLimit(prefer, null), total);
   if (!wantsRepresentation) {
     // A `return=headers-only` insert still names its key in the `Location`,
     // which is the first row of the statement's result set
@@ -1151,6 +1153,11 @@ function upsertWithMysql(
       if (counts[index]! <= 0) continue;
       const row = rows[index]!;
       const tuple = table.primaryKey.map((key) => valueOf(row, key));
+      if (tuple.length === 1 && tuple[0] === undefined && targets.length === 1 && (insertIds[index] ?? 0) > 0) {
+        // A generated primary key the payload omitted is reported as `insertId`.
+        keys.push([insertIds[index]]);
+        continue;
+      }
       if (tuple.length > 0 && tuple.every((value) => value !== undefined && value !== null)) keys.push(tuple);
     }
     return {
@@ -2661,15 +2668,16 @@ async function readReturnedRows(
   options: { count?: 'exact' | 'planned' | 'estimated' } = {},
 ): Promise<MutationResult> {
   const pks = primaryKeys(table);
-  const usableKeys = (keys ?? []).filter((tuple) => tuple.length === pks.length);
-  if (keys !== undefined && pks.length > 0 && usableKeys.length === 0) {
+  const usableKeys = (keys ?? []).filter((tuple) =>
+    tuple.length === pks.length && tuple.every((value) => value !== undefined && value !== null));
+  const keyed = pks.length > 0 && usableKeys.length > 0 ? keyFilter(table, usableKeys, pks) : null;
+  if (keys !== undefined && pks.length > 0 && keyed === null) {
     // A key list was given but none of it addresses a row: nothing to read back
-    // (reading by the request filter could return rows the write never touched).
+    // (reading by the request filter or with no filter could return rows the
+    // write never touched, or the whole table).
     return { rows: [], count: null };
   }
-  const filters = pks.length > 0 && usableKeys.length > 0
-    ? keyFilter(table, usableKeys, pks)
-    : query.filters;
+  const filters = keyed ?? query.filters;
   // The rows come back in the order a read of the same query gives: the
   // request's own `order=` (`UpsertSpec.hs` "works with batch upserts and
   // embedded resource"), with the primary key appended as its tie-break
