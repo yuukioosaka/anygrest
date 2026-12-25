@@ -617,9 +617,11 @@ function headerRecord(value: unknown): Record<string, string> {
   return sanitizeRaiseHeaders(raw).headers;
 }
 
-/** Node rejects a `statusText` outside latin-1; one it cannot send is dropped. */
+/** Node rejects a `statusText` outside latin-1 or carrying CR/LF; one it cannot send is dropped. */
 function stripHttpReason(text: string): string | undefined {
-  return /^[^\u0000-\u00ff]*$/.test(text) ? text : undefined;
+  if (text === '') return '';
+  if (/[\u0000-\u001f\u007f]/.test(text)) return undefined;
+  return /^[\u0000-\u00ff]*$/.test(text) ? text : undefined;
 }
 
 /** A driver's `details`/`hint` as text (`detail` on `pg`, an object on Oracle). */

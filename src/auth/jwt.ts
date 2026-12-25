@@ -507,7 +507,7 @@ export function evaluateClaimsPath(claims: Claims, expression: string): unknown 
     let match = /^\.([A-Za-z_$][\w$-]*)/.exec(rest);
     if (match) {
       index += match[0].length;
-      current = (current as Record<string, unknown>)[match[1]!];
+      current = ownProperty(current, match[1]!);
       continue;
     }
 
@@ -521,7 +521,7 @@ export function evaluateClaimsPath(claims: Claims, expression: string): unknown 
     match = /^\[\s*'([^']*)'\s*\]/.exec(rest) ?? /^\[\s*"([^"]*)"\s*\]/.exec(rest);
     if (match) {
       index += match[0].length;
-      current = (current as Record<string, unknown>)[match[1]!];
+      current = ownProperty(current, match[1]!);
       continue;
     }
 
@@ -580,6 +580,13 @@ function skipJsonPathWhitespace(value: string, index: number): number {
   return index;
 }
 
+/** Reads an own property of a claims object, never one inherited from its prototype. */
+function ownProperty(current: unknown, key: string): unknown {
+  return current !== null && typeof current === 'object' && Object.hasOwn(current, key)
+    ? (current as Record<string, unknown>)[key]
+    : undefined;
+}
+
 function findRecursive(value: unknown, key: string): unknown {
   if (Array.isArray(value)) {
     for (const item of value) {
@@ -590,7 +597,7 @@ function findRecursive(value: unknown, key: string): unknown {
   }
   if (value && typeof value === 'object') {
     const object = value as Record<string, unknown>;
-    if (key in object) return object[key];
+    if (Object.hasOwn(object, key)) return object[key];
     for (const child of Object.values(object)) {
       const found = findRecursive(child, key);
       if (found !== undefined) return found;

@@ -697,6 +697,9 @@ export async function createAnygrest(
 
   const session = createSession(database, options);
   const verifier = createVerifier(options.jwt);
+  // The built-in key set is loaded once (a JWK/JWKSet is parsed here, not on
+  // every authenticated request).
+  const builtinKeys = verifier && !options.jwt?.verifier ? createKeySet(verifierOptions(options.jwt!)) : {};
   // PostgREST writes the line a request produced at `info`/`debug` and drops it
   // below (`Logger.hs` `ResponseObs`); the level and the sink are the caller's.
   const logAt = parseLogLevel(options.logLevel);
@@ -885,7 +888,7 @@ export async function createAnygrest(
       if (!state.vars.root && skipsAnonymous(c.request, options.jwt)) throw anonymousAccessDisabled();
       let claims: Claims;
       try {
-        claims = authenticateRequest(c.request, options.jwt, verifier);
+        claims = authenticateRequest(c.request, options.jwt, verifier, builtinKeys);
       } finally {
         // `Server-Timing: jwt;dur=…` measures the token's verification, cache
         // hits included (`App.hs:176-178`), and a token that fails it reports
@@ -1045,6 +1048,8 @@ export async function createAnygrest(
       const state = stateOf(c);
       const matched = matchRoute(compiledRoutes, state.request.method, path);
       if (!matched) return null;
+      // A read-only server refuses a mutating custom route like any write.
+      assertWritableReadAllowed(state.request.method.toUpperCase(), options, readOnlyAllow(schemaFor(state)));
       const search = new URL(state.request.url).searchParams;
       return inTransaction(state, async (handle) => {
         const context: HookRouteContext = {
@@ -1715,7 +1720,7 @@ async function handleRequest(
             ...(window.limit !== undefined ? { limit: window.limit } : {}),
           });
           return planResponse(state, plan, method === 'HEAD');
-        });
+        }, { mode: 'read' });
       }
       return inTransaction(state, async (handle) => {
         markPhase(state, 'plan');
@@ -1748,7 +1753,7 @@ async function handleRequest(
             useLegacyTargetNames: options.urlUseLegacyTargetNames !== false,
           },
         );
-      });
+      }, { mode: 'read' });
     }
 
     const body = await readJsonBody(state, bodyLimit);
@@ -2743,7 +2748,12 @@ function anonymousAccessDisabled(): JwtAuthError {
  * valid token (PGRST301/PGRST303). The claims always carry the role the request
  * runs as (`request.jwt.claims.role`, `Auth/Jwt.hs:122-130`).
  */
-function authenticateRequest(request: Request, jwt: JwtOptions | undefined, verifier: JwtVerifier | null): Claims {
+function authenticateRequest(
+  request: Request,
+  jwt: JwtOptions | undefined,
+  verifier: JwtVerifier | null,
+  builtinKeys: KeySet,
+): Claims {
   if (!jwt) return {};
 
   const header = request.headers.get('authorization') ?? '';
@@ -2755,10 +2765,9 @@ function authenticateRequest(request: Request, jwt: JwtOptions | undefined, veri
   // A bare `Authorization: Bearer` carries an empty token (`Auth/Jwt.hs:90`);
   // an empty token is a decoding error (PGRST301), never an anonymous request.
   const token = header.slice(6).trim();
-  // The built-in verification loads the key set once (a JWK/JWKSet is parsed
-  // here, not on every request); a custom verifier keeps its own keys.
-  const keys = verifier && !jwt.verifier ? createKeySet(verifierOptions(jwt)) : {};
-  const claims = verifyToken(token, jwt, verifier, keys);
+  // The built-in verification uses the key set loaded once at startup (a
+  // JWK/JWKSet is not reparsed per request); a custom verifier keeps its own.
+  const claims = verifyToken(token, jwt, verifier, builtinKeys);
   // The claims always carry the role the request runs as: from the token or
   // from `db-anon-role` (`Auth/Jwt.hs:115-121`), and 401 PGRST302 when neither
   // names one. The exception is a tokenless request on a legacy

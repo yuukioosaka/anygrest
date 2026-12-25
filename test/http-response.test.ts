@@ -347,11 +347,11 @@ describe('response bodies', () => {
 });
 
 describe('CORS headers', () => {
-  it('echoes a wildcard-listed origin with credentials', () => {
+  it('answers a wildcard-listed origin with `*` and no credentials', () => {
     const request = new Request('http://localhost/posts', { headers: { origin: 'http://any.example' } });
     const headers = corsHeaders(request, { allowedOrigins: ['*'] });
-    assert.equal(headers.get('access-control-allow-origin'), 'http://any.example');
-    assert.equal(headers.get('access-control-allow-credentials'), 'true');
+    assert.equal(headers.get('access-control-allow-origin'), '*');
+    assert.equal(headers.has('access-control-allow-credentials'), false);
     assert.equal(headers.has('access-control-expose-headers'), true);
   });
 

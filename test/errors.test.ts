@@ -748,11 +748,9 @@ describe("RAISE sqlstate 'PGRST' parsing failures", () => {
     assert.equal(ok.details, '{"a":1}');
     assert.equal(ok.hint, '{"b":2}');
     assert.deepEqual(ok.headers, { 'X-Ok': '1' });
-    // NOTE: `stripHttpReason`'s guard is `/^[^\u0000-\u00ff]*$/`, which only
-    // accepts strings made solely of characters above U+00FF (or empty), so a
-    // real latin-1 status text is dropped and a non-latin-1 one would be kept.
-    // Pinned here as the current behaviour; see the report.
-    assert.equal(ok.statusText, undefined);
+    // A latin-1 reason is sent as `statusText`; one with CR/LF is dropped
+    // because Node's `Response` rejects it.
+    assert.equal(ok.statusText, 'Payment Required');
 
     const noDetails = raise(JSON.stringify({ code: 'PGRST002', message: 'm' }), JSON.stringify({ status: 400, headers: {} }));
     assert.equal(noDetails.details, null);
@@ -764,6 +762,12 @@ describe("RAISE sqlstate 'PGRST' parsing failures", () => {
       JSON.stringify({ status: 400, status_text: 'ok \u2603', headers: {} }),
     );
     assert.equal(nonLatin.statusText, undefined);
+
+    const withCrlf = raise(
+      JSON.stringify({ code: 'PGRST006', message: 'm' }),
+      JSON.stringify({ status: 400, status_text: 'bad\r\nX-Injected: 1', headers: {} }),
+    );
+    assert.equal(withCrlf.statusText, undefined);
 
     const empty = raise(
       JSON.stringify({ code: 'PGRST005', message: 'm' }),
