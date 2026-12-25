@@ -889,7 +889,7 @@ export function retype(target: Target, text: string): string {
     // two-character quantifier.
     // The fixture also spells some tables with the comma leading the line
     // (`\n, url text`), so the comma is part of the prefix.
-    /^([\t ]+|,[\t ]*)(?!(?:case|when|then|else|end)\b)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)([\t ]+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\((?:\s*\d+\s*,\s*)*\s*(?:\d+|[A-Z]+)(?:\s*,\s*\d+)?\s*\))?((?:\[\])+)?(?=\s|,|\)|$)/gm,
+    /^([\t ]+|,[\t ]*)(?!(?:case|when|then|else|end)\b)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)([\t ]+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\(\s*\d+\s*(?:,\s*\d+\s*)*\))?((?:\[\])+)?(?=\s|,|\)|$)/gm,
     (
       whole: string,
       indent: string,
