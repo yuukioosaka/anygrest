@@ -204,12 +204,15 @@ export function corsHeaders(request: Request, cors: CorsOptions | undefined): Ma
 
   const allowed = cors?.allowedOrigins ?? [];
   let allowOrigin: string | null = null;
-  if (allowed.length === 0) allowOrigin = '*';
-  else if (allowed.some((entry) => entry === '*')) allowOrigin = origin;
+  // A wildcard never reflects the request's `Origin`: reflecting it together
+  // with `Access-Control-Allow-Credentials: true` would let any website make
+  // credentialed cross-origin requests. `*` answers `*` without credentials.
+  const wildcard = allowed.length === 0 || allowed.some((entry) => entry === '*');
+  if (wildcard) allowOrigin = '*';
   else if (allowed.includes(origin)) allowOrigin = origin;
   if (allowOrigin === null) return out;
   out.set('access-control-allow-origin', allowOrigin);
-  if (allowed.length > 0) out.set('access-control-allow-credentials', 'true');
+  if (!wildcard) out.set('access-control-allow-credentials', 'true');
 
   // A preflight is answered by the middleware with the policy headers only; a
   // real request is passed through and gets the exposed-header list.

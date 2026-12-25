@@ -250,6 +250,22 @@ describe('routing: db-read-only', () => {
     readOnly = await createAnygrest(database, { maxRows: 100, readOnly: true });
   });
 
+  it('refuses a mutating custom route too', async () => {
+    const app = await createAnygrest(database, {
+      maxRows: 100,
+      readOnly: true,
+      routes: {
+        'POST /custom/write': () => new Response('written', { status: 201 }),
+        'GET /custom/read': () => new Response('read'),
+      },
+    });
+    const write = await app.app.fetch(new Request('http://localhost/custom/write', { method: 'POST' }));
+    assert.equal(write.status, 405);
+    assert.equal(((await write.json()) as { code: string }).code, 'PGRST117');
+    const read = await app.app.fetch(new Request('http://localhost/custom/read'));
+    assert.equal(read.status, 200);
+  });
+
   async function callReadOnly(path: string, init: RequestInit = {}) {
     const response = await readOnly.app.fetch(new Request(`http://localhost${path}`, init));
     const text = await response.text();

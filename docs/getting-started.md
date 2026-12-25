@@ -47,10 +47,10 @@ instead of a URL (their drivers take richer options, e.g.
 TLS on the URL forms: a MySQL/MariaDB URL accepts `?ssl=require` (or `true`) to
 encrypt without verifying the server certificate, and `?ssl=verify-ca` /
 `?ssl=verify-full` to verify it. A `sqlserver://` URL encrypts by default and
-trusts the server certificate unless `?trustServerCertificate=false` is given
-(that is what `tedious` expects from a `sqlserver://` URL; pass a connection
-object with `options: { trustServerCertificate: false }` to verify a
-certificate, and `?encrypt=false` to turn TLS off).
+verifies the server certificate unless `?trustServerCertificate=true` is given
+(`tedious`'s `trustServerCertificate`; pass a connection object with
+`options: { trustServerCertificate: false }` to verify a certificate, and
+`?encrypt=false` to turn TLS off).
 
 SQLite needs no server at all; `createSqliteKnex('./app.db')` (also exported)
 opens a file and creates it on first write. For a zero-config demo,

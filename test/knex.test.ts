@@ -269,7 +269,7 @@ describe('connectDatabase configuration', () => {
     const settings = noDatabase.knex.client.config.connection as unknown as { options: Record<string, unknown> };
     assert.equal('database' in settings.options, false);
     assert.equal(settings.options.encrypt, true);
-    assert.equal(settings.options.trustServerCertificate, true);
+    assert.equal(settings.options.trustServerCertificate, false);
     await noDatabase.knex.destroy();
   });
 

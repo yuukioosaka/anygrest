@@ -468,7 +468,8 @@ function mssqlConnection(connection: Knex.Config['connection']): Knex.Config['co
       port: Number(parsed.port || 1433),
       ...(database ? { database } : {}),
       encrypt: parsed.searchParams.get('encrypt') !== 'false',
-      trustServerCertificate: parsed.searchParams.get('trustServerCertificate') !== 'false',
+      // Verify the server certificate unless explicitly opted out.
+      trustServerCertificate: parsed.searchParams.get('trustServerCertificate') === 'true',
     },
   } as unknown as Knex.Config['connection'];
 }
