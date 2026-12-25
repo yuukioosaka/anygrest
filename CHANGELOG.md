@@ -3,6 +3,12 @@
 All notable changes to this project are documented here. This file starts at
 0.3.0; the 0.1.x and 0.2.0 releases predate it.
 
+## 0.8.13 (2026-12-25)
+
+### Fixed
+
+- **Security alerts.** Updated the `examples/express` and `examples/node-http` lockfiles so `hono` resolves to 5.0.5 (GHSA-fchq-xxfc-3c5m, host-header path confusion in the AWS Lambda adapter), and removed the nested quantifiers from the column-size regex in `test/integration/upstream-fixtures.ts` that CodeQL flagged as polynomial/exponential ReDoS.
+
 ## 0.8.12 (2026-12-24)
 
 ### Fixed
