@@ -31,6 +31,28 @@ export const BASE_CAPABILITIES: DialectCapabilities = {
   outputInserted: false,
   formTextCoercion: false,
   jsonColumnBinding: false,
+  searchPath: false,
+  jsonbOperand: false,
+  routineReturnShapes: false,
+  dottedIdentifierIsOne: false,
+  refusesArrayOperators: false,
+  roleGrantsViaShowGrants: false,
+  analyzeFormatJson: false,
+  storedRoutines: false,
+  boundedMutations: true,
+  rowValuedIn: true,
+  jsonbWrap: false,
+  pgJsonFamily: false,
+  locationBooleanDigits: false,
+  multiRowValues: true,
+  returningInto: false,
+  omitIdentityOnWrite: false,
+  lowerCasePayloadKeys: false,
+  emptyObjectJsonInsert: false,
+  catalogueNamesQuoted: false,
+  setReturningTableFunction: false,
+  strictLiteralTypes: true,
+  returningUpsertTargets: false,
 };
 
 /** Capabilities = base plus the engine's overrides. */
@@ -89,6 +111,17 @@ export function postgresSql(overrides: Partial<DialectSql> = {}): DialectSql {
     joinAlias: ' as ',
     quoteIdentifier(identifier: string): string {
       return `"${identifier.replace(/"/g, '""')}"`;
+    },
+    fromClause: '',
+    setReturningCall(name: string, props: string, alias: string): string {
+      return `select * from ${name}(${props}) ${alias}`;
+    },
+    mergeTargetAlias: ' as target',
+    mergeSourceAlias(entry, _wrap, values, columns): string {
+      return `(values (${values})) as source (${columns})`;
+    },
+    mergeCondition(match: string): string {
+      return `on ${match}`;
     },
     ...overrides,
   };

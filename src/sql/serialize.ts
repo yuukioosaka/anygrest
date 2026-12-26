@@ -306,8 +306,7 @@ function numericBooleanSerializer(table: SerializedTable): RowSerializer {
 
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */
 export function isPostgresFamily(dialect: DialectInfo | string): boolean {
-  return specFor(dialect).family === 'postgres'
-    || (typeof dialect !== 'string' && dialect.cockroach === true);
+  return capabilitiesOf(dialect).pgJsonFamily;
 }
 
 /**

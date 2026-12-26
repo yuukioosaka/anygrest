@@ -6,6 +6,7 @@
  * refused outright (`session.unsupportedMessage`).
  */
 import { postgresSql, withCapabilities } from './shared.js';
+import { CAST_DIALECTS } from './casts.js';
 import type { DialectSpec } from './types.js';
 
 export const sqlite: DialectSpec = {
@@ -16,15 +17,21 @@ export const sqlite: DialectSpec = {
   knexClient: 'sqlite3',
   urlSchemes: [],
   capabilities: withCapabilities({
+    strictLiteralTypes: false,
+    returningUpsertTargets: true,
     insertReturning: true,
     upsert: true,
     caseInsensitiveNames: true,
     rowId: true,
     explain: true,
-  outputInserted: false,
-  formTextCoercion: true,
-  jsonColumnBinding: true,
+    outputInserted: false,
+    formTextCoercion: true,
+    jsonColumnBinding: true,
+    dottedIdentifierIsOne: true,
   }),
+  connection: { kind: 'file' },
+  upsertStyle: 'onconflict',
+  cast: CAST_DIALECTS.sqlite,
   sql: postgresSql({
     ilike(cast: string, placeholder: string): string {
       return `LOWER(${cast}) LIKE LOWER(${placeholder})`;

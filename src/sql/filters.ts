@@ -315,7 +315,7 @@ function storedColumn(
  * that comparison binds the plain operand.
  */
 function jsonOperand(dialect: string | undefined): string {
-  return dialect !== undefined && dialect !== 'postgres' ? '?' : '?::jsonb';
+  return dialect !== undefined && capabilitiesOf(dialect).jsonbOperand ? '?::jsonb' : '?';
 }
 
 /**
@@ -595,11 +595,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       //
       // SQLite stays on the emit-and-let-the-engine-answer path, which is what
       // `test/read.test.ts` pins for it.
-      if (
-        specFor(options.dialect).family === 'mysql' ||
-        specFor(options.dialect).family === 'mssql' ||
-        specFor(options.dialect).family === 'oracle'
-      ) {
+      if (capabilitiesOf(options.dialect).refusesArrayOperators) {
         throw AnygrestError.badRequest(
           `the '${operator}' operator is not supported by ${options.dialect}`,
           'The contain/overlap/adjacency operators need array or range types (PostgreSQL)',

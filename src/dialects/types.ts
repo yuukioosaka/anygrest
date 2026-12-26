@@ -6,6 +6,7 @@
  * DialectSpec>` registry makes a missing registration a compile error. See
  * `README.md` in this directory for the checklist.
  */
+import type { CastDialect } from './casts.js';
 import type { Dialect, DialectFamily } from './names.js';
 
 /** Engine capabilities that change the SQL anygrest emits. */
@@ -68,6 +69,50 @@ export interface DialectCapabilities {
   formTextCoercion: boolean;
   /** A JSON column can bind a JavaScript object directly (PostgreSQL, MySQL/MariaDB, SQLite). */
   jsonColumnBinding: boolean;
+  /** The engine resolves a routine through `search_path`, so the served schema is named explicitly. */
+  searchPath: boolean;
+  /** A JSON path operand is compared as `jsonb` (`?::jsonb`). */
+  jsonbOperand: boolean;
+  /** A routine is called with `RETURNS TABLE`/single-composite read shapes (PostgreSQL family only). */
+  routineReturnShapes: boolean;
+  /** An identifier holding a dot is one identifier. */
+  dottedIdentifierIsOne: boolean;
+  /** `contains`/`overlap`/adjacency need array or range types; the engine refuses them up-front. */
+  refusesArrayOperators: boolean;
+  /** The engine has no role-grant catalog views: role grants come from `SHOW GRANTS` (MariaDB). */
+  roleGrantsViaShowGrants: boolean;
+  /** `EXPLAIN ANALYZE` answers JSON via `ANALYZE FORMAT=JSON` (MariaDB) rather than text. */
+  analyzeFormatJson: boolean;
+  /** The engine stores callable routines (`/rpc` introspection). */
+  storedRoutines: boolean;
+  /** `limit`/`offset`/`order` on a mutation are applied through a bounded row set. */
+  boundedMutations: boolean;
+  /** `(a, b) in ((?, ?))` is a row-valued `IN` the engine accepts (false: the `OR` of equalities). */
+  rowValuedIn: boolean;
+  /** `to_jsonb(q)` around a JSON column projection (PostgreSQL family). */
+  jsonbWrap: boolean;
+  /** `pg`-family text reading of composite/JSON values (`to_jsonb`, composite JSON). */
+  pgJsonFamily: boolean;
+  /** A `Location` header renders booleans as `1`/`0` (SQL Server). */
+  locationBooleanDigits: boolean;
+  /** `insert` accepts several rows in one VALUES list (Oracle: one statement per row). */
+  multiRowValues: boolean;
+  /** `RETURNING col INTO ?` binds the returned row as an out parameter (Oracle). */
+  returningInto: boolean;
+  /** The engine refuses to write an `IDENTITY`/generated key column (SQL Server). */
+  omitIdentityOnWrite: boolean;
+  /** The response names keys lowercase for an unquoted (upper-cased) catalogue contract (Oracle). */
+  lowerCasePayloadKeys: boolean;
+  /** `json_to_record('{}')` inserts an empty object (`{}`) with defaults (PostgreSQL family). */
+  emptyObjectJsonInsert: boolean;
+  /** Catalogue-reported routine/table names are quoted verbatim (Oracle: case is significant). */
+  catalogueNamesQuoted: boolean;
+  /** The engine spells a set-returning routine `TABLE(...)` (`sql.setReturningCall`). */
+  setReturningTableFunction: boolean;
+  /** A filter literal must match the column's declared type (SQLite accepts any literal). */
+  strictLiteralTypes: boolean;
+  /** An upsert asks `RETURNING` for the conflict targets too (SQLite's driver counts a one-column RETURNING). */
+  returningUpsertTargets: boolean;
 }
 
 /**
@@ -98,6 +143,16 @@ export interface DialectSql {
   joinAlias: string;
   /** How the engine quotes one identifier. */
   quoteIdentifier(identifier: string): string;
+  /** `from dual`-style clause after a `SELECT` (`''` on most engines). */
+  fromClause: string;
+  /** A set-returning routine call as a `FROM` item (`select * from table(f(?)) t` on Oracle). */
+  setReturningCall(name: string, props: string, alias: string): string;
+  /** The `MERGE … USING` source and the target alias spelling. */
+  mergeTargetAlias: string;
+  mergeSourceAlias(entry: readonly (readonly [string, unknown])[], wrap: (key: string) => string, values: string, columns: string): string;
+  mergeCondition(match: string): string;
+  /** Calls the `db-pre-request` style hook routine, or `null` when the engine has no such call. */
+  hookRoutineStatement?(routine: string): string | null;
 }
 
 /** A dialect's row-level and session behaviour. */
@@ -108,6 +163,20 @@ export interface DialectSessionSpec {
   deferredConstraints: boolean;
   /** `sessionFor()` throws when constructed (SQLite). */
   unsupportedMessage?: string;
+}
+
+/** The connection setup of an engine (`src/db/knex.ts`). */
+export interface DialectConnectionSpec {
+  /** `file`: a local file connection with `useNullAsDefault` (SQLite). */
+  kind?: 'file' | 'network';
+  /** Extra top-level Knex config (`oracleIdentifying()` on Oracle). */
+  extra?(): Record<string, unknown>;
+  /** Rewrites the connection (URL string → driver options object). */
+  normalize?(connection: unknown): unknown;
+  /** The driver's pool connections must read PostgreSQL numeric types as text (PostgreSQL family). */
+  pgTextParsers?: boolean;
+  /** Knex's `pg` `select version()` check must be disabled (CockroachDB). */
+  neutralizeVersionCheck?: boolean;
 }
 
 /** The complete description of one engine. */
@@ -123,12 +192,22 @@ export interface DialectSpec {
   /** URL schemes that name this dialect (`postgres`, `cockroachdb`, …). */
   urlSchemes: readonly string[];
   capabilities: DialectCapabilities;
+  /** How `upsert` resolves conflicts (`onconflict`: ON CONFLICT, `mysql`: ON DUPLICATE KEY, `merge`: MERGE). */
+  upsertStyle: 'onconflict' | 'onDuplicateKey' | 'merge';
   sql: DialectSql;
   session: DialectSessionSpec;
   /** SQLSTATE translation from a driver error, or `null` when the driver reports SQLSTATE directly. */
   sqlState?(error: unknown): string | null;
   /** Extracts the column of an unknown-column error the generic matchers miss (Oracle `ORA-00904`). */
   unknownColumn?(text: string): { table: null; column: string } | null;
+  /** How `connectDatabase` builds the Knex configuration (absent: a plain network connection). */
+  connection?: DialectConnectionSpec;
+  /** The engine's `CAST(x AS …)` targets; `undefined` for engines that take PostgreSQL's `::` verbatim. */
+  cast?: CastDialect;
   /** Whether a schema name is a valid unquoted identifier (Oracle refuses bound schema names). */
   validateSchemaName?(name: string): boolean;
+  /** Throws when a schema name cannot be written into the engine's SQL (Oracle). */
+  assertSchemaIdentifier?(name: string, label: string): void;
+  /** The engine spells identifier names as stored and must not be folded to lower case. */
+  keepsRawNames?: boolean;
 }

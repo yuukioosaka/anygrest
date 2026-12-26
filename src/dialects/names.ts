@@ -26,6 +26,9 @@ export type Dialect =
 /** Families that share SQL syntax, introspection and transaction semantics. */
 export type DialectFamily = 'sqlite' | 'postgres' | 'mysql' | 'mssql' | 'oracle';
 
+/** The dialect assumed when none is given (the reference engine, PostgreSQL). */
+export const DEFAULT_DIALECT: Dialect = 'postgres';
+
 /** Dialect plus an optional CockroachDB marker (needed by the introspection SQL). */
 export type DialectInfo = Dialect | { dialect: Dialect; cockroach?: boolean };
 

@@ -18,7 +18,7 @@ import {
   type KeySet,
 } from './auth/jwt.js';
 import { defineSafeProperty, dialectFamily, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
-import { capabilitiesOf, specFor } from './dialects/registry.js';
+import { DEFAULT_DIALECT, capabilitiesOf, specFor } from './dialects/registry.js';
 import { explainFor, type ExplainResult } from './db/explain.js';
 import { decodePlanMediaType, planContentType, type PlanRequest } from './http/plan-media.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
@@ -1430,20 +1430,7 @@ async function withPreRequest<T>(
   const raw = (trx as { raw?: (sql: string) => Promise<unknown> }).raw;
   if (typeof raw !== 'function') return work();
   const routine = quoteRoutine(dialect, name);
-  let statement: string | null;
-  switch (specFor(dialect).family) {
-    case 'postgres':
-      statement = `select * from ${routine}()`;
-      break;
-    case 'mssql':
-      statement = `exec ${routine}`;
-      break;
-    case 'oracle':
-      statement = `begin ${routine}; end;`;
-      break;
-    default:
-      statement = null;
-  }
+  const statement = specFor(dialect).sql.hookRoutineStatement?.(routine) ?? null;
   if (statement === null) return work();
   try {
     await raw.call(trx, statement);
@@ -3339,5 +3326,5 @@ function isDbError(error: unknown): boolean {
 
 /** The dialect stashed on the context by the routing middleware. */
 function dialectOf(state: RequestState): Dialect {
-  return state.vars.dialect ?? 'postgres';
+  return state.vars.dialect ?? DEFAULT_DIALECT;
 }

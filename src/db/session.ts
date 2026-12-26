@@ -21,17 +21,11 @@
 import type { Knex } from 'knex';
 import { defineSafeProperty, dialectFamily, isCockroach, type Dialect, type DialectInfo } from './knex.js';
 import { specFor } from '../dialects/registry.js';
+import { createSession } from '../dialects/sessions.js';
 import { assertOracleIdentifier } from './schema.js';
 
 /** Dialects that can hold request context (everything but SQLite). */
-export const SESSION_CONTEXT_DIALECTS: readonly Dialect[] = [
-  'postgres',
-  'cockroachdb',
-  'mysql',
-  'mariadb',
-  'mssql',
-  'oracle',
-];
+export { SESSION_CONTEXT_DIALECTS } from '../dialects/sessions.js';
 
 export function supportsSessionContext(dialect: DialectInfo): boolean {
   return specFor(dialect).session.supported;
@@ -194,22 +188,7 @@ function newTracker(): SessionTracker {
 export type TransactionMode = 'read' | 'write';
 
 export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): DialectSession {
-  const spec = specFor(dialect);
-  if (!spec.session.supported) {
-    throw new Error(spec.session.unsupportedMessage ?? `${spec.label} does not support request context`);
-  }
-  switch (spec.family) {
-    case 'postgres':
-      return new PostgresSession(isCockroach(dialect), options);
-    case 'mysql':
-      return new MysqlSession();
-    case 'mssql':
-      return new MssqlSession();
-    case 'oracle':
-      return new OracleSession(options);
-    default:
-      throw new Error(`${spec.label} does not support request context`);
-  }
+  return createSession(dialect, options);
 }
 
 /**

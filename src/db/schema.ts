@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { capabilitiesOf, specFor } from '../dialects/registry.js';
+import { functionsReader, schemaReader } from '../dialects/introspection.js';
+import { DEFAULT_DIALECT, capabilitiesOf, specFor } from '../dialects/registry.js';
 import { AnygrestError } from '../errors.js';
 import type { Dialect, DialectInfo } from './knex.js';
 import {
@@ -17,6 +18,7 @@ import {
   sqliteIndexListSql,
   sqliteTableInfoSql,
   viewCatalog,
+  type ViewCatalog,
 } from './introspect/views.js';
 import { viewKeyDependencies, type ViewKeyConstraint } from './introspect/view-keys.js';
 
@@ -347,7 +349,7 @@ export class SchemaCache {
      */
     readonly dialectName: Dialect = typeof dialect === 'string'
       ? dialect
-      : ((dialect as unknown as { dialect: Dialect }).dialect ?? 'postgres'),
+      : ((dialect as unknown as { dialect: Dialect }).dialect ?? DEFAULT_DIALECT),
     /**
      * The aggregates that render a relation or a scalar as a custom media type
      * (`dbMediaHandlers`, `SchemaCache.hs:996-1080`). Every engine starts from
@@ -1542,9 +1544,10 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   // The schema names become `search_path` entries and catalog scopes: an Oracle
   // statement cannot bind them at all, so a name that is not a plain identifier
   // fails the start here instead of being written into SQL.
-  if (format === 'oracle') {
-    if (options.schema) assertOracleIdentifier(options.schema, 'schema');
-    for (const name of options.extraSearchPath ?? []) assertOracleIdentifier(name, 'extra search path schema');
+  const assertSchemaIdentifier = specFor(format).assertSchemaIdentifier;
+  if (assertSchemaIdentifier !== undefined) {
+    if (options.schema) assertSchemaIdentifier(options.schema, 'schema');
+    for (const name of options.extraSearchPath ?? []) assertSchemaIdentifier(name, 'extra search path schema');
   }
   const raw = foldRawSchema(await readRawSchema(db, dialect, options), format);
   const tables = new Map<string, TableMeta>();
@@ -1606,7 +1609,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   }
 
   // Every engine with stored routines exposes them at `/rpc`; SQLite has none.
-  const wantsFunctions = options.functions ?? specFor(dialect).family !== 'sqlite';
+  const wantsFunctions = options.functions ?? capabilitiesOf(dialect).storedRoutines;
   const functions = wantsFunctions ? await readFunctions(db, dialect, options) : new Map<string, FunctionMeta[]>();
 
   const cache = new SchemaCache(
@@ -1616,7 +1619,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
     functions,
     servedSchema(dialect, options),
     raw.representations,
-    typeof dialect === 'string' ? dialect : ((dialect as { dialect: Dialect }).dialect ?? 'postgres'),
+    typeof dialect === 'string' ? dialect : ((dialect as { dialect: Dialect }).dialect ?? DEFAULT_DIALECT),
     raw.mediaHandlers ?? INITIAL_MEDIA_HANDLERS,
     raw.returnedRelations ?? new Map(),
     raw.caseSensitiveNames === true,
@@ -1863,22 +1866,12 @@ function servedSchema(dialect: Dialect, options: IntrospectOptions): string {
  * stored routines at all.
  */
 async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
-  switch (specFor(dialect).family) {
-    case 'postgres':
-      return readPostgresFunctions(db, options);
-    case 'mysql':
-      return readMysqlFunctions(db);
-    case 'mssql':
-      return readMssqlFunctions(db);
-    case 'oracle':
-      return readOracleFunctions(db, options);
-    default:
-      return new Map<string, FunctionMeta[]>();
-  }
+  const reader = functionsReader(dialect);
+  return reader ? reader(db, options) : new Map<string, FunctionMeta[]>();
 }
 
 /** Reads `pg_proc` of the schemas `/rpc` resolves against (PostgreSQL family). */
-async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
+export async function readPostgresFunctions(db: Knex, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
   const functions = new Map<string, FunctionMeta[]>();
 
   const rows = await queryRows<{
@@ -1966,7 +1959,7 @@ const MYSQL_FUNCTIONS_SQL = `
   ORDER BY r.ROUTINE_NAME, p.ORDINAL_POSITION
 `;
 
-async function readMysqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>> {
+export async function readMysqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>> {
   const rows = await queryRows<{
     routineName: string;
     schemaName: string | null;
@@ -2077,7 +2070,7 @@ function mssqlTypeName(row: MssqlTypeRow): string {
   return type;
 }
 
-async function readMssqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>> {
+export async function readMssqlFunctions(db: Knex): Promise<Map<string, FunctionMeta[]>> {
   const rows = await queryRows<MssqlTypeRow & { name: string; schema: string; kind: string; position: number | string | null; paramName: string | null }>(
     db,
     MSSQL_FUNCTIONS_SQL,
@@ -2190,7 +2183,7 @@ function oracleTypeName(row: { dataType: string | null; dataPrecision: number | 
   return scale === 0 ? `number(${precision})` : `number(${precision},${scale})`;
 }
 
-async function readOracleFunctions(db: Knex, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
+export async function readOracleFunctions(db: Knex, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
   // An empty scope means `SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`, the schema
   // the introspection connection's login resolves unqualified names in.
   const scope = (options.schema ?? '').toUpperCase();
@@ -3220,7 +3213,7 @@ export interface DataRepresentation {
   /** The function's name, schema-qualified (`public.isodate`). */
   castProcedure: string;
 }
-interface RawSchema {
+export interface RawSchema {
   /** Keyed by the relation name the engine reports. */
   columns: Map<string, ColumnMeta[]>;
   primaryKeys: Map<string, string[]>;
@@ -3265,7 +3258,7 @@ interface RawSchema {
  * as `pg_class` spells it (`SchemaCache.hs:101`).
  */
 function foldRawSchema(raw: RawSchema, dialect: string): RawSchema {
-  if (specFor(dialect).name === 'postgres') return raw;
+  if (specFor(dialect).keepsRawNames === true) return raw;
   if (raw.caseSensitiveNames) return raw;
   // Oracle stores a quoted identifier with the spelling it was created with
   // (`"UnitTest"`), and only an unquoted name is stored upper-case. A
@@ -3287,22 +3280,7 @@ function foldRawSchema(raw: RawSchema, dialect: string): RawSchema {
 }
 
 async function readRawSchema(db: Knex, dialect: DialectInfo, options: IntrospectOptions = {}): Promise<RawSchema> {
-  const name = typeof dialect === 'string' ? dialect : dialect.dialect;
-  switch (name) {
-    case 'postgres':
-      return readPostgresSchema(db, { schema: options.schema });
-    case 'cockroachdb':
-      return readPostgresSchema(db, { cockroach: true, schema: options.schema });
-    case 'mysql':
-    case 'mariadb':
-      return readMysqlSchema(db);
-    case 'mssql':
-      return readMssqlSchema(db, options.schema);
-    case 'oracle':
-      return readOracleSchema(db, options.schema);
-    default:
-      return readSqliteSchema(db);
-  }
+  return schemaReader(dialect)(db, options);
 }
 
 interface ColumnInfoRow {
@@ -4213,7 +4191,7 @@ function mediaHandlerOf(row: Record<string, unknown>): MediaHandlerMeta {
   };
 }
 
-async function readPostgresSchema(
+export async function readPostgresSchema(
   db: Knex,
   options: { cockroach?: boolean; schema?: string } = {},
 ): Promise<RawSchema> {
@@ -4676,10 +4654,10 @@ async function readMysqlViewKeyDeps(db: Knex, viewSchema: string): Promise<ViewK
   return viewKeyDependencies(views, keys, schemas, viewSchema);
 }
 
-async function readMysqlSchema(db: Knex): Promise<RawSchema> {
+export async function readMysqlSchema(db: Knex, dialect: Dialect): Promise<RawSchema> {
   const columnRows = await queryRows<ColumnInfoRow>(db, MYSQL_COLUMNS_WITH_VIEWS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MYSQL_FK_SQL);
-  const relations = await readCatalogue(db, 'mysql', '');
+  const relations = await readCatalogue(db, viewCatalog(dialect), '');
   const foldNames = await mysqlLowerCasesTables(db);
   const dbNameRows = await queryRows<Record<string, unknown>>(db, 'SELECT DATABASE() AS db');
   const viewSchema = String(dbNameRows[0]?.db ?? '');
@@ -4727,9 +4705,8 @@ function quoteDomainName(name: string): string {
 }
 
 /** Reads the view catalogue of an engine (none for PostgreSQL family / SQLite). */
-async function readCatalogue(db: Knex, dialect: string, schema: string): Promise<Map<string, RawRelation>> {
+async function readCatalogue(db: Knex, catalog: ViewCatalog | undefined, schema: string): Promise<Map<string, RawRelation>> {
   const relations = new Map<string, RawRelation>();
-  const catalog = viewCatalog(dialect);
   if (!catalog) return relations;
   const rows = await readRelations((sql, bindings) => queryRows<Record<string, unknown>>(db, sql, bindings), catalog, schema);
   for (const row of rows) {
@@ -4767,7 +4744,7 @@ function toBool(value: unknown): boolean {
 // SQLite
 // ---------------------------------------------------------------------------
 
-async function readSqliteSchema(db: Knex): Promise<RawSchema> {
+export async function readSqliteSchema(db: Knex): Promise<RawSchema> {
   const tableRows = await queryRows<Record<string, unknown>>(db, SQLITE_RELATIONS_SQL);
 
   const columns = new Map<string, ColumnMeta[]>();
@@ -4993,13 +4970,13 @@ async function readMssqlViewKeyDeps(db: Knex, viewSchema: string, tableColumns: 
   return viewKeyDependencies(views, keys, schemas, viewSchema, tableColumns);
 }
 
-async function readMssqlSchema(db: Knex, schema = ''): Promise<RawSchema> {
-  const catalog = viewCatalog('mssql');
+export async function readMssqlSchema(db: Knex, schema: string, dialect: Dialect): Promise<RawSchema> {
+  const catalog = viewCatalog(dialect);
   // `sys.objects` (U + V) already spans tables and views, so the view-aware
   // column query replaces the table-only one.
   const columnRows = await queryRows<ColumnInfoRow>(db, catalog?.columnsSql ?? MSSQL_COLUMNS_SQL);
   const fkRows = await queryRows<ForeignKeyRow>(db, MSSQL_FK_SQL);
-  const relations = await readCatalogue(db, 'mssql', '');
+  const relations = await readCatalogue(db, catalog, '');
   const viewSchema = schema === '' ? 'dbo' : schema;
   const catalogColumns = new Map<string, Map<string, string>>();
   const catalogTables = new Map<string, string>();
@@ -5173,13 +5150,13 @@ async function readOracleViewKeyDeps(db: Knex, scope: string): Promise<ViewKeyDe
   return viewKeyDependencies(views, keys, schemas, scope);
 }
 
-async function readOracleSchema(db: Knex, schema = ''): Promise<RawSchema> {
+export async function readOracleSchema(db: Knex, schema: string, dialect: Dialect): Promise<RawSchema> {
   // Oracle stores unquoted identifiers upper-case.
   const scope = schema.toUpperCase();
-  const columnsSql = viewCatalog('oracle')?.columnsSql ?? ORACLE_COLUMNS_SQL;
+  const columnsSql = viewCatalog(dialect)?.columnsSql ?? ORACLE_COLUMNS_SQL;
   const columnRows = await queryRows<ColumnInfoRow & { targetConstraint?: string }>(db, columnsSql, [scope]);
   const fkRows = await queryRows<ForeignKeyRow & { targetConstraint?: string }>(db, ORACLE_FK_SQL, [scope]);
-  const relations = await readCatalogue(db, 'oracle', scope);
+  const relations = await readCatalogue(db, viewCatalog(dialect), scope);
 
   // The unique index lookup is separate so the main query stays cheap. It
   // starts from the constraint (a handful of rows) instead of correlating

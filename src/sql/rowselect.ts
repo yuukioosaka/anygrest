@@ -41,8 +41,6 @@ export interface RowSelection {
  * bounded write there is refused rather than applied to the rows the filters
  * match.
  */
-const BOUNDED_ENGINES = new Set(['sqlite', 'postgres', 'cockroachdb', 'oracle', 'mysql', 'mariadb', 'mssql']);
-
 /** A mutation is bounded by `limit`, `offset` or `order`. */
 export function boundsMutation(query: QueryAST): boolean {
   return query.limit !== undefined || query.offset !== undefined || query.orders.length > 0;
@@ -66,7 +64,7 @@ export function selectionAddress(database: DbHandle, table: TableMeta): Selectio
  */
 export function needsRowSelection(database: DbHandle, table: TableMeta, query: QueryAST): boolean {
   if (!boundsMutation(query)) return false;
-  if (!BOUNDED_ENGINES.has(database.dialect)) return false;
+  if (!capabilitiesOf(database.dialect).boundedMutations) return false;
   return selectionAddress(database, table) !== null;
 }
 
@@ -144,7 +142,7 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
     return { sql: `${wrap(columns[0]!)} in (${placeholders})`, bindings: selection.rows.map((row) => asBinding(row[0])) };
   }
   const tuples = selection.rows.map(() => `(${columns.map(() => '?').join(', ')})`).join(', ');
-  if (specFor(database.dialect).family === 'mssql') {
+  if (!capabilitiesOf(database.dialect).rowValuedIn) {
     // SQL Server has no row-valued `IN`: the tuple list becomes an `OR` of the
     // row's own equalities (`An expression of non-boolean type ... near ','`).
     const groups = selection.rows
@@ -177,7 +175,7 @@ export function qualifySelection(
   if (prefix === undefined) return predicate.sql;
   // SQL Server's composite form is `(a = ? and b = ?) or (a = ? and b = ?)`:
   // every column there is an equality operand, so qualify each one.
-  if (dialect !== undefined && specFor(dialect).family === 'mssql' && / = \?/.test(predicate.sql)) {
+  if (dialect !== undefined && !capabilitiesOf(dialect).rowValuedIn && / = \?/.test(predicate.sql)) {
     return predicate.sql.replace(/(^|[\s(])(\[[^\]]+\]|"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?= = \?)/g, (_match, lead: string, column: string) => `${lead}${prefix}.${column}`);
   }
   let sql = '';

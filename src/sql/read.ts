@@ -1994,7 +1994,7 @@ async function embedJunction(
   // A composite key matches on all of its columns: `(a, b) in ((…), (…))`.
   const tuples = uniqueKeyTuples(parents, parentColumns);
   if (tuples.length === 0) return null;
-  if (specFor(database.dialect).family === 'mssql') {
+  if (!capabilitiesOf(database.dialect).rowValuedIn) {
     // SQL Server has no row-valued `IN` (`An expression of non-boolean type
     // specified in a context where a condition is expected, near ','`): the
     // tuple list is an `OR` of the row's own equalities.

@@ -10,6 +10,8 @@
  */
 import { mssqlSqlState } from './errors.js';
 import { postgresSql, SESSION_SUPPORTED, withCapabilities } from './shared.js';
+import { CAST_DIALECTS } from './casts.js';
+import { mssqlConnection } from './connections.js';
 import type { DialectSpec } from './types.js';
 
 export const mssql: DialectSpec = {
@@ -20,15 +22,24 @@ export const mssql: DialectSpec = {
   knexClient: 'mssql',
   urlSchemes: ['sqlserver', 'mssql'],
   capabilities: withCapabilities({
+    storedRoutines: true,
+    rowValuedIn: false,
+    locationBooleanDigits: true,
+    omitIdentityOnWrite: true,
     caseInsensitiveNames: true,
     stringBigInts: true,
     jsonPathFunction: true,
     explain: true,
-  outputInserted: true,
-  formTextCoercion: true,
-  jsonColumnBinding: false,
+    outputInserted: true,
+    formTextCoercion: true,
+    jsonColumnBinding: false,
+    refusesArrayOperators: true,
   }),
+  connection: { kind: 'network', normalize: mssqlConnection },
+  upsertStyle: 'merge',
+  cast: CAST_DIALECTS.mssql,
   sql: postgresSql({
+    hookRoutineStatement: (routine: string) => `exec ${routine}`,
     ilike(cast: string, placeholder: string): string {
       return `LOWER(${cast}) LIKE LOWER(${placeholder})`;
     },

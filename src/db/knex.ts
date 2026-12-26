@@ -14,6 +14,7 @@ import {
   type DialectInfo,
 } from '../dialects/names.js';
 import { capabilitiesOf, specFor } from '../dialects/registry.js';
+export { booleanTypeCast } from '../dialects/connections.js';
 
 export { DIALECT_ALIASES, clientFromUrl, dialectFamily, isCockroach, normalizeDialect };
 export type { Dialect, DialectFamily, DialectInfo };
@@ -101,7 +102,7 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
 
   const spec = specFor(dialect);
   const base: Record<string, unknown> =
-    spec.family === 'sqlite'
+    spec.connection?.kind === 'file'
       ? {
           client: spec.knexClient,
           connection: { filename: config.filename ?? ':memory:' },
@@ -109,21 +110,21 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
         }
       : {
           client: spec.knexClient,
-          ...(dialect === 'cockroachdb' && connectionStringOf(config.connection)
+          ...(isCockroach(dialect) && connectionStringOf(config.connection)
             ? // `connectionPool` and `connection` are mutually exclusive in Knex.
               cockroachConfig(config)
-            : { connection: normalizeConnection(dialect, config.connection) }),
+            : { connection: (spec.connection?.normalize?.(config.connection) ?? config.connection) as Knex.Config['connection'] }),
           ...(config.pool ? { pool: config.pool } : {}),
-          ...(spec.family === 'oracle' ? oracleIdentifying() : {}),
+          ...(spec.connection?.extra?.() ?? {}),
           ...(config.options ?? {}),
         };
 
-  const poolConnections = spec.family === 'postgres'
+  const poolConnections = spec.connection?.pgTextParsers === true
     ? applyPostgresTextParsers(base)
     : false;
   const instance = knex(base as Knex.Config);
   if (poolConnections) patchPoolConnections(instance);
-  if (dialect === 'cockroachdb') neutralizeVersionCheck(instance);
+  if (spec.connection?.neutralizeVersionCheck === true) neutralizeVersionCheck(instance);
   guardPool(instance);
   return { knex: instance, dialect };
 }
@@ -271,22 +272,6 @@ function require(id: string): unknown {
  * out; the driver then returns upper-case result keys, which
  * `caseInsensitiveKeys` normalises back.
  */
-function oracleIdentifying(): Record<string, unknown> {
-  return {
-    wrapIdentifier: (value: string, origImpl: (v: string) => string) => {
-      if (value === '*') return origImpl(value);
-      // Only a name Oracle itself folds -- one it stores upper-case because it
-      // is plain and unquoted -- is upper-cased. A quoted name keeps the
-      // spelling it was created with, and mixed case or any character an
-      // unquoted identifier cannot hold (`field-with_sep`, `myId`) means it
-      // was quoted, so it is passed through as written.
-      const plain = /^[A-Za-z_][A-Za-z0-9_$#]*$/.test(value);
-      const folded = value === value.toUpperCase() || value === value.toLowerCase();
-      return origImpl(plain && folded ? value.toUpperCase() : value);
-    },
-  };
-}
-
 /**
  * Oracle reports unquoted identifiers upper-case, so every result key is folded
  * back to lower case (the spelling anygrest uses) — but only on the rows the
@@ -323,92 +308,12 @@ function neutralizeVersionCheck(instance: Knex): void {
  * back to `localhost:3306`, which surfaces as a connection timeout. Parse the
  * URL into the options the driver wants.
  */
-function normalizeConnection(dialect: Dialect, connection: Knex.Config['connection']): Knex.Config['connection'] {
-  const family = specFor(dialect).family;
-  if (family === 'mssql') return mssqlConnection(connection);
-  if (family !== 'mysql') return connection;
-
-  // `mysql2` hands `DECIMAL`/`NUMERIC` back as a string unless this is set.
-  // PostgREST lets the database render the row, so a `numeric` leaves as a
-  // JSON number (`"sum":8800`, `"invoice_total":100`); a string here would
-  // be a conformance difference no other engine has. An object connection
-  // keeps whatever the caller chose.
-  const decimal = { decimalNumbers: true, typeCast: booleanTypeCast } as const;
-
-  const url = connectionStringOf(connection);
-  if (url === undefined) {
-    return typeof connection === 'object' && connection !== null
-      ? { ...(connection as object), ...decimal } as Knex.Config['connection']
-      : connection;
-  }
-
-  const parsed = new URL(url);
-  const database = parsed.pathname.replace(/^\//, '');
-  const ssl = (parsed.searchParams.get('ssl') ?? '').toLowerCase();
-  return {
-    host: parsed.hostname || 'localhost',
-    port: Number(parsed.port || 3306),
-    user: decodeURIComponent(parsed.username) || undefined,
-    password: decodeURIComponent(parsed.password) || undefined,
-    ...(database ? { database } : {}),
-    // libpq-style modes: `require`/`true` encrypts without verifying the
-    // server certificate (what `sslmode=require` means); `verify-ca` and
-    // `verify-full` verify it (`rejectUnauthorized: true`). `false`/`disable`
-    // leaves TLS off.
-    ...(ssl === 'verify-ca' || ssl === 'verify-full'
-      ? { ssl: { rejectUnauthorized: true } }
-      : ssl === 'true' || ssl === 'required' || ssl === 'require'
-        ? { ssl: { rejectUnauthorized: false } }
-        : {}),
-    ...decimal,
-  };
-}
-
 /**
  * `tedious` wants `{ server, options: { port, database } }` and rejects a URL
  * string outright ("config.options.port property must be of type number"), so
  * a `sqlserver://` URL is parsed into that shape. `!` in a password is legal in
  * a URL path but not unencoded, so the parts are always percent-decoded.
  */
-function mssqlConnection(connection: Knex.Config['connection']): Knex.Config['connection'] {
-  const url = connectionStringOf(connection);
-  if (url === undefined) {
-    return typeof connection === 'object' && connection !== null ? connection : connection;
-  }
-  const parsed = new URL(url);
-  const database = parsed.pathname.replace(/^\//, '');
-  // `Knex.Config['connection']` is typed as the string form; `tedious` takes
-  // this object shape, so the cast is the same one the MySQL branch makes.
-  return {
-    server: parsed.hostname || 'localhost',
-    user: decodeURIComponent(parsed.username) || undefined,
-    password: decodeURIComponent(parsed.password) || undefined,
-    options: {
-      port: Number(parsed.port || 1433),
-      ...(database ? { database } : {}),
-      encrypt: parsed.searchParams.get('encrypt') !== 'false',
-      // Verify the server certificate unless explicitly opted out.
-      trustServerCertificate: parsed.searchParams.get('trustServerCertificate') === 'true',
-    },
-  } as unknown as Knex.Config['connection'];
-}
-
-/**
- * `mysql2` reports `TINYINT(1)` as a number, so a `boolean` column leaves the
- * driver as `0`/`1` and the row it fills differs from every other engine's
- * (`{"done":0}` where PostgREST writes `{"done":false}`). `BOOLEAN` is this
- * engine's alias for `TINYINT(1)`, so the column name is the only signal the
- * statement carries. A `boolean` keeps the driver's own `typeCast` (as in
- * CockroachDB, a boolean compares and renders as a real boolean).
- */
-export function booleanTypeCast(field: { type: string; length: number }, next: () => unknown): unknown {
-  if (field.type === 'TINY' && field.length === 1) {
-    const value = next();
-    return value === null || value === undefined ? value : value === 1;
-  }
-  return next();
-}
-
 function connectionStringOf(connection: Knex.Config['connection']): string | undefined {
   if (typeof connection === 'string') return connection;
   if (connection && typeof connection === 'object') {

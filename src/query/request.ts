@@ -1,4 +1,4 @@
-import { capabilitiesOf } from '../dialects/registry.js';
+import { DEFAULT_DIALECT, capabilitiesOf } from '../dialects/registry.js';
 import { QueryParseError } from './ast.js';
 import type {
   ColumnNode,
@@ -536,7 +536,7 @@ function validateFilterRequest(
   schema?: SchemaLookup,
 ): void {
   if (!schema) return;
-  const dialect = (schema as { dialect?: string }).dialect ?? 'postgres';
+  const dialect = (schema as { dialect?: string }).dialect ?? DEFAULT_DIALECT;
   const isRelation = relationMatcher(query.table, schema);
   const entityFilters: Array<{ table: string; filters: FilterNode | null }> = [
     { table: query.table, filters: query.filters },
@@ -1654,7 +1654,7 @@ function parseMutationBase(
       filters,
       table,
       schema,
-      (schema as { dialect?: string }).dialect ?? 'postgres',
+      (schema as { dialect?: string }).dialect ?? DEFAULT_DIALECT,
       spreadAliasesOf(select),
     );
   }

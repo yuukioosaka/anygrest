@@ -6,7 +6,7 @@
  * engine cannot be half-registered. Everything else in the codebase reads an
  * engine through `specFor()` instead of switching on the name.
  */
-import { dialectName, isKnownDialect, normalizeDialect, type Dialect, type DialectInfo } from './names.js';
+import { DEFAULT_DIALECT, dialectName, isKnownDialect, normalizeDialect, type Dialect, type DialectInfo } from './names.js';
 import { DIALECT_SPECS } from './specs.js';
 import type { DialectCapabilities, DialectSpec } from './types.js';
 
@@ -37,7 +37,7 @@ export function capabilitiesOf(dialect: DialectInfo | string): DialectCapabiliti
 }
 
 /** The human label of a dialect (`PostgreSQL`, `SQL Server`, …). */
-export { isKnownDialect };
+export { DEFAULT_DIALECT, isKnownDialect };
 
 export function dialectLabel(dialect: DialectInfo | string): string {
   return specFor(dialect).label;
