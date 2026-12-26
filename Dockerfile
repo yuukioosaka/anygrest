@@ -29,6 +29,19 @@ WORKDIR /app
 RUN apk add --no-cache python3 make g++
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
+# The Docker launcher (docker/server.ts) imports @hono/node-server, which the
+# npm package keeps in devDependencies so the published package depends only on
+# knex. Install the exact version the lockfile resolves in a scratch directory
+# (`npm install` in /app would prune the dev-only package) and copy it into the
+# production tree.
+RUN version="$(node -p 'const p=require("./package-lock.json").packages["node_modules/@hono/node-server"]; p && p.version')" \
+    && test -n "$version" \
+    && mkdir -p /tmp/hono \
+    && cd /tmp/hono \
+    && npm init -y >/dev/null \
+    && npm install --omit=dev --no-audit --no-fund "@hono/node-server@$version" >/dev/null \
+    && cp -R node_modules/@hono /app/node_modules/@hono \
+    && cp -R node_modules/hono /app/node_modules/hono
 
 FROM node:26-alpine AS runtime
 WORKDIR /app
@@ -38,7 +51,8 @@ ENV NODE_ENV=production \
 
 COPY --from=deps /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
-COPY --from=build /app/dist-docker/docker ./docker
+# The launcher imports ../src/*, so it sits next to the compiled src tree.
+COPY --from=build /app/dist-docker/docker ./dist/docker
 COPY package.json ./
 
 # Run as an unprivileged user.
@@ -47,4 +61,4 @@ USER anygrest
 
 EXPOSE 3000
 
-CMD ["node", "docker/server.js"]
+CMD ["node", "dist/docker/server.js"]
