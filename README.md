@@ -4,6 +4,35 @@
 
 **A programmable, PostgREST-compatible REST API Server for your ANY SQL database.**
 
+```mermaid
+flowchart TD
+  subgraph clients["Any PostgREST client"]
+    direction LR
+    c1["@supabase/postgrest-js"]
+    c2["curl / fetch / HTTP"]
+  end
+
+    subgraph core["<b>anygrest</b> · PostgREST-compatible REST API"]
+      direction LR
+      a["PostgREST-compatible engine"]
+      h["Custom Hooks"]
+      s["schema cache<br>(optional)"]
+    end
+
+  subgraph dbs["Your SQL database — already yours"]
+    direction LR
+    d1["PostgreSQL<br>CockroachDB<br>MySQL<br>MariaDB<br>MSSQL<br>Oracle<br>SQLite"]
+  end
+
+  c1 & c2 -->|"REST / HTTP"| core
+  a -->|"Knex"| dbs
+
+  classDef brand fill:#3ecf8e,stroke:#1f9b63,color:#0b2e1a,font-weight:bold;
+  classDef optional fill:#f6f8fa,stroke:#8c959f,stroke-dasharray:4 3,color:#24292f;
+  class a brand;
+  class s optional;
+```
+
 Works with PostgreSQL, MySQL, SQLite, MSSQL, Oracle and more. No code generation, no schema files.
 
 - Bring your own database: Use @supabase/postgrest-js or any PostgREST client with the SQL database you already have.
