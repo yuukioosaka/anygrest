@@ -2,13 +2,13 @@
 
 [![CI](https://github.com/yuukioosaka/anygrest/actions/workflows/ci.yml/badge.svg)](https://github.com/yuukioosaka/anygrest/actions/workflows/ci.yml)
 
-**Turn any SQL database into a PostgREST-compatible REST API — no code generation, no schema files.**
+**A programmable, PostgREST-compatible REST API Server for your ANY SQL database.**
 
-anygrest introspects a SQLite / MySQL / MariaDB / PostgreSQL / CockroachDB / MSSQL / Oracle schema at startup and serves the PostgREST query syntax and HTTP semantics, so `@supabase/postgrest-js` (and any PostgREST client) works against your own database.
+Works with PostgreSQL, MySQL, SQLite, MSSQL, Oracle and more. No code generation, no schema files.
 
-- TypeScript, ESM, strict mode · [Knex.js](https://knexjs.org/) for SQL
-- No web framework required: `createAnygrest()` returns a `(Request) => Response` handler
-- Beyond PostgREST: build-time schema cache, TypeScript hooks and custom routes
+- Bring your own database: Use @supabase/postgrest-js or any PostgREST client with the SQL database you already have.
+- Programmable in TypeScript: Validate, rewrite and mask data with hooks, and add custom routes alongside the generated API.
+- Serverless-ready: Snapshot your schema at build time and skip database introspection on cold start, so environments like AWS Lambda start faster.
 
 ```bash
 npm install anygrest knex pg   # swap pg for sqlite3 / mysql2 / mssql / oracledb
