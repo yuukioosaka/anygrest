@@ -164,3 +164,27 @@ jobs:
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:${{ needs.check.outputs.version }}
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ env.IMAGE_NAME }}:latest
+
+      # The image is only useful if it starts: the launcher imports
+      # @hono/node-server from the runtime tree, which the package keeps in
+      # devDependencies. Exercise the SQLite demo data end to end so a missing
+      # runtime dependency or a moved output tree fails the build.
+      - name: Smoke test the pushed image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          image="${DOCKERHUB_USERNAME}/anygrest:${VERSION}"
+          docker run -d --name smoke -p 3000:3000 \
+            -e JWT_SECRET=test-secret-0123456789abcdef0123456789abcdef \
+            "$image"
+          for i in $(seq 1 30); do
+            if [ "$(curl -s -o /dev/null -w "%{http_code}" http://localhost:3000/)" = "401" ]; then break; fi
+            sleep 1
+          done
+          token=$(node -e 'const c=require("crypto");const b=s=>Buffer.from(s).toString("base64url");const h=b(JSON.stringify({alg:"HS256",typ:"JWT"}));const p=b(JSON.stringify({role:"anon"}));const s=c.createHmac("sha256","test-secret-0123456789abcdef0123456789abcdef").update(h+"."+p).digest("base64url");console.log(h+"."+p+"."+s)')
+          curl -fsS -H "Authorization: Bearer ${token}" \
+            "http://localhost:3000/posts?select=id,title,users(name)" | grep -q 'Intro to PostgREST'
+          echo "image serves the SQLite demo data"
+          docker rm -f smoke
