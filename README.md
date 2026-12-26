@@ -53,6 +53,18 @@ serve({ fetch: anygrest.fetch, port: 3000 });
 
 ```bash
 curl "http://localhost:3000/rest/v1/posts?select=id,title,users(name)&order=id.asc"
+```ts
+or
+```
+import { PostgrestClient } from '@supabase/postgrest-js';
+
+const db = new PostgrestClient('http://localhost:3000/rest/v1');
+
+// Read with an embedded relation
+const { data, error } = await db.from('posts').select('id, title, users(name)').order('id', { ascending: true });
+
+if (error) throw error;
+  console.log(data);
 ```
 
 Reads, writes (`POST`/`PATCH`/`PUT`/`DELETE`), `OPTIONS`, RPC (`/rpc/:name`) and the OpenAPI document at `/` are served on every supported engine. See [docs/compatibility.md](docs/compatibility.md) for what each engine can do.
