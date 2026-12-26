@@ -120,6 +120,23 @@ describe('statements the fixture produces but psql never does', () => {
     assert.doesNotMatch(converted, /client_id int references/i);
   });
 
+  it('drops the geometry modifier no target type can carry', () => {
+    const converted = convert('mysql', 'create table shops (\n  id int primary key\n, shop_geom geometry(POINT, 4326)\n);');
+    assert.match(converted, /shop_geom varchar\(255\)/);
+    assert.doesNotMatch(converted, /POINT/);
+  });
+
+  it('leaves a `references t(id)` clause alone instead of retyping it', () => {
+    // A clause on its own line opens with `references`, which must not be read
+    // as a column named `references` of type `parents`.
+    const converted = convert(
+      'mysql',
+      'create table children (\n  id int primary key\n, parent_id int\n, constraint parent foreign key(parent_id)\n  references v1.parents(id)\n);',
+    );
+    assert.match(converted, /references parents\(`?id`?\)/);
+    assert.doesNotMatch(converted, /references varchar/);
+  });
+
   it('lifts a reference from a leading-comma column line without doubling the comma', () => {
     const converted = convert(
       'mysql',
