@@ -12,13 +12,17 @@ flowchart TD
     c2["curl / fetch / HTTP"]
   end
 
-  subgraph app["Your app — TypeScript, no framework"]
-    direction LR
-    h["Hooks<br/>validate · rewrite · mask SQL<br/>+ custom routes"]
-    a["anygrest<br/><b>PostgREST-compatible REST API</b><br/>reads · writes · RPC · OpenAPI"]
-    s["<b>optional</b> schema cache<br/>snapshot · skip introspection<br/>on cold start"]
-    h --> a
-    s -.->|"when enabled"| a
+  subgraph app["anygrest — TypeScript, no framework, no code generation"]
+    direction TB
+
+    subgraph core["<b>anygrest</b> · PostgREST-compatible REST API"]
+      direction LR
+      a["reads · writes · RPC · OpenAPI"]
+      h["<b>Hooks</b><br/>validate · rewrite · mask SQL<br/>+ custom routes"]
+      s["<b>schema cache</b> <i>(optional)</i><br/>snapshot · skip introspection<br/>on cold start"]
+      h -.-> a
+      s -.->|"load at startup"| a
+    end
   end
 
   subgraph dbs["Your SQL database — already yours"]
@@ -30,7 +34,7 @@ flowchart TD
   end
 
   c1 & c2 -->|"REST / HTTP"| a
-  a -->|"Knex — no code generation, no schema files"| dbs
+  a -->|"Knex — no schema files"| dbs
 
   classDef brand fill:#3ecf8e,stroke:#1f9b63,color:#0b2e1a,font-weight:bold;
   classDef optional fill:#f6f8fa,stroke:#8c959f,stroke-dasharray:4 3,color:#24292f;
