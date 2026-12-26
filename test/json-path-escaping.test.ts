@@ -80,10 +80,10 @@ function pathKeys(path: string): string[] {
 
 describe('SQL string literal escaping', () => {
   it('doubles quotes everywhere and backslashes only where the engine reads them', () => {
-    for (const dialect of ['postgres', 'cockroachdb', 'sqlite', 'mssql', 'oracle', '']) {
+    for (const dialect of ['postgres', 'cockroachdb', 'sqlite', 'mssql', 'oracle'] as const) {
       assert.equal(sqlStringLiteral(dialect, "a\\b'c"), "'a\\b''c'", dialect);
     }
-    for (const dialect of ['mysql', 'mariadb']) {
+    for (const dialect of ['mysql', 'mariadb'] as const) {
       assert.equal(sqlStringLiteral(dialect, "a\\b'c"), "'a\\\\b''c'", dialect);
     }
   });

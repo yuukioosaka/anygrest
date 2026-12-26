@@ -1,5 +1,6 @@
 import type { Knex } from 'knex';
 import type { DbHandle } from '../db/knex.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
 import type { FilterNode, QueryAST } from '../query/ast.js';
 import type { TableMeta } from '../db/schema.js';
 import { applyFilters, tableFilterOptions } from './filters.js';
@@ -54,16 +55,8 @@ export function boundsMutation(query: QueryAST): boolean {
  */
 export function selectionAddress(database: DbHandle, table: TableMeta): SelectionAddress | null {
   if (table.primaryKey.length > 0) return { kind: 'keys', columns: [...table.primaryKey] };
-  // `rowid` is SQLite's physical row identifier; it exists on every ordinary
-  // table (only `WITHOUT ROWID` tables lack one).
-  if (database.dialect === 'sqlite') return { kind: 'rowid', expression: 'rowid' };
-  // PostgreSQL's `ctid` addresses a row version; it is stable while the one
-  // statement that updates or deletes the rows selected before it runs.
-  if (database.dialect === 'postgres' || database.dialect === 'cockroachdb') {
-    return { kind: 'rowid', expression: 'ctid' };
-  }
-  if (database.dialect === 'oracle') return { kind: 'rowid', expression: 'ROWID' };
-  return null;
+  const rowId = specFor(database.dialect).sql.rowIdExpression;
+  return rowId === null ? null : { kind: 'rowid', expression: rowId };
 }
 
 /**
@@ -136,7 +129,7 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
   if (selection.address.kind === 'rowid') {
     // PostgreSQL reports `ctid` as text; it is only comparable with a cast to
     // `tid`. SQLite and Oracle compare the value directly.
-    const cast = database.dialect === 'postgres' || database.dialect === 'cockroachdb' ? '::tid' : '';
+    const cast = capabilitiesOf(database.dialect).rowIdCast ? '::tid' : '';
     const placeholders = selection.rows.map(() => `?${cast}`).join(', ');
     return {
       sql: `${selection.address.expression} in (${placeholders})`,
@@ -151,7 +144,7 @@ export function selectionPredicate(database: DbHandle, selection: RowSelection):
     return { sql: `${wrap(columns[0]!)} in (${placeholders})`, bindings: selection.rows.map((row) => asBinding(row[0])) };
   }
   const tuples = selection.rows.map(() => `(${columns.map(() => '?').join(', ')})`).join(', ');
-  if (database.dialect === 'mssql') {
+  if (specFor(database.dialect).family === 'mssql') {
     // SQL Server has no row-valued `IN`: the tuple list becomes an `OR` of the
     // row's own equalities (`An expression of non-boolean type ... near ','`).
     const groups = selection.rows
@@ -184,7 +177,7 @@ export function qualifySelection(
   if (prefix === undefined) return predicate.sql;
   // SQL Server's composite form is `(a = ? and b = ?) or (a = ? and b = ?)`:
   // every column there is an equality operand, so qualify each one.
-  if (dialect === 'mssql' && / = \?/.test(predicate.sql)) {
+  if (dialect !== undefined && specFor(dialect).family === 'mssql' && / = \?/.test(predicate.sql)) {
     return predicate.sql.replace(/(^|[\s(])(\[[^\]]+\]|"[^"]+"|[A-Za-z_][A-Za-z0-9_$]*)(?= = \?)/g, (_match, lead: string, column: string) => `${lead}${prefix}.${column}`);
   }
   let sql = '';

@@ -10,6 +10,7 @@
  * {@link loadOpenApiMeta} reads them once per server; the document itself is
  * built from the schema cache plus that metadata.
  */
+import { isKnownDialect, specFor } from './dialects/registry.js';
 import type { Knex } from 'knex';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -191,8 +192,6 @@ export interface OpenApiMeta {
   functionComments: Map<string, string>;
 }
 
-const POSTGRES_DIALECTS = new Set<string>(['postgres', 'cockroachdb']);
-
 /** `Catalog/Query.hs` `schemaDescription`: the served schema's comment. */
 const SCHEMA_DESCRIPTION_SQL = `
   SELECT obj_description(n.oid, 'pg_namespace') AS "description"
@@ -238,7 +237,7 @@ export async function loadOpenApiMeta(
   database: { knex: Knex; dialectName?: string; dialect?: Dialect },
   schema: SchemaCache,
 ): Promise<OpenApiMeta | null> {
-  if (!POSTGRES_DIALECTS.has(String(database.dialectName ?? schema.dialectName))) return null;
+  if (specFor(String(database.dialectName ?? schema.dialectName ?? '')).family !== 'postgres') return null;
   try {
     const [schemaRows, relationRows, columnRows, functionRows] = await Promise.all([
       rows(database.knex, SCHEMA_DESCRIPTION_SQL, schema.schema),
@@ -931,7 +930,7 @@ async function otherAccessible(knex: Knex, dialect: string, schema: string): Pro
       // as `GRANT … ON db.tbl TO role` lines.
       const bare = (expr: string): string => `SUBSTRING_INDEX(REPLACE(REPLACE(REPLACE(${expr}, '''', ''), '"', ''), '\`', ''), '@', 1)`;
       const user = bare('CURRENT_USER()');
-      if (dialect === 'mariadb') {
+      if (specFor(dialect).name === 'mariadb') {
         // MariaDB: `SHOW GRANTS` lists the login's grants and, for every role
         // the session enabled, the role's grants (`GRANT … ON db.tbl TO
         // role`). Parse the lines whose grantee is the login or an enabled
@@ -1114,14 +1113,15 @@ export async function visibleSchema(
 ): Promise<SchemaCache> {
   const dialect = dialectOf(cache);
   if (mode !== 'follow-privileges') return narrowed(cache, options);
+  if (!isKnownDialect(dialect)) return emptySchema(cache);
   try {
-    if (dialect === 'sqlite') {
+    if (specFor(dialect).family === 'sqlite') {
       // SQLite has no `SET ROLE` and no privilege catalogue; every connection
       // has the same rights to the file.
       return narrowed(cache, options);
     }
     const names = await inTransaction(async ({ knex }) =>
-      POSTGRES_DIALECTS.has(dialect)
+      specFor(dialect).family === 'postgres'
         ? postgresAccessible(knex, cache.schema)
         : otherAccessible(knex, dialect, cache.schema),
     );
@@ -1146,7 +1146,7 @@ function narrowed(
   // exact, and so is its catalogue query's comparison.
   const privileged = (names: Set<string>, name: string): boolean => {
     if (names.has(name)) return true;
-    return !POSTGRES_DIALECTS.has(dialectOf(cache)) && (names.has(name.toLowerCase()) || names.has(name.toUpperCase()));
+    return specFor(dialectOf(cache)).family !== 'postgres' && (names.has(name.toLowerCase()) || names.has(name.toUpperCase()));
   };
   const keptTables = new Map(
     [...cache.tables].filter(([, table]) => {

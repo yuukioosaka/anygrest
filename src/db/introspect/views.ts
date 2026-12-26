@@ -11,6 +11,7 @@
  * Every query aliases its columns the way `schema.ts` does, so the shared
  * `normalizeBooleans` / `makeColumn` normalisation applies unchanged.
  */
+import { specFor } from '../../dialects/registry.js';
 import type { RelationKind, TableCapabilities } from '../schema.js';
 
 /** Row of a per-engine catalogue query: an exposed relation and its kind. */
@@ -282,9 +283,8 @@ export const ORACLE_OBJECT_COLUMNS_SQL = `
 
 /** The catalogue for an engine (SQLite and PostgreSQL are handled in `schema.ts`). */
 export function viewCatalog(dialect: string): ViewCatalog | undefined {
-  switch (dialect) {
+  switch (specFor(dialect).family) {
     case 'mysql':
-    case 'mariadb':
       return { relationsSql: MYSQL_RELATIONS_SQL };
     case 'mssql':
       return { relationsSql: MSSQL_RELATIONS_SQL, columnsSql: MSSQL_OBJECT_COLUMNS_SQL };

@@ -8,6 +8,7 @@
  * options ignored and `analyze` answered as unsupported where the engine has
  * no equivalent.
  */
+import { specFor } from '../dialects/registry.js';
 import type { Knex } from 'knex';
 import tedious from 'tedious';
 import type { DbHandle, Dialect } from './knex.js';
@@ -185,7 +186,7 @@ function mysqlExplainer(dialect: 'mysql' | 'mariadb'): DialectExplainer {
       if (plan.options.includes('analyze')) {
         // `EXPLAIN ANALYZE` runs the statement and answers text; MariaDB's
         // `ANALYZE FORMAT=JSON` answers JSON.
-        if (dialect === 'mariadb') {
+        if (specFor(dialect).name === 'mariadb') {
           const rows = await rawRows(handle, `ANALYZE FORMAT=JSON ${statement.sql}`, statement.bindings);
           const value = firstColumn(rows[0] ?? {});
           return plan.format === 'text'

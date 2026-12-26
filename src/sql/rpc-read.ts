@@ -8,8 +8,8 @@
  */
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import type { TransactionMode } from '../db/session.js';
-import { isCaseInsensitive } from '../db/schema.js';
 import { caseInsensitiveKeys, dialectFamily, type Dialect, type DbHandle } from '../db/knex.js';
+import { capabilitiesOf, dialectLabel, specFor } from '../dialects/registry.js';
 import { AnygrestError } from '../errors.js';
 import type { FilterNode, JsonPath, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
@@ -1221,7 +1221,7 @@ export function rpcProjection(
   // Oracle reports an unquoted column upper-case, and MySQL/SQL Server compare
   // identifiers without regard to case, so `select=id` is the stored `ID`
   // (`resolveTableFieldName` looks a column up the way the engine does).
-  const looseCase = isCaseInsensitive(dialect ?? '');
+  const looseCase = dialect !== undefined && capabilitiesOf(dialect).caseInsensitiveNames;
   const storedName = (name: string): string | undefined =>
     columns.has(name)
       ? name
@@ -1448,7 +1448,7 @@ export function buildCall(
   // MySQL/MariaDB, SQL Server and Oracle take positional arguments only, so the
   // order comes from the catalogue's declaration, not from the request order
   // that `declareArguments` may have put `fn.arguments` in.
-  const positional = family !== 'postgres' || database.dialect === 'cockroachdb';
+  const positional = !capabilitiesOf(database.dialect).namedArguments;
   const params = positional ? (match.declared ?? fn.arguments) : fn.arguments;
   const variadic = positional ? undefined : variadicParam(fn);
   // `value` makes the statement one column holding the call's result, so a
@@ -1739,20 +1739,7 @@ function jsonType(type: string | null | undefined): string | null {
 
 /** The engine's name as `PGRST100` messages spell it. */
 function engineLabel(dialect: Dialect): string {
-  switch (dialect) {
-    case 'cockroachdb':
-      return 'CockroachDB';
-    case 'mysql':
-      return 'MySQL';
-    case 'mariadb':
-      return 'MariaDB';
-    case 'mssql':
-      return 'SQL Server';
-    case 'oracle':
-      return 'Oracle';
-    default:
-      return 'PostgreSQL';
-  }
+  return dialectLabel(dialect);
 }
 
 /** The JSON text of the arguments (the body itself, when it is one). */
@@ -1872,7 +1859,7 @@ export async function readCall(
   // other result is read from the derived table `anygrest_rpc` (`QueryBuilder.hs:196`).
   const alias = table?.singleObject === true ? 'pgrst_call' : RPC_TABLE;
   // Oracle takes no `AS` before a table alias.
-  const asAlias = dialectFamily(database.dialect) === 'oracle' ? '??' : 'as ??';
+  const asAlias = specFor(database.dialect).sql.subqueryAlias === ' ' ? '??' : 'as ??';
   // A body-sourced call reads its own row, named by the `LATERAL` alias, which
   // is the row PostgREST's `pgrst_source` holds: the JSON body supplies the
   // arguments, not extra columns of the result.

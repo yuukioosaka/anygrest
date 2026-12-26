@@ -1,6 +1,7 @@
 import type { Knex as KnexInstance } from 'knex';
 import type { ComputedColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import type { Dialect } from '../db/knex.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
 import { AnygrestError } from '../errors.js';
 import type { ConditionNode, FilterNode } from '../query/ast.js';
 import { parseFilters, resolvePlaceholder } from '../query/parser.js';
@@ -497,9 +498,11 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         qb.whereRaw(`(${terms.join(' or ')})`, nonNull);
         return;
       }
-      case 'isdistinct':
-        qb.whereRaw(distinctFromPredicate(cast, options.dialect, comparison), [value as string]);
+      case 'isdistinct': {
+        const right = comparison ? `${comparison}(?)` : '?';
+        qb.whereRaw(specFor(options.dialect).sql.distinctFrom(cast, right), [value as string]);
         return;
+      }
       default:
         break;
     }
@@ -535,18 +538,14 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // 'xYYx'` would also match `xyyx` (QuerySpec: "matches with like" expects
       // the case-sensitive match only). `BINARY` forces a byte comparison, as
       // `REGEXP BINARY` already does for `match`.
-      if (options.dialect === 'mysql' || options.dialect === 'mariadb') {
+      if (capabilitiesOf(options.dialect).likeIsCaseInsensitive) {
         qb.whereRaw(`${cast} LIKE BINARY ?`, [value as string]);
         return;
       }
       qb.whereRaw(`${cast} LIKE ?`, [value as string]);
       return;
     case 'ilike':
-      if (nativeIlike(options.dialect)) {
-        qb.whereRaw(`${cast} ILIKE ?`, [value as string]);
-      } else {
-        qb.whereRaw(`LOWER(${cast}) LIKE LOWER(?)`, [value as string]);
-      }
+      qb.whereRaw(specFor(options.dialect).sql.ilike(cast, '?'), [value as string]);
       return;
     case 'in': {
       const list = Array.isArray(value) ? [...value] : [value];
@@ -597,10 +596,9 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // SQLite stays on the emit-and-let-the-engine-answer path, which is what
       // `test/read.test.ts` pins for it.
       if (
-        options.dialect === 'mysql' ||
-        options.dialect === 'mariadb' ||
-        options.dialect === 'mssql' ||
-        options.dialect === 'oracle'
+        specFor(options.dialect).family === 'mysql' ||
+        specFor(options.dialect).family === 'mssql' ||
+        specFor(options.dialect).family === 'oracle'
       ) {
         throw AnygrestError.badRequest(
           `the '${operator}' operator is not supported by ${options.dialect}`,
@@ -614,15 +612,22 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
     case 'match':
     case 'imatch': {
       const insensitive = operator === 'imatch';
-      qb.whereRaw(
-        regexpPredicate(cast, '?', options.dialect, insensitive),
-        regexpBindings(options.dialect, insensitive, value as string),
-      );
+      const sql = specFor(options.dialect).sql;
+      try {
+        qb.whereRaw(
+          insensitive ? sql.regexIMatch(cast, ['?']) : sql.regexMatch(cast, ['?']),
+          sql.regexBindings(insensitive, value as string),
+        );
+      } catch (error) {
+        throw asAnygrestBadRequest(error);
+      }
       return;
     }
-    case 'isdistinct':
-      qb.whereRaw(distinctFromPredicate(cast, options.dialect, comparison), [value as string]);
+    case 'isdistinct': {
+      const right = comparison ? `${comparison}(?)` : '?';
+      qb.whereRaw(specFor(options.dialect).sql.distinctFrom(cast, right), [value as string]);
       return;
+    }
     case 'eq(any)':
     case 'eq(all)':
     case 'gt(any)':
@@ -644,7 +649,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // A quantified `match` / `imatch` still needs an array, which the other
       // engines do not have; only the `like` pattern quantifiers have the
       // per-element fallback below.
-      if (!nativeIlike(options.dialect) && !isPatternQuantifier(operator)) {
+      if (!capabilitiesOf(options.dialect).nativeIlike && !isPatternQuantifier(operator)) {
         throw AnygrestError.badRequest(
           `the '${operator}' operator is not supported by ${options.dialect}`,
           'The any/all quantifiers need array types (PostgreSQL)',
@@ -653,7 +658,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
       // An engine without `ARRAY` (SQLite, MySQL, SQL Server, Oracle) evaluates
       // a `like` / `ilike` quantifier as one comparison per element, which is
       // the same predicate there.
-      if (!nativeIlike(options.dialect)) {
+      if (!capabilitiesOf(options.dialect).nativeIlike) {
         const patterns = (Array.isArray(value) ? value : [value]).filter((item): item is string => item !== null);
         const every = operator.endsWith('(all)');
         const insensitive = operator.replace(/^not\./, '').startsWith('ilike');
@@ -696,7 +701,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         // type store it as 0/1 with NULL for the third value, and SQL Server
         // has no `IS UNKNOWN` at all (`Incorrect syntax near 'UNKNOWN'`), so
         // the unknown row is the null one.
-        if (booleanLiterals(options.dialect)) qb.whereRaw(`${cast} IS UNKNOWN`);
+        if (capabilitiesOf(options.dialect).booleanLiterals) qb.whereRaw(`${cast} IS UNKNOWN`);
         else if (forced) qb.whereRaw(`${cast} is null`);
         else qb.whereNull(column);
       } else if (value === null) {
@@ -707,7 +712,7 @@ function applyCondition(qb: KnexInstance.QueryBuilder, condition: ConditionNode,
         // (`IsNotNull` in QueryParams.hs:703).
         if (forced) qb.whereRaw(`${cast} is not null`);
         else qb.whereNotNull(column);
-      } else if (booleanLiterals(options.dialect)) {
+      } else if (capabilitiesOf(options.dialect).booleanLiterals) {
         qb.whereRaw(`${cast} ${value === true ? 'IS TRUE' : 'IS FALSE'}`);
       } else {
         // No boolean type: the column holds 0/1 (bit, tinyint, number(1)).
@@ -821,79 +826,16 @@ function wrapOne(options: ApplyFiltersOptions, name: string): string {
   return wrap(options, name);
 }
 
-/** PostgreSQL family supports native `ILIKE`. */
-function nativeIlike(dialect: Dialect): boolean {
-  return dialect === 'postgres' || dialect === 'cockroachdb';
-}
-
-/**
- * The regex predicate for the engine, leaving the pattern (and MariaDB's inline
- * flag) to placeholders.
- *
- * PostgreSQL compares with `~` / `~*`. MySQL and MariaDB match with `REGEXP`,
- * which follows the collation — both default to a case-insensitive one — so
- * neither form can be left to the collation. MySQL has `REGEXP_LIKE`, whose
- * flags make the case explicit (`'c'` / `'i'`); MariaDB has no `REGEXP_LIKE`,
- * so `match` uses `REGEXP BINARY` and `imatch` supplies PCRE's inline `(?i)`.
- * SQL Server 2025 and Oracle 23 also have `REGEXP_LIKE`; its default is
- * case-sensitive and `'i'` selects the other form. SQLite has no regex at all
- * (its driver cannot register a `regexp` function), so it is refused.
- */
-function regexpPredicate(cast: string, placeholder: string, dialect: Dialect, insensitive: boolean): string {
-  if (nativeIlike(dialect)) return `${cast} ${insensitive ? '~*' : '~'} ${placeholder}`;
-  if (dialect === 'mysql') return `REGEXP_LIKE(${cast}, ${placeholder}, '${insensitive ? 'i' : 'c'}')`;
-  if (dialect === 'mariadb') {
-    return insensitive
-      ? `${cast} REGEXP CONCAT(?, ${placeholder})`
-      : `${cast} REGEXP BINARY ${placeholder}`;
+/** Turns a dialect's `sql` hook throwing a plain PGRST100 error into `AnygrestError`. */
+function asAnygrestBadRequest(error: unknown): unknown {
+  if (error instanceof AnygrestError) return error;
+  const candidate = error as { name?: string; message?: string; code?: string };
+  if (candidate?.name === 'AnygrestError' && candidate.code === 'PGRST100') {
+    return AnygrestError.badRequest(candidate.message ?? 'operator not supported');
   }
-  if (dialect === 'mssql' || dialect === 'oracle') {
-    return `REGEXP_LIKE(${cast}, ${placeholder}${insensitive ? ", 'i'" : ''})`;
-  }
-  throw AnygrestError.badRequest(
-    `the '${insensitive ? 'imatch' : 'match'}' operator is not supported by ${dialect}`,
-    'Use like / ilike on this engine',
-  );
+  return error;
 }
 
-/**
- * `isdistinct` is PostgreSQL's `IS DISTINCT FROM`, which is *null-safe*: a NULL
- * row survives `a=isdistinct.2` while a row holding `2` does not. MySQL,
- * MariaDB and Oracle have no such operator (`IS DISTINCT FROM` is a syntax
- * error there, which surfaced as a 500), but each has an equivalent:
- *
- * - MySQL / MariaDB: `NOT (a <=> ?)` -- `<=>` is the null-safe equality.
- * - Oracle: `DECODE(a, ?, 0, 1) = 1` -- `DECODE` treats two NULLs as equal.
- *
- * SQL Server spells it `IS DISTINCT FROM` since 2022 and CockroachDB follows
- * PostgreSQL, so both keep the operator.
- */
-function distinctFromPredicate(cast: string, dialect: Dialect, comparison: string | null): string {
-  // `comparison` is the domain's text parser wrapping the placeholder, or null
-  // when the column has none. Wrapping only when it is present keeps the
-  // PostgreSQL spelling byte-for-byte what it was before this helper existed:
-  // a bare `?` renders as `$1`, whereas `(?)` would render as `($1)`.
-  const right = comparison ? `${comparison}(?)` : '?';
-  if (dialect === 'mysql' || dialect === 'mariadb') return `NOT (${cast} <=> ${right})`;
-  if (dialect === 'oracle') return `DECODE(${cast}, ${right}, 0, 1) = 1`;
-  return `${cast} IS DISTINCT FROM ${right}`;
-}
-
-/**
- * The values bound by `regexpPredicate`. MariaDB's `(?i)` flag is bound too: a
- * literal `?` in the SQL text would be read as a positional placeholder by
- * Knex — and counted again when the predicate is re-wrapped, as `not.match`
- * does — so the flag and the pattern are both positional.
- */
-function regexpBindings(dialect: Dialect, insensitive: boolean, value: string): string[] {
-  return dialect === 'mariadb' && insensitive ? ['(?i)', value] : [value];
-}
-
-/**
- * `fts` / `plfts` / `phfts` / `wfts`, with or without a `(config)` suffix. A
- * `(…)` that is not a bare identifier also selects this path, so it is reported
- * as an invalid configuration rather than as an unknown operator.
- */
 function textSearchVariant(operator: string): boolean {
   if (operator.includes('\n') || operator.includes('\r')) return false;
   for (const name of ['fts', 'plfts', 'phfts', 'wfts']) {
@@ -1024,29 +966,15 @@ function textSearchPredicate(
  * The search term is the single `?` placeholder, bound by the caller.
  */
 function textSearchQuery(dialect: Dialect, operator: string): string {
-  if (!nativeIlike(dialect)) {
+  const config = textSearchConfig(operator);
+  const open = operator.indexOf('(');
+  const name = (open >= 0 ? operator.slice(0, open) : operator) as 'fts' | 'plfts' | 'phfts' | 'wfts';
+  const built = specFor(dialect).sql.fullTextQuery(name, config ?? null, '?::text');
+  if (built === null) {
     throw AnygrestError.badRequest(
       `the '${operator}' operator is not supported by ${dialect}`,
       'Full-text search is only available on PostgreSQL (use like / ilike on this engine)',
     );
   }
-  const config = textSearchConfig(operator);
-  const term = config ? `'${config.replace(/'/g, "''")}', ?::text` : '?::text';
-  const open = operator.indexOf('(');
-  const name = open >= 0 ? operator.slice(0, open) : operator;
-  switch (name) {
-    case 'fts':
-      return `to_tsquery(${term})`;
-    case 'plfts':
-      return `plainto_tsquery(${term})`;
-    case 'phfts':
-      return `phraseto_tsquery(${term})`;
-    default:
-      return `websearch_to_tsquery(${term})`;
-  }
-}
-
-/** Engines with a real boolean type: `IS TRUE` / `IS FALSE`. */
-function booleanLiterals(dialect: Dialect): boolean {
-  return dialect === 'postgres' || dialect === 'cockroachdb';
+  return built;
 }

@@ -1,7 +1,7 @@
 import type { Dialect } from './db/knex.js';
 import { DEFAULT_SCHEMA } from './db/schema.js';
-import { mssqlSqlState } from './errors/mssql.js';
-import { matchOracleColumn, oracleSqlState } from './errors/oracle.js';
+import { matchOracleColumn, oracleSqlState, mssqlSqlState } from './dialects/errors.js';
+import { specFor } from './dialects/registry.js';
 import { sanitizeRaiseHeaders } from './http/guc.js';
 
 /**
@@ -754,14 +754,13 @@ export function translateDbError(
 
   // The engine's own SQLSTATE wins when it is reported: PostgreSQL's `code`,
   // and `mssql`'s `number` / `oracledb`'s `errorNum` (E5/E6).
+  const spec = specFor(dialect);
   const state =
-    dialect === 'mssql'
-      ? mssqlSqlState(err)
-      : dialect === 'oracle'
-        ? oracleSqlState(err)
-        : /^[0-9A-Z]{5}$/.test(code)
-          ? code
-          : null;
+    spec.sqlState !== undefined
+      ? spec.sqlState(err)
+      : /^[0-9A-Z]{5}$/.test(code)
+        ? code
+        : null;
   if (state) {
     // A `RAISE sqlstate 'PGRST'` lets the routine shape the whole response
     // (`Error.hs:471-490` `ServerError "PGRST"`), e.g. `raise_sqlstate_test1`.
@@ -772,7 +771,7 @@ export function translateDbError(
       const unknownColumn =
         matchUnknownColumn(message, referenceTable) ??
         matchUnknownColumn(code, referenceTable) ??
-        (dialect === 'oracle' ? matchOracleColumn(code) : null);
+        (spec.unknownColumn ? spec.unknownColumn(code) : null);
       if (unknownColumn) {
         return AnygrestError.columnNotFound(
           unknownColumn.table ?? referenceTable ?? 'unknown',

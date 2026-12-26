@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
 import { AnygrestError } from '../errors.js';
 import type { Dialect, DialectInfo } from './knex.js';
 import {
@@ -310,15 +311,13 @@ export interface FunctionMeta {
  * one keeps its spelling, so two relations can differ only in case and the
  * request has to name the one it means.
  */
-const CASE_INSENSITIVE_RELATIONS: ReadonlySet<Dialect> = new Set<Dialect>(['oracle', 'mssql', 'mysql', 'mariadb', 'sqlite']);
-
 /**
  * Whether the engine compares identifiers without regard to case. A column is
  * looked up the same way a relation is: Oracle reports an unquoted name in
  * upper case, so a request that spells `id` must still find `ID`.
  */
 export function isCaseInsensitive(dialect: string): boolean {
-  return CASE_INSENSITIVE_RELATIONS.has(dialect as Dialect);
+  return capabilitiesOf(dialect).caseInsensitiveNames;
 }
 
 export class SchemaCache {
@@ -1607,7 +1606,7 @@ export async function introspectSchema(db: Knex, dialect: Dialect, options: Intr
   }
 
   // Every engine with stored routines exposes them at `/rpc`; SQLite has none.
-  const wantsFunctions = options.functions ?? dialect !== 'sqlite';
+  const wantsFunctions = options.functions ?? specFor(dialect).family !== 'sqlite';
   const functions = wantsFunctions ? await readFunctions(db, dialect, options) : new Map<string, FunctionMeta[]>();
 
   const cache = new SchemaCache(
@@ -1852,7 +1851,7 @@ export function assertOracleIdentifier(value: string, label: string): void {
 function servedSchema(dialect: Dialect, options: IntrospectOptions): string {
   // PostgreSQL keeps unquoted identifiers lower-case and Oracle upper-case,
   // so the configured name is folded the way the engine stores it.
-  if (dialect === 'oracle') return (options.schema ?? DEFAULT_SCHEMA).toUpperCase();
+  if (specFor(dialect).validateSchemaName !== undefined) return (options.schema ?? DEFAULT_SCHEMA).toUpperCase();
   return options.schema ?? DEFAULT_SCHEMA;
 }
 
@@ -1864,12 +1863,10 @@ function servedSchema(dialect: Dialect, options: IntrospectOptions): string {
  * stored routines at all.
  */
 async function readFunctions(db: Knex, dialect: Dialect, options: IntrospectOptions): Promise<Map<string, FunctionMeta[]>> {
-  switch (dialect) {
+  switch (specFor(dialect).family) {
     case 'postgres':
-    case 'cockroachdb':
       return readPostgresFunctions(db, options);
     case 'mysql':
-    case 'mariadb':
       return readMysqlFunctions(db);
     case 'mssql':
       return readMssqlFunctions(db);
@@ -3268,14 +3265,14 @@ interface RawSchema {
  * as `pg_class` spells it (`SchemaCache.hs:101`).
  */
 function foldRawSchema(raw: RawSchema, dialect: string): RawSchema {
-  if (dialect === 'postgres') return raw;
+  if (specFor(dialect).name === 'postgres') return raw;
   if (raw.caseSensitiveNames) return raw;
   // Oracle stores a quoted identifier with the spelling it was created with
   // (`"UnitTest"`), and only an unquoted name is stored upper-case. A
   // mixed-case name is therefore a quoted one, whose spelling SQL must keep:
   // folding it would ask for `"UNITTEST"`, which does not exist.
   const fold = (name: string): string =>
-    dialect === 'oracle' && name !== name.toLowerCase() && name !== name.toUpperCase()
+    specFor(dialect).validateSchemaName !== undefined && name !== name.toLowerCase() && name !== name.toUpperCase()
       ? name
       : name.toLowerCase();
   const foldMap = <T>(source: Map<string, T>): Map<string, T> =>

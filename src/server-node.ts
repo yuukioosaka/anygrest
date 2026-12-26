@@ -11,6 +11,7 @@
  * input and never becomes part of it. Errors from the handler are answered
  * with an opaque `500` (no message, no stack) and logged to the console.
  */
+import { specFor } from './dialects/registry.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
@@ -270,7 +271,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(p
   }
 
   const database = resolveDatabase();
-  const isMemorySqlite = database.dialect === 'sqlite' && (!databaseUrl || databaseUrl === ':memory:');
+  const isMemorySqlite = specFor(database.dialect).family === 'sqlite' && (!databaseUrl || databaseUrl === ':memory:');
 
   if (isMemorySqlite) {
     await seedDemo(database.knex);

@@ -18,6 +18,7 @@ import {
   type KeySet,
 } from './auth/jwt.js';
 import { defineSafeProperty, dialectFamily, type Database as DatabaseClient, type DbHandle, type Dialect } from './db/knex.js';
+import { capabilitiesOf, specFor } from './dialects/registry.js';
 import { explainFor, type ExplainResult } from './db/explain.js';
 import { decodePlanMediaType, planContentType, type PlanRequest } from './http/plan-media.js';
 import { unrefPoolInterval } from './db/pool-timers.js';
@@ -594,7 +595,7 @@ export async function createAnygrest(
   // The schema names become SQL identifiers for the database engine: an Oracle
   // identifier cannot be bound at all, so a configured name that is not a plain
   // identifier fails the start here rather than being written into SQL.
-  if (dialectFamily(database.dialect) === 'oracle') {
+  if (specFor(database.dialect).validateSchemaName !== undefined) {
     for (const name of declared) assertOracleIdentifier(name, 'schema');
     for (const name of options.context?.extraSearchPath ?? []) assertOracleIdentifier(name, 'extra search path schema');
   }
@@ -1430,9 +1431,8 @@ async function withPreRequest<T>(
   if (typeof raw !== 'function') return work();
   const routine = quoteRoutine(dialect, name);
   let statement: string | null;
-  switch (dialect) {
+  switch (specFor(dialect).family) {
     case 'postgres':
-    case 'cockroachdb':
       statement = `select * from ${routine}()`;
       break;
     case 'mssql':
@@ -1470,7 +1470,8 @@ function markHookError(error: unknown): unknown {
 
 /** Oracle stores unquoted names upper-case, so the hook is quoted the same way. */
 function wrap(dialect: Dialect, name: string): string {
-  return dialect === 'oracle' ? `"${name.toUpperCase()}"` : `"${name}"`;
+  const spec = specFor(dialect);
+  return spec.validateSchemaName !== undefined ? `"${name.toUpperCase()}"` : `"${name}"`;
 }
 
 /**
@@ -2139,7 +2140,7 @@ export function applyTransactionPreference(
  * the check is only asked for where it exists.
  */
 function dialectChecksDeferred(dialect: Dialect): boolean {
-  return dialect === 'postgres';
+  return capabilitiesOf(dialect).deferredConstraints;
 }
 
 /**
