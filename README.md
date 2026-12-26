@@ -16,7 +16,9 @@ flowchart TD
     direction LR
     h["Hooks<br/>validate · rewrite · mask SQL<br/>+ custom routes"]
     a["anygrest<br/><b>PostgREST-compatible REST API</b><br/>reads · writes · RPC · OpenAPI"]
+    s["<b>optional</b> schema cache<br/>snapshot · skip introspection<br/>on cold start"]
     h --> a
+    s -.->|"when enabled"| a
   end
 
   subgraph dbs["Your SQL database — already yours"]
@@ -31,7 +33,9 @@ flowchart TD
   a -->|"Knex — no code generation, no schema files"| dbs
 
   classDef brand fill:#3ecf8e,stroke:#1f9b63,color:#0b2e1a,font-weight:bold;
+  classDef optional fill:#f6f8fa,stroke:#8c959f,stroke-dasharray:4 3,color:#24292f;
   class a brand;
+  class s optional;
 ```
 
 Works with PostgreSQL, MySQL, SQLite, MSSQL, Oracle and more. No code generation, no schema files.
