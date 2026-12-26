@@ -35,7 +35,14 @@ is recorded (`ANYGREST_SUPABASE_REPORT=<file>` writes the list:
 `branch <engine> <name> -> <status> <data|error>`). Branches an engine cannot
 serve (PostgreSQL-only operators such as full-text search, `explain()`, …) are
 allowed to fail with a PostgREST error rather than fail the run; a 5xx still
-fails.
+fails. It runs against all six engines — PostgreSQL, CockroachDB, MySQL,
+MariaDB, SQL Server and Oracle — whose URLs can be overridden with
+`ANYGREST_SUPABASE_{PG,COCKROACHDB,MYSQL,MARIADB,MSSQL,ORACLE}_URL` (MariaDB
+needs the `mariadb://` scheme, CockroachDB `cockroachdb://`). It also exercises
+client-transport branches (retries, timeouts, tracing, OpenAPI, package
+subpaths, auth/realtime helpers) against a local mock HTTP server, so those do
+not depend on a database. Measure the client library's own coverage with
+`node --import tsx --experimental-test-coverage --test-coverage-include="node_modules/@supabase/**" --test test/supabase-js-coverage.test.ts`.
 
 ## Continuous integration
 

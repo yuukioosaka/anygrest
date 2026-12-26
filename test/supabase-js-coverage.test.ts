@@ -17,19 +17,22 @@
  * to write the full list to a file.
  */
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { createRequire } from 'node:module';
 import type { AddressInfo } from 'node:net';
 import { after, describe, it } from 'node:test';
 import { serve } from '../src/server-node.ts';
-import { createClient, type PostgrestError, type SupabaseClient } from '@supabase/supabase-js';
+import { createClient, PostgrestError, type SupabaseClient } from '@supabase/supabase-js';
 import { createAnygrest, type Anygrest } from '../src/app.ts';
 import { clientFromUrl, connectDatabase, type Database as DatabaseClient } from '../src/db/knex.ts';
 
 const JWT_SECRET = 'reallyreallyreallyreallyverysafe';
 const ANON_ROLE = 'postgrest_test_anonymous';
 
-type EngineName = 'postgres' | 'mysql' | 'mssql' | 'oracle';
+type EngineName = 'postgres' | 'cockroachdb' | 'mysql' | 'mariadb' | 'mssql' | 'oracle';
 
 interface Engine {
   name: EngineName;
@@ -39,6 +42,7 @@ interface Engine {
   schema: string;
 }
 
+/** The spec fixture as `test/postgrest-spec/docker-compose.yml` and the containers expose it. */
 const ENGINES: Engine[] = [
   {
     name: 'postgres',
@@ -48,10 +52,24 @@ const ENGINES: Engine[] = [
     schema: 'test',
   },
   {
+    name: 'cockroachdb',
+    label: 'CockroachDB',
+    env: 'ANYGREST_SUPABASE_COCKROACHDB_URL',
+    url: 'cockroachdb://root@127.0.0.1:52657/upstream?sslmode=disable',
+    schema: 'public',
+  },
+  {
     name: 'mysql',
     label: 'MySQL',
     env: 'ANYGREST_SUPABASE_MYSQL_URL',
-    url: 'mysql://root:root@127.0.0.1:53306/upstream',
+    url: 'mysql://root:root@127.0.0.1:53306/upstream?ssl=true',
+    schema: 'upstream',
+  },
+  {
+    name: 'mariadb',
+    label: 'MariaDB',
+    env: 'ANYGREST_SUPABASE_MARIADB_URL',
+    url: 'mariadb://root:root@127.0.0.1:53307/upstream',
     schema: 'upstream',
   },
   {
@@ -131,6 +149,63 @@ type Schema = {
 
 const SCHEMA = 'public' as const;
 
+interface Mocked {
+  id: number;
+  method: string;
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: string;
+}
+
+interface Mock {
+  server: Server;
+  port: number;
+  url: string;
+  requests: Mocked[];
+  /** The response override currently armed for the next request, if any. */
+  answer: ((req: IncomingMessage, res: ServerResponse, index: number) => void) | null;
+  close: () => Promise<void>;
+}
+
+/** A local HTTP server that records every request and can answer with a canned failure. */
+async function startMock(): Promise<Mock> {
+  const requests: Mocked[] = [];
+  let answer: Mock['answer'] = null;
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      requests.push({
+        id: requests.length,
+        method: req.method ?? '',
+        url: req.url ?? '',
+        headers: req.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      if (answer) answer(req, res, requests.length);
+      else {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('[{"id":1}]');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    server,
+    port,
+    url: `http://127.0.0.1:${port}`,
+    requests,
+    get answer() {
+      return answer;
+    },
+    set answer(value) {
+      answer = value;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 interface Live {
   engine: Engine;
   database: DatabaseClient;
@@ -138,6 +213,7 @@ interface Live {
   server: ReturnType<typeof serve>;
   port: number;
   client: SupabaseClient<Schema>;
+  mock: Mock;
 }
 
 async function connect(engine: Engine): Promise<DatabaseClient | null> {
@@ -167,11 +243,12 @@ async function start(engine: Engine, database: DatabaseClient): Promise<Live> {
     server.once('error', reject);
   });
   const port = (server.address() as AddressInfo).port;
+  const mock = await startMock();
   const client = createClient<Schema>(`http://127.0.0.1:${port}`, anonKey(), {
     auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
     db: { schema: engine.schema as typeof SCHEMA },
   });
-  return { engine, database, anygrest, server, port, client };
+  return { engine, database, anygrest, server, port, client, mock };
 }
 
 // A different id block than the scenario suite's ROW = 990: node:test runs
@@ -197,6 +274,7 @@ after(async () => {
   for (const live of lives) {
     await live.anygrest.close();
     await new Promise<void>((resolve) => live.server.close(() => resolve()));
+    await live.mock.close();
   }
 });
 
@@ -218,11 +296,11 @@ interface Outcome {
 async function probe(
   engine: Engine,
   name: string,
-  call: () => PromiseLike<{ data: unknown; error: PostgrestError | null; status: number; count: number | null }>,
+  call: () => PromiseLike<{ data: unknown; error: PostgrestError | null; status: number; count: number | null }> | Promise<unknown>,
 ): Promise<Outcome> {
   let outcome: Outcome;
   try {
-    const response = await call();
+    const response = (await call()) as { status: number; data: unknown; error: PostgrestError | null; count: number | null };
     outcome = {
       status: response.status,
       data: response.data,
@@ -252,7 +330,7 @@ async function probe(
 async function must(
   engine: Engine,
   name: string,
-  call: () => PromiseLike<{ data: unknown; error: PostgrestError | null; status: number; count: number | null }>,
+  call: () => PromiseLike<{ data: unknown; error: PostgrestError | null; status: number; count: number | null }> | Promise<unknown>,
 ): Promise<Outcome> {
   const outcome = await probe(engine, name, call);
   assert.equal(outcome.error, null, `${engine.name} ${name}: ${JSON.stringify(outcome.error ?? outcome.threw)}`);
@@ -263,15 +341,27 @@ async function must(
 /** Probes a branch that anygrest may refuse; asserts only that the answer is structured. */
 async function allow(engine: Engine, name: string, call: Parameters<typeof probe>[2]): Promise<Outcome> {
   const outcome = await probe(engine, name, call);
-  // A client-side failure (an aborted AbortSignal, a thrown fetch) is a branch
-  // outcome too: it has status 0 and may carry no PostgREST code.
-  if (outcome.threw !== undefined || outcome.status === 0) return outcome;
+  // A client-side outcome (an aborted AbortSignal, a thrown fetch, a mocked
+  // transport failure) is a branch result too, not a server error.
+  if (outcome.threw !== undefined) return outcome;
+  if (outcome.status === 0) {
+    // A transport failure has no PostgREST code; a success status was accepted.
+    assert.ok(outcome.error === null || typeof outcome.error.code === 'string', `${engine.name} ${name}: malformed failure`);
+    return outcome;
+  }
   // A 5xx is never an expected answer: it is recorded above and fails the run.
   assert.ok(outcome.status < 500, `${engine.name} ${name}: server error ${outcome.status}`);
   if (outcome.error !== null) {
     assert.equal(typeof outcome.error.code, 'string', `${engine.name} ${name}: error without a code`);
     assert.ok(outcome.status >= 400, `${engine.name} ${name}: error status ${outcome.status}`);
   }
+  return outcome;
+}
+
+/** Probes a branch whose expected answer is a specific 5xx (mocked server errors). */
+async function fails(engine: Engine, name: string, status: number, call: Parameters<typeof probe>[2]): Promise<Outcome> {
+  const outcome = await probe(engine, name, call);
+  assert.equal(outcome.status, status, `${engine.name} ${name}: expected ${status}`);
   return outcome;
 }
 
@@ -350,6 +440,7 @@ for (const engine of ENGINES) {
         ['lt', () => from('projects').select('id').lt('id', 2)],
         ['lte', () => from('projects').select('id').lte('id', 2)],
         ['like', () => from('projects').select('id').like('name', 'Windows%')],
+        ['likeAllOf', () => from('projects').select('id').likeAllOf('name', ['Windows%', '%10'])],
         // `.likeAnyOf()` sends `like(any)`, which is PostgREST's own quantifier.
         ['likeAnyOf', () => from('projects').select('id').likeAnyOf('name', ['Windows%', 'IOS'])],
         ['ilike', () => from('projects').select('id').ilike('name', 'windows%')],
@@ -360,6 +451,9 @@ for (const engine of ENGINES) {
         ['is-null', () => from('projects').select('id').is('client_id', null)],
         ['is-true', () => from('projects').select('id').is('client_id', true)],
         ['is-false', () => from('projects').select('id').is('client_id', false)],
+        ['isDistinct-null', () => from('projects').select('id').isDistinct('client_id', null)],
+        ['isDistinct-value', () => from('projects').select('id').isDistinct('client_id', 1)],
+        ['overlaps-object-values', () => from('projects').select('id').overlaps('id', { a: 1 } as never)],
         ['in', () => from('projects').select('id').in('id', [1, 2])],
         ['in-reserved-chars', () => from('projects').select('id').in('name', ['Windows 7', 'a,b'])],
         ['notIn', () => from('projects').select('id').notIn('id', [1, 2])],
@@ -447,6 +541,13 @@ for (const engine of ENGINES) {
         await allow(engine, 'client:retry-false', () => from('projects').select('id').retry(false));
         await allow(engine, 'client:retry-true', () => from('projects').select('id').retry(true));
         await allow(engine, 'client:stripNulls', () => from('projects').select('id,client_id').stripNulls());
+        await allow(engine, 'client:stripNulls-single', () => from('projects').select('id,client_id').single().stripNulls());
+        await allow(engine, 'client:stripNulls-after-setHeader-accept', () =>
+          from('projects').select('id,client_id').setHeader('Accept', 'application/json').stripNulls());
+        await allow(engine, 'client:stripNulls-after-setHeader-custom', () =>
+          from('projects').select('id,client_id').setHeader('Accept', 'application/geo+json').stripNulls());
+        await allow(engine, 'client:stripNulls-csv-throws', () => from('projects').select('id').csv().stripNulls());
+        await allow(engine, 'client:returns-noop', () => from('projects').select('id').returns());
         await allow(engine, 'client:abortSignal', () => from('projects').select('id').abortSignal(new AbortController().signal));
         await allow(engine, 'client:abortSignal-aborted', () => {
           const controller = new AbortController();
@@ -461,6 +562,18 @@ for (const engine of ENGINES) {
         await allow(engine, 'from-option:retry', () => from('projects', { retry: false }).select('id'));
         await allow(engine, 'from-option:urlLengthLimit', () => from('projects', { urlLengthLimit: 100_000 }).select('id'));
         await allow(engine, 'from-option:fetch', () => from('projects', { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init) }).select('id'));
+        // `bigint` bodies serialize through the JSON replacer as strings.
+        await from('projects').delete().eq('id', ROW);
+        await allow(engine, 'insert:bigint-value', () => from('projects').insert({ id: BigInt(ROW) as never, name: 'Big', client_id: 1 }));
+        await from('projects').delete().eq('id', ROW);
+        // `match()` skips undefined values; an empty array has no columns.
+        await allow(engine, 'filter:match-undefined', () => from('projects').select('id').match({ id: 1, name: undefined as never }));
+        await allow(engine, 'insert:empty-array', () => from('projects').insert([] as never));
+        await allow(engine, 'upsert:empty-array', () => from('projects').upsert([] as never, { onConflict: 'id' }));
+        // `select()` whitespace trimming outside quotes and inside them.
+        await allow(engine, 'select:spaces-inside-quotes', () => from('projects').select('"id" , "name"'));
+        await allow(engine, 'select:multiline', () => from('projects').select('id,\n  name'));
+        await allow(engine, 'select:quoted-with-space', () => from('projects').select('"na me"'));
       });
 
       it('client-level options', async () => {
@@ -480,6 +593,132 @@ for (const engine of ENGINES) {
           createClient<Schema>(`http://127.0.0.1:${live.port}`, 'not-a-jwt', {
             auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
             db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        const quiet = { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false };
+        // `clientInfo` keys are validated (pattern, reserved names, duplicates,
+        // empty values) and appended to `X-Client-Info`.
+        await allow(engine, 'client:clientInfo-custom', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { clientInfo: { suite: 'coverage', 'encoded key': 'a;b %\u00e9' } },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:clientInfo-reserved', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { clientInfo: { platform: 'x' } },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:clientInfo-bad-key', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { clientInfo: { 'bad key': 'x' } },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:clientInfo-empty-value', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { clientInfo: { suite: '   ' } },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:clientInfo-duplicate', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { clientInfo: { 'X-Client-Info': 'x' } },
+          }).from('projects').select('id'));
+        // Key formats: publishable / secret keys are not sent as a Bearer token.
+        await allow(engine, 'client:key-publishable', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, 'sb_publishable_test', {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:key-secret', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, 'sb_secret_test', {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:key-unknown-subtype', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, 'sb_unknown_test', {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:key-temp', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, 'sb_temp_test', {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        // `accessToken` replaces the auth client; `supabase.auth` throws.
+        await allow(engine, 'client:accessToken', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            accessToken: async () => anonKey(),
+            db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:accessToken-auth-throws', async () => {
+          const client = createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            accessToken: async () => anonKey(),
+            db: { schema: engine.schema as typeof SCHEMA },
+          });
+          return { data: await client.auth.getSession(), error: null, status: 200, count: null };
+        });
+        // Top-level `schema` is ignored (and warns once).
+        await allow(engine, 'client:top-level-schema', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            schema: engine.schema,
+            db: { schema: engine.schema as typeof SCHEMA },
+          } as never).from('projects').select('id'));
+        await allow(engine, 'client:url-trailing-slash', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}/`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:url-missing', () =>
+          createClient<Schema>('', anonKey(), { auth: quiet }).from('projects').select('id'));
+        await allow(engine, 'client:url-scheme', () =>
+          createClient<Schema>('ftp://example.invalid', anonKey(), { auth: quiet }).from('projects').select('id'));
+        await allow(engine, 'client:url-malformed', () =>
+          createClient<Schema>('http://[::1', anonKey(), { auth: quiet }).from('projects').select('id'));
+        await allow(engine, 'client:key-missing', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, '', { auth: quiet }).from('projects').select('id'));
+        await allow(engine, 'client:from-invalid', () =>
+          from('' as never).select('id'));
+        // Tracing enabled without the tracing runtime: warns once, no headers.
+        await allow(engine, 'client:tracePropagation-missing-runtime', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            tracePropagation: true,
+          }).from('projects').select('id'));
+        await allow(engine, 'client:tracePropagation-object', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            tracePropagation: { enabled: true, respectSamplingDecision: false },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:options-undefined', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), { auth: quiet }).from('projects').select('id'));
+        await allow(engine, 'client:no-options', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey()).from('projects').select('id'));
+        // A custom `X-Client-Info` from the caller is kept and extended.
+        await allow(engine, 'client:clientInfo-caller-header', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { headers: { 'X-Client-Info': 'my-app/1.0; feature=a' }, clientInfo: { suite: 'coverage' } },
+          }).from('projects').select('id'));
+        await allow(engine, 'client:clientInfo-duplicate-caller', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { headers: { 'X-Client-Info': 'my-app/1.0; suite=x' }, clientInfo: { suite: 'coverage' } },
+          }).from('projects').select('id'));
+        // `global.fetch` is optional; a client without it uses the global fetch.
+        await allow(engine, 'client:global-no-fetch', () =>
+          createClient<Schema>(`http://127.0.0.1:${live.port}`, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: {},
           }).from('projects').select('id'));
       });
     });
@@ -622,5 +861,479 @@ for (const engine of ENGINES) {
         await allow(engine, 'schema:served-getOpenApiSpec', () => db.schema(engine.schema as typeof SCHEMA).getOpenApiSpec());
       });
     });
+
+    // The branches below are client-side: retry, timeouts, transport failures,
+    // malformed answers and tracing. A local mock server answers them, so every
+    // engine runs the same checks in milliseconds.
+    describe('transport, retries and response handling', () => {
+      const quiet = { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false };
+
+      /** A client pointed at the mock server (no auth session, explicit anon key). */
+      const mockClient = (options: Record<string, unknown> = {}): SupabaseClient<never> =>
+        createClient(live.mock.url, anonKey(), {
+          auth: quiet,
+          db: { schema: engine.schema as typeof SCHEMA },
+          ...options,
+        } as never) as SupabaseClient<never>;
+
+      after(() => {
+        live.mock.answer = null;
+      });
+
+      it('response parsing branches', async () => {
+        // First, the same shapes answered by the running anygrest server, so
+        // the engine still receives valid requests for every query shape.
+        for (const [name, call] of [
+          ['live:json-array', () => db.from('projects').select('id')],
+          ['live:maybeSingle-many-rows', () => db.from('projects').select('id').maybeSingle()],
+          ['live:count-header', () => db.from('projects').select('id', { count: 'exact' })],
+          ['live:csv-body', () => db.from('projects').select('id').eq('id', 1).csv()],
+          ['live:plan-text', () => db.from('projects').select('id').explain()],
+        ] as const) {
+          await allow(engine, name, call);
+        }
+        // Responses are constructed directly: the client's `then()` only reads
+        // `ok`, `status`, `statusText`, `headers` and `text()` from the answer.
+        const answer = (status: number, body: string, headers: Record<string, string> = {}) =>
+          ({
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: status === 200 ? 'OK' : 'Error',
+            headers: new Headers(headers),
+            text: async () => body,
+          }) as unknown as Response;
+        const answerWith = (response: Response) =>
+          createClient(live.mock.url, anonKey(), {
+            auth: quiet,
+            db: { schema: engine.schema as typeof SCHEMA },
+            global: { fetch: async () => response },
+          } as never) as SupabaseClient<never>;
+        await allow(engine, 'mock:json-array', () => answerWith(answer(200, '[{"id":1}]', { 'Content-Type': 'application/json' })).from('projects').select('id'));
+        await allow(engine, 'mock:empty-body', () => answerWith(answer(204, '')).from('projects').select('id'));
+        await allow(engine, 'mock:non-json-body', async () => {
+          const outcome = await (answerWith(answer(200, 'not json')).from('projects').select('id') as unknown as Promise<{ status: number; error: unknown }>);
+          assert.equal(outcome.status, 200);
+          assert.equal(typeof outcome.error, 'object');
+          assert.equal((outcome.error as { message?: string } | null)?.message, 'not json');
+        });
+        await allow(engine, 'mock:non-json-body-throwOnError', async () => {
+          try {
+            return await answerWith(answer(200, 'not json')).from('projects').select('id').throwOnError();
+          } catch (thrown) {
+            assert.ok(thrown instanceof PostgrestError, 'expected PostgrestError');
+            return { data: null, error: null, status: 200, count: null };
+          }
+        });
+        await allow(engine, 'mock:plan-text', () => answerWith(answer(200, 'Aggregate  (cost=1..2)', { 'Content-Type': 'application/vnd.pgrst.plan+text' })).from('projects').select('id').explain());
+        await allow(engine, 'mock:csv-body', () => answerWith(answer(200, 'id\n1\n')).from('projects').select('id').csv());
+        await allow(engine, 'mock:error-json', () => answerWith(answer(406, JSON.stringify({ code: 'PGRST116', message: 'one row' }))).from('projects').select('id').single());
+        await allow(engine, 'mock:error-json-throwOnError', async () => {
+          try {
+            return await answerWith(answer(406, JSON.stringify({ code: 'PGRST116', message: 'one row' }))).from('projects').select('id').single().throwOnError();
+          } catch (thrown) {
+            assert.ok(thrown instanceof PostgrestError, 'expected PostgrestError');
+            return { data: null, error: null, status: 200, count: null };
+          }
+        });
+        await allow(engine, 'mock:error-plain', async () => {
+          const outcome = await (answerWith(answer(400, 'bad request')).from('projects').select('id') as unknown as Promise<{ status: number; error: unknown }>);
+          assert.equal(outcome.status, 400);
+          assert.equal((outcome.error as { message?: string } | null)?.message, 'bad request');
+        });
+        await allow(engine, 'mock:404-array', async () => {
+          const outcome = await (answerWith(answer(404, '[]')).from('projects').select('id') as unknown as Promise<{ status: number; data: unknown; error: unknown }>);
+          assert.equal(outcome.status, 200);
+          assert.deepEqual(outcome.data, []);
+          assert.equal(outcome.error, null);
+        });
+        await allow(engine, 'mock:404-empty', async () => {
+          const outcome = await (answerWith(answer(404, '')).from('projects').select('id') as unknown as Promise<{ status: number; data: unknown; error: unknown }>);
+          assert.equal(outcome.status, 204);
+          assert.equal(outcome.data, null);
+          assert.equal(outcome.error, null);
+        });
+        await allow(engine, 'mock:maybeSingle-many-rows', async () => {
+          const outcome = await (answerWith(answer(200, '[{"id":1},{"id":2}]')).from('projects').select('id').maybeSingle() as unknown as Promise<{ status: number; error: { code?: string } | null }>);
+          assert.equal(outcome.status, 406);
+          assert.equal(outcome.error?.code, 'PGRST116');
+        });
+        await allow(engine, 'mock:single-many-rows-throwOnError', async () => {
+          try {
+            return await answerWith(answer(200, '[{"id":1},{"id":2}]')).from('projects').select('id').single().throwOnError();
+          } catch (thrown) {
+            assert.ok(thrown instanceof PostgrestError, 'expected PostgrestError');
+            return { data: null, error: null, status: 200, count: null };
+          }
+        });
+        await allow(engine, 'mock:count-header', () =>
+          answerWith(answer(200, '[{"id":1},{"id":2}]', { 'Content-Range': '0-1/2' })).from('projects').select('id', { count: 'exact' }));
+        // The transport failures of the OpenAPI call read the body separately.
+        await allow(engine, 'mock:openapi-ok-non-json', async () => {
+          const outcome = (await answerWith(answer(200, 'not json')).getOpenApiSpec()) as unknown as { status: number; success: boolean };
+          assert.equal(outcome.status, 200);
+          assert.equal(outcome.success, false);
+        });
+        await allow(engine, 'mock:openapi-ok-json', () => answerWith(answer(200, '{"openapi":"3.0.0"}')).getOpenApiSpec());
+      });
+      it('preferences and header branches', async () => {
+        const client = mockClient();
+        live.mock.answer = (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[{"id":1,"client_id":null}]');
+        };
+        // Client-level Prefer entries survive or are replaced by the call.
+        const prefer = mockClient({ global: { headers: { Prefer: 'count=exact, return=minimal' } } });
+        await allow(engine, 'prefer:client-level', () => prefer.from('projects').select('id'));
+        await allow(engine, 'prefer:replace-existing', () => prefer.from('projects').select('id').maxAffected(5) as never);
+        await allow(engine, 'prefer:rollback-replaces', () => prefer.from('projects').select('id').rollback());
+        await allow(engine, 'prefer:token-without-value', () => prefer.from('projects').select('id').setHeader('Prefer', 'count=exact, a=b'));
+        const empty = mockClient({ global: { headers: { Prefer: '' } } });
+        await allow(engine, 'prefer:empty-header', () => empty.from('projects').select('id').maxAffected(1) as never);
+        await allow(engine, 'header:content-type-from-caller', () =>
+          mockClient({ global: { headers: { 'Content-Type': 'text/csv' } } }).from('projects').insert({ id: ROW, name: 'ct', client_id: 1 } as never));
+        await from('projects').delete().eq('id', ROW);
+        await allow(engine, 'header:trace-already-set', () =>
+          mockClient({ global: { headers: { traceparent: '00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01' } } })
+            .from('projects').select('id'));
+        await allow(engine, 'header:stripNulls-null-accept', () =>
+          client.from('projects').select('id,client_id').setHeader('Accept', '').stripNulls());
+      });
+
+      it('retry policy', async () => {
+        // Retries are enabled by default on GET: a 503 or 520 is retried up to
+        // three times, waiting the Retry-After delay (0 here) or the backoff.
+        // Answers 503 once, then lets the retry succeed; counts attempts.
+        let attempts = 0;
+        live.mock.answer = (_req, res) => {
+          if (attempts++ === 0) {
+            res.writeHead(503, { 'Retry-After': '0' });
+            res.end('busy');
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('[{"id":1}]');
+          }
+        };
+        await allow(engine, 'retry:503-then-ok', () => mockClient().from('projects').select('id'));
+        assert.equal(attempts, 2, `${engine.name} retry:503-then-ok should retry once`);
+        attempts = 0;
+        live.mock.answer = (_req, res) => {
+          if (attempts++ === 0) {
+            res.writeHead(520, { 'Retry-After': '0' });
+            res.end('timeout');
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('[{"id":1}]');
+          }
+        };
+        await allow(engine, 'retry:520-then-ok', () => mockClient().from('projects').select('id'));
+        assert.equal(attempts, 2, `${engine.name} retry:520-then-ok should retry once`);
+        live.mock.answer = (_req, res) => {
+          res.writeHead(503);
+          res.end('busy');
+        };
+        await fails(engine, 'retry:503-exhausted', 503, () => mockClient().from('projects').select('id'));
+        await fails(engine, 'retry:503-disabled', 503, () => mockClient().from('projects').select('id').retry(false));
+        await fails(engine, 'retry:503-from-option', 503, () => mockClient().from('projects', { retry: false }).select('id'));
+        // Non-idempotent methods are never retried, even on 503.
+        await fails(engine, 'retry:patch-503', 503, () => mockClient().from('projects').update({ name: 'x' } as never).eq('id', 1) as never);
+        // A fetch rejection on GET is retried; on POST it propagates as an error.
+        let fail = 0;
+        const flaky = mockClient({
+          global: {
+            fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
+              if (fail++ === 0) throw new Error('socket hang up');
+              return fetch(input, init);
+            },
+          },
+        });
+        live.mock.answer = null;
+        await allow(engine, 'retry:fetch-rejects-then-ok', () => flaky.from('projects').select('id'));
+        await allow(engine, 'retry:fetch-rejects-post', () =>
+          mockClient({ global: { fetch: async () => { throw new Error('socket hang up'); } } })
+            .from('projects').insert({ id: ROW, name: 'x', client_id: 1 } as never));
+        // An aborted signal is never retried.
+        await allow(engine, 'retry:aborted-signal', () => {
+          const controller = new AbortController();
+          controller.abort();
+          return mockClient().from('projects').select('id').abortSignal(controller.signal);
+        });
+        // A transport failure without a cause, with a cause, and a header overflow hint.
+        await allow(engine, 'retry:caused-error', () =>
+          mockClient({
+            global: {
+              fetch: async () => {
+                const error = new Error('fetch failed');
+                (error as Error & { cause?: unknown }).cause = Object.assign(new Error('connect ECONNREFUSED'), {
+                  code: 'ECONNREFUSED',
+                  stack: 'Error: connect ECONNREFUSED\n  at x',
+                });
+                throw error;
+              },
+            },
+          }).from('projects').select('id'));
+        await allow(engine, 'retry:headers-overflow', () =>
+          mockClient({
+            global: {
+              fetch: async () => {
+                const error = new Error('fetch failed');
+                (error as Error & { cause?: unknown }).cause = Object.assign(new Error('headers overflow'), {
+                  name: 'HeadersOverflowError',
+                  code: 'UND_ERR_HEADERS_OVERFLOW',
+                });
+                throw error;
+              },
+            },
+          }).from('projects').select('id'));
+        await allow(engine, 'retry:aborted-with-long-url', () =>
+          mockClient({ db: { schema: engine.schema, urlLengthLimit: 1 } as never }).from('projects').select('id').abortSignal(AbortSignal.abort()));
+        await allow(engine, 'retry:throwOnError-fetch', () =>
+          mockClient({
+            global: {
+              fetch: async () => {
+                throw new Error('fetch failed');
+              },
+            },
+          }).from('projects').select('id').throwOnError());
+      });
+
+      it('timeout and custom fetch', async () => {
+        // `withTimeout` arms its own AbortController: a short timeout aborts the
+        // request, an already aborted signal skips the timer, and a live signal
+        // is linked to the timer.
+        const slow = mockClient({
+          db: { schema: engine.schema, timeout: 40 } as never,
+        });
+        // A slow answer that completes after the client gave up is a success
+        // as far as the server is concerned, not a retryable 5xx.
+        live.mock.answer = (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[{"id":1}]');
+        };
+        await allow(engine, 'timeout:exceeded', () => slow.from('projects').select('id'));
+        const already = new AbortController();
+        already.abort();
+        await allow(engine, 'timeout:already-aborted', () =>
+          slow.from('projects').select('id').abortSignal(already.signal));
+        const liveSignal = new AbortController();
+        live.mock.answer = (_req, res) => {
+          liveSignal.abort();
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('[{"id":1}]');
+          }, 200);
+        };
+        await allow(engine, 'timeout:signal-aborts', () =>
+          slow.from('projects').select('id').abortSignal(liveSignal.signal));
+        live.mock.answer = (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('[{"id":1}]');
+        };
+        await allow(engine, 'timeout:within', () =>
+          mockClient({ db: { schema: engine.schema, timeout: 2_000 } as never }).from('projects').select('id'));
+        await allow(engine, 'timeout:disabled', () =>
+          mockClient({ db: { schema: engine.schema, timeout: 0 } as never }).from('projects').select('id'));
+        await allow(engine, 'timeout:wrapFetch', () =>
+          mockClient({
+            db: { schema: engine.schema, timeout: 2_000 } as never,
+            global: { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init) },
+          }).from('projects').select('id'));
+        await allow(engine, 'timeout:no-global-fetch', () =>
+          mockClient({ global: { fetch: undefined } }).from('projects').select('id'));
+        await allow(engine, 'from-option:fetch-wrapper', () =>
+          mockClient().from('projects', { fetch: (input: RequestInfo | URL, init?: RequestInit) => fetch(input, init) }).select('id'));
+      });
+
+      it('tracing and OpenAPI transport', async () => {
+        // A registered tracing extractor is read from `globalThis`; each case
+        // swaps it for the behaviour under test.
+        const key = Symbol.for('@supabase/supabase-js.traceContextExtractor');
+        const globals = globalThis as unknown as Record<symbol, unknown>;
+        const saved = globals[key];
+        try {
+          const traceClient = (options: Record<string, unknown> = {}) =>
+            createClient(live.mock.url, anonKey(), {
+              auth: quiet,
+              db: { schema: engine.schema as typeof SCHEMA },
+              tracePropagation: true,
+              ...options,
+            } as never) as SupabaseClient<never>;
+          live.mock.answer = null;
+          globals[key] = () => null;
+          await allow(engine, 'tracing:empty-context', () => traceClient().from('projects').select('id'));
+          globals[key] = () => ({ carrierKeys: ['sentry-trace'] as string[] });
+          await allow(engine, 'tracing:non-w3c-sentry', () => traceClient().from('projects').select('id'));
+          globals[key] = () => ({ carrierKeys: ['x-other'] as string[] });
+          await allow(engine, 'tracing:non-w3c-other', () => traceClient().from('projects').select('id'));
+          globals[key] = () => ({
+            traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00',
+          });
+          await allow(engine, 'tracing:unsampled', () => traceClient().from('projects').select('id'));
+          globals[key] = () => ({
+            traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+            tracestate: 'vendor=1',
+            baggage: 'k=v',
+          });
+          await allow(engine, 'tracing:sampled-headers', () => traceClient().from('projects').select('id'));
+          await allow(engine, 'tracing:sampled-not-respected', () =>
+            traceClient({ tracePropagation: { enabled: true, respectSamplingDecision: false } }).from('projects').select('id'));
+          globals[key] = () => ({
+            traceparent: '00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01',
+          });
+          await allow(engine, 'tracing:already-set', () =>
+            traceClient({ global: { headers: { traceparent: 'x', tracestate: 'y', baggage: 'z' } } }).from('projects').select('id'));
+          globals[key] = () => {
+            throw new Error('extractor failed');
+          };
+          // The extractor runs inside the client's fetch; a throw surfaces as a
+          // thrown promise (or an error result without throwOnError).
+          await allow(engine, 'tracing:extractor-throws', async () => {
+            try {
+              return await traceClient().from('projects').select('id');
+            } catch (thrown) {
+              assert.match(String((thrown as Error).message), /extractor failed/);
+              return { data: null, error: null, status: 0, count: null };
+            }
+          });
+          await allow(engine, 'tracing:extractor-throws-error-result', async () => {
+            const outcome = await traceClient().from('projects').select('id');
+            assert.ok(outcome.error !== null || outcome.status === 0);
+            return { data: null, error: null, status: 0, count: null };
+          });
+          // No runtime registered at all.
+          delete globals[key];
+          await allow(engine, 'tracing:no-runtime', () => traceClient().from('projects').select('id'));
+        } finally {
+          if (saved === undefined) delete globals[key];
+          else globals[key] = saved;
+          live.mock.answer = null;
+        }
+        // getOpenApiSpec transport failures.
+        live.mock.answer = (_req, res) => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end('{"message":"boom"}');
+        };
+        await fails(engine, 'openapi:error-json', 500, () => mockClient().getOpenApiSpec());
+        live.mock.answer = (_req, res) => {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('boom');
+        };
+        await fails(engine, 'openapi:error-plain', 500, () => mockClient().getOpenApiSpec());
+        live.mock.answer = (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('not json');
+        };
+        live.mock.answer = (_req, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"openapi":"3.0.0"}');
+        };
+        await allow(engine, 'openapi:ok-json', () => mockClient({ db: { schema: undefined } as never }).getOpenApiSpec());
+        await allow(engine, 'openapi:ok-default-schema', () => mockClient({ db: { schema: undefined } as never }).getOpenApiSpec());
+        live.mock.answer = null;
+        await allow(engine, 'openapi:transport-failure', () =>
+          createClient('http://127.0.0.1:1', anonKey(), {
+            auth: quiet,
+            global: {
+              fetch: async () => {
+                throw new Error('connect ECONNREFUSED');
+              },
+            },
+          } as never).getOpenApiSpec());
+        await allow(engine, 'openapi:retry-false-failure', () =>
+          createClient('http://127.0.0.1:1', anonKey(), {
+            auth: quiet,
+            db: { retry: false } as never,
+            global: {
+              fetch: async () => {
+                throw new Error('connect ECONNREFUSED');
+              },
+            },
+          } as never).getOpenApiSpec());
+        // A body read failure alone (the response arrives, reading it does not).
+        await allow(engine, 'openapi:body-read-failure', async () => {
+          const client = createClient(live.mock.url, anonKey(), {
+            auth: quiet,
+            global: {
+              fetch: async () =>
+                ({
+                  ok: true,
+                  status: 200,
+                  statusText: 'OK',
+                  text: async () => {
+                    throw new Error('stream closed');
+                  },
+                }) as unknown as Response,
+            },
+          } as never);
+          const outcome = (await client.getOpenApiSpec()) as unknown as { status: number; success: boolean; error: { message: string } | null };
+          assert.equal(outcome.status, 200);
+          assert.equal(outcome.success, false);
+          assert.match(outcome.error?.message ?? '', /stream closed/);
+          return { data: null, error: null, status: 200, count: null };
+        });
+      });
+
+      it('package subpaths', async () => {
+        // `@supabase/supabase-js/cors` exports the canonical CORS headers.
+        const cors = createRequire(import.meta.url)('@supabase/supabase-js/cors') as {
+          corsHeaders: Record<string, string>;
+        };
+        assert.match(cors.corsHeaders['Access-Control-Allow-Headers'] ?? '', /^authorization,/);
+        assert.match(cors.corsHeaders['Access-Control-Allow-Methods'] ?? '', /OPTIONS/);
+        report(`branch ${engine.name} mock:cors-subpath -> 200 ${JSON.stringify(Object.keys(cors.corsHeaders))}`);
+        // The tracing runtime lives behind `@supabase/supabase-js/tracing`, which
+        // needs `@opentelemetry/api`; importing it is probed (installed: the
+        // extractor is registered; missing: the import fails cleanly).
+        await allow(engine, 'tracing:runtime-import', async () => {
+          try {
+            await import('@supabase/supabase-js/tracing');
+            return { data: 'available', error: null, status: 200, count: null };
+          } catch (thrown) {
+            return { data: null, error: null, status: 0, count: null, threw: thrown };
+          }
+        });
+      });
+
+      it('channel and auth helpers', async () => {
+        const client = mockClient();
+        // Realtime channels are created without opening a socket.
+        await allow(engine, 'realtime:channel', async () => {
+          const channel = client.channel('coverage');
+          const channels = client.getChannels();
+          await client.removeChannel(channel);
+          client.removeAllChannels();
+          return { data: channels.length, error: null, status: 200, count: null };
+        });
+        // `functions` builds a FunctionsClient bound to the client's fetch.
+        await allow(engine, 'functions:builder', async () => {
+          void client.functions;
+          return { data: null, error: null, status: 200, count: null };
+        });
+        // `auth.signOut()` resolves with the auth call's result shape.
+        await allow(engine, 'auth:signOut', async () => {
+          const result = await client.auth.signOut();
+          return { data: result, error: null, status: 200, count: null };
+        });
+        // `_getAccessToken` falls back to the anon key when there is no session.
+        await allow(engine, 'auth:getAccessToken', async () => {
+          const token = await (client as unknown as { _getAccessToken: () => Promise<string> })._getAccessToken();
+          assert.equal(token, anonKey());
+          return { data: token, error: null, status: 200, count: null };
+        });
+        // `_handleTokenChanged` routes auth events to the Realtime client.
+        await allow(engine, 'auth:token-changed', async () => {
+          const internals = client as unknown as { _handleTokenChanged: (event: string, source: string, token?: string) => void };
+          internals._handleTokenChanged('SIGNED_IN', 'CLIENT', anonKey());
+          internals._handleTokenChanged('TOKEN_REFRESHED', 'CLIENT', anonKey());
+          internals._handleTokenChanged('SIGNED_OUT', 'CLIENT');
+          internals._handleTokenChanged('SIGNED_OUT', 'STORAGE');
+          return { data: null, error: null, status: 200, count: null };
+        });
+      });
+    });
   });
 }
+
+
+
+
+
