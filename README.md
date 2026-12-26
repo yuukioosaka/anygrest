@@ -33,7 +33,7 @@ flowchart TD
     d4["SQLite"]
   end
 
-  c1 & c2 -->|"REST / HTTP"| a
+  c1 & c2 -->|"REST / HTTP"| core
   a -->|"Knex — no schema files"| dbs
 
   classDef brand fill:#3ecf8e,stroke:#1f9b63,color:#0b2e1a,font-weight:bold;
