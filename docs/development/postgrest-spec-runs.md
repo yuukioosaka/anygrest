@@ -695,3 +695,35 @@ UpsertSpec: MySQL 20 → 8, MSSQL 20 → 8, Oracle 20 → 10 (the rest are the
 unchanged where it was (MySQL 84, MSSQL 84, Oracle 92); Update, Delete,
 Singular, Range, Query were re-run with no regression (MySQL QuerySpec
 162 vs 156 is the reverted computed-columns feature, not this change).
+
+### Full-suite run, every engine, 26 December 2026
+
+`run-spec.ps1` (2688 examples each, 2 pending) after the fixture reloads on the
+current `main` (the dialect consolidation, #200). Counts are from the live
+database at the time of the run: PostgreSQL `anygrest-spec-postgres` (5432),
+MySQL/MariaDB `upstream` (280 tables), MSSQL `upstream` (224), Oracle
+`UPSTREAM` (224 tables / 56 views), CockroachDB `upstream` (`test` schema, 233
+tables).
+
+| Engine | Examples | Failures | Pending |
+| --- | --- | --- | --- |
+| PostgreSQL | 2688 | **479** | 2 |
+| CockroachDB | 2688 | **1760** | 2 |
+| MySQL | 2688 | **1599** | 2 |
+| MariaDB | 2688 | **1611** | 2 |
+| MSSQL | 2688 | **1550** | 2 |
+| Oracle | 2688 | **1623** | 2 |
+
+Two fixture-converter defects blocked the non-PostgreSQL reloads and are fixed
+in `test/integration/upstream-fixtures.ts`:
+
+- a column type modifier that is not a width (`geometry(POINT, 4326)`) stayed
+  in the DDL after the alias (`varchar(255) (POINT, 4326)`), which stopped the
+  MySQL/MariaDB schema load at the first such column;
+- a `references t(id)` clause on its own line was read as a column named
+  `references` of type `t`, so `references v1.parents(id)` became
+  `references varchar(255)`.
+
+CockroachDB has no reload path in `reload-fixtures.sh`: its fixture is the
+PostgreSQL DDL loaded statement by statement (the `SET search_path` lines are
+replayed before each statement) plus grants to `postgrest_test_anonymous`.

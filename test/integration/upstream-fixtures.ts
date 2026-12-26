@@ -889,7 +889,7 @@ export function retype(target: Target, text: string): string {
     // two-character quantifier.
     // The fixture also spells some tables with the comma leading the line
     // (`\n, url text`), so the comma is part of the prefix.
-    /^([\t ]+|,[\t ]*)(?!(?:case|when|then|else|end)\b)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)([\t ]+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\(\s*\d+\s*(?:,\s*\d+\s*)*\))?((?:\[\])+)?(?=\s|,|\)|$)/gm,
+    /^([\t ]+|,[\t ]*)(?!(?:case|when|then|else|end)\b)(`[^`]+`|"[^"]+"|\[[^\]]+\]|[A-Za-z_][\w]*)([\t ]+)(timestamp without time zone|timestamp with time zone|double precision|character varying|[A-Za-z_][\w]*)(\(\s*(?:\d+|\w+)\s*(?:,\s*\d+\s*)*\))?((?:\[\])+)?(?=\s|,|\)|$)/gm,
     (
       whole: string,
       indent: string,
@@ -902,7 +902,10 @@ export function retype(target: Target, text: string): string {
       const lower = type.trim().toLowerCase();
       // A generated column's expression is indented exactly like a column
       // definition, so its keywords reach here as if they were type names.
+      // A clause line (`  references parents(id)`) opens with a keyword that
+      // is not a column name at all.
       if (
+        ['references', 'deferrable', 'initially'].includes(column.trim().toLowerCase()) ||
         [
           'primary', 'foreign', 'unique', 'constraint', 'check', 'key', 'not', 'null', 'default',
           'case', 'when', 'then', 'else', 'end', 'as',
