@@ -7,7 +7,7 @@
 Works with PostgreSQL, MySQL, SQLite, MSSQL, Oracle and more. No code generation, no schema files.
 
 - Bring your own database: Use @supabase/postgrest-js or any PostgREST client with the SQL database you already have.
-- Programmable in TypeScript: Validate, rewrite and mask data with hooks, and add custom routes alongside the generated API.
+- Programmable in TypeScript: Custom Validate, rewrite and mask **SQL** with hooks, and add custom routes alongside the generated API.
 - Serverless-ready: Snapshot your schema at build time and skip database introspection on cold start, so environments like AWS Lambda start faster.
 
 ```bash
