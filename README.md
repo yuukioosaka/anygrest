@@ -12,12 +12,12 @@ flowchart TD
     c2["curl / fetch / HTTP"]
   end
 
-    subgraph core["<b>anygrest</b> · PostgREST-compatible REST API"]
-      direction LR
-      a["PostgREST-compatible engine"]
-      h["Custom Hooks"]
-      s["schema cache<br>(optional)"]
-    end
+  subgraph core["<b>anygrest</b> · PostgREST-compatible REST API"]
+    direction LR
+    a["PostgREST-compatible engine"]
+    h["Custom Hooks"]
+    s["schema cache<br>(optional)"]
+  end
 
   subgraph dbs["Your SQL database — already yours"]
     direction LR
@@ -25,7 +25,7 @@ flowchart TD
   end
 
   c1 & c2 -->|"REST / HTTP"| core
-  a -->|"Knex"| dbs
+  core -->|"Knex"| dbs
 
   classDef brand fill:#3ecf8e,stroke:#1f9b63,color:#0b2e1a,font-weight:bold;
   classDef optional fill:#f6f8fa,stroke:#8c959f,stroke-dasharray:4 3,color:#24292f;
