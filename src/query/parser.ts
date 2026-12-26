@@ -3031,7 +3031,7 @@ export function validateFilters(
         'PGRST204',
       );
     }
-    if (dialect === 'sqlite' && !json && condition.cast === undefined) {
+    if (dialect !== undefined && !capabilitiesOf(dialect).strictLiteralTypes && !json && condition.cast === undefined) {
       assertComparableLiteral(condition, entity, name, meta);
     }
   });
@@ -3345,3 +3345,4 @@ function parseOptionalList(input: string | null): string[] | undefined {
   const items = splitTopLevel(input).map((item) => unquote(item));
   return items.length > 0 ? items : undefined;
 }
+import { capabilitiesOf, specFor } from '../dialects/registry.js';

@@ -11,6 +11,7 @@
  * Every query aliases its columns the way `schema.ts` does, so the shared
  * `normalizeBooleans` / `makeColumn` normalisation applies unchanged.
  */
+export { viewCatalog } from '../../dialects/catalogue.js';
 import type { RelationKind, TableCapabilities } from '../schema.js';
 
 /** Row of a per-engine catalogue query: an exposed relation and its kind. */
@@ -190,7 +191,7 @@ const oracleScope = `COALESCE(NULLIF(?, ''), SYS_CONTEXT('USERENV', 'CURRENT_SCH
  * Knex counts every `?` in a raw statement, so the bindings array is sized from
  * the text itself; each one gets the same schema name.
  */
-function bindEachPlaceholder(sql: string): (schema: string) => string[] {
+export function bindEachPlaceholder(sql: string): (schema: string) => string[] {
   return (schema) => Array.from({ length: (sql.match(/\?/g) ?? []).length }, () => schema);
 }
 
@@ -279,26 +280,6 @@ export const ORACLE_OBJECT_COLUMNS_SQL = `
     AND c.hidden_column = 'NO'
   ORDER BY c.table_name, c.column_id
 `;
-
-/** The catalogue for an engine (SQLite and PostgreSQL are handled in `schema.ts`). */
-export function viewCatalog(dialect: string): ViewCatalog | undefined {
-  switch (dialect) {
-    case 'mysql':
-    case 'mariadb':
-      return { relationsSql: MYSQL_RELATIONS_SQL };
-    case 'mssql':
-      return { relationsSql: MSSQL_RELATIONS_SQL, columnsSql: MSSQL_OBJECT_COLUMNS_SQL };
-    case 'oracle':
-      return {
-        relationsSql: ORACLE_RELATIONS_SQL,
-        relationsBindings: bindEachPlaceholder(ORACLE_RELATIONS_SQL),
-        columnsSql: ORACLE_OBJECT_COLUMNS_SQL,
-        columnsBindings: (schema) => [schema],
-      };
-    default:
-      return undefined;
-  }
-}
 
 function normaliseKind(value: unknown): RelationKind {
   switch (String(value ?? 'table').toLowerCase()) {

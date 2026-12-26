@@ -1,5 +1,6 @@
 import type { Knex as KnexInstance } from 'knex';
 import { caseInsensitiveKeys, defineSafeProperty, dialectCapabilities, type DbHandle as DatabaseClient, type Dialect } from '../db/knex.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
 import type { ComputedRelationMeta, LegacyHandler, RelationMeta, RelationReference, SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
 import type { MediaType } from '../http/response.js';
@@ -1993,7 +1994,7 @@ async function embedJunction(
   // A composite key matches on all of its columns: `(a, b) in ((…), (…))`.
   const tuples = uniqueKeyTuples(parents, parentColumns);
   if (tuples.length === 0) return null;
-  if (database.dialect === 'mssql') {
+  if (!capabilitiesOf(database.dialect).rowValuedIn) {
     // SQL Server has no row-valued `IN` (`An expression of non-boolean type
     // specified in a context where a condition is expected, near ','`): the
     // tuple list is an `OR` of the row's own equalities.
@@ -3540,8 +3541,6 @@ function computedFunctionName(fn: string): string {
   return fn.slice(fn.lastIndexOf('.') + 1);
 }
 
-/** The dialects that can express a computed relationship (`LATERAL`, `ROW`). */
-const COMPUTED_RELATION_DIALECTS: ReadonlySet<string> = new Set(['postgres', 'cockroachdb']);
 
 /**
  * The private name the join hands a computed embed's JSON under. A shared
@@ -3627,7 +3626,7 @@ export function computedRelationOf(
     // lookup below; a name it does not know is not a computed embed either.
     return undefined;
   }
-  if (!COMPUTED_RELATION_DIALECTS.has(schema.dialect)) throw unsupportedComputedRelation(schema.dialect);
+  if (schema.dialect !== undefined && !capabilitiesOf(schema.dialect).computedRelations) throw unsupportedComputedRelation(schema.dialect);
   return chosen;
 }
 
@@ -3851,9 +3850,7 @@ const SCOPED = '__anygrest_scope__';
 
 /** One identifier, quoted the way the engine quotes it (`filters.ts` does the same). */
 function wrapComputedColumn(database: DatabaseClient, column: string): string {
-  if (database.dialect === 'mysql') return `\`${column.replace(/`/g, '``')}\``;
-  if (database.dialect === 'mssql') return `[${column.replace(/]/g, ']]')}]`;
-  return `"${column.replace(/"/g, '""')}"`;
+  return specFor(database.dialect).sql.quoteIdentifier(column);
 }
 
 function filterSqlFor(
@@ -4874,7 +4871,7 @@ export function subqueryFrom(
   source: { sql: string; bindings: readonly unknown[] } | FilterQueryBuilder,
   alias: string,
 ): KnexInstance.Raw {
-  const keyword = dialect === 'oracle' ? ' ' : ' as ';
+  const keyword = dialect !== undefined ? specFor(dialect).sql.subqueryAlias : ' as ';
   if ('toSQL' in source) return knex.raw(`(?)${keyword}??`, [source, alias] as unknown as KnexInstance.RawBinding[]);
   return knex.raw(`(${source.sql})${keyword}??`, [...source.bindings, alias] as unknown as KnexInstance.RawBinding[]);
 }

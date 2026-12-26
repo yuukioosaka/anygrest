@@ -11,6 +11,8 @@
  * input and never becomes part of it. Errors from the handler are answered
  * with an opaque `500` (no message, no stack) and logged to the console.
  */
+import { isMemoryUrl, fileUrlTarget } from './dialects/connections.js';
+import { specFor } from './dialects/registry.js';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { resolve } from 'node:path';
@@ -18,7 +20,6 @@ import { pathToFileURL } from 'node:url';
 
 import { createAnygrest } from './app.js';
 import { clientFromUrl, connectDatabase, type DatabaseConfig } from './db/knex.js';
-import { createSqliteKnex } from './db/sqlite.js';
 import { seedDemo } from './demo.js';
 
 /** What `serve` accepts: the handler plus where to listen. */
@@ -255,11 +256,12 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(p
   const databaseUrl = process.env.DATABASE_URL;
 
   function resolveDatabase(): ReturnType<typeof connectDatabase> {
-    if (!databaseUrl || databaseUrl.startsWith('sqlite:')) {
-      const filename = databaseUrl?.replace(/^sqlite:(\/\/)?/, '') || process.env.SQLITE_FILE || ':memory:';
-      return { knex: createSqliteKnex(filename), dialect: 'sqlite' };
+    const file = fileUrlTarget(databaseUrl);
+    if (file !== undefined) {
+      const filename: string = file.filename || process.env.SQLITE_FILE || ':memory:';
+      return connectDatabase({ client: file.dialect, filename });
     }
-    const client = clientFromUrl(databaseUrl);
+    const client = databaseUrl === undefined ? undefined : clientFromUrl(databaseUrl);
     if (client !== undefined) {
       const config: DatabaseConfig = { client, connection: databaseUrl };
       return connectDatabase(config);
@@ -270,7 +272,7 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(resolve(p
   }
 
   const database = resolveDatabase();
-  const isMemorySqlite = database.dialect === 'sqlite' && (!databaseUrl || databaseUrl === ':memory:');
+  const isMemorySqlite = specFor(database.dialect).connection?.kind === 'file' && isMemoryUrl(databaseUrl);
 
   if (isMemorySqlite) {
     await seedDemo(database.knex);

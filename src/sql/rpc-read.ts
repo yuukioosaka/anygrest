@@ -8,8 +8,8 @@
  */
 import type { ComputedColumnMeta, FunctionMeta, SchemaCache } from '../db/schema.js';
 import type { TransactionMode } from '../db/session.js';
-import { isCaseInsensitive } from '../db/schema.js';
 import { caseInsensitiveKeys, dialectFamily, type Dialect, type DbHandle } from '../db/knex.js';
+import { capabilitiesOf, dialectLabel, specFor } from '../dialects/registry.js';
 import { AnygrestError } from '../errors.js';
 import type { FilterNode, JsonPath, OrderNode, SelectNode } from '../query/ast.js';
 import { parseOrder, parseQuery, parseSelect } from '../query/parser.js';
@@ -1221,7 +1221,7 @@ export function rpcProjection(
   // Oracle reports an unquoted column upper-case, and MySQL/SQL Server compare
   // identifiers without regard to case, so `select=id` is the stored `ID`
   // (`resolveTableFieldName` looks a column up the way the engine does).
-  const looseCase = isCaseInsensitive(dialect ?? '');
+  const looseCase = dialect !== undefined && capabilitiesOf(dialect).caseInsensitiveNames;
   const storedName = (name: string): string | undefined =>
     columns.has(name)
       ? name
@@ -1416,7 +1416,6 @@ export function buildCall(
 ): BuiltCall {
   const { knex } = database;
   const fn = match.fn;
-  const family = dialectFamily(database.dialect);
   // The PostgreSQL family resolves a routine through the transaction's
   // `search_path`, which the request context sets, so the served schema is
   // named explicitly (`QueryBuilder.hs:216-217`). The other engines have no
@@ -1424,7 +1423,9 @@ export function buildCall(
   // SQL Server needs anyway (a bracketed but unqualified routine cannot be
   // called in an expression) and which keeps Oracle independent of the
   // session's `CURRENT_SCHEMA`.
-  const qualified = family === 'postgres' && schemaName !== '';
+  const caps = capabilitiesOf(database.dialect);
+  const sql = specFor(database.dialect).sql;
+  const qualified = caps.pgJsonFamily && schemaName !== '';
   const owner = qualified
     ? schemaName
     : fn.schema !== undefined && fn.schema !== ''
@@ -1436,7 +1437,7 @@ export function buildCall(
   // folds an unquoted Oracle identifier to upper case (`db/knex.ts`), so a
   // catalogue name is quoted verbatim instead.
   const quoteName = (value: string): string =>
-    family === 'oracle' ? `"${value.replace(/"/g, '""')}"` : quote(value);
+    caps.catalogueNamesQuoted ? `"${value.replace(/"/g, '""')}"` : quote(value);
   // The routine's name as `pg_proc` spells it, not the lower-case key the cache
   // matches on: `test."quotedFunction"` is a different routine from
   // `test.quotedfunction`, and the folded key would call the latter.
@@ -1448,7 +1449,7 @@ export function buildCall(
   // MySQL/MariaDB, SQL Server and Oracle take positional arguments only, so the
   // order comes from the catalogue's declaration, not from the request order
   // that `declareArguments` may have put `fn.arguments` in.
-  const positional = family !== 'postgres' || database.dialect === 'cockroachdb';
+  const positional = !capabilitiesOf(database.dialect).namedArguments;
   const params = positional ? (match.declared ?? fn.arguments) : fn.arguments;
   const variadic = positional ? undefined : variadicParam(fn);
   // `value` makes the statement one column holding the call's result, so a
@@ -1471,7 +1472,7 @@ export function buildCall(
     // driver reads it with its own keys; `to_jsonb` re-encodes the object and
     // folds every quoted key to lower case. A `json`/`jsonb` result is handed
     // on unchanged, which is the document the routine produced.
-    if (family !== 'postgres') return call;
+    if (!caps.pgJsonFamily) return call;
     // An `OUT`/`INOUT` record is a row of its parameters whatever type the
     // routine declares (`funcReturnsSingleComposite`, `QueryBuilder.hs:240`),
     // so it always takes the JSON form; a bare value keeps its own.
@@ -1485,7 +1486,7 @@ export function buildCall(
     // A `RETURNS TABLE(...)` / `RETURNS SETOF record` row is named only by a
     // derived table: `to_jsonb(f())` collapses a one-column row to a bare
     // scalar (`single_column_table_return` answered `[null]`).
-    if (fn.setReturning && rowValued(fn) && fn.returnsRecord !== true && family === 'postgres')
+    if (fn.setReturning && rowValued(fn) && fn.returnsRecord !== true && caps.pgJsonFamily)
       return `to_jsonb("_pgrst_call")`;
     if (match.row !== undefined) return `to_jsonb(${call})`;
     if (!rowValued(fn)) return call;
@@ -1493,7 +1494,7 @@ export function buildCall(
   };
 
   // Oracle's `SELECT` requires a `FROM`; `dual` is its one-row table.
-  const fromClause = family === 'oracle' ? ' from dual' : '';
+  const fromClause = sql.fromClause;
   const result = (props: string): string => {
     // A `json`/`jsonb` value is its own document, so it is read as the text
     // PostgreSQL printed: the driver parses a `jsonb` column into a JS object
@@ -1513,14 +1514,14 @@ export function buildCall(
       // the column alias, and `to_jsonb("pgrst_call")` would read the
       // routine value (`6`) instead of the row.
       const rowSource =
-        (fn.outParam === true || (fn.setReturning && rowValued(fn) && fn.returnsRecord !== true)) && family === 'postgres'
+        (fn.outParam === true || (fn.setReturning && rowValued(fn) && fn.returnsRecord !== true)) && caps.pgJsonFamily
           ? ` from (select * from ${name}(${props})) as "_pgrst_call"`
           : '';
       return `select ${composite ? `(${expression})` : expression}${rowSource === '' && isJsonType(fn.returnType) ? '::text' : ''} as ${from}${fromClause}${rowSource}`;
     }
     // A set-returning routine is read with `SELECT * FROM`; Oracle spells a
     // table function `TABLE(...)` and takes no `AS` before the alias.
-    if (family === 'oracle') return `select * from table(${name}(${props})) ${from}`;
+    if (caps.setReturningTableFunction) return sql.setReturningCall(name, props, from);
     // `funcReturnsSingleComposite` (`QueryBuilder.hs:240`) reads the call's one
     // value, so the row of a `Single (Composite …)` is that value spelled out
     // as its JSON text: the driver would fold the keys of a `jsonb` column.
@@ -1541,7 +1542,7 @@ export function buildCall(
     // `integer`), while `to_jsonb(p)` over the row is
     // `{"num_plus_one":6}` -- which is the `_postgrest_t` upstream
     // aggregates (`asJsonSingleF`, `Query/SqlFragment.hs:228-234`).
-    if (fn.outParam === true && family === 'postgres')
+    if (fn.outParam === true && caps.pgJsonFamily)
       return `select to_jsonb(${from}) as ${from} from ${name}(${props}) as ${from}`;
     // A genuine scalar (`Single (Scalar …)`) is its own value; only a `json`
     // one needs no cast, the driver reading its text form.
@@ -1553,7 +1554,7 @@ export function buildCall(
     // it to `::text` made one `t` column out of the composite, so a read of the
     // relation's own columns failed (`42703`) and the object only survived as
     // its text form `{"t":"(2,\"…\",postgres)"}`.
-    if (!fn.setReturning && !isJsonType(fn.returnType) && !rowValued(fn) && family === 'postgres')
+    if (!fn.setReturning && !isJsonType(fn.returnType) && !rowValued(fn) && caps.pgJsonFamily)
       return `select (${name}(${props}))::text as ${from}`;
     // A `RETURNS TABLE(...)` routine declares its columns as parameters in
     // `t` mode, and a derived table keeps those names: `select * from f()`
@@ -1569,7 +1570,7 @@ export function buildCall(
     //
     // A `RETURNS SETOF <table>` names a real relation and is read as its own
     // columns, so it is left out here.
-    if (fn.setReturning && (fn.tableColumns ?? []).length === 0 && fn.returnsRecord === true && fn.composite !== true && family === 'postgres')
+    if (fn.setReturning && (fn.tableColumns ?? []).length === 0 && fn.returnsRecord === true && fn.composite !== true && caps.pgJsonFamily)
       return `select to_jsonb(${from}) as ${from} from (select * from ${name}(${props})) as ${from}`;
     return `select * from ${name}(${props}) as ${from}`;
   };
@@ -1580,7 +1581,7 @@ export function buildCall(
   // parameter as the document the client wrote — keys and numbers unchanged.
   if (params.length === 1 && params[0]!.name === null) {
     const type = validatedType(params[0]!.type);
-    const sqlType = family !== 'postgres' || type === null ? '' : `::${type}`;
+    const sqlType = !caps.pgJsonFamily || type === null ? '' : `::${type}`;
     return { sql: call(`?${sqlType}`), bindings: [match.raw ?? ''] };
   }
 
@@ -1624,7 +1625,7 @@ export function buildCall(
   // and the values reach the routine as they were written -- a key keeps its
   // spelling and a number keeps its literal form (`Payload.hs:51-58` hands over
   // `reqBody`). The other engines take the values positionally below.
-  if (family === 'postgres' && match.jsonBody) {
+  if (caps.pgJsonFamily && match.jsonBody) {
     // `fromJsonBodyF` (`SqlFragment.hs:342-370`): the document goes into a
     // payload row, one lateral item turns it into a record typed by the
     // catalogue (a column per parameter), and the call is invoked against
@@ -1739,20 +1740,7 @@ function jsonType(type: string | null | undefined): string | null {
 
 /** The engine's name as `PGRST100` messages spell it. */
 function engineLabel(dialect: Dialect): string {
-  switch (dialect) {
-    case 'cockroachdb':
-      return 'CockroachDB';
-    case 'mysql':
-      return 'MySQL';
-    case 'mariadb':
-      return 'MariaDB';
-    case 'mssql':
-      return 'SQL Server';
-    case 'oracle':
-      return 'Oracle';
-    default:
-      return 'PostgreSQL';
-  }
+  return dialectLabel(dialect);
 }
 
 /** The JSON text of the arguments (the body itself, when it is one). */
@@ -1872,7 +1860,7 @@ export async function readCall(
   // other result is read from the derived table `anygrest_rpc` (`QueryBuilder.hs:196`).
   const alias = table?.singleObject === true ? 'pgrst_call' : RPC_TABLE;
   // Oracle takes no `AS` before a table alias.
-  const asAlias = dialectFamily(database.dialect) === 'oracle' ? '??' : 'as ??';
+  const asAlias = specFor(database.dialect).sql.subqueryAlias === ' ' ? '??' : 'as ??';
   // A body-sourced call reads its own row, named by the `LATERAL` alias, which
   // is the row PostgREST's `pgrst_source` holds: the JSON body supplies the
   // arguments, not extra columns of the result.

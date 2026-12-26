@@ -20,20 +20,15 @@
  */
 import type { Knex } from 'knex';
 import { defineSafeProperty, dialectFamily, isCockroach, type Dialect, type DialectInfo } from './knex.js';
+import { specFor } from '../dialects/registry.js';
+import { createSession } from '../dialects/sessions.js';
 import { assertOracleIdentifier } from './schema.js';
 
 /** Dialects that can hold request context (everything but SQLite). */
-export const SESSION_CONTEXT_DIALECTS: readonly Dialect[] = [
-  'postgres',
-  'cockroachdb',
-  'mysql',
-  'mariadb',
-  'mssql',
-  'oracle',
-];
+export { SESSION_CONTEXT_DIALECTS } from '../dialects/sessions.js';
 
 export function supportsSessionContext(dialect: DialectInfo): boolean {
-  return dialectFamily(typeof dialect === 'string' ? dialect : dialect.dialect) !== 'sqlite';
+  return specFor(dialect).session.supported;
 }
 
 /** Everything PostgREST exposes to the database for one request. */
@@ -193,19 +188,7 @@ function newTracker(): SessionTracker {
 export type TransactionMode = 'read' | 'write';
 
 export function sessionFor(dialect: DialectInfo, options: ContextOptions = {}): DialectSession {
-  const name = typeof dialect === 'string' ? dialect : dialect.dialect;
-  switch (dialectFamily(name)) {
-    case 'postgres':
-      return new PostgresSession(isCockroach(dialect), options);
-    case 'mysql':
-      return new MysqlSession();
-    case 'mssql':
-      return new MssqlSession();
-    case 'oracle':
-      return new OracleSession(options);
-    case 'sqlite':
-      throw new Error('SQLite has no session variables and does not support request context');
-  }
+  return createSession(dialect, options);
 }
 
 /**

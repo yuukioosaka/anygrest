@@ -1,4 +1,5 @@
 import { defineSafeProperty, type DialectInfo } from '../db/knex.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
 import type { ComputedColumnMeta, TableMeta } from '../db/schema.js';
 
 /**
@@ -221,8 +222,7 @@ export function serializerFor(
  * of the row alone.
  */
 function isNumericBoolean(dialect: DialectInfo): boolean {
-  const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
-  return name === 'oracle' || name === 'mysql' || name === 'mariadb';
+  return capabilitiesOf(dialect).numericBooleans;
 }
 
 /** Whether a declared type spells a boolean numerically. */
@@ -252,8 +252,7 @@ export function rowSerializer(
 
 /** Whether the dialect is SQL Server, whose driver returns `bigint` as text. */
 function isMssql(dialect: DialectInfo): boolean {
-  const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
-  return name === 'mssql';
+  return capabilitiesOf(dialect).stringBigInts;
 }
 
 /**
@@ -306,16 +305,8 @@ function numericBooleanSerializer(table: SerializedTable): RowSerializer {
 }
 
 /** `true` for the dialects whose `pg` connections read the raw text (`db/knex.ts`). */
-export function isPostgresFamily(dialect: DialectInfo): boolean {
-  const name = typeof dialect === 'string' ? normalize(dialect) : dialect.dialect;
-  return name === 'postgres' || name === 'cockroachdb'
-    || (typeof dialect !== 'string' && dialect.cockroach === true);
-}
-
-/** A dialect name in the spelling of `db/knex.ts` (`postgres`, not `postgresql`). */
-function normalize(dialect: string): string {
-  const name = dialect.trim().toLowerCase();
-  return name === 'postgresql' || name === 'pg' ? 'postgres' : name;
+export function isPostgresFamily(dialect: DialectInfo | string): boolean {
+  return capabilitiesOf(dialect).pgJsonFamily;
 }
 
 /**

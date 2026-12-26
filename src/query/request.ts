@@ -1,3 +1,4 @@
+import { DEFAULT_DIALECT, capabilitiesOf } from '../dialects/registry.js';
 import { QueryParseError } from './ast.js';
 import type {
   ColumnNode,
@@ -535,7 +536,7 @@ function validateFilterRequest(
   schema?: SchemaLookup,
 ): void {
   if (!schema) return;
-  const dialect = (schema as { dialect?: string }).dialect ?? 'postgres';
+  const dialect = (schema as { dialect?: string }).dialect ?? DEFAULT_DIALECT;
   const isRelation = relationMatcher(query.table, schema);
   const entityFilters: Array<{ table: string; filters: FilterNode | null }> = [
     { table: query.table, filters: query.filters },
@@ -1653,7 +1654,7 @@ function parseMutationBase(
       filters,
       table,
       schema,
-      (schema as { dialect?: string }).dialect ?? 'postgres',
+      (schema as { dialect?: string }).dialect ?? DEFAULT_DIALECT,
       spreadAliasesOf(select),
     );
   }
@@ -1780,7 +1781,7 @@ function payloadColumnNames(
   // keys a relation by (`Plan.hs:1141-1143` resolves it like a select's).
   // An engine that folds identifiers (MySQL, MSSQL, Oracle, SQLite) matches a
   // name without regard to case; PostgreSQL keeps quoted names case-sensitive.
-  const fold = dialect !== undefined && isCaseInsensitive(dialect);
+  const fold = dialect !== undefined && capabilitiesOf(dialect).caseInsensitiveNames;
   const known = new Set(meta.columns.flatMap((column) => (fold ? [column.name, column.name.toLowerCase()] : [column.name])));
   for (const name of items) {
     // `resolveOrError` (`Plan.hs:1141-1143`) reports every unknown name as a

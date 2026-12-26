@@ -2,6 +2,22 @@ import knex, { type Knex } from 'knex';
 import { createRequire } from 'node:module';
 import { Pool } from 'pg';
 import { guardDisposedConnections } from './session.js';
+import {
+  DIALECT_ALIASES,
+  clientFromUrl,
+  detectDialectFromKnexClient,
+  dialectFamily,
+  isCockroach,
+  normalizeDialect,
+  type Dialect,
+  type DialectFamily,
+  type DialectInfo,
+} from '../dialects/names.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
+export { booleanTypeCast } from '../dialects/connections.js';
+
+export { DIALECT_ALIASES, clientFromUrl, dialectFamily, isCockroach, normalizeDialect };
+export type { Dialect, DialectFamily, DialectInfo };
 
 /**
  * Database engines anygrest can talk to through Knex.
@@ -42,18 +58,6 @@ export function defineSafeProperty(target: object, key: string, value: unknown):
   Reflect.set(target, key, value);
 }
 
-export type Dialect =
-  | 'sqlite'
-  | 'postgres'
-  | 'cockroachdb'
-  | 'mysql'
-  | 'mariadb'
-  | 'mssql'
-  | 'oracle';
-
-/** Families that share SQL syntax, introspection and transaction semantics. */
-export type DialectFamily = 'sqlite' | 'postgres' | 'mysql' | 'mssql' | 'oracle';
-
 export interface DatabaseConfig {
   client: Dialect;
   /** SQLite file path, or `:memory:` (only used when `client` is `sqlite`). */
@@ -66,9 +70,6 @@ export interface DatabaseConfig {
   /** Extra options merged into the Knex config (e.g. `client: 'mssql'` options). */
   options?: Record<string, unknown>;
 }
-
-/** Dialect plus an optional CockroachDB marker (needed by the introspection SQL). */
-export type DialectInfo = Dialect | { dialect: Dialect; cockroach?: boolean };
 
 export interface Database {
   knex: Knex;
@@ -86,89 +87,6 @@ export interface ConnectedDatabase extends Database {
   cockroach?: boolean;
 }
 
-export const DIALECT_ALIASES: Record<string, Dialect> = {
-  postgres: 'postgres',
-  postgresql: 'postgres',
-  pg: 'postgres',
-  cockroachdb: 'cockroachdb',
-  cockroach: 'cockroachdb',
-  'cockroach-db': 'cockroachdb',
-  mysql: 'mysql',
-  mysql2: 'mysql',
-  mariadb: 'mariadb',
-  mssql: 'mssql',
-  sqlserver: 'mssql',
-  'sql-server': 'mssql',
-  oracle: 'oracle',
-  oracledb: 'oracle',
-  sqlite: 'sqlite',
-  sqlite3: 'sqlite',
-};
-
-/** Normalizes a user supplied dialect name; returns `undefined` if unknown. */
-export function normalizeDialect(name: string): Dialect | undefined {
-  return DIALECT_ALIASES[name.toLowerCase()];
-}
-
-/**
- * The Knex client a `DATABASE_URL` scheme names, for the engines that are
- * reached over the network. `sqlite:` has no server and is handled by the
- * caller. `undefined` is a scheme no engine reads.
- */
-export function clientFromUrl(url: string): Dialect | undefined {
-  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1]?.toLowerCase();
-  if (scheme === undefined) return undefined;
-  return {
-    postgres: 'postgres',
-    postgresql: 'postgres',
-    mysql: 'mysql',
-    mariadb: 'mariadb',
-    cockroachdb: 'cockroachdb',
-    cockroach: 'cockroachdb',
-    sqlserver: 'mssql',
-    mssql: 'mssql',
-    oracle: 'oracle',
-  }[scheme] as Dialect | undefined;
-}
-
-export function dialectFamily(dialect: Dialect): DialectFamily {
-  switch (dialect) {
-    case 'sqlite':
-      return 'sqlite';
-    case 'postgres':
-    case 'cockroachdb':
-      return 'postgres';
-    case 'mysql':
-    case 'mariadb':
-      return 'mysql';
-    case 'mssql':
-      return 'mssql';
-    case 'oracle':
-      return 'oracle';
-  }
-}
-
-export function isCockroach(dialect: DialectInfo): boolean {
-  return typeof dialect === 'string' ? dialect === 'cockroachdb' : dialect.cockroach === true || dialect.dialect === 'cockroachdb';
-}
-
-function toKnexClient(dialect: Dialect): string {
-  switch (dialect) {
-    case 'sqlite':
-      return 'sqlite3';
-    case 'postgres':
-    case 'cockroachdb':
-      return 'pg';
-    case 'mysql':
-    case 'mariadb':
-      return 'mysql2';
-    case 'mssql':
-      return 'mssql';
-    case 'oracle':
-      return 'oracledb';
-  }
-}
-
 export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabase {
   if (isKnexInstance(config)) {
     const dialect = detectDialect(config);
@@ -182,30 +100,31 @@ export function connectDatabase(config: DatabaseConfig | Knex): ConnectedDatabas
     );
   }
 
+  const spec = specFor(dialect);
   const base: Record<string, unknown> =
-    dialect === 'sqlite'
+    spec.connection?.kind === 'file'
       ? {
-          client: 'sqlite3',
+          client: spec.knexClient,
           connection: { filename: config.filename ?? ':memory:' },
           useNullAsDefault: true,
         }
       : {
-          client: toKnexClient(dialect),
-          ...(dialect === 'cockroachdb' && connectionStringOf(config.connection)
+          client: spec.knexClient,
+          ...(isCockroach(dialect) && connectionStringOf(config.connection)
             ? // `connectionPool` and `connection` are mutually exclusive in Knex.
               cockroachConfig(config)
-            : { connection: normalizeConnection(dialect, config.connection) }),
+            : { connection: (spec.connection?.normalize?.(config.connection) ?? config.connection) as Knex.Config['connection'] }),
           ...(config.pool ? { pool: config.pool } : {}),
-          ...(dialect === 'oracle' ? oracleIdentifying() : {}),
+          ...(spec.connection?.extra?.() ?? {}),
           ...(config.options ?? {}),
         };
 
-  const poolConnections = dialect === 'postgres' || dialect === 'cockroachdb'
+  const poolConnections = spec.connection?.pgTextParsers === true
     ? applyPostgresTextParsers(base)
     : false;
   const instance = knex(base as Knex.Config);
   if (poolConnections) patchPoolConnections(instance);
-  if (dialect === 'cockroachdb') neutralizeVersionCheck(instance);
+  if (spec.connection?.neutralizeVersionCheck === true) neutralizeVersionCheck(instance);
   guardPool(instance);
   return { knex: instance, dialect };
 }
@@ -353,22 +272,6 @@ function require(id: string): unknown {
  * out; the driver then returns upper-case result keys, which
  * `caseInsensitiveKeys` normalises back.
  */
-function oracleIdentifying(): Record<string, unknown> {
-  return {
-    wrapIdentifier: (value: string, origImpl: (v: string) => string) => {
-      if (value === '*') return origImpl(value);
-      // Only a name Oracle itself folds -- one it stores upper-case because it
-      // is plain and unquoted -- is upper-cased. A quoted name keeps the
-      // spelling it was created with, and mixed case or any character an
-      // unquoted identifier cannot hold (`field-with_sep`, `myId`) means it
-      // was quoted, so it is passed through as written.
-      const plain = /^[A-Za-z_][A-Za-z0-9_$#]*$/.test(value);
-      const folded = value === value.toUpperCase() || value === value.toLowerCase();
-      return origImpl(plain && folded ? value.toUpperCase() : value);
-    },
-  };
-}
-
 /**
  * Oracle reports unquoted identifiers upper-case, so every result key is folded
  * back to lower case (the spelling anygrest uses) — but only on the rows the
@@ -405,91 +308,12 @@ function neutralizeVersionCheck(instance: Knex): void {
  * back to `localhost:3306`, which surfaces as a connection timeout. Parse the
  * URL into the options the driver wants.
  */
-function normalizeConnection(dialect: Dialect, connection: Knex.Config['connection']): Knex.Config['connection'] {
-  if (dialect === 'mssql') return mssqlConnection(connection);
-  if (dialect !== 'mysql' && dialect !== 'mariadb') return connection;
-
-  // `mysql2` hands `DECIMAL`/`NUMERIC` back as a string unless this is set.
-  // PostgREST lets the database render the row, so a `numeric` leaves as a
-  // JSON number (`"sum":8800`, `"invoice_total":100`); a string here would
-  // be a conformance difference no other engine has. An object connection
-  // keeps whatever the caller chose.
-  const decimal = { decimalNumbers: true, typeCast: booleanTypeCast } as const;
-
-  const url = connectionStringOf(connection);
-  if (url === undefined) {
-    return typeof connection === 'object' && connection !== null
-      ? { ...(connection as object), ...decimal } as Knex.Config['connection']
-      : connection;
-  }
-
-  const parsed = new URL(url);
-  const database = parsed.pathname.replace(/^\//, '');
-  const ssl = (parsed.searchParams.get('ssl') ?? '').toLowerCase();
-  return {
-    host: parsed.hostname || 'localhost',
-    port: Number(parsed.port || 3306),
-    user: decodeURIComponent(parsed.username) || undefined,
-    password: decodeURIComponent(parsed.password) || undefined,
-    ...(database ? { database } : {}),
-    // libpq-style modes: `require`/`true` encrypts without verifying the
-    // server certificate (what `sslmode=require` means); `verify-ca` and
-    // `verify-full` verify it (`rejectUnauthorized: true`). `false`/`disable`
-    // leaves TLS off.
-    ...(ssl === 'verify-ca' || ssl === 'verify-full'
-      ? { ssl: { rejectUnauthorized: true } }
-      : ssl === 'true' || ssl === 'required' || ssl === 'require'
-        ? { ssl: { rejectUnauthorized: false } }
-        : {}),
-    ...decimal,
-  };
-}
-
 /**
  * `tedious` wants `{ server, options: { port, database } }` and rejects a URL
  * string outright ("config.options.port property must be of type number"), so
  * a `sqlserver://` URL is parsed into that shape. `!` in a password is legal in
  * a URL path but not unencoded, so the parts are always percent-decoded.
  */
-function mssqlConnection(connection: Knex.Config['connection']): Knex.Config['connection'] {
-  const url = connectionStringOf(connection);
-  if (url === undefined) {
-    return typeof connection === 'object' && connection !== null ? connection : connection;
-  }
-  const parsed = new URL(url);
-  const database = parsed.pathname.replace(/^\//, '');
-  // `Knex.Config['connection']` is typed as the string form; `tedious` takes
-  // this object shape, so the cast is the same one the MySQL branch makes.
-  return {
-    server: parsed.hostname || 'localhost',
-    user: decodeURIComponent(parsed.username) || undefined,
-    password: decodeURIComponent(parsed.password) || undefined,
-    options: {
-      port: Number(parsed.port || 1433),
-      ...(database ? { database } : {}),
-      encrypt: parsed.searchParams.get('encrypt') !== 'false',
-      // Verify the server certificate unless explicitly opted out.
-      trustServerCertificate: parsed.searchParams.get('trustServerCertificate') === 'true',
-    },
-  } as unknown as Knex.Config['connection'];
-}
-
-/**
- * `mysql2` reports `TINYINT(1)` as a number, so a `boolean` column leaves the
- * driver as `0`/`1` and the row it fills differs from every other engine's
- * (`{"done":0}` where PostgREST writes `{"done":false}`). `BOOLEAN` is this
- * engine's alias for `TINYINT(1)`, so the column name is the only signal the
- * statement carries. A `boolean` keeps the driver's own `typeCast` (as in
- * CockroachDB, a boolean compares and renders as a real boolean).
- */
-export function booleanTypeCast(field: { type: string; length: number }, next: () => unknown): unknown {
-  if (field.type === 'TINY' && field.length === 1) {
-    const value = next();
-    return value === null || value === undefined ? value : value === 1;
-  }
-  return next();
-}
-
 function connectionStringOf(connection: Knex.Config['connection']): string | undefined {
   if (typeof connection === 'string') return connection;
   if (connection && typeof connection === 'object') {
@@ -538,16 +362,14 @@ function cockroachPool(config: DatabaseConfig): Pool {
 }
 
 function detectDialect(instance: Knex): Dialect {
-  const name = String((instance.client.config as { client?: string }).client ?? '').toLowerCase();
-  if (name.includes('oracle')) return 'oracle';
-  if (name.includes('mssql') || name.includes('tedious')) return 'mssql';
-  if (name.includes('mysql') || name.includes('mariadb')) return name.includes('mariadb') ? 'mariadb' : 'mysql';
-  if (name.includes('pg') || name.includes('postgres') || name.includes('cockroach')) {
-    return name.includes('cockroach') ? 'cockroachdb' : 'postgres';
-  }
-  return 'sqlite';
+  return detectDialectFromKnexClient(String((instance.client.config as { client?: string }).client ?? ''));
 }
 
+/**
+ * The six capabilities the published `dialectCapabilities()` reports. The full
+ * engine description (including the SQL spellings and every other flag) lives
+ * in `src/dialects/<engine>.ts`; this view keeps the public shape stable.
+ */
 export interface DialectCapabilities {
   /** Supports `ILIKE` natively (PostgreSQL family). */
   nativeIlike: boolean;
@@ -557,31 +379,22 @@ export interface DialectCapabilities {
   booleanLiterals: boolean;
   /** Upsert support (`ON CONFLICT` / `ON DUPLICATE KEY` / `MERGE`). */
   upsert: boolean;
-  /**
-   * `EXPLAIN (FORMAT JSON)` is available, which is how `count=planned` reads
-   * the planner's estimate. CockroachDB has `EXPLAIN` but not the `FORMAT
-   * JSON` option, and every other engine has neither.
-   */
+  /** `EXPLAIN (FORMAT JSON)` is available (PostgreSQL only). */
   explainJson: boolean;
-  /**
-   * `ORDER BY x NULLS FIRST|LAST` is part of the grammar. Only the PostgreSQL
-   * family and Oracle have it; MySQL, MariaDB, SQL Server and SQLite sort NULLs
-   * as the smallest value, so an explicit nulls order has to be written as a
-   * leading `x IS NULL` term instead.
-   */
+  /** `ORDER BY x NULLS FIRST|LAST` is part of the grammar. */
   nullsOrdering: boolean;
 }
 
+/** The capability table of a dialect, in the published six-field shape. */
 export function dialectCapabilities(dialect: DialectInfo): DialectCapabilities {
-  const name = typeof dialect === 'string' ? dialect : dialect.dialect;
-  const postgres = name === 'postgres' || name === 'cockroachdb';
+  const full = capabilitiesOf(dialect);
   return {
-    nativeIlike: postgres,
-    insertReturning: postgres || name === 'sqlite',
-    booleanLiterals: postgres,
-    upsert: name !== 'mssql' && name !== 'oracle',
-    explainJson: name === 'postgres',
-    nullsOrdering: postgres || name === 'oracle',
+    nativeIlike: full.nativeIlike,
+    insertReturning: full.insertReturning,
+    booleanLiterals: full.booleanLiterals,
+    upsert: full.upsert,
+    explainJson: full.explainJson,
+    nullsOrdering: full.nullsOrdering,
   };
 }
 

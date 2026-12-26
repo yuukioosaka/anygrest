@@ -1,5 +1,7 @@
 import { caseInsensitiveKeys, defineSafeProperty, type DbHandle, type Dialect, type Database as DatabaseClient } from '../db/knex.js';
-import { isCaseInsensitive, type SchemaCache, type TableMeta } from '../db/schema.js';
+import { oracleExecute } from '../dialects/oracle-driver.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
+import type { SchemaCache, TableMeta } from '../db/schema.js';
 import { AnygrestError, translateDbError } from '../errors.js';
 import type { ColumnNode, FilterNode, OrderNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import { applyFilters, filterForEntity, tableFilterOptions } from './filters.js';
@@ -765,15 +767,12 @@ async function upsertRows(
   const existing = await probeTargets(prefer, database, table, rows, targets, missing);
   const stored = existing === null ? null : existing.filter(Boolean).length;
   const result = await (async () => {
-    switch (database.dialect) {
-      case 'postgres':
-      case 'cockroachdb':
-      case 'sqlite':
+    switch (specFor(database.dialect).upsertStyle) {
+      case 'onconflict':
         return upsertWithOnConflictChunked(database, table, rows, prefer, targets, missing, ctx.maxInsertRows);
-      case 'mysql':
-      case 'mariadb':
+      case 'onDuplicateKey':
         return upsertWithMysql(database, table, rows, prefer, targets, missing);
-      default:
+      case 'merge':
         return upsertWithMerge(database, table, rows, prefer, targets, missing, existing);
     }
   })();
@@ -830,19 +829,19 @@ async function upsertWithoutTarget(
 ): Promise<UpsertWritten & { created: boolean }> {
   const { database } = ctx;
   const keys = primaryKeys(table);
-  if (database.dialect === 'mysql' || database.dialect === 'mariadb' || database.dialect === 'oracle') {
+  if (!capabilitiesOf(database.dialect).insertReturning) {
     // No `RETURNING` (Oracle's `returning … into` names one key, not the whole
     // row): a PK-less table's written rows are the payload itself (no key reads
     // them back). Oracle spells an unquoted column upper-case in its catalogue,
     // and the response names it the way a request does (lower-case).
     await insertStatements(database, table, rows);
-    const named = database.dialect === 'oracle'
+    const named = capabilitiesOf(database.dialect).lowerCasePayloadKeys
       ? rows.map((row) => Object.fromEntries(Object.entries(row).map(([key, value]) =>
           [/^[A-Za-z_][A-Za-z0-9_$]*$/.test(key) ? key.toLowerCase() : key, value])))
       : rows;
     return { targets: [], keys: [], tuples: [], values: named, written: rows.length, created: rows.length > 0 };
   }
-  if (database.dialect === 'mssql') {
+  if (capabilitiesOf(database.dialect).outputInserted) {
     const result = await database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows).returning('*');
     const insertedRows = (Array.isArray(result) ? result : [result]) as Record<string, unknown>[];
     return { targets: [], keys: [], tuples: [], values: insertedRows, written: insertedRows.length, created: insertedRows.length > 0 };
@@ -910,7 +909,7 @@ export function upsertTargets(
   // collation and MySQL's `lower_case_table_names` folds too, so the request's
   // `?on_conflict=id` has to be matched the way the engine compares identifiers.
   // A case-sensitive engine (`postgres`) keeps the exact match.
-  const fold = isCaseInsensitive(database.dialect) ? (name: string): string => name.toLowerCase() : (name: string): string => name;
+  const fold = capabilitiesOf(database.dialect).caseInsensitiveNames ? (name: string): string => name.toLowerCase() : (name: string): string => name;
   const known = new Map(table.columns.map((column) => [fold(column.name), column.name]));
   const requested = onConflict && onConflict.length > 0 ? onConflict : primaryKeys(table);
   const targets: string[] = [];
@@ -975,7 +974,7 @@ function upsertWithOnConflict(
 ): Promise<UpsertWritten> {
   const name = wrap(database, table.name);
   const keys = returningColumns(table);
-  const sqlite = database.dialect === 'sqlite';
+  const sqlite = capabilitiesOf(database.dialect).returningUpsertTargets;
   // `sqlite3` treats a one-column `RETURNING` as the affected-row count and
   // never passes the old value back, so the upsert targets are asked for too
   // and the key of a matched row is read from them.
@@ -1207,7 +1206,7 @@ function upsertWithMerge(
     const generated = table.columns.find((column) => column.isGenerated)?.name;
     // MSSQL cannot write an `IDENTITY` column. The key still identifies the
     // row (it is matched and re-read), but it is only inserted for a new row.
-    const writeKey = !(database.dialect === 'mssql' && generated && entry.some(([key]) => key === generated));
+    const writeKey = !(capabilitiesOf(database.dialect).omitIdentityOnWrite && generated && entry.some(([key]) => key === generated));
     const source = writeKey ? entry : entry.filter(([key]) => key !== generated);
     const columns = entry.map(([key]) => wrap(database, key)).join(', ');
     const values = entry.map(() => '?').join(', ');
@@ -1247,18 +1246,16 @@ function upsertWithMerge(
     // Oracle rejects a `values (...)` row as the `USING` source (`ORA-38107`);
     // a one-row `select` names the same columns and runs everywhere else too.
     // Oracle's sources are named without the `as` keyword (it is reserved).
-    const sourceAlias = database.dialect === 'oracle'
-      ? `(select ${entry.map(([key], index) => `? as ${wrap(database, key)}`).join(', ')} from dual) source`
-      : `(values (${values})) as source (${columns})`;
-    // Oracle requires the condition to be parenthesized.
-    const condition = database.dialect === 'oracle' ? `on (${match})` : `on ${match}`;
+    const merge = specFor(database.dialect).sql;
+    const sourceAlias = merge.mergeSourceAlias(entry, (key) => wrap(database, key), values, columns);
+    const condition = merge.mergeCondition(match);
     // `MERGE` cannot return values on MSSQL, so the keys are re-read afterwards.
     return {
       sql:
-        `merge into ${name}${database.dialect === 'oracle' ? ' target' : ' as target'} using ${sourceAlias} ${condition} ` +
+        `merge into ${name}${merge.mergeTargetAlias} using ${sourceAlias} ${condition} ` +
         `${matched}when not matched then insert (${writeColumns}) values (${writeValues})` +
         // MSSQL requires the statement to end with a semicolon.
-        (database.dialect === 'mssql' ? ';' : ''),
+        (capabilitiesOf(database.dialect).outputInserted ? ';' : ''),
       binds: rowBinds,
     };
   }).then(async (written): Promise<UpsertWritten> => {
@@ -1266,7 +1263,7 @@ function upsertWithMerge(
     // payload order of `insertOnly`), paired back to the payload rows below.
     const generated: unknown[][] = [];
     if (insertOnly.length > 0) {
-      if (database.dialect === 'oracle') {
+      if (capabilitiesOf(database.dialect).returningInto) {
         const inserted = (await oracleInserts(database, table, insertOnly, targets)) as Record<string, unknown>[];
         const key = targets[0]!;
         for (const row of inserted) generated.push([valueOf(row, key)]);
@@ -1575,7 +1572,7 @@ export async function replaceRows(
   query: QueryAST,
   prefer: PreferOptions,
 ): Promise<MutationResult> {
-  assertReplaceRequest(table, query, rows, isCaseInsensitive(ctx.database.dialect));
+  assertReplaceRequest(table, query, rows, capabilitiesOf(ctx.database.dialect).caseInsensitiveNames);
   if (wantsEmbeddedRepresentation(query, prefer)) return replaceRowsReadBack(ctx, table, rows, query, prefer);
   const request: QueryAST = { ...query, onConflict: primaryKeys(table) };
   const single = rows.slice(0, 1);
@@ -1840,8 +1837,7 @@ async function readSelectedRows(
 // ---------------------------------------------------------------------------
 
 function supportsReturning(database: DatabaseClient): boolean {
-  const family = database.dialect;
-  return family === 'postgres' || family === 'cockroachdb' || family === 'sqlite';
+  return capabilitiesOf(database.dialect).insertReturning;
 }
 
 /**
@@ -1859,12 +1855,12 @@ async function insertStatements(
   // yields no row for `[]`; only the `{}` object form yields the one row).
   if (rows.length === 0) return [];
   const keys = primaryKeys(table);
-  if (database.dialect === 'mssql' && keys.length > 0) {
+  if (capabilitiesOf(database.dialect).outputInserted && keys.length > 0) {
     const qb = database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows).returning(keys);
     const result = await qb;
     return result;
   }
-  if (database.dialect === 'oracle') return oracleInserts(database, table, rows, keys);
+  if (capabilitiesOf(database.dialect).returningInto) return oracleInserts(database, table, rows, keys);
   if (rows.length <= 1) return database.knex(table.name).insert(rows.length === 1 ? rows[0]! : rows);
 
   const results: unknown[] = [];
@@ -1909,7 +1905,7 @@ async function oracleInserts(
       : `insert into ${name} default values`;
     const returning = keys.map((key) => wrap(database, key)).join(', ');
     const raw = await oracleExecute(
-      database,
+      database.knex,
       `begin ${insert} returning ${returning} into :${entry.length + 1}; end;`,
       [...entry.map(([, value]) => value), null],
       keys[0]!,
@@ -1958,7 +1954,7 @@ function prepareEmptyObject(
   table: TableMeta,
   rows: Record<string, unknown>[],
 ): Array<{ key: string; dataType: string; definition: unknown }> | undefined {
-  if (database.dialect !== 'postgres') return undefined;
+  if (!capabilitiesOf(database.dialect).searchPath) return undefined;
   if (!rows.every((row) => Object.keys(row).length === 0)) return undefined;
   // A PK-less table names no column, and `json_to_record('{}') as _()` is a
   // syntax error: `default values` is what writes its default row.
@@ -1989,7 +1985,7 @@ async function returningInsert(
   // An empty array is no row, not `insert … default values` (`SqlFragment.hs:362-367`).
   if (rows.length === 0) return [];
 
-  if (database.dialect === 'oracle') {
+  if (capabilitiesOf(database.dialect).returningInto) {
     // No multi-row VALUES: one statement per row, first row only is returned.
     // Every row is bound by name here, so no statement can exceed the
     // parameter limit; the chunking is only the row cap.
@@ -2025,7 +2021,7 @@ async function returningInsert(
       : null;
     const keys = emptyObject ? emptyObject.map((entry) => wrap(database, entry.key)).join(', ') : '';
     const types = emptyObject ? emptyObject.map((entry) => `${wrap(database, entry.key)} ${entry.dataType}`).join(', ') : '';
-    const statement = named !== null && database.dialect === 'postgres'
+    const statement = named !== null && capabilitiesOf(database.dialect).emptyObjectJsonInsert
       ? `insert into ${name} (${keys}) select ${named} from json_to_record('{}'::json) as _(${types}) returning ${returning}`
       : `insert into ${name} default values returning ${returning}`;
     const raw = await database.knex.raw(statement);
@@ -2123,7 +2119,7 @@ async function returningBatch(
   const written = emptyObject !== undefined
     ? rows.length
     : rows.reduce<number>((count, row) => count + (Object.keys(row).length > 0 ? 1 : 0), 0);
-  if (database.dialect === 'oracle') {
+  if (capabilitiesOf(database.dialect).returningInto) {
     const returned: Record<string, unknown>[] = [];
     for (const row of rows) returned.push(...(await returningInsert(database, table, [row], columns, schema, emptyObject)));
     return { rows: returned, written };
@@ -2345,41 +2341,6 @@ async function runUpdate(
   return count;
 }
 
-/**
- * Runs a PL/SQL block with OUT binds on an Oracle connection. The returned
- * shape matches `knex.raw`'s (`[[rows], fields]`), so `unwrapReturning` applies.
- */
-async function oracleExecute(
-  database: DatabaseClient,
-  sql: string,
-  binds: unknown[],
-  key: string,
-): Promise<unknown> {
-  // The bind direction is a numeric constant in `oracledb`; the string form is
-  // rejected with `NJS-013`.
-  const oracledb = (await import('oracledb')).default;
-  type OracleConnection = {
-    executeAsync: (sql: string, binds: unknown, options?: unknown) => Promise<{ outBinds?: unknown[] }>;
-  };
-  const knex = database.knex as DatabaseClient['knex'] & {
-    client: {
-      acquireConnection: () => Promise<OracleConnection>;
-      releaseConnection: (connection: OracleConnection) => Promise<void>;
-    };
-  };
-  const connection = await knex.client.acquireConnection();
-  try {
-    const response = await connection.executeAsync(
-      sql,
-      [...binds.slice(0, -1), { dir: oracledb.BIND_OUT, type: oracledb.STRING }],
-      { autoCommit: false },
-    );
-    const out = response.outBinds?.[0];
-    return [[{ [key]: out }], []];
-  } finally {
-    await knex.client.releaseConnection(connection);
-  }
-}
 
 function unwrapReturning(raw: unknown): Record<string, unknown>[] {
   // knex 3 wraps `db.raw()` results in `[[rows], fields]`; `pg` reports the
@@ -2756,7 +2717,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // A column the row leaves to its default (`fillPayloadColumns`) stays in
     // the statement as the `DEFAULT` keyword.
     if (isDefaultValue(value)) {
-      const named = table.columns.find((candidate) => candidate.name === key) ?? (dialect !== undefined && isCaseInsensitive(dialect)
+      const named = table.columns.find((candidate) => candidate.name === key) ?? (dialect !== undefined && capabilitiesOf(dialect).caseInsensitiveNames
         ? table.columns.find((candidate) => candidate.name.toLowerCase() === key.toLowerCase())
         : undefined);
       // A generated column takes `DEFAULT` as well: PostgREST sends the
@@ -2778,7 +2739,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // that folds identifiers (`isCaseInsensitive`) may differ in case from the
     // catalog's spelling: Oracle reports `OWNER` for a request's `owner`.
     const column = table.columns.find((candidate) => candidate.name === key) ??
-      (dialect !== undefined && isCaseInsensitive(dialect)
+      (dialect !== undefined && capabilitiesOf(dialect).caseInsensitiveNames
         ? table.columns.find((candidate) => candidate.name.toLowerCase() === key.toLowerCase())
         : undefined);
     if (!column) {
@@ -2812,7 +2773,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // disparate json types"): the text is read the way PostgreSQL's `boolin`
     // reads it.
     if (
-      (dialect === 'mysql' || dialect === 'mariadb' || dialect === 'mssql' || dialect === 'oracle')
+      (dialect !== undefined && capabilitiesOf(dialect).formTextCoercion)
       && typeof value === 'string'
       // MySQL's catalogue reports a boolean column's `tinyint(1)` as plain `tinyint`.
       && /^(bool|boolean|bit|tinyint|number\(1\))$/i.test(column.dataType.trim())
@@ -2822,7 +2783,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
         ? true
         : text === 'false' || text === 'f' || text === '0' ? false : null;
       if (parsed !== null) {
-        const numeric = dialect === 'mysql' || dialect === 'mariadb' || dialect === 'oracle';
+        const numeric = capabilitiesOf(dialect!).numericBooleans;
         defineSafeProperty(output, column.name, numeric ? (parsed ? 1 : 0) : parsed);
         continue;
       }
@@ -2834,7 +2795,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // payload value, so `where integer = '13'` is what reads the written row
     // back (`InsertSpec.hs` "from an html form, accepts disparate json types").
     if (
-      (dialect === 'mysql' || dialect === 'mariadb' || dialect === 'mssql' || dialect === 'oracle')
+      (dialect !== undefined && capabilitiesOf(dialect).formTextCoercion)
       && typeof value === 'string'
       && /^(tinyint|smallint|mediumint|int|integer|bigint|decimal|numeric|float|double|real|number|number\([^)]*\)|smallmoney|money|binary_float|binary_double)$/i
         .test(column.dataType.trim())
@@ -2851,11 +2812,7 @@ function sanitizeWriteValues(table: TableMeta, row: Record<string, unknown>, dia
     // MySQL bind it themselves.
     if (
       dialect !== undefined
-      && dialect !== 'postgres'
-      && dialect !== 'cockroachdb'
-      && dialect !== 'sqlite'
-      && dialect !== 'mysql'
-      && dialect !== 'mariadb'
+      && !capabilitiesOf(dialect).jsonColumnBinding
       && isJsonColumn(column)
       && typeof value === 'object'
       && value !== null

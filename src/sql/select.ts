@@ -1,7 +1,9 @@
 import type { Knex as KnexInstance } from 'knex';
-import { defineSafeProperty } from '../db/knex.js';
+import { defineSafeProperty, type DialectInfo } from '../db/knex.js';
 import type { ColumnMeta, SchemaCache, TableMeta } from '../db/schema.js';
 import { isCaseInsensitive } from '../db/schema.js';
+import { castTargetOf, CAST_TYPE, type CastDialect } from '../dialects/casts.js';
+import { capabilitiesOf, specFor } from '../dialects/registry.js';
 import { AnygrestError } from '../errors.js';
 import type { ColumnNode, JsonOperand, JsonPath, RelationNode, SelectNode } from '../query/ast.js';
 import { jsonPathLastKey } from '../query/ast.js';
@@ -102,256 +104,8 @@ export function castTarget(knex: KnexInstance, type: string, dialect?: string): 
 
 /** The engine whose `CAST` syntax is used, or `undefined` for PostgreSQL's `::`. */
 function castDialect(knex: KnexInstance, dialect?: string): CastDialect | undefined {
-  let name = dialect ?? knexDialect(knex);
-  if (name === 'postgresql') name = 'postgres';
-  if (name.startsWith('sqlite')) name = 'sqlite';
-  return CAST_DIALECTS[name];
+  return specFor(dialect ?? knexDialect(knex)).cast;
 }
-
-/** One engine's `CAST(x AS …)` targets, following the SQLite design. */
-interface CastDialect {
-  /** The PostgreSQL type name the request wrote → the engine's spelling. */
-  types: ReadonlyMap<string, string>;
-  /** Type names the engine itself takes verbatim. */
-  names: ReadonlySet<string>;
-  /** Target of an array type (`text[]`), which each engine stores as text/JSON. */
-  array: string;
-  /**
-   * The target of `castItem`'s `forceText`: an `int8` value must come back as a
-   * JSON number, and these engines have no `::text::jsonb`, so the target is the
-   * numeric type whose driver value is a number.
-   */
-  number: string;
-  /** The 42704 hint: the cast targets the engine can express. */
-  hint: string;
-}
-
-function castTargetOf(engine: CastDialect, type: string): string {
-  const lowerType = type.toLowerCase().replace(/\s+/g, ' ').trim();
-  // Arrays stay JSON text: none of these engines has a PostgreSQL array type,
-  // and the value is already stored as its text form.
-  if (lowerType.endsWith('[]')) return engine.array;
-  const mapped = engine.types.get(lowerType);
-  if (mapped !== undefined) return mapped;
-  if (engine.names.has(lowerType)) return lowerType;
-  throw new AnygrestError(400, '42704', `type "${type}" does not exist`, null, engine.hint);
-}
-
-/** Type grammar of a `::` cast: one or two words plus any number of `[]`. */
-const CAST_TYPE = /^[A-Za-z_][\w ]*[A-Za-z0-9_](?:\s*\[\])?$/;
-
-/**
- * PostgreSQL type names mapped onto one engine's spelling.
- *
- * The names are the ones a request writes after `::` (`text`, `integer`,
- * `bigint`, `numeric`, `boolean`, `date`, `timestamp`, `timestamptz`, `uuid`,
- * `json`, `jsonb`, `double precision`, `real`, `smallint`, `varchar`, `char`,
- * …). A type an engine expresses differently is mapped; an engine spelling the
- * request writes itself is accepted verbatim (`CastDialect.names`).
- */
-function castTypeMap(engine: {
-  text: string;
-  integer: string;
-  bigint: string;
-  smallint: string;
-  tinyint: string;
-  boolean: string;
-  numeric: string;
-  real: string;
-  double: string;
-  date: string;
-  time: string;
-  timestamp: string;
-  timestamptz: string;
-  json: string;
-  bytea: string;
-  uuid: string;
-  inet: string;
-  money: string;
-  interval: string;
-  oid: string;
-}): Map<string, string> {
-  const map = new Map<string, string>();
-  const put = (names: string[], target: string): void => {
-    for (const name of names) map.set(name, target);
-  };
-  put(['text', 'varchar', 'char', 'character', 'character varying', 'bpchar', 'citext', 'name'], engine.text);
-  put(['int', 'int4', 'integer'], engine.integer);
-  put(['int8', 'bigint'], engine.bigint);
-  put(['int2', 'smallint'], engine.smallint);
-  put(['tinyint'], engine.tinyint);
-  put(['boolean', 'bool', 'bit'], engine.boolean);
-  put(['numeric', 'decimal', 'dec'], engine.numeric);
-  put(['float4', 'real'], engine.real);
-  put(['float8', 'double precision', 'double', 'float'], engine.double);
-  put(['date'], engine.date);
-  put(['time', 'timetz', 'time without time zone', 'time with time zone'], engine.time);
-  put(['timestamp', 'timestamp without time zone'], engine.timestamp);
-  put(['timestamptz', 'timestamp with time zone'], engine.timestamptz);
-  put(['json', 'jsonb'], engine.json);
-  put(['bytea'], engine.bytea);
-  put(['uuid'], engine.uuid);
-  put(['inet'], engine.inet);
-  put(['money'], engine.money);
-  put(['interval'], engine.interval);
-  put(['oid'], engine.oid);
-  return map;
-}
-
-/** The engines whose `CAST(x AS type)` replaces PostgreSQL's `::type`. */
-const CAST_DIALECTS: Record<string, CastDialect> = {
-  sqlite: {
-    types: castTypeMap({
-      text: 'text',
-      integer: 'integer',
-      bigint: 'integer',
-      smallint: 'integer',
-      tinyint: 'integer',
-      boolean: 'integer',
-      numeric: 'numeric',
-      real: 'real',
-      double: 'real',
-      date: 'text',
-      time: 'text',
-      timestamp: 'text',
-      timestamptz: 'text',
-      json: 'text',
-      bytea: 'text',
-      uuid: 'text',
-      inet: 'text',
-      money: 'text',
-      interval: 'text',
-      oid: 'integer',
-    }),
-    names: new Set(['text', 'integer', 'real', 'numeric', 'blob']),
-    array: 'text',
-    number: 'integer',
-    hint: 'SQLite only supports the text, integer, real, numeric and blob cast targets',
-  },
-  mysql: {
-    types: castTypeMap({
-      text: 'char',
-      integer: 'signed',
-      bigint: 'signed',
-      smallint: 'signed',
-      tinyint: 'signed',
-      boolean: 'signed',
-      numeric: 'decimal(65,30)',
-      real: 'float',
-      double: 'double',
-      date: 'date',
-      time: 'time',
-      timestamp: 'datetime',
-      timestamptz: 'datetime',
-      json: 'json',
-      bytea: 'binary',
-      uuid: 'char',
-      inet: 'char',
-      money: 'decimal(65,30)',
-      interval: 'char',
-      oid: 'unsigned',
-    }),
-    names: new Set(['char', 'signed', 'unsigned', 'decimal', 'double', 'float', 'real', 'date', 'datetime', 'time', 'binary', 'json']),
-    array: 'char',
-    number: 'signed',
-    hint: 'MySQL accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time, binary and json cast targets',
-  },
-  mariadb: {
-    types: castTypeMap({
-      text: 'char',
-      integer: 'signed',
-      bigint: 'signed',
-      smallint: 'signed',
-      tinyint: 'signed',
-      boolean: 'signed',
-      numeric: 'decimal(65,30)',
-      real: 'float',
-      double: 'double',
-      date: 'date',
-      time: 'time',
-      timestamp: 'datetime',
-      timestamptz: 'datetime',
-      // MariaDB's JSON is an alias for LONGTEXT and CAST rejects it.
-      json: 'char',
-      bytea: 'binary',
-      uuid: 'char',
-      inet: 'char',
-      money: 'decimal(65,30)',
-      interval: 'char',
-      oid: 'unsigned',
-    }),
-    names: new Set(['char', 'signed', 'unsigned', 'decimal', 'double', 'float', 'real', 'date', 'datetime', 'time', 'binary']),
-    array: 'char',
-    number: 'signed',
-    hint: 'MariaDB accepts the char, signed, unsigned, decimal, double, float, real, date, datetime, time and binary cast targets',
-  },
-  mssql: {
-    types: castTypeMap({
-      text: 'nvarchar(max)',
-      integer: 'int',
-      bigint: 'bigint',
-      smallint: 'smallint',
-      tinyint: 'tinyint',
-      boolean: 'bit',
-      numeric: 'decimal(38,18)',
-      real: 'real',
-      double: 'float',
-      date: 'date',
-      time: 'time',
-      timestamp: 'datetime2',
-      timestamptz: 'datetimeoffset',
-      json: 'nvarchar(max)',
-      bytea: 'varbinary(max)',
-      uuid: 'uniqueidentifier',
-      inet: 'nvarchar(max)',
-      money: 'money',
-      interval: 'nvarchar(max)',
-      oid: 'bigint',
-    }),
-    names: new Set([
-      'int', 'bigint', 'smallint', 'tinyint', 'bit', 'decimal', 'numeric', 'float', 'real',
-      'nvarchar', 'varchar', 'char', 'nchar', 'varbinary', 'binary', 'date', 'time',
-      'datetime', 'datetime2', 'datetimeoffset', 'uniqueidentifier', 'money', 'xml',
-    ]),
-    array: 'nvarchar(max)',
-    // `bigint` arrives as a string (`bignumber`); `decimal` is the driver's
-    // number type that still covers every digit of an int8 (it rounds past
-    // 2^53, exactly as `::text::jsonb` rounds in the PostgreSQL path).
-    number: 'decimal(38,0)',
-    hint: 'SQL Server accepts the int, bigint, smallint, tinyint, bit, decimal, numeric, float, real, nvarchar, varbinary, char, date, time, datetime2, datetimeoffset and uniqueidentifier cast targets',
-  },
-  oracle: {
-    types: castTypeMap({
-      text: 'varchar2(4000)',
-      integer: 'number(10)',
-      bigint: 'number(19)',
-      smallint: 'number(5)',
-      tinyint: 'number(3)',
-      boolean: 'number(1)',
-      numeric: 'number',
-      real: 'binary_float',
-      double: 'binary_double',
-      date: 'date',
-      time: 'varchar2(20)',
-      timestamp: 'timestamp',
-      timestamptz: 'timestamp with time zone',
-      json: 'json',
-      bytea: 'raw(2000)',
-      uuid: 'varchar2(36)',
-      inet: 'varchar2(4000)',
-      money: 'number',
-      interval: 'varchar2(4000)',
-      oid: 'number(10)',
-    }),
-    names: new Set([
-      'number', 'varchar2', 'char', 'nchar', 'nvarchar2', 'date', 'timestamp', 'json', 'raw',
-      'boolean', 'binary_float', 'binary_double', 'integer', 'smallint', 'float', 'real', 'decimal', 'interval',
-    ]),
-    array: 'varchar2(4000)',
-    number: 'number(19)',
-    hint: 'Oracle accepts the number, varchar2, char, date, timestamp, timestamp with time zone, json, raw, boolean, binary_float and binary_double cast targets',
-  },
-};
 
 /**
  * The SQL expression of a computed column: the function called on the row
@@ -571,7 +325,7 @@ export function jsonExpression(
   // wrapping would emit a function they do not have. MariaDB makes this
   // reachable rather than theoretical: its `json` is an alias for `longtext`,
   // so a column declared `json` still reports `longtext` and takes this branch.
-  const base = toJson && postgresFamily(dialect) ? `to_jsonb(${source})` : source;
+  const base = toJson && capabilitiesOf(dialect).jsonbWrap ? `to_jsonb(${source})` : source;
   let expression = base;
   path.operations.forEach((operation, index) => {
     const last = index === path.operations.length - 1;
@@ -590,14 +344,11 @@ export function jsonExpression(
  * treat backslash literally (PostgreSQL, SQLite, SQL Server, Oracle) get it
  * unchanged, where doubling would change the key.
  */
-export function sqlStringLiteral(dialect: string, value: string): string {
-  const escaped = mysqlFamily(dialect) ? value.replace(/\\/g, '\\\\').replace(/'/g, "''") : value.replace(/'/g, "''");
+export function sqlStringLiteral(dialect: DialectInfo | string, value: string): string {
+  const escaped = capabilitiesOf(dialect).backslashEscapes
+    ? value.replace(/\\/g, '\\\\').replace(/'/g, "''")
+    : value.replace(/'/g, "''");
   return `'${escaped}'`;
-}
-
-/** True for the engines whose plain string literals take backslash escapes. */
-function mysqlFamily(dialect: string): boolean {
-  return dialect === 'mysql' || dialect === 'mariadb';
 }
 
 /**
@@ -616,7 +367,7 @@ export function jsonColumnToJson(column: Pick<ColumnMeta, 'dataType'> | undefine
  * index keeps its sign - `pJIdx` drops the one it reads, so `->>-1` counts
  * from the end of an array, which its positive key would not.
  */
-function jsonOperand(dialect: string, operand: JsonOperand): string {
+function jsonOperand(dialect: DialectInfo | string, operand: JsonOperand): string {
   if (!operand.index) return sqlStringLiteral(dialect, operand.key);
   // `pJIdx` drops the sign it reads, but the operand PostgreSQL gets is the
   // whole signed number (`pgFmtJsonOperand`, `SqlFragment.hs`), so `->>-1`
@@ -672,23 +423,7 @@ function jsonStep(
   // out of the operand `jsonOperand` already quoted: that is what let a `\` in
   // a key escape the closing quote on MySQL/MariaDB.
   const path = jsonPathOf(operation.operand);
-  if (isSqlite(knex)) {
-    // SQLite reads the path as the JSON path syntax, `$.key` or `$."quoted key"`.
-    return `json_extract(${expression}, ${sqlStringLiteral(dialect, path)})`;
-  }
-  if (dialect === 'mariadb') {
-    const extracted = `json_extract(${expression}, ${sqlStringLiteral(dialect, path)})`;
-    return kind === 'text' ? `json_unquote(${extracted})` : extracted;
-  }
-  if (dialect === 'mssql' || dialect === 'oracle') {
-    // `JSON_VALUE` takes the whole path in one string, `'$.key'` for a key and
-    // `'$[0]'` for an index, so the path is built once here rather than per
-    // step; each step of the path above is already read as JSON.
-    const reader = kind === 'text' ? 'JSON_VALUE' : 'JSON_QUERY';
-    return `${reader}(${expression}, ${sqlStringLiteral(dialect, path)})`;
-  }
-  const arrow = kind === 'text' || dialect !== 'postgres' ? '->>' : '->';
-  return `${expression} ${arrow} ${operand}`;
+  return specFor(dialect).sql.jsonPath(kind, expression, sqlStringLiteral(dialect, path), operand);
 }
 
 /**
@@ -717,16 +452,6 @@ function jsonPathOf(operand: JsonOperand): string {
   if (/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key)) return `$.${key}`;
   const segment = key.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   return `$."${segment}"`;
-}
-
-function isSqlite(knex: KnexInstance): boolean {
-  const dialect = (knex.client as unknown as { dialect?: string }).dialect ?? '';
-  return dialect.startsWith('sqlite');
-}
-
-/** True for the engines that carry PostgreSQL's `to_jsonb` and arrows. */
-function postgresFamily(dialect: string): boolean {
-  return dialect === 'postgres' || dialect === 'cockroachdb';
 }
 
 /** The engine family `knex` is connected to, as `DatabaseClient.dialect` names it. */

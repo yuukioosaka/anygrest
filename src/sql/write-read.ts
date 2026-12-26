@@ -9,6 +9,7 @@
  * the data it consumes, so the decisions live in the write layer, are engine
  * independent and can be tested directly.
  */
+import { capabilitiesOf } from '../dialects/registry.js';
 import type { ConditionNode, FilterNode, PreferOptions, QueryAST, SelectNode } from '../query/ast.js';
 import type { TableMeta } from '../db/schema.js';
 import { AnygrestError } from '../errors.js';
@@ -296,7 +297,7 @@ function renderLocation(table: TableMeta, row: Record<string, unknown>, dialect:
 }
 
 function renderLocationValue(value: unknown, dialect: string): string {
-  if (typeof value === 'boolean') return dialect === 'mssql' ? String(Number(value)) : String(value);
+  if (typeof value === 'boolean') return capabilitiesOf(dialect).locationBooleanDigits ? String(Number(value)) : String(value);
   if (value instanceof Date) return value.toISOString();
   return String(value);
 }
