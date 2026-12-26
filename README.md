@@ -53,9 +53,11 @@ serve({ fetch: anygrest.fetch, port: 3000 });
 
 ```bash
 curl "http://localhost:3000/rest/v1/posts?select=id,title,users(name)&order=id.asc"
-```ts
-or
 ```
+
+or
+
+```ts
 import { PostgrestClient } from '@supabase/postgrest-js';
 
 const db = new PostgrestClient('http://localhost:3000/rest/v1');
